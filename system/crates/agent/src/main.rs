@@ -5,9 +5,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use aginx_agent::brain::{BrainClient, BrainConfig};
+use aginx_agent::harness::HarnessManager;
 use aginx_agent::loop_runner::{run_turn, AgentEvent};
 use aginx_agent::serve::{run_server, DEFAULT_SOCKET_PATH};
-use aginx_agent::session::SessionStore;
+use aginx_agent::session::{count_quality_records, SessionStore};
 use aginx_agent::shell::{run_terminal_shell, ShellOptions};
 use aginx_agent::workspace::Workspace;
 
@@ -50,7 +51,26 @@ enum Command {
         #[arg(long)]
         home: Option<PathBuf>,
     },
-    /// 自检：检查 /home 人格根、hwd 硬件能力画像与 aginxbrain 配置
+    /// 为当前 /home Harness 白名单打不可变快照
+    Snapshot {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long, default_value = "manual snapshot")]
+        reason: String,
+    },
+    /// 列出 Harness 快照链与当前指针
+    Snapshots {
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+    /// 回滚 /home Harness 文件树到父代快照或指定快照
+    Rollback {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// 自检：检查 /home 人格根、Harness 快照、hwd 硬件能力画像与 aginxbrain 配置
     Doctor {
         #[arg(long)]
         home: Option<PathBuf>,
@@ -132,10 +152,58 @@ async fn main() -> Result<()> {
             let home_dir = resolve_home(home);
             run_server(&socket, home_dir, BrainConfig::from_env()).await?;
         }
+        Command::Snapshot { home, reason } => {
+            let home_dir = resolve_home(home);
+            let meta = HarnessManager::snapshot(&home_dir, &reason)?;
+            println!(
+                "snapshot: {} ({} files, parent={:?}, reason={})",
+                meta.id,
+                meta.files.len(),
+                meta.parent_id,
+                meta.reason
+            );
+        }
+        Command::Snapshots { home } => {
+            let home_dir = resolve_home(home);
+            let cur = HarnessManager::current_snapshot_id(&home_dir);
+            let snaps = HarnessManager::list_snapshots(&home_dir);
+            if snaps.is_empty() {
+                println!("(no harness snapshots)");
+            } else {
+                for s in snaps {
+                    let mark = if cur.as_deref() == Some(s.id.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    println!(
+                        "{mark} {}  files={}  parent={}  reason={}",
+                        s.id,
+                        s.files.len(),
+                        s.parent_id.as_deref().unwrap_or("-"),
+                        s.reason
+                    );
+                }
+            }
+        }
+        Command::Rollback { home, to } => {
+            let home_dir = resolve_home(home);
+            let meta = HarnessManager::rollback(&home_dir, to.as_deref())?;
+            println!(
+                "rollback: restored {} ({} files, reason={})",
+                meta.id,
+                meta.files.len(),
+                meta.reason
+            );
+        }
         Command::Doctor { home } => {
             let home_dir = resolve_home(home);
             let brain_cfg = BrainConfig::from_env();
+            let cur_snap = HarnessManager::current_snapshot_id(&home_dir)
+                .unwrap_or_else(|| "none".to_string());
+            let quality_n = count_quality_records(&home_dir);
             println!("home: {} (exists={})", home_dir.display(), home_dir.exists());
+            println!("harness: snapshot={cur_snap}, quality_records={quality_n}");
             println!(
                 "brain: {} (model={}, api_key_set={})",
                 brain_cfg.base_url,
@@ -146,9 +214,10 @@ async fn main() -> Result<()> {
                 Ok(dev) => {
                     let c = dev.capabilities();
                     println!(
-                        "hwd: {} -> shell={} (display={} touch={} audio={} camera={} battery={})",
+                        "hwd: {} -> shell={} profile={} (display={} touch={} audio={} camera={} battery={})",
                         dev.device.name,
                         c.shell_mode.as_str(),
+                        c.shell_mode.profile_name(),
                         c.has_display,
                         c.has_touch,
                         c.has_audio,
@@ -157,7 +226,7 @@ async fn main() -> Result<()> {
                     );
                 }
                 Err(e) => {
-                    println!("hwd: unavailable ({e}) -> default shell=terminal");
+                    println!("hwd: unavailable ({e}) -> default shell=terminal profile=box");
                 }
             }
         }

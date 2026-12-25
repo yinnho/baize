@@ -1,52 +1,172 @@
 //! `/home` & `/home/workflows/<id>/` persona and policy assembly.
+//!
+//! Implements Harness²'s `omitted-is-inherited` contract (D19):
+//! child workflows only specify fields that differ from `/home/policy.toml`;
+//! omitted fields inherit from root, and budget caps can only tighten.
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct AgentPolicy {
-    #[serde(default)]
+/// Partial TOML representation for `omitted-is-inherited` layering.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawAgentPolicy {
     pub model: Option<String>,
-    #[serde(default)]
+    pub synth_model: Option<String>,
+    pub judge_model: Option<String>,
+    pub meta_model: Option<String>,
     pub allow_bash: Option<bool>,
-    #[serde(default = "default_max_steps")]
+    pub max_steps: Option<usize>,
+    pub compact_trigger_bytes: Option<usize>,
+    pub retain_turns: Option<usize>,
+    pub api_legs: Option<Vec<String>>,
+    pub api_tools: Option<Vec<String>>,
+    /// Protected budget key: max daily autonomous research turns.
+    pub daily_research_budget: Option<u64>,
+    /// Protected budget key: max daily adopted harness evolutions (aginx-research rate limit).
+    pub daily_evolve_accept_limit: Option<u32>,
+}
+
+/// Fully resolved policy for an agent/workflow.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPolicy {
+    pub model: Option<String>,
+    /// Model tag used by foreground/research synth execution.
+    pub synth_model: String,
+    /// Model tag used by independent evaluator (MUST differ from `synth_model`).
+    pub judge_model: String,
+    /// Model tag used by evolution meta-proposer.
+    pub meta_model: String,
+    pub allow_bash: Option<bool>,
     pub max_steps: usize,
-    #[serde(default = "default_compact_trigger_bytes")]
     pub compact_trigger_bytes: usize,
-    #[serde(default = "default_retain_turns")]
     pub retain_turns: usize,
     /// Optional D17 allowlist of channel leg names (empty = all legs allowed).
-    #[serde(default)]
     pub api_legs: Vec<String>,
     /// Optional D17 allowlist of tool names (empty = all non-admin tools allowed).
-    #[serde(default)]
     pub api_tools: Vec<String>,
-}
-
-fn default_max_steps() -> usize {
-    16
-}
-
-fn default_compact_trigger_bytes() -> usize {
-    48 * 1024
-}
-
-fn default_retain_turns() -> usize {
-    6
+    pub daily_research_budget: u64,
+    pub daily_evolve_accept_limit: u32,
 }
 
 impl Default for AgentPolicy {
     fn default() -> Self {
         Self {
             model: None,
+            synth_model: "sonnet".to_string(),
+            judge_model: "opus".to_string(),
+            meta_model: "opus".to_string(),
             allow_bash: None,
-            max_steps: default_max_steps(),
-            compact_trigger_bytes: default_compact_trigger_bytes(),
-            retain_turns: default_retain_turns(),
+            max_steps: 16,
+            compact_trigger_bytes: 48 * 1024,
+            retain_turns: 6,
             api_legs: Vec::new(),
             api_tools: Vec::new(),
+            daily_research_budget: 20,
+            daily_evolve_accept_limit: 2,
         }
+    }
+}
+
+impl AgentPolicy {
+    /// Merge root `/home/policy.toml` with optional child `workflows/<id>/policy.toml`
+    /// using `omitted-is-inherited`. Child budgets are strictly clamped to `<= root`.
+    pub fn resolve(root: Option<&RawAgentPolicy>, child: Option<&RawAgentPolicy>) -> Self {
+        let mut p = Self::default();
+        if let Some(r) = root {
+            if r.model.is_some() {
+                p.model = r.model.clone();
+            }
+            if let Some(v) = &r.synth_model {
+                p.synth_model = v.clone();
+            }
+            if let Some(v) = &r.judge_model {
+                p.judge_model = v.clone();
+            }
+            if let Some(v) = &r.meta_model {
+                p.meta_model = v.clone();
+            }
+            if r.allow_bash.is_some() {
+                p.allow_bash = r.allow_bash;
+            }
+            if let Some(v) = r.max_steps {
+                p.max_steps = v;
+            }
+            if let Some(v) = r.compact_trigger_bytes {
+                p.compact_trigger_bytes = v;
+            }
+            if let Some(v) = r.retain_turns {
+                p.retain_turns = v;
+            }
+            if let Some(v) = &r.api_legs {
+                p.api_legs = v.clone();
+            }
+            if let Some(v) = &r.api_tools {
+                p.api_tools = v.clone();
+            }
+            if let Some(v) = r.daily_research_budget {
+                p.daily_research_budget = v;
+            }
+            if let Some(v) = r.daily_evolve_accept_limit {
+                p.daily_evolve_accept_limit = v;
+            }
+        }
+
+        if let Some(c) = child {
+            if c.model.is_some() {
+                p.model = c.model.clone();
+            }
+            if let Some(v) = &c.synth_model {
+                p.synth_model = v.clone();
+            }
+            if let Some(v) = &c.judge_model {
+                p.judge_model = v.clone();
+            }
+            if let Some(v) = &c.meta_model {
+                p.meta_model = v.clone();
+            }
+            // Note: allow_bash is NOT blindly inherited as true by child workflows unless explicit.
+            p.allow_bash = c.allow_bash;
+            if let Some(v) = c.max_steps {
+                p.max_steps = v;
+            }
+            if let Some(v) = c.compact_trigger_bytes {
+                p.compact_trigger_bytes = v;
+            }
+            if let Some(v) = c.retain_turns {
+                p.retain_turns = v;
+            }
+            if let Some(v) = &c.api_legs {
+                p.api_legs = v.clone();
+            }
+            if let Some(v) = &c.api_tools {
+                p.api_tools = v.clone();
+            }
+            // Hard invariant: child policies may tighten budgets, never enlarge them beyond root.
+            if let Some(v) = c.daily_research_budget {
+                p.daily_research_budget = p.daily_research_budget.min(v);
+            }
+            if let Some(v) = c.daily_evolve_accept_limit {
+                p.daily_evolve_accept_limit = p.daily_evolve_accept_limit.min(v);
+            }
+        }
+        p
+    }
+
+    /// Constitutional invariant (D19 / aginx-research): evaluator model tag MUST differ from synth.
+    pub fn validate_judge_separation(&self) -> Result<()> {
+        let synth = self.synth_model.trim();
+        let judge = self.judge_model.trim();
+        if synth.is_empty() || judge.is_empty() {
+            bail!("PolicyError: synth_model and judge_model must be non-empty");
+        }
+        if synth.eq_ignore_ascii_case(judge) {
+            bail!(
+                "PolicyError: judge_model ('{judge}') must differ from synth_model ('{synth}') (judge != synth invariant)"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -61,18 +181,28 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn load(home_dir: &Path, agent_id: &str) -> Self {
-        let workspace_root = if agent_id == "system" {
-            home_dir.to_path_buf()
+        let root_raw = load_raw_policy(home_dir);
+        let (workspace_root, child_raw) = if agent_id == "system" {
+            (home_dir.to_path_buf(), None)
         } else {
             let wf = home_dir.join("workflows").join(agent_id);
             if wf.is_dir() {
-                wf
+                let cr = load_raw_policy(&wf);
+                (wf, cr)
             } else {
-                home_dir.to_path_buf()
+                (home_dir.to_path_buf(), None)
             }
         };
 
-        let policy = load_policy(&workspace_root).unwrap_or_default();
+        let policy = if agent_id == "system" {
+            AgentPolicy::resolve(root_raw.as_ref(), None)
+        } else {
+            // For non-system agents without their own policy.toml, still pass empty child
+            // so allow_bash defaults to false rather than inheriting system's true.
+            let empty = RawAgentPolicy::default();
+            AgentPolicy::resolve(root_raw.as_ref(), Some(child_raw.as_ref().unwrap_or(&empty)))
+        };
+
         let system_prompt = assemble_system_prompt(home_dir, &workspace_root, agent_id);
 
         Self {
@@ -91,7 +221,7 @@ impl Workspace {
     }
 }
 
-fn load_policy(dir: &Path) -> Option<AgentPolicy> {
+fn load_raw_policy(dir: &Path) -> Option<RawAgentPolicy> {
     let p = dir.join("policy.toml");
     let text = std::fs::read_to_string(p).ok()?;
     toml::from_str(&text).ok()
@@ -140,9 +270,10 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
     if let Ok(dev) = hwd::from_path(&hwd::default_path()) {
         let caps = dev.capabilities();
         parts.push(format!(
-            "## HARDWARE PROFILE\n\ndevice={} shell={} display={} touch={} audio={} camera={}",
+            "## HARDWARE PROFILE\n\ndevice={} shell={} profile={} display={} touch={} audio={} camera={}",
             dev.device.name,
             caps.shell_mode.as_str(),
+            caps.shell_mode.profile_name(),
             caps.has_display,
             caps.has_touch,
             caps.has_audio,

@@ -7,6 +7,7 @@
 
 pub mod api_leg;
 pub mod brain;
+pub mod harness;
 pub mod loop_runner;
 pub mod serve;
 pub mod session;

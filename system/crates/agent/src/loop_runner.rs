@@ -1,6 +1,7 @@
 //! ReAct agent loop with Ping-Pong circuit breaker and shell event streaming.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -8,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::brain::{BrainClient, Usage};
-use crate::session::{append_trace, SessionEntry, SessionStore};
+use crate::session::{append_quality, append_trace, QualityRecord, SessionEntry, SessionStore};
 use crate::tools::{execute_tool, tool_definitions};
 use crate::workspace::Workspace;
 
@@ -57,10 +58,12 @@ where
         usage: None,
     })?;
 
+    let started = Instant::now();
     let tools = tool_definitions(ws);
     let mut call_counts: HashMap<(String, String), usize> = HashMap::new();
     let mut final_reply = String::new();
     let mut ui_reloaded = false;
+    let mut tool_errors = 0usize;
     let mut last_usage = None;
     let mut stop_reason = "end_turn".to_string();
     let mut steps = 0usize;
@@ -153,7 +156,10 @@ where
                     }
                     o.content
                 }
-                Err(e) => format!("[tool error] {e}"),
+                Err(e) => {
+                    tool_errors += 1;
+                    format!("[tool error] {e}")
+                }
             };
 
             on_event(AgentEvent::ToolStatus {
@@ -184,8 +190,36 @@ where
         }
     }
 
-    // Best-effort redacted trace for nightly harvest.
+    // Best-effort redacted trace for nightly reflection.
     let _ = append_trace(&ws.home_dir, &ws.agent_id, user_message, &final_reply);
+
+    // Mechanical quality ledger (D19 / Harness²): append-only `/home/sessions/quality.jsonl`.
+    let model_used = ws
+        .policy
+        .model
+        .clone()
+        .unwrap_or_else(|| brain.config().model.clone());
+    let _ = append_quality(
+        &ws.home_dir,
+        &QualityRecord {
+            ts: Utc::now().to_rfc3339(),
+            agent_id: ws.agent_id.clone(),
+            conv_key: session.state().conv_key.clone(),
+            mode: "react".to_string(),
+            model: model_used,
+            steps,
+            ok: stop_reason != "circuit_breaker" && stop_reason != "max_steps",
+            tool_errors,
+            stop_reason: stop_reason.clone(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            prompt_tokens: last_usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
+            completion_tokens: last_usage
+                .as_ref()
+                .map(|u| u.completion_tokens)
+                .unwrap_or(0),
+            ui_reloaded,
+        },
+    );
 
     on_event(AgentEvent::Done {
         stop_reason: stop_reason.clone(),

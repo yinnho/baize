@@ -327,3 +327,47 @@ pub fn append_trace(home_dir: &Path, agent_id: &str, user_msg: &str, reply: &str
     )?;
     Ok(())
 }
+
+/// Mechanical quality ledger entry appended to `/home/sessions/quality.jsonl` (D19 / Harness²).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QualityRecord {
+    pub ts: String,
+    pub agent_id: String,
+    pub conv_key: String,
+    pub mode: String,
+    pub model: String,
+    pub steps: usize,
+    pub ok: bool,
+    pub tool_errors: usize,
+    pub stop_reason: String,
+    pub duration_ms: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub ui_reloaded: bool,
+}
+
+pub fn quality_log_path(home_dir: &Path) -> PathBuf {
+    home_dir.join("sessions").join("quality.jsonl")
+}
+
+pub fn append_quality(home_dir: &Path, rec: &QualityRecord) -> Result<()> {
+    let path = quality_log_path(home_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{}", serde_json::to_string(rec)?)?;
+    Ok(())
+}
+
+pub fn count_quality_records(home_dir: &Path) -> usize {
+    let path = quality_log_path(home_dir);
+    let Ok(f) = fs::File::open(path) else {
+        return 0;
+    };
+    BufReader::new(f)
+        .lines()
+        .flatten()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
