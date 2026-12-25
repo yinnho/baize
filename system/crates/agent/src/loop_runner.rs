@@ -1,0 +1,202 @@
+//! ReAct agent loop with Ping-Pong circuit breaker and shell event streaming.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use chrono::Utc;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::brain::{BrainClient, Usage};
+use crate::session::{append_trace, SessionEntry, SessionStore};
+use crate::tools::{execute_tool, tool_definitions};
+use crate::workspace::Workspace;
+
+const PING_PONG_LIMIT: usize = 3;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AgentEvent {
+    Chunk { text: String },
+    ToolStatus { name: String, status: String },
+    UiReload,
+    Done { stop_reason: String, steps: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnResult {
+    pub reply: String,
+    pub stop_reason: String,
+    pub steps: usize,
+    pub ui_reloaded: bool,
+    pub usage: Option<Usage>,
+}
+
+pub async fn run_turn<F>(
+    brain: &BrainClient,
+    ws: &Workspace,
+    session: &mut SessionStore,
+    user_message: &str,
+    mut on_event: F,
+) -> Result<TurnResult>
+where
+    F: FnMut(AgentEvent),
+{
+    // Invariant 3: always repair orphan tool calls before dispatching.
+    let _ = session.repair_orphans()?;
+
+    session.append(SessionEntry {
+        seq: 0,
+        ts: Utc::now().to_rfc3339(),
+        role: "user".to_string(),
+        content: Some(user_message.to_string()),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        usage: None,
+    })?;
+
+    let tools = tool_definitions(ws);
+    let mut call_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut final_reply = String::new();
+    let mut ui_reloaded = false;
+    let mut last_usage = None;
+    let mut stop_reason = "end_turn".to_string();
+    let mut steps = 0usize;
+
+    for step in 1..=ws.policy.max_steps {
+        steps = step;
+        let messages = session.assemble_messages(&ws.system_prompt)?;
+        let resp = brain
+            .stream_chat(
+                &messages,
+                &tools,
+                ws.policy.model.as_deref(),
+                |delta| {
+                    on_event(AgentEvent::Chunk {
+                        text: delta.to_string(),
+                    });
+                },
+            )
+            .await?;
+
+        last_usage = resp.usage.clone();
+
+        session.append(SessionEntry {
+            seq: 0,
+            ts: Utc::now().to_rfc3339(),
+            role: "assistant".to_string(),
+            content: if resp.content.is_empty() && !resp.tool_calls.is_empty() {
+                None
+            } else {
+                Some(resp.content.clone())
+            },
+            reasoning_content: resp.reasoning_content.clone(),
+            tool_calls: if resp.tool_calls.is_empty() {
+                None
+            } else {
+                Some(resp.tool_calls.clone())
+            },
+            tool_call_id: None,
+            name: None,
+            usage: resp.usage.clone(),
+        })?;
+
+        if resp.tool_calls.is_empty() {
+            final_reply = resp.content;
+            stop_reason = resp.finish_reason.unwrap_or_else(|| "end_turn".to_string());
+            break;
+        }
+
+        let mut tripped = false;
+        for tc in &resp.tool_calls {
+            let key = (tc.function.name.clone(), tc.function.arguments.clone());
+            let count = call_counts.entry(key).or_insert(0);
+            *count += 1;
+
+            if *count >= PING_PONG_LIMIT {
+                on_event(AgentEvent::ToolStatus {
+                    name: tc.function.name.clone(),
+                    status: "circuit_breaker".to_string(),
+                });
+                session.append(SessionEntry {
+                    seq: 0,
+                    ts: Utc::now().to_rfc3339(),
+                    role: "tool".to_string(),
+                    content: Some(
+                        "[error: repeated identical tool call blocked by circuit breaker]"
+                            .to_string(),
+                    ),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: Some(tc.id.clone()),
+                    name: Some(tc.function.name.clone()),
+                    usage: None,
+                })?;
+                tripped = true;
+                continue;
+            }
+
+            on_event(AgentEvent::ToolStatus {
+                name: tc.function.name.clone(),
+                status: "running".to_string(),
+            });
+
+            let args: Value =
+                serde_json::from_str(&tc.function.arguments).unwrap_or(Value::Object(Default::default()));
+            let out = match execute_tool(ws, &tc.function.name, &args).await {
+                Ok(o) => {
+                    if o.ui_reload {
+                        ui_reloaded = true;
+                        on_event(AgentEvent::UiReload);
+                    }
+                    o.content
+                }
+                Err(e) => format!("[tool error] {e}"),
+            };
+
+            on_event(AgentEvent::ToolStatus {
+                name: tc.function.name.clone(),
+                status: "done".to_string(),
+            });
+
+            session.append(SessionEntry {
+                seq: 0,
+                ts: Utc::now().to_rfc3339(),
+                role: "tool".to_string(),
+                content: Some(out),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some(tc.id.clone()),
+                name: Some(tc.function.name.clone()),
+                usage: None,
+            })?;
+        }
+
+        if tripped {
+            stop_reason = "circuit_breaker".to_string();
+            final_reply = "已触发防死循环熔断，停止重复工具调用。".to_string();
+            break;
+        }
+        if step == ws.policy.max_steps {
+            stop_reason = "max_steps".to_string();
+        }
+    }
+
+    // Best-effort redacted trace for nightly harvest.
+    let _ = append_trace(&ws.home_dir, &ws.agent_id, user_message, &final_reply);
+
+    on_event(AgentEvent::Done {
+        stop_reason: stop_reason.clone(),
+        steps,
+    });
+
+    Ok(TurnResult {
+        reply: final_reply,
+        stop_reason,
+        steps,
+        ui_reloaded,
+        usage: last_usage,
+    })
+}

@@ -22,6 +22,7 @@ aginx-svc = { path = "../svc" }
 # screen has no touch targets in that mode beyond the BACK affordance.
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
 # D14: 机型事实（面板尺寸/输入节点/分核）唯一合法来源 devices/<codename>/
 # device.toml——voice 同款读法层（../hwd，纯 lib，host 测试可 from_path）。
 hwd = { path = "../hwd" }

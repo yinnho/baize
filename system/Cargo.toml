@@ -6,6 +6,7 @@ resolver = "2"
 # 留役改嫁（aginx-mem/aginx-file/server 装卸链供养）。
 members = [
     # ── OS 面（aginx-*）──
+    "crates/agent",
     "crates/agio",
     "crates/qr",
     "crates/sign",

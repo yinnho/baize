@@ -1,0 +1,7 @@
+# aginx:summary=L1 系统原生 Agent 内核与 L3 终端壳（chat / run / serve / doctor）
+# aginx:args=chat [--agent ID] | run [--agent ID] <prompt> | serve [--socket PATH] | doctor
+# aginx:examples=chat
+# aginx:examples=doctor
+# aginx:examples=run --agent system "你好"
+# aginx:group=sys
+# 规格真源：docs/NATIVE-AGENT.md & docs/SHELL.md

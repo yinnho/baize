@@ -28,6 +28,8 @@ mod home;
 mod input;
 mod kb;
 mod launch;
+#[allow(dead_code)]
+mod phone_ui;
 mod photos;
 mod pinyin;
 mod talk;

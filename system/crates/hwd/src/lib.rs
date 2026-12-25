@@ -231,6 +231,68 @@ pub fn load_or_exit() -> &'static Device {
     })
 }
 
+/// Runtime interaction shell chosen automatically from hardware capabilities (D14/D18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellMode {
+    /// Display-equipped handheld (Phone Shell: self-built DRM + voice + `/home/ui/`).
+    Phone,
+    /// Headless box/server (Terminal Shell: CLI/TUI + remote channels).
+    Terminal,
+}
+
+impl ShellMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ShellMode::Phone => "phone",
+            ShellMode::Terminal => "terminal",
+        }
+    }
+
+    /// Corresponding L4 Omarchy default profile name under `/etc/aginx/profiles/<name>.toml`.
+    pub fn profile_name(&self) -> &'static str {
+        match self {
+            ShellMode::Phone => "phone",
+            ShellMode::Terminal => "box",
+        }
+    }
+}
+
+/// Hardware capability profile derived purely from `/etc/aginx/device.toml`.
+/// Zero machine-name checks — drives shell selection and default service startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub has_display: bool,
+    pub has_touch: bool,
+    pub has_audio: bool,
+    pub has_camera: bool,
+    pub has_battery: bool,
+    pub shell_mode: ShellMode,
+}
+
+impl Device {
+    /// Derive hardware capabilities from this device's data profile (D14/D18).
+    pub fn capabilities(&self) -> Capabilities {
+        let has_display = self.panel.width > 0 && self.panel.height > 0;
+        let has_touch = !self.input.term.touch_device.trim().is_empty();
+        let has_audio = !self.audio.capture_pcm.trim().is_empty();
+        let has_camera = !self.camera.rear_sensor.trim().is_empty();
+        let has_battery = !self.paths.power_supply.trim().is_empty();
+        let shell_mode = if has_display {
+            ShellMode::Phone
+        } else {
+            ShellMode::Terminal
+        };
+        Capabilities {
+            has_display,
+            has_touch,
+            has_audio,
+            has_camera,
+            has_battery,
+            shell_mode,
+        }
+    }
+}
+
 /// Read `capacity` from a sysfs power_supply directory.
 /// Empty path or unreadable node → `None`. Never invent 0%.
 pub fn battery_pct(power_supply: &str) -> Option<u8> {
@@ -349,5 +411,42 @@ mod tests {
     fn unknown_fields_are_rejected() {
         let bad = "[device]\nname = \"x\"\nnmae = \"typo\"\n";
         assert!(toml::from_str::<Device>(bad).is_err());
+    }
+
+    #[test]
+    fn phone_device_resolves_phone_shell_capabilities() {
+        let d = redfin(); // D14-exempt: schema-truth fixture
+        let caps = d.capabilities();
+        assert!(caps.has_display);
+        assert!(caps.has_touch);
+        assert!(caps.has_audio);
+        assert!(caps.has_camera);
+        assert!(caps.has_battery);
+        assert_eq!(caps.shell_mode, ShellMode::Phone);
+        assert_eq!(caps.shell_mode.as_str(), "phone");
+    }
+
+    #[test]
+    fn headless_box_resolves_terminal_shell_capabilities() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../devices/panther-x2/device.toml"); // D14-exempt: schema-truth fixture
+        let d = from_path(&p).expect("real panther-x2 profile must parse"); // D14-exempt
+        let caps = d.capabilities();
+        assert!(!caps.has_display);
+        assert!(!caps.has_touch);
+        assert!(!caps.has_audio);
+        assert!(!caps.has_camera);
+        assert!(!caps.has_battery);
+        assert_eq!(caps.shell_mode, ShellMode::Terminal);
+        assert_eq!(caps.shell_mode.as_str(), "terminal");
+    }
+
+    /// Negative boundary: partial zero geometry (width=0 or height=0) must NOT enable Phone Shell.
+    #[test]
+    fn zero_panel_dimension_falls_back_to_terminal() {
+        let mut d = redfin(); // D14-exempt: schema-truth fixture
+        d.panel.width = 0;
+        assert!(!d.capabilities().has_display);
+        assert_eq!(d.capabilities().shell_mode, ShellMode::Terminal);
     }
 }

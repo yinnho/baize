@@ -1,0 +1,32 @@
+# baize Box Profile — L4 开箱即用默认套装（无屏黑盒形态 · SHELL.md §6）
+# 由 hwd::ShellMode::Terminal 自动匹配（device.toml [panel].width == 0）。
+
+[profile]
+name = "box"
+shell_mode = "terminal"
+description = "无屏黑盒默认满配：Terminal Shell (CLI/TUI) + 原生 Agent 内核 + 远程频道（零图形/音频包）"
+
+packages = [
+    "aginx-agent",
+    "aginx-channels",
+    "aginx-api",
+    "aginx-file",
+    "aginx-mem",
+    "aginx-secretd",
+    "aginx-update",
+    "aginx-pair",
+    "aginx-proxy",
+    "diting",
+]
+
+services = [
+    "aginx-secretd",
+    "aginx-agent",
+    "aginx-channels",
+]
+
+[ui_defaults]
+mode = "dark"
+accent = "#38bdf8"
+title = "baize · 白泽"
+greeting = "你好，随时可以输入指令。"

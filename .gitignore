@@ -1,4 +1,5 @@
 .local/
 home/traces/
+home/sessions/
 system/target/
 system/out/

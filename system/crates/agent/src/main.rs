@@ -1,0 +1,166 @@
+use std::io::Write;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use aginx_agent::brain::{BrainClient, BrainConfig};
+use aginx_agent::loop_runner::{run_turn, AgentEvent};
+use aginx_agent::serve::{run_server, DEFAULT_SOCKET_PATH};
+use aginx_agent::session::SessionStore;
+use aginx_agent::shell::{run_terminal_shell, ShellOptions};
+use aginx_agent::workspace::Workspace;
+
+#[derive(Parser)]
+#[command(name = "aginx-agent", about = "L1 系统原生 Agent 内核")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 单发执行一轮对话与工具闭环（供终端、夜巡、cron 调用）
+    Run {
+        #[arg(long, default_value = "system")]
+        agent: String,
+        #[arg(long, default_value = "cli")]
+        conv: String,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// 提示词正文
+        prompt: String,
+    },
+    /// 交互式终端壳（L3 Terminal Shell：支持 /home/ui/ 主题、卡片、快捷动作与热重载）
+    Chat {
+        #[arg(long, default_value = "system")]
+        agent: String,
+        #[arg(long, default_value = "terminal")]
+        conv: String,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// 优先连接的 UDS 守护路径（不可达时自动回落本进程直连）
+        #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
+        socket: PathBuf,
+    },
+    /// 常驻 UDS 守护进程（统一服务 Phone Shell / Terminal Shell / Channels）
+    Serve {
+        #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
+        socket: PathBuf,
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+    /// 自检：检查 /home 人格根、hwd 硬件能力画像与 aginxbrain 配置
+    Doctor {
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+}
+
+fn resolve_home(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if let Ok(v) = std::env::var("BAIZE_HOME") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(v) = std::env::var("AGINX_HOME") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    PathBuf::from("/home")
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Run {
+            agent,
+            conv,
+            home,
+            prompt,
+        } => {
+            let home_dir = resolve_home(home);
+            let ws = Workspace::load(&home_dir, &agent);
+            let mut session = SessionStore::open(&home_dir, &agent, &conv)?;
+            let brain = BrainClient::new(BrainConfig::from_env())?;
+            let res = run_turn(&brain, &ws, &mut session, &prompt, |ev| match ev {
+                AgentEvent::Chunk { text } => {
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                }
+                AgentEvent::ToolStatus { name, status } => {
+                    eprintln!("[tool:{name}] {status}");
+                }
+                AgentEvent::UiReload => {
+                    eprintln!("[ui] reload signaled");
+                }
+                AgentEvent::Done { .. } => {}
+            })
+            .await?;
+            if !res.reply.ends_with('\n') {
+                println!();
+            }
+        }
+        Command::Chat {
+            agent,
+            conv,
+            home,
+            socket,
+        } => {
+            let home_dir = resolve_home(home);
+            run_terminal_shell(ShellOptions {
+                home_dir,
+                agent_id: agent,
+                conv_key: conv,
+                socket_path: Some(socket),
+            })
+            .await?;
+        }
+        Command::Serve { socket, home } => {
+            let home_dir = resolve_home(home);
+            run_server(&socket, home_dir, BrainConfig::from_env()).await?;
+        }
+        Command::Doctor { home } => {
+            let home_dir = resolve_home(home);
+            let brain_cfg = BrainConfig::from_env();
+            println!("home: {} (exists={})", home_dir.display(), home_dir.exists());
+            println!(
+                "brain: {} (model={}, api_key_set={})",
+                brain_cfg.base_url,
+                brain_cfg.model,
+                !brain_cfg.api_key.is_empty()
+            );
+            match hwd::from_path(&hwd::default_path()) {
+                Ok(dev) => {
+                    let c = dev.capabilities();
+                    println!(
+                        "hwd: {} -> shell={} (display={} touch={} audio={} camera={} battery={})",
+                        dev.device.name,
+                        c.shell_mode.as_str(),
+                        c.has_display,
+                        c.has_touch,
+                        c.has_audio,
+                        c.has_camera,
+                        c.has_battery
+                    );
+                }
+                Err(e) => {
+                    println!("hwd: unavailable ({e}) -> default shell=terminal");
+                }
+            }
+        }
+    }
+    Ok(())
+}
