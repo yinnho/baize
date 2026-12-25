@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::api_leg::{api_tool_definitions, try_execute_api_tool};
+use crate::experience::{ExperienceOutcome, ExperienceStore};
+use crate::research::ResearchEngine;
 use crate::workspace::Workspace;
 
 const BASH_TIMEOUT_SECS: u64 = 120;
@@ -101,6 +103,45 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
                     "content": { "type": "string", "description": "Valid TOML content" }
                 },
                 "required": ["rel_path", "content"]
+            }),
+        ),
+        fn_schema(
+            "experience_record",
+            "Record a reusable positive winning strategy or negative pitfall into /home/experience/.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string", "description": "Domain or agent id (e.g. system, global, weixin-oa, ui)" },
+                    "outcome": { "type": "string", "enum": ["positive", "negative"] },
+                    "task": { "type": "string", "description": "Short task summary" },
+                    "lesson": { "type": "string", "description": "What worked or failed and why" },
+                    "action": { "type": "string", "description": "Recommended rule for future tasks" }
+                },
+                "required": ["domain", "outcome", "task", "lesson"]
+            }),
+        ),
+        fn_schema(
+            "experience_search",
+            "Search past positive and negative experiences in /home/experience/ before handling complex tasks.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Space-separated keywords to match" },
+                    "domain": { "type": "string", "description": "Optional domain filter" }
+                },
+                "required": ["query"]
+            }),
+        ),
+        fn_schema(
+            "research_search",
+            "Search accumulated autonomous research notes under /home/research/ by keywords or topic.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords to search across research notes" },
+                    "topic": { "type": "string", "description": "Optional topic directory filter" }
+                },
+                "required": ["query"]
             }),
         ),
     ];
@@ -278,6 +319,59 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
             })
         }
         "ui_write" => execute_ui_write(ws, args),
+        "experience_record" => {
+            let domain = args
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ws.agent_id);
+            let outcome_raw = args
+                .get("outcome")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("missing 'outcome'"))?;
+            let outcome = ExperienceOutcome::parse(outcome_raw)?;
+            let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+            let lesson = args
+                .get("lesson")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("missing 'lesson'"))?;
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let entry = ExperienceStore::record(
+                &ws.home_dir,
+                domain,
+                outcome,
+                task,
+                lesson,
+                action,
+                "agent",
+            )?;
+            Ok(ToolOutput {
+                content: format!(
+                    "recorded {} experience {} in domain '{}'",
+                    entry.outcome.symbol(),
+                    entry.id,
+                    entry.domain
+                ),
+                ui_reload: false,
+            })
+        }
+        "experience_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let domain = args.get("domain").and_then(|v| v.as_str());
+            let hits = ExperienceStore::search(&ws.home_dir, query, domain, 8);
+            Ok(ToolOutput {
+                content: serde_json::to_string_pretty(&hits)?,
+                ui_reload: false,
+            })
+        }
+        "research_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let topic = args.get("topic").and_then(|v| v.as_str());
+            let hits = ResearchEngine::search_notes(&ws.home_dir, query, topic, 8);
+            Ok(ToolOutput {
+                content: serde_json::to_string_pretty(&hits)?,
+                ui_reload: false,
+            })
+        }
         "bash" => {
             if !ws.allow_bash() {
                 bail!("PermissionDenied: bash is disabled for agent '{}'", ws.agent_id);

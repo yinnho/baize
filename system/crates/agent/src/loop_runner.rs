@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::brain::{BrainClient, Usage};
+use crate::experience::{ExperienceOutcome, ExperienceStore};
 use crate::session::{append_quality, append_trace, QualityRecord, SessionEntry, SessionStore};
 use crate::tools::{execute_tool, tool_definitions};
 use crate::workspace::Workspace;
@@ -64,6 +65,7 @@ where
     let mut final_reply = String::new();
     let mut ui_reloaded = false;
     let mut tool_errors = 0usize;
+    let mut failed_tools: Vec<String> = Vec::new();
     let mut last_usage = None;
     let mut stop_reason = "end_turn".to_string();
     let mut steps = 0usize;
@@ -158,6 +160,7 @@ where
                 }
                 Err(e) => {
                     tool_errors += 1;
+                    failed_tools.push(format!("{}: {}", tc.function.name, e));
                     format!("[tool error] {e}")
                 }
             };
@@ -183,6 +186,7 @@ where
         if tripped {
             stop_reason = "circuit_breaker".to_string();
             final_reply = "已触发防死循环熔断，停止重复工具调用。".to_string();
+            failed_tools.push("circuit_breaker: repeated identical tool call".to_string());
             break;
         }
         if step == ws.policy.max_steps {
@@ -192,6 +196,26 @@ where
 
     // Best-effort redacted trace for nightly reflection.
     let _ = append_trace(&ws.home_dir, &ws.agent_id, user_message, &final_reply);
+
+    // Automatic negative experience capture on circuit breaker, max_steps, or repeated tool errors (D19).
+    let turn_ok = stop_reason != "circuit_breaker" && stop_reason != "max_steps";
+    if !turn_ok || tool_errors >= 2 {
+        let task_snippet: String = user_message.chars().take(60).collect();
+        let detail = if failed_tools.is_empty() {
+            format!("stop_reason={stop_reason}, steps={steps}")
+        } else {
+            failed_tools.join(" | ")
+        };
+        let _ = ExperienceStore::record(
+            &ws.home_dir,
+            &ws.agent_id,
+            ExperienceOutcome::Negative,
+            &task_snippet,
+            &format!("轮次异常({stop_reason}, errors={tool_errors}): {detail}"),
+            "避免重复相同参数调用同一失败工具，先核对路径/参数或换用其他方法",
+            "auto_failure",
+        );
+    }
 
     // Mechanical quality ledger (D19 / Harness²): append-only `/home/sessions/quality.jsonl`.
     let model_used = ws
@@ -208,7 +232,7 @@ where
             mode: "react".to_string(),
             model: model_used,
             steps,
-            ok: stop_reason != "circuit_breaker" && stop_reason != "max_steps",
+            ok: turn_ok,
             tool_errors,
             stop_reason: stop_reason.clone(),
             duration_ms: started.elapsed().as_millis() as u64,

@@ -7,8 +7,11 @@
 
 pub mod api_leg;
 pub mod brain;
+pub mod evolve;
+pub mod experience;
 pub mod harness;
 pub mod loop_runner;
+pub mod research;
 pub mod serve;
 pub mod session;
 pub mod shell;

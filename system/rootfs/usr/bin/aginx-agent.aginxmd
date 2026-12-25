@@ -1,8 +1,8 @@
-# aginx:summary=L1 三态一体原生 Agent 内核与 L3 终端壳（chat / run / serve / snapshot / rollback / doctor）
-# aginx:args=chat | run [--agent ID] <prompt> | serve | snapshot | snapshots | rollback [--to ID] | doctor
+# aginx:summary=L1 三态一体原生 Agent 内核与 L3 终端壳（chat / run / serve / research / evolve / snapshot / rollback / doctor）
+# aginx:args=chat | run <prompt> | serve | research [--rounds N] | evolve [--apply] | snapshot | rollback | doctor
 # aginx:examples=chat
+# aginx:examples=research --rounds 1
+# aginx:examples=evolve
 # aginx:examples=doctor
-# aginx:examples=snapshot --reason "before edit"
-# aginx:examples=rollback
 # aginx:group=sys
 # 规格真源：docs/NATIVE-AGENT.md & docs/SHELL.md

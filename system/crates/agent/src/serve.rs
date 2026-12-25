@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::brain::{BrainClient, BrainConfig};
 use crate::loop_runner::{run_turn, AgentEvent};
+use crate::research::PreemptSignal;
 use crate::session::SessionStore;
 use crate::workspace::Workspace;
 
@@ -36,21 +37,28 @@ pub async fn run_server(
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("failed to bind UDS {}", socket_path.display()))?;
     let brain = BrainClient::new(brain_cfg)?;
+    let preempt = PreemptSignal::new();
     tracing::info!("aginx-agent serve listening on {}", socket_path.display());
 
     loop {
         let (stream, _) = listener.accept().await?;
         let home = home_dir.clone();
         let brain = brain.clone();
+        let preempt = preempt.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_client(stream, home, brain).await {
+            if let Err(e) = handle_client(stream, home, brain, preempt).await {
                 tracing::warn!("client connection error: {e}");
             }
         });
     }
 }
 
-async fn handle_client(stream: UnixStream, home_dir: PathBuf, brain: BrainClient) -> Result<()> {
+async fn handle_client(
+    stream: UnixStream,
+    home_dir: PathBuf,
+    brain: BrainClient,
+    preempt: PreemptSignal,
+) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
@@ -101,6 +109,8 @@ async fn handle_client(stream: UnixStream, home_dir: PathBuf, brain: BrainClient
                 .await?;
             }
             "prompt" => {
+                // Foreground prompt immediately preempts any idle background research/evolve.
+                let _fg_guard = preempt.enter_foreground();
                 let agent_id = params
                     .get("agent")
                     .and_then(|v| v.as_str())

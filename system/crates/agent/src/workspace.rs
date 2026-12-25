@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
+use crate::experience::ExperienceStore;
 use serde::{Deserialize, Serialize};
 
 /// Partial TOML representation for `omitted-is-inherited` layering.
@@ -264,6 +265,10 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
 
     if let Some(wfs) = read_capped(&home_dir.join("workflows.md"), 8 * 1024) {
         parts.push(format!("## WORKFLOWS\n\n{wfs}"));
+    }
+
+    if let Some(exp) = ExperienceStore::format_for_prompt(home_dir, agent_id) {
+        parts.push(format!("## EXPERIENCE LESSONS\n\n{exp}"));
     }
 
     // Include hardware shell mode if a device profile is available on this host/device.

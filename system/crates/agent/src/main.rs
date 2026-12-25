@@ -5,8 +5,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use aginx_agent::brain::{BrainClient, BrainConfig};
+use aginx_agent::evolve::EvolveEngine;
 use aginx_agent::harness::HarnessManager;
 use aginx_agent::loop_runner::{run_turn, AgentEvent};
+use aginx_agent::research::{PreemptSignal, ResearchEngine};
 use aginx_agent::serve::{run_server, DEFAULT_SOCKET_PATH};
 use aginx_agent::session::{count_quality_records, SessionStore};
 use aginx_agent::shell::{run_terminal_shell, ShellOptions};
@@ -50,6 +52,23 @@ enum Command {
         socket: PathBuf,
         #[arg(long)]
         home: Option<PathBuf>,
+    },
+    /// 探索态：按 /home/research/ 课题议程与 knowledge gap 自主研究（受独立日预算闸约束）
+    Research {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        topic: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        rounds: u64,
+    },
+    /// 进化态：基于 ruling 考卷与 judge != synth 独立评审迭代优化 /home Harness 树
+    Evolve {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// 真正落盘并打快照（默认 dry-run，仅评估不改盘）
+        #[arg(long)]
+        apply: bool,
     },
     /// 为当前 /home Harness 白名单打不可变快照
     Snapshot {
@@ -151,6 +170,45 @@ async fn main() -> Result<()> {
         Command::Serve { socket, home } => {
             let home_dir = resolve_home(home);
             run_server(&socket, home_dir, BrainConfig::from_env()).await?;
+        }
+        Command::Research {
+            home,
+            topic,
+            rounds,
+        } => {
+            let home_dir = resolve_home(home);
+            let ws = Workspace::load(&home_dir, "system");
+            let brain = BrainClient::new(BrainConfig::from_env())?;
+            let preempt = PreemptSignal::new();
+            let rep = ResearchEngine::run_rounds(
+                &brain,
+                &ws,
+                &preempt,
+                topic.as_deref(),
+                rounds,
+            )
+            .await?;
+            println!(
+                "research: stop={:?} rounds={} notes={} budget={}/{}",
+                rep.stop,
+                rep.rounds_executed,
+                rep.notes_written,
+                rep.budget_used_today,
+                rep.budget_limit
+            );
+        }
+        Command::Evolve { home, apply } => {
+            let home_dir = resolve_home(home);
+            let ws = Workspace::load(&home_dir, "system");
+            let brain = BrainClient::new(BrainConfig::from_env())?;
+            let rep = EvolveEngine::run_cycle(&brain, &ws, apply).await?;
+            println!(
+                "evolve: outcome={:?} rulings={} detail={}",
+                rep.outcome, rep.rulings_evaluated, rep.detail
+            );
+            if let Some(snap) = rep.snapshot {
+                println!("evolve: adopted snapshot {}", snap.id);
+            }
         }
         Command::Snapshot { home, reason } => {
             let home_dir = resolve_home(home);
