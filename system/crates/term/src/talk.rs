@@ -122,7 +122,7 @@ fn blit_beast(
 }
 
 /// 屏上的小兽来自 SCIS 设计稿的图生图帧，不再用几何圆去描。
-fn paint_beast(
+pub(crate) fn paint_beast(
     pix: &mut [u32],
     pitch: usize,
     w: usize,

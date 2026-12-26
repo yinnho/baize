@@ -2569,10 +2569,88 @@ struct CardTouch {
     dragged: bool,
 }
 
+fn host_ppm_phone(out: &str) {
+    let font = font::font_init();
+    let (w, h) = host_panel();
+    let pitch = w;
+    let mut pix = vec![0u32; pitch * h];
+    let home = phone_ui::resolve_home_dir();
+    let mut cfg = phone_ui::PhoneUiConfig::load(&home);
+    if cfg.widgets.is_empty() && cfg.actions.is_empty() {
+        cfg.widgets = vec![
+            phone_ui::WidgetCard {
+                id: "morning".into(),
+                title: "今日晨报".into(),
+                subtitle: None,
+                content: "微信在线 · 昨日夜巡新增 2 条正典".into(),
+            },
+            phone_ui::WidgetCard {
+                id: "research".into(),
+                title: "后台探索".into(),
+                subtitle: None,
+                content: "DRM 局部刷新研究已完成 (2/20 轮)".into(),
+            },
+        ];
+        cfg.actions = vec![
+            phone_ui::QuickAction {
+                key: "brief".into(),
+                label: "读晨报".into(),
+                prompt: "给我读今天的晨报".into(),
+            },
+            phone_ui::QuickAction {
+                key: "drafts".into(),
+                label: "查草稿".into(),
+                prompt: "查看公众号草稿箱".into(),
+            },
+            phone_ui::QuickAction {
+                key: "theme".into(),
+                label: "换主题".into(),
+                prompt: "帮我换一套护眼主题".into(),
+            },
+        ];
+    }
+    phone_ui::render_phone_shell(
+        &mut pix,
+        pitch,
+        w,
+        h,
+        &font,
+        &cfg,
+        &phone_ui::FrameMeta {
+            time: "08:15",
+            net: true,
+            breath: 8,
+            holding: false,
+            thinking: false,
+            live_line: None,
+            tool_status: Some("[aginx-agent] ready · shell=phone"),
+            approval: None,
+        },
+    );
+    if let Err(e) = ppm_dump(out, &pix, w, h, pitch) {
+        eprintln!("ppm-phone: {e}");
+    } else {
+        println!("wrote {out}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--ppm" {
         host_ppm(args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/aginx-term.ppm"));
+        return;
+    }
+    if args.len() > 1 && args[1] == "--ppm-phone" {
+        host_ppm_phone(
+            args.get(2)
+                .map(|s| s.as_str())
+                .unwrap_or("/tmp/baize-phone-shell.ppm"),
+        );
+        return;
+    }
+    // D14/D18 hardware gate: headless devices (width=0) run Terminal Shell, not DRM Phone Shell.
+    if !phone_ui::should_start_phone_shell(hwd::load_or_exit()) {
+        eprintln!("aginx-term: headless device (shell=terminal) — exiting cleanly");
         return;
     }
 
@@ -2648,6 +2726,10 @@ fn main() {
     };
     let tz = hwd::load_or_exit().tz.clone();
     let mut clock = home::read_clock(&tz);
+    let mut phone_shell = phone_ui::PhoneShellRuntime::new(
+        phone_ui::resolve_home_dir(),
+        std::path::PathBuf::from(phone_ui::DEFAULT_AGENT_SOCKET),
+    );
     let mut clock_at = Instant::now();
     let mut boot_logo_until = None;
     let sg = launch::Geom::new(w, h, kg.extra_y, home::SETTINGS.len());
@@ -2738,21 +2820,35 @@ fn main() {
         let buf = &mut canvas[..];
         match &mut mode {
             Mode::Home | Mode::Talk => {
-                talk::paint_wait(
-                    buf,
-                    pitch,
-                    w,
-                    h,
-                    &font,
-                    16,
-                    false,
-                    None,
-                    talk::hint(voice.alive, false, false),
-                    &talk::StatusLine {
-                        net: boot_state_has_internet(),
-                        time: &clock.time,
-                    },
-                );
+                if phone_shell.is_active() {
+                    phone_shell.render(
+                        buf,
+                        pitch,
+                        w,
+                        h,
+                        &font,
+                        &clock.time,
+                        boot_state_has_internet(),
+                        16,
+                        false,
+                    );
+                } else {
+                    talk::paint_wait(
+                        buf,
+                        pitch,
+                        w,
+                        h,
+                        &font,
+                        16,
+                        false,
+                        None,
+                        talk::hint(voice.alive, false, false),
+                        &talk::StatusLine {
+                            net: boot_state_has_internet(),
+                            time: &clock.time,
+                        },
+                    );
+                }
             }
             Mode::Eye => r.eye(buf, &voice, &lg),
             Mode::Install(v) => {
@@ -3070,15 +3166,27 @@ fn main() {
                             if std::env::var("AGINX_TERM_DEBUG").is_ok() {
                                 eprintln!("aginx-term: touch down {x},{y} kbvis={kb_visible} mode={}", matches!(mode, Mode::Running(_)));
                             }
+                            // L3 Phone Shell quick-action touch pills (direct UDS to aginx-agent)
+                            let phone_act = if matches!(mode, Mode::Talk | Mode::Home)
+                                && phone_shell.is_active()
+                            {
+                                phone_shell.hit_action(x, y)
+                            } else {
+                                None
+                            };
                             // 刀C 卡片带：widget 优先于按住说话——短按开页；
                             // 拖动滚（09-24 长按删卡已退役，挪刀3 确认步）。
-                            let card_idx = if matches!(mode, Mode::Talk) {
+                            let card_idx = if phone_act.is_none() && matches!(mode, Mode::Talk) {
                                 talk::card_row_at(w, h, cards_scroll, y)
                                     .filter(|i| *i < cards.len())
                             } else {
                                 None
                             };
-                            if let Some(idx) = card_idx {
+                            if let Some(act) = phone_act {
+                                phone_shell.trigger_action(&act);
+                                consumed = true;
+                                redraw = true;
+                            } else if let Some(idx) = card_idx {
                                 card_touch = Some(CardTouch {
                                     path: cards[idx].path.clone(),
                                     dragged: false,
@@ -4187,6 +4295,9 @@ fn main() {
             }
             clock_at = Instant::now();
         }
+        if phone_shell.poll() {
+            redraw = true;
+        }
         // while blanked the framebuffer is not scanned out — skip render
         // and present entirely (pty keeps draining above, output renders
         // at wake). 刀C: 让位中同样跳过——屏在浏览器手里。
@@ -4201,43 +4312,57 @@ fn main() {
                 match &mut mode {
                     Mode::Home | Mode::Talk => {
                         let level = if breath_tick <= 16 { breath_tick } else { 32 - breath_tick };
-                        let cap = voice.doc.line.as_deref().and_then(|s| {
-                            let t = s.trim();
-                            if t.is_empty() {
-                                None
-                            } else {
-                                Some(clip_caption(t))
-                            }
-                        });
-                        let miss = cap.as_deref() == Some("没听懂");
-                        let thinking =
-                            voice.alive && cap.is_some() && !voice.typing() && !voice.doc.result && !miss;
-                        talk::paint_wait(
-                            buf,
-                            pitch,
-                            w,
-                            h,
-                            &font,
-                            level,
-                            talk_holding,
-                            cap.as_deref(),
-                            talk::hint(voice.alive, talk_holding, thinking),
-                            &talk::StatusLine {
-                                net: boot_state_has_internet(),
-                                time: &clock.time,
-                            },
-                        );
-                        // 刀C 卡片带：hint 行下到底边（FS.md {home}/cards）
-                        talk::paint_cards(
-                            buf,
-                            pitch,
-                            w,
-                            h,
-                            &font,
-                            &cards,
-                            cards_scroll,
-                            cards_err.as_deref(),
-                        );
+                        if phone_shell.is_active() {
+                            phone_shell.render(
+                                buf,
+                                pitch,
+                                w,
+                                h,
+                                &font,
+                                &clock.time,
+                                boot_state_has_internet(),
+                                level,
+                                talk_holding,
+                            );
+                        } else {
+                            let cap = voice.doc.line.as_deref().and_then(|s| {
+                                let t = s.trim();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(clip_caption(t))
+                                }
+                            });
+                            let miss = cap.as_deref() == Some("没听懂");
+                            let thinking =
+                                voice.alive && cap.is_some() && !voice.typing() && !voice.doc.result && !miss;
+                            talk::paint_wait(
+                                buf,
+                                pitch,
+                                w,
+                                h,
+                                &font,
+                                level,
+                                talk_holding,
+                                cap.as_deref(),
+                                talk::hint(voice.alive, talk_holding, thinking),
+                                &talk::StatusLine {
+                                    net: boot_state_has_internet(),
+                                    time: &clock.time,
+                                },
+                            );
+                            // 刀C 卡片带：hint 行下到底边（FS.md {home}/cards）
+                            talk::paint_cards(
+                                buf,
+                                pitch,
+                                w,
+                                h,
+                                &font,
+                                &cards,
+                                cards_scroll,
+                                cards_err.as_deref(),
+                            );
+                        }
                     }
                     Mode::Eye => {
                         // M47⑤f: a fresh raw viewfinder frame blits fused

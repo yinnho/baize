@@ -1,27 +1,40 @@
-//! L3 Phone Shell declarative UI renderer & `aginx-agent` UDS bridge (SHELL.md).
+//! L3 Phone Shell declarative UI renderer, runtime state & `aginx-agent` UDS bridge (SHELL.md).
 //!
-//! Reads the same `/home/ui/{theme.toml, actions.toml, widgets/*.toml}` data
-//! files as Terminal Shell, renders declarative cards, quick-action touch pills,
-//! tool-status capsules, and approval modals directly into the DRM framebuffer
-//! (`&mut [u32]`), and streams live turns from `/run/aginx-agent.sock` with
-//! zero async/tokio overhead.
+//! Reads `/home/ui/{theme.toml, actions.toml, widgets/*.toml}` (same schema as
+//! Terminal Shell), paints the baize beast avatar + declarative widget cards +
+//! touchable quick-action pills + live tool-status/streaming reply + approval
+//! modal directly into the DRM framebuffer (`&mut [u32]`), and streams live
+//! turns from `/run/aginx-agent.sock` on a non-blocking worker thread.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{draw_centered, draw_text, fill_rect, text_w};
+use crate::{draw_centered, draw_text, fill_disk, fill_rect, talk, text_w};
 
 pub const DEFAULT_AGENT_SOCKET: &str = "/run/aginx-agent.sock";
 
 /// D14/D18 hardware gate: Phone Shell only runs when `hwd` reports `ShellMode::Phone`.
 pub fn should_start_phone_shell(dev: &hwd::Device) -> bool {
     dev.capabilities().shell_mode == hwd::ShellMode::Phone
+}
+
+/// Resolve `/home` root for Phone Shell (`BAIZE_HOME` > `AGINX_HOME` > `/home`).
+pub fn resolve_home_dir() -> PathBuf {
+    for k in ["BAIZE_HOME", "AGINX_HOME"] {
+        if let Ok(v) = std::env::var(k) {
+            if !v.trim().is_empty() {
+                return PathBuf::from(v);
+            }
+        }
+    }
+    PathBuf::from("/home")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -250,6 +263,8 @@ pub struct ApprovalPrompt {
 /// Resolution-independent layout computed from `(w, h)` and `/home/ui/` config.
 #[derive(Debug, Clone)]
 pub struct PhoneLayout {
+    pub beast_cy: i32,
+    pub beast_r: i32,
     pub widget_rects: Vec<Rect>,
     pub action_rects: Vec<Rect>,
     pub approve_rect: Rect,
@@ -261,13 +276,18 @@ impl PhoneLayout {
         let pad = (w / 18).max(24);
         let usable_w = w.saturating_sub(pad * 2);
 
-        // Widgets occupy the middle band (below header & beast/greeting)
+        // Beast avatar sits cleanly in the upper-middle hero band
+        let beast_r = ((w.min(h) as i32) * 14 / 100).clamp(72, 180);
+        let beast_cy = (h as i32 * 24 / 100).max(beast_r + 140);
+
+        // Declarative widgets sit below the hero + greeting/status line
         let mut widget_rects = Vec::new();
-        let mut cur_y = (h * 24 / 100).max(160);
-        let card_h = (h / 11).clamp(96, 200);
-        let gap = 20;
-        for _ in cfg.widgets.iter().take(4) {
-            if cur_y + card_h > h * 72 / 100 {
+        let mut cur_y = (h * 45 / 100).max((beast_cy + beast_r + 130) as usize);
+        let card_h = (h / 15).clamp(112, 162);
+        let gap = 24;
+        let max_widgets_bottom = h * 80 / 100;
+        for _ in cfg.widgets.iter().take(3) {
+            if cur_y + card_h > max_widgets_bottom {
                 break;
             }
             widget_rects.push(Rect {
@@ -279,13 +299,13 @@ impl PhoneLayout {
             cur_y += card_h + gap;
         }
 
-        // Quick-action pills sit in a 2-column row near the bottom
+        // Quick-action touch pills sit in a clean row near the bottom safe zone
         let mut action_rects = Vec::new();
-        let pill_h = 84;
+        let pill_h = (h / 22).clamp(76, 112);
         let pill_y = h.saturating_sub(pill_h + pad * 2);
         let shown = cfg.actions.len().min(3);
         if shown > 0 {
-            let col_gap = 16;
+            let col_gap = 18;
             let pill_w = (usable_w.saturating_sub(col_gap * (shown - 1))) / shown;
             for i in 0..shown {
                 action_rects.push(Rect {
@@ -300,7 +320,7 @@ impl PhoneLayout {
         // Approval modal buttons (centered lower half)
         let btn_w = (usable_w.saturating_sub(24)) / 2;
         let btn_h = 96;
-        let btn_y = (h * 62 / 100).min(h.saturating_sub(btn_h + pad));
+        let btn_y = (h * 64 / 100).min(h.saturating_sub(btn_h + pad));
         let reject_rect = Rect {
             x: pad,
             y: btn_y,
@@ -315,6 +335,8 @@ impl PhoneLayout {
         };
 
         Self {
+            beast_cy,
+            beast_r,
             widget_rects,
             action_rects,
             approve_rect,
@@ -343,7 +365,18 @@ impl PhoneLayout {
     }
 }
 
-/// Render the declarative Phone Shell onto an in-memory DRM framebuffer (`&mut [u32]`).
+pub struct FrameMeta<'a> {
+    pub time: &'a str,
+    pub net: bool,
+    pub breath: u8,
+    pub holding: bool,
+    pub thinking: bool,
+    pub live_line: Option<&'a str>,
+    pub tool_status: Option<&'a str>,
+    pub approval: Option<&'a ApprovalPrompt>,
+}
+
+/// Render the full Doubao-style Phone Shell onto an in-memory DRM framebuffer (`&mut [u32]`).
 pub fn render_phone_shell(
     pix: &mut [u32],
     pitch: usize,
@@ -351,25 +384,65 @@ pub fn render_phone_shell(
     h: usize,
     font: &[[u8; 8]; 128],
     cfg: &PhoneUiConfig,
-    tool_status: Option<&str>,
-    approval: Option<&ApprovalPrompt>,
+    meta: &FrameMeta<'_>,
 ) -> PhoneLayout {
     let pal = cfg.palette();
     let layout = PhoneLayout::compute(w, h, cfg);
+    let pad = (w / 18).max(24) as i32;
 
-    // Background
+    // 1. Background
     fill_rect(pix, pitch, w, h, 0, 0, w as i32, h as i32, pal.bg);
 
-    // Header title + greeting
-    draw_centered(pix, pitch, w, h, font, 64, &cfg.theme.title, 5, pal.accent);
-    draw_centered(pix, pitch, w, h, font, 128, &cfg.theme.greeting, 3, pal.dim);
+    // 2. Top status bar (time left, title center, net dot right)
+    let status_y = 28;
+    draw_text(pix, pitch, w, h, font, pad, status_y, meta.time, 3, pal.dim);
+    draw_centered(pix, pitch, w, h, font, status_y, &cfg.theme.title, 4, pal.accent);
+    let dot_col = if meta.net { pal.accent } else { pal.warn };
+    fill_disk(pix, pitch, w, h, w as i32 - pad - 12, status_y + 14, 10, dot_col);
 
-    // Safe-shell warning pill if any /home/ui/ file fell back
+    // 3. Safe-shell fallback pill (if any /home/ui/ file was malformed)
     if cfg.fell_back {
-        draw_centered(pix, pitch, w, h, font, 176, "SAFE SHELL FALLBACK", 2, pal.warn);
+        draw_centered(pix, pitch, w, h, font, 84, "SAFE SHELL FALLBACK", 2, pal.warn);
     }
 
-    // Declarative widget cards
+    // 4. Real animated baize beast avatar (SCIS frames)
+    talk::paint_beast(
+        pix,
+        pitch,
+        w,
+        h,
+        talk::Disc {
+            cx: w as i32 / 2,
+            cy: layout.beast_cy,
+            r: layout.beast_r,
+        },
+        meta.holding,
+        meta.breath,
+        meta.thinking,
+    );
+
+    // 5. Greeting or live streaming reply line below the beast
+    let line_y = layout.beast_cy + layout.beast_r + 36;
+    let subtitle = meta.live_line.unwrap_or(&cfg.theme.greeting);
+    let clipped: String = subtitle.chars().take(28).collect();
+    draw_centered(
+        pix,
+        pitch,
+        w,
+        h,
+        font,
+        line_y,
+        &clipped,
+        3,
+        if meta.live_line.is_some() { pal.ink } else { pal.dim },
+    );
+
+    // 6. Live tool-status capsule (e.g. `[tool:ui_write] running`)
+    if let Some(st) = meta.tool_status {
+        draw_centered(pix, pitch, w, h, font, line_y + 44, st, 2, pal.accent);
+    }
+
+    // 7. Declarative `/home/ui/widgets/*.toml` cards
     for (rect, widget) in layout.widget_rects.iter().zip(cfg.widgets.iter()) {
         fill_rect(
             pix,
@@ -382,7 +455,6 @@ pub fn render_phone_shell(
             rect.h as i32,
             pal.card_bg,
         );
-        // Accent bar on left edge
         fill_rect(
             pix,
             pitch,
@@ -400,35 +472,35 @@ pub fn render_phone_shell(
             w,
             h,
             font,
-            (rect.x + 24) as i32,
-            (rect.y + 18) as i32,
+            (rect.x + 32) as i32,
+            (rect.y + 28) as i32,
             &widget.title,
-            3,
+            4,
             pal.ink,
         );
+        if let Some(sub) = &widget.subtitle {
+            let sw = text_w(sub, 2);
+            let sx = (rect.x + rect.w).saturating_sub(sw + 28) as i32;
+            draw_text(pix, pitch, w, h, font, sx, (rect.y + 36) as i32, sub, 2, pal.accent);
+        }
         if let Some(first_line) = widget.content.lines().next() {
+            let body: String = first_line.chars().take(24).collect();
             draw_text(
                 pix,
                 pitch,
                 w,
                 h,
                 font,
-                (rect.x + 24) as i32,
-                (rect.y + 56) as i32,
-                first_line,
-                2,
+                (rect.x + 32) as i32,
+                (rect.y + 88) as i32,
+                &body,
+                3,
                 pal.dim,
             );
         }
     }
 
-    // Live tool-status capsule (when aginx-agent is running a tool)
-    if let Some(status) = tool_status {
-        let cap_y = (h * 76 / 100) as i32;
-        draw_centered(pix, pitch, w, h, font, cap_y, status, 3, pal.accent);
-    }
-
-    // Quick-action touch pills
+    // 8. Touchable `/home/ui/actions.toml` quick-action pills
     for (rect, act) in layout.action_rects.iter().zip(cfg.actions.iter()) {
         fill_rect(
             pix,
@@ -441,25 +513,37 @@ pub fn render_phone_shell(
             rect.h as i32,
             pal.card_bg,
         );
+        // Subtle accent top highlight bar
+        fill_rect(
+            pix,
+            pitch,
+            w,
+            h,
+            rect.x as i32,
+            rect.y as i32,
+            rect.w as i32,
+            4,
+            pal.accent,
+        );
         let tw = text_w(&act.label, 3);
         let tx = (rect.x + rect.w.saturating_sub(tw) / 2) as i32;
         let ty = (rect.y + rect.h.saturating_sub(24) / 2) as i32;
         draw_text(pix, pitch, w, h, font, tx, ty, &act.label, 3, pal.ink);
     }
 
-    // Optional high-risk approval modal overlay
-    if let Some(ap) = approval {
+    // 9. Optional high-risk approval modal overlay
+    if let Some(ap) = meta.approval {
         let modal_y = h * 36 / 100;
-        let modal_h = h * 36 / 100;
-        let pad = (w / 18).max(24);
+        let modal_h = h * 38 / 100;
+        let mpad = (w / 18).max(24);
         fill_rect(
             pix,
             pitch,
             w,
             h,
-            pad as i32,
+            mpad as i32,
             modal_y as i32,
-            w.saturating_sub(pad * 2) as i32,
+            w.saturating_sub(mpad * 2) as i32,
             modal_h as i32,
             pal.card_bg,
         );
@@ -469,7 +553,7 @@ pub fn render_phone_shell(
             w,
             h,
             font,
-            (modal_y + 32) as i32,
+            (modal_y + 36) as i32,
             &ap.title,
             4,
             pal.warn,
@@ -480,12 +564,11 @@ pub fn render_phone_shell(
             w,
             h,
             font,
-            (modal_y + 96) as i32,
+            (modal_y + 104) as i32,
             &ap.detail,
             3,
             pal.ink,
         );
-
         fill_rect(
             pix,
             pitch,
@@ -511,6 +594,179 @@ pub fn render_phone_shell(
     }
 
     layout
+}
+
+/// Shared non-blocking state between the DRM main loop and the UDS worker thread.
+#[derive(Debug, Default)]
+struct LiveAgentState {
+    busy: bool,
+    live_line: Option<String>,
+    tool_status: Option<String>,
+    ui_reload_pending: bool,
+    dirty: bool,
+}
+
+/// Live Phone Shell runtime wired into `aginx-term`'s DRM event loop.
+pub struct PhoneShellRuntime {
+    pub home_dir: PathBuf,
+    pub socket_path: PathBuf,
+    pub cfg: PhoneUiConfig,
+    pub last_layout: Option<PhoneLayout>,
+    shared: Arc<Mutex<LiveAgentState>>,
+    last_fs_check: Instant,
+}
+
+impl PhoneShellRuntime {
+    pub fn new(home_dir: PathBuf, socket_path: PathBuf) -> Self {
+        let cfg = PhoneUiConfig::load(&home_dir);
+        Self {
+            home_dir,
+            socket_path,
+            cfg,
+            last_layout: None,
+            shared: Arc::new(Mutex::new(LiveAgentState::default())),
+            last_fs_check: Instant::now(),
+        }
+    }
+
+    /// True when Phone Shell should take ownership of the Talk/Home face:
+    /// `/home/ui/` exists OR `/run/aginx-agent.sock` is live OR `BAIZE_PHONE_UI=1`.
+    pub fn is_active(&self) -> bool {
+        if std::env::var("BAIZE_PHONE_UI").as_deref() == Ok("1") {
+            return true;
+        }
+        self.home_dir.join("ui").is_dir() || self.socket_path.exists()
+    }
+
+    /// Poll worker updates and periodic `/home/ui/` reloads. Returns `true` if redraw needed.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        let mut need_reload = false;
+        if let Ok(mut st) = self.shared.lock() {
+            if st.dirty {
+                st.dirty = false;
+                changed = true;
+            }
+            if st.ui_reload_pending {
+                st.ui_reload_pending = false;
+                need_reload = true;
+            }
+        }
+        if need_reload || self.last_fs_check.elapsed() >= Duration::from_secs(5) {
+            self.last_fs_check = Instant::now();
+            let fresh = PhoneUiConfig::load(&self.home_dir);
+            if fresh.theme != self.cfg.theme
+                || fresh.actions != self.cfg.actions
+                || fresh.widgets != self.cfg.widgets
+                || fresh.fell_back != self.cfg.fell_back
+            {
+                self.cfg = fresh;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn hit_action(&self, x: usize, y: usize) -> Option<QuickAction> {
+        let layout = self.last_layout.as_ref()?;
+        layout.hit_action(&self.cfg, x, y).cloned()
+    }
+
+    /// Fire a quick action on a background thread so touch/DRM stays non-blocking.
+    pub fn trigger_action(&mut self, act: &QuickAction) {
+        if let Ok(mut st) = self.shared.lock() {
+            if st.busy {
+                return;
+            }
+            st.busy = true;
+            st.live_line = Some(format!("正在执行：{}…", act.label));
+            st.tool_status = Some("connecting aginx-agent".into());
+            st.dirty = true;
+        }
+        let sock = self.socket_path.clone();
+        let prompt = act.prompt.clone();
+        let shared = Arc::clone(&self.shared);
+        std::thread::spawn(move || {
+            let mut acc = String::new();
+            let res = send_agent_prompt(&sock, "system", "phone", &prompt, |ev| {
+                if let Ok(mut st) = shared.lock() {
+                    match ev {
+                        ShellStreamEvent::Chunk(t) => {
+                            acc.push_str(&t);
+                            st.live_line = Some(acc.clone());
+                            st.dirty = true;
+                        }
+                        ShellStreamEvent::ToolStatus { name, status } => {
+                            st.tool_status = Some(format!("[{name}] {status}"));
+                            st.dirty = true;
+                        }
+                        ShellStreamEvent::UiReload => {
+                            st.ui_reload_pending = true;
+                            st.dirty = true;
+                        }
+                    }
+                }
+            });
+            if let Ok(mut st) = shared.lock() {
+                st.busy = false;
+                match res {
+                    Ok(done) => {
+                        if !done.reply.is_empty() {
+                            st.live_line = Some(done.reply);
+                        }
+                        st.tool_status = None;
+                        if done.ui_reloaded {
+                            st.ui_reload_pending = true;
+                        }
+                    }
+                    Err(e) => {
+                        st.live_line = Some(e);
+                        st.tool_status = None;
+                    }
+                }
+                st.dirty = true;
+            }
+        });
+    }
+
+    pub fn render(
+        &mut self,
+        pix: &mut [u32],
+        pitch: usize,
+        w: usize,
+        h: usize,
+        font: &[[u8; 8]; 128],
+        time: &str,
+        net: bool,
+        breath: u8,
+        holding: bool,
+    ) {
+        let (busy, live_line, tool_status) = self
+            .shared
+            .lock()
+            .map(|s| (s.busy, s.live_line.clone(), s.tool_status.clone()))
+            .unwrap_or((false, None, None));
+
+        let layout = render_phone_shell(
+            pix,
+            pitch,
+            w,
+            h,
+            font,
+            &self.cfg,
+            &FrameMeta {
+                time,
+                net,
+                breath,
+                holding,
+                thinking: busy,
+                live_line: live_line.as_deref(),
+                tool_status: tool_status.as_deref(),
+                approval: None,
+            },
+        );
+        self.last_layout = Some(layout);
+    }
 }
 
 /// Synchronous UDS bridge from `aginx-term` to `aginx-agent serve` (zero tokio dependency).
@@ -662,6 +918,10 @@ mod tests {
         let (w, h) = (720usize, 1280usize);
         let mut pix = vec![0u32; w * h];
         let font = [[0u8; 8]; 128];
+        let approval = ApprovalPrompt {
+            title: "发布确认".into(),
+            detail: "确认发布公众号草稿？".into(),
+        };
         let layout = render_phone_shell(
             &mut pix,
             w,
@@ -669,14 +929,19 @@ mod tests {
             h,
             &font,
             &cfg,
-            Some("tool:ui_write"),
-            Some(&ApprovalPrompt {
-                title: "发布确认".into(),
-                detail: "确认发布公众号草稿？".into(),
-            }),
+            &FrameMeta {
+                time: "08:15",
+                net: true,
+                breath: 8,
+                holding: false,
+                thinking: false,
+                live_line: None,
+                tool_status: Some("[ui_write] running"),
+                approval: Some(&approval),
+            },
         );
 
-        // Verify framebuffer actually drew accent/card pixels
+        // Verify framebuffer actually drew accent pixels
         assert!(pix.iter().any(|&c| c == 0x0022_C55E));
 
         // Verify touch hit-testing on action pill & approval buttons
@@ -711,12 +976,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// End-to-end synchronous UDS bridge test: receives streaming chunks, tool_status, and ui_reload.
+    /// End-to-end runtime test: PhoneShellRuntime triggers a quick action over real UDS,
+    /// streams reply, receives ui_reload, and hot-reloads the new `/home/ui/theme.toml`!
     #[test]
-    fn phone_uds_bridge_receives_stream_and_ui_reload() {
-        let sock = std::env::temp_dir().join(format!("baize-term-uds-{}.sock", std::process::id()));
-        let _ = fs::remove_file(&sock);
+    fn phone_runtime_triggers_action_and_hot_reloads_ui() {
+        let dir = std::env::temp_dir().join(format!("baize-phone-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::write(dir.join("ui/theme.toml"), "title = \"旧标题\"\n").unwrap();
+        fs::write(
+            dir.join("ui/actions.toml"),
+            "[[action]]\nkey = \"theme\"\nlabel = \"换主题\"\nprompt = \"换个新标题\"\n",
+        )
+        .unwrap();
+
+        let sock = dir.join("agent.sock");
         let listener = UnixListener::bind(&sock).unwrap();
+        let ui_theme = dir.join("ui/theme.toml");
 
         let srv = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
@@ -724,39 +1000,40 @@ mod tests {
             let mut req = String::new();
             let _ = r.read_line(&mut req).unwrap();
 
-            let responses = [
+            // Simulate agent editing /home/ui/theme.toml and emitting ui_reload
+            fs::write(&ui_theme, "title = \"白泽新皮肤\"\naccent = \"#f97316\"\n").unwrap();
+
+            for line in [
                 r#"{"jsonrpc":"2.0","method":"agent/event","params":{"event":"tool_status","name":"ui_write","status":"running"}}"#,
                 r#"{"jsonrpc":"2.0","method":"agent/event","params":{"event":"ui_reload"}}"#,
-                r#"{"jsonrpc":"2.0","method":"agent/event","params":{"event":"chunk","text":"主题已更新"}}"#,
-                r#"{"jsonrpc":"2.0","id":1,"result":{"reply":"主题已更新","stopReason":"end_turn","steps":2,"uiReloaded":true}}"#,
-            ];
-            for line in responses {
+                r#"{"jsonrpc":"2.0","method":"agent/event","params":{"event":"chunk","text":"已换新皮肤"}}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"reply":"已换新皮肤","stopReason":"end_turn","steps":2,"uiReloaded":true}}"#,
+            ] {
                 writeln!(s, "{line}").unwrap();
             }
             s.flush().unwrap();
         });
 
-        let mut chunks = String::new();
-        let mut saw_reload = false;
-        let mut saw_tool = false;
-        let res = send_agent_prompt(&sock, "system", "phone-1", "换主题", |ev| match ev {
-            ShellStreamEvent::Chunk(t) => chunks.push_str(&t),
-            ShellStreamEvent::ToolStatus { name, .. } => {
-                if name == "ui_write" {
-                    saw_tool = true;
-                }
+        let mut rt = PhoneShellRuntime::new(dir.clone(), sock.clone());
+        assert!(rt.is_active());
+        assert_eq!(rt.cfg.theme.title, "旧标题");
+
+        let act = rt.cfg.actions[0].clone();
+        rt.trigger_action(&act);
+
+        // Poll until worker completes & hot-reloads
+        for _ in 0..80 {
+            rt.poll();
+            if rt.cfg.theme.title == "白泽新皮肤" {
+                break;
             }
-            ShellStreamEvent::UiReload => saw_reload = true,
-        })
-        .unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        }
 
         srv.join().unwrap();
-        let _ = fs::remove_file(&sock);
+        assert_eq!(rt.cfg.theme.title, "白泽新皮肤");
+        assert_eq!(rt.cfg.palette().accent, 0x00F9_7316);
 
-        assert_eq!(chunks, "主题已更新");
-        assert_eq!(res.reply, "主题已更新");
-        assert!(res.ui_reloaded);
-        assert!(saw_reload);
-        assert!(saw_tool);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
