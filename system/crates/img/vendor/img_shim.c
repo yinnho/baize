@@ -74,3 +74,43 @@ scaled:
     *out_h = h;
     return pix;
 }
+
+unsigned char *aginx_img_encode_jpeg(const unsigned int *pix,
+                                     unsigned w, unsigned h,
+                                     int quality,
+                                     unsigned long *out_len)
+{
+    struct jpeg_compress_struct ci;
+    struct agerr err;
+    unsigned char *buf = NULL;
+    unsigned long len = 0;
+
+    if (!pix || w == 0 || h == 0)
+        return NULL;
+
+    ci.err = jpeg_std_error(&err.pub);
+    err.pub.error_exit = ag_err_exit;
+    if (setjmp(err.jb)) {
+        jpeg_destroy_compress(&ci);
+        free(buf);
+        return NULL;
+    }
+
+    jpeg_create_compress(&ci);
+    jpeg_mem_dest(&ci, &buf, &len);
+    ci.image_width = w;
+    ci.image_height = h;
+    ci.input_components = 4;
+    ci.in_color_space = JCS_EXT_BGRX;
+    jpeg_set_defaults(&ci);
+    jpeg_set_quality(&ci, quality, TRUE);
+    jpeg_start_compress(&ci, TRUE);
+    while (ci.next_scanline < h) {
+        JSAMPROW row = (JSAMPROW)(pix + (size_t)ci.next_scanline * w);
+        jpeg_write_scanlines(&ci, &row, 1);
+    }
+    jpeg_finish_compress(&ci);
+    jpeg_destroy_compress(&ci);
+    *out_len = len;
+    return buf;
+}

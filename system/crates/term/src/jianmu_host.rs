@@ -1124,19 +1124,46 @@ pub fn list_files(home: &Path) -> Vec<Value> {
     rows.into_iter().map(|(_, _, v)| v).collect()
 }
 
-pub fn read_media_data_url(home: &Path, raw_path: &str) -> Result<Value, String> {
+pub fn read_media_data_url(
+    home: &Path,
+    raw_path: &str,
+    max_dim: Option<u32>,
+) -> Result<Value, String> {
     let target = resolve_jailed_file(home, raw_path, true, true, true)?;
     let md = fs::metadata(&target).map_err(|e| format!("读取元数据失败：{e}"))?;
     if md.len() > MAX_MEDIA_READ_BYTES {
         return Err(format!("图片过大（超过 {} MB）", MAX_MEDIA_READ_BYTES / 1024 / 1024));
     }
-    let bytes = fs::read(&target).map_err(|e| format!("读取图片失败：{e}"))?;
-    let ext = jianmu::detect_image_ext(&bytes);
-    let mime = match ext {
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        _ => "image/jpeg",
+    let orig_bytes = fs::read(&target).map_err(|e| format!("读取图片失败：{e}"))?;
+    let cap_dim = max_dim.filter(|&d| d >= 64).unwrap_or(960).clamp(120, 1440);
+    // Re-encode large images into fast, lightweight JPEGs fitting `cap_dim` so V8 never stalls
+    // past its 50ms synchronous decode budget when rendering multi-photo chats or galleries.
+    let (bytes, mime) = if orig_bytes.len() > 24 * 1024 {
+        let q = if cap_dim <= 520 { 76 } else { 84 };
+        match aginx_img::encode_jpeg_thumb(&orig_bytes, cap_dim, cap_dim, q) {
+            Some(thumb) if !thumb.is_empty() && thumb.len() < orig_bytes.len() => {
+                (thumb, "image/jpeg")
+            }
+            _ => {
+                let ext = jianmu::detect_image_ext(&orig_bytes);
+                let m = match ext {
+                    "png" => "image/png",
+                    "webp" => "image/webp",
+                    "gif" => "image/gif",
+                    _ => "image/jpeg",
+                };
+                (orig_bytes, m)
+            }
+        }
+    } else {
+        let ext = jianmu::detect_image_ext(&orig_bytes);
+        let m = match ext {
+            "png" => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "image/jpeg",
+        };
+        (orig_bytes, m)
     };
     let b64 = jianmu::base64_encode(&bytes);
     let name = target
@@ -1160,7 +1187,7 @@ pub fn preview_file(home: &Path, raw_path: &str) -> Result<Value, String> {
         .unwrap_or_default();
     let size = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
     if is_image_filename(&name) {
-        let img = read_media_data_url(home, raw_path)?;
+        let img = read_media_data_url(home, raw_path, Some(1080))?;
         return Ok(json!({
             "kind": "image",
             "name": name,
@@ -1375,7 +1402,7 @@ mod tests {
         let prev = preview_file(&h, &file.to_string_lossy()).unwrap();
         assert_eq!(prev["kind"], "text");
         assert_eq!(prev["category"], "credential");
-        let img = read_media_data_url(&h, &chat_img.to_string_lossy()).unwrap();
+        let img = read_media_data_url(&h, &chat_img.to_string_lossy(), Some(480)).unwrap();
         assert!(img["data_url"].as_str().unwrap().starts_with("data:image/png;base64,"));
 
         // Positive: explicit Save-As exports chat media to /home/photos & /home/files
