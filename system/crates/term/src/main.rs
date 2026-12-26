@@ -22,6 +22,8 @@
 
 mod cards; // 刀C: {home}/cards 信封扫描 + /open 客户端 + show.html 所有权谓词
 mod cjk;
+#[allow(dead_code)]
+mod diting_host;
 mod drm;
 mod font;
 mod home;
@@ -2569,13 +2571,14 @@ struct CardTouch {
     dragged: bool,
 }
 
-fn host_ppm_phone(out: &str, reply_demo: bool) {
+fn host_ppm_phone(out: &str, mode_arg: &str) {
     let font = font::font_init();
     let (w, h) = host_panel();
     let pitch = w;
     let mut pix = vec![0u32; pitch * h];
     let home = phone_ui::resolve_home_dir();
     let mut cfg = phone_ui::PhoneUiConfig::load(&home);
+    let reply_demo = mode_arg == "reply";
     if cfg.widgets.is_empty() {
         cfg.widgets = vec![
             phone_ui::WidgetCard {
@@ -2588,11 +2591,119 @@ fn host_ppm_phone(out: &str, reply_demo: bool) {
             phone_ui::WidgetCard {
                 id: "research".into(),
                 title: "白泽后台探索".into(),
-                content: "三态内核在线 · 支持随时语音或一句话热改本机界面皮肤与快捷指令".into(),
+                content: "三态内核在线 · 支持随时语音或一句话热改本机界面结构与皮肤".into(),
                 badge: "OPUS".into(),
                 action_prompt: "简短汇报一下当前白泽状态和今天记忆库里最近的要点".into(),
             },
         ];
+    }
+    match mode_arg {
+        "zen" => {
+            cfg.theme.accent = "#f59e0b".into();
+            cfg.theme.accent2 = "#ea580c".into();
+            cfg.layout = toml::from_str(
+                r#"
+style = "zen"
+[[block]]
+type = "status_bar"
+variant = "minimal"
+[[block]]
+type = "spacer"
+flex = 1
+[[block]]
+type = "clock_hero"
+size = "lg"
+subtext = "12月26日 周六 · 专注当下"
+[[block]]
+type = "quote"
+title = "今日一念"
+text = "一台设备生一只白泽，各长各的记忆与面孔。"
+[[block]]
+type = "spacer"
+flex = 1
+[[block]]
+type = "beast_orb"
+size = "compact"
+[[block]]
+type = "voice_bar"
+variant = "orb"
+"#,
+            )
+            .unwrap();
+        }
+        "chat" => {
+            cfg.theme.accent = "#38bdf8".into();
+            cfg.theme.accent2 = "#818cf8".into();
+            cfg.layout = toml::from_str(
+                r#"
+style = "aurora"
+[[block]]
+type = "status_bar"
+variant = "pill"
+[[block]]
+type = "beast_orb"
+size = "compact"
+[[block]]
+type = "chat_feed"
+title = "白泽 · 常驻对话"
+flex = 1
+[[block]]
+type = "action_grid"
+cols = 3
+size = "compact"
+[[block]]
+type = "voice_bar"
+variant = "bar"
+"#,
+            )
+            .unwrap();
+        }
+        "cyber" => {
+            cfg.theme.accent = "#00f5d4".into();
+            cfg.theme.accent2 = "#3b82f6".into();
+            cfg.actions = vec![
+                phone_ui::QuickAction { key: "brief".into(), label: "读晨报".into(), prompt: "读晨报".into(), app: String::new() },
+                phone_ui::QuickAction { key: "status".into(), label: "查系统".into(), prompt: "看状态".into(), app: String::new() },
+                phone_ui::QuickAction { key: "research".into(), label: "探索态".into(), prompt: "查看研究队列".into(), app: String::new() },
+                phone_ui::QuickAction { key: "sudoku".into(), label: "玩数独".into(), prompt: "打开数独".into(), app: "sudoku".into() },
+            ];
+            cfg.layout = toml::from_str(
+                r#"
+style = "cyber"
+[[block]]
+type = "status_bar"
+variant = "minimal"
+[[block]]
+type = "metric_row"
+cols = 3
+items = [
+  { source = "battery", label = "PWR", bar = true },
+  { source = "memory",  label = "MEM", bar = true },
+  { source = "uptime",  label = "UP",  bar = false },
+]
+[[block]]
+type = "metric_row"
+cols = 2
+items = [
+  { source = "model", label = "BRAIN", bar = false },
+  { source = "net",   label = "LINK",  bar = false },
+]
+[[block]]
+type = "chat_feed"
+title = "AGENT TERMINAL STREAM"
+flex = 1
+[[block]]
+type = "action_grid"
+cols = 2
+size = "compact"
+[[block]]
+type = "voice_bar"
+variant = "compact"
+"#,
+            )
+            .unwrap();
+        }
+        _ => {}
     }
     let tel = phone_ui::DeviceTelemetry {
         battery_pct: Some(78),
@@ -2602,6 +2713,12 @@ fn host_ppm_phone(out: &str, reply_demo: bool) {
         model_tag: "OPUS".into(),
         uptime_label: "在线 2h18m".into(),
     };
+    let chat_sample = vec![
+        phone_ui::ChatMessage { is_user: true, text: "把界面改成你觉得最顺手的对话流".into() },
+        phone_ui::ChatMessage { is_user: false, text: "已通过 layout.toml 重构主屏：顶部收成紧凑小兽伴侣条，中间常驻对话气泡流，底部保留快捷指令和语音条。".into() },
+        phone_ui::ChatMessage { is_user: true, text: "今天系统都稳吗？".into() },
+        phone_ui::ChatMessage { is_user: false, text: "- Wi-Fi 已关固件漫游，稳态 0 断链\n- USB 拔插守门与抢屏避让均已生效\n- OPUS 大脑响应正常".into() },
+    ];
     let reply_sample = "**晨报摘要 · 11月16日**（最近存档；今日待补跑）\n\n- **机身**：全绿。电量 78% 充电中，Wi-Fi 稳态 0 断链。\n- **短剧军火库**：9,079 轮全 rc0 零失败，库存 done 1408 / pending 0。\n- **太史公**：大纲 v2.4 收官，K3 终审通过，第 1 集《刀环》等发令。\n- **白泽建议**：要我现在手动补跑今日晨报，还是先查 11-17 触发器？";
     phone_ui::render_phone_shell(
         &mut pix,
@@ -2611,7 +2728,7 @@ fn host_ppm_phone(out: &str, reply_demo: bool) {
         &font,
         &cfg,
         &phone_ui::FrameMeta {
-            time: "10:14",
+            time: "10:35",
             net: true,
             net_warn: None,
             breath: 12,
@@ -2623,6 +2740,7 @@ fn host_ppm_phone(out: &str, reply_demo: bool) {
             live_line: if reply_demo { Some("已完成 · 用时 7.3s") } else { None },
             reply_body: if reply_demo { Some(reply_sample) } else { None },
             tool_status: if reply_demo { Some("[file_read] 读取晨报存档完成") } else { None },
+            chat_history: &chat_sample,
             telemetry: &tel,
             approval: None,
         },
@@ -2684,13 +2802,22 @@ fn main() {
         return;
     }
     if args.len() > 1 && (args[1] == "--ppm-phone" || args[1] == "--ppm-phone-reply") {
-        let reply_demo = args[1] == "--ppm-phone-reply";
+        let mode_arg = if args[1] == "--ppm-phone-reply" { "reply" } else { "idle" };
         host_ppm_phone(
             args.get(2)
                 .map(|s| s.as_str())
                 .unwrap_or("/tmp/baize-phone-shell.ppm"),
-            reply_demo,
+            mode_arg,
         );
+        return;
+    }
+    if args.len() > 2 && args[1] == "--ppm-phone-preset" {
+        let preset = args[2].as_str();
+        let out = args
+            .get(3)
+            .map(|s| s.as_str())
+            .unwrap_or("/tmp/baize-phone-preset.ppm");
+        host_ppm_phone(out, preset);
         return;
     }
     // D14/D18 hardware gate: headless devices (width=0) run Terminal Shell, not DRM Phone Shell.
@@ -2776,6 +2903,8 @@ fn main() {
         phone_ui::resolve_home_dir(),
         std::path::PathBuf::from(phone_ui::DEFAULT_AGENT_SOCKET),
     );
+    let mut diting = diting_host::DitingHost::new(diting_host::resolve_diting_socket());
+    let mut diting_last_xy: (usize, usize) = (0, 0);
     let mut clock_at = Instant::now();
     let mut boot_logo_until = None;
     let sg = launch::Geom::new(w, h, kg.extra_y, home::SETTINGS.len());
@@ -3240,8 +3369,29 @@ fn main() {
                             } else {
                                 None
                             };
-                            if let Some((idx, act)) = phone_act {
-                                phone_shell.trigger_action(Some(idx), &act);
+                            if diting.is_active() {
+                                diting_last_xy = (x, y);
+                                diting.handle_touch("down", x, y, h);
+                                consumed = true;
+                                redraw = true;
+                            } else if let Some((idx, act)) = phone_act {
+                                if !act.app.is_empty() {
+                                    if let Err(e) = diting.open_app(
+                                        &act.app,
+                                        &act.label,
+                                        &phone_shell.home_dir,
+                                        w,
+                                        h,
+                                        &phone_shell.cfg,
+                                    ) {
+                                        eprintln!("aginx-term: diting open_app failed: {e}");
+                                        if !act.prompt.is_empty() {
+                                            phone_shell.trigger_action(Some(idx), &act);
+                                        }
+                                    }
+                                } else {
+                                    phone_shell.trigger_action(Some(idx), &act);
+                                }
                                 consumed = true;
                                 redraw = true;
                             } else if matches!(mode, Mode::Talk | Mode::Home)
@@ -3666,6 +3816,11 @@ fn main() {
                         // in the terminal area (dragging across keys types
                         // nothing and scrolls nothing).
                         Touch::Up => {
+                            if diting.is_active() {
+                                let (lx, ly) = diting_last_xy;
+                                diting.handle_touch("up", lx, ly, h);
+                                redraw = true;
+                            }
                             held = None;
                             card_touch = None; // 拖完不算点开
                             hold_pending = None; // 09-24 二修：滑动结束，成军计时作废
@@ -3685,6 +3840,13 @@ fn main() {
                             }
                         }
                         Touch::Drag(dy, dx) => {
+                            if diting.is_active() {
+                                let nx = (diting_last_xy.0 as isize + dx).clamp(0, w.saturating_sub(1) as isize) as usize;
+                                let ny = (diting_last_xy.1 as isize + dy).clamp(0, h.saturating_sub(1) as isize) as usize;
+                                diting_last_xy = (nx, ny);
+                                diting.handle_touch("move", nx, ny, h);
+                                continue;
+                            }
                             held = None; // finger slid off the key
                             // 09-24 二修：滑动不算语音输入——累计净位移过阈
                             // 值即撤（计时的、已成军的都撤）
@@ -4366,6 +4528,12 @@ fn main() {
         if phone_shell.poll() {
             redraw = true;
         }
+        if matches!(mode, Mode::Home | Mode::Talk)
+            && phone_shell.is_active()
+            && diting.poll(&phone_shell.home_dir, w, h, &phone_shell.cfg)
+        {
+            redraw = true;
+        }
         // while blanked the framebuffer is not scanned out — skip render
         // and present entirely (pty keeps draining above, output renders
         // at wake). 刀C: 让位中同样跳过——屏在浏览器手里。
@@ -4380,7 +4548,21 @@ fn main() {
                 match &mut mode {
                     Mode::Home | Mode::Talk => {
                         let level = if breath_tick <= 16 { breath_tick } else { 32 - breath_tick };
-                        if phone_shell.is_active() {
+                        if phone_shell.is_active() && diting.is_active() {
+                            diting.composite(
+                                buf,
+                                pitch,
+                                w,
+                                h,
+                                &font,
+                                &phone_shell.cfg,
+                                &clock.time,
+                                phone_ui::live_net_ok(
+                                    boot_state_has_internet(),
+                                    &phone_shell.net_warn_path,
+                                ),
+                            );
+                        } else if phone_shell.is_active() {
                             phone_shell.render(
                                 buf,
                                 pitch,

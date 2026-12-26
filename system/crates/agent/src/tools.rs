@@ -95,12 +95,12 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
         ),
         fn_schema(
             "ui_write",
-            "Update a declarative UI file under /home/ui/ (TOML validated) and trigger shell hot-reload.",
+            "Write or update a customizable UI file under /home/ui/ (theme.toml, layout.toml, actions.toml, widgets/*.toml, home/index.html, or apps/<id>/index.html) and trigger instant hot-reload.",
             json!({
                 "type": "object",
                 "properties": {
-                    "rel_path": { "type": "string", "description": "Relative path under /home/ui/, e.g. theme.toml or widgets/morning.toml" },
-                    "content": { "type": "string", "description": "Valid TOML content" }
+                    "rel_path": { "type": "string", "description": "Relative path under /home/ui/, e.g. layout.toml, theme.toml, actions.toml, widgets/brief.toml, home/index.html, or apps/sudoku/index.html" },
+                    "content": { "type": "string", "description": "Valid TOML (for .toml) or self-contained HTML/CSS/JS (for .html/.css/.js)" }
                 },
                 "required": ["rel_path", "content"]
             }),
@@ -413,8 +413,34 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
     }
     if rel.ends_with(".toml") {
         // Schema/syntax gate before touching disk so malformed TOML never breaks UI.
-        let _: toml::Value = toml::from_str(content)
+        let val: toml::Value = toml::from_str(content)
             .map_err(|e| anyhow!("invalid TOML for /home/ui/{rel}: {e}"))?;
+        if rel == "layout.toml" {
+            const VALID_BLOCKS: &[&str] = &[
+                "status_bar", "clock_hero", "beast_orb", "metric_row",
+                "chat_feed", "widgets", "quote", "action_grid", "voice_bar", "spacer",
+            ];
+            let blocks = val
+                .get("block")
+                .and_then(|b| b.as_array())
+                .ok_or_else(|| anyhow!("layout.toml must declare non-empty [[block]] entries"))?;
+            if blocks.is_empty() {
+                bail!("layout.toml [[block]] list cannot be empty");
+            }
+            for (i, b) in blocks.iter().enumerate() {
+                let kind = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if !VALID_BLOCKS.contains(&kind) {
+                    bail!(
+                        "layout.toml block[{i}] unknown type '{kind}'; valid: {}",
+                        VALID_BLOCKS.join(", ")
+                    );
+                }
+            }
+        }
+    } else if rel.ends_with(".html") {
+        if content.trim().is_empty() {
+            bail!("invalid HTML for /home/ui/{rel}: content cannot be empty");
+        }
     }
 
     let ui_root = ws.home_dir.join("ui");

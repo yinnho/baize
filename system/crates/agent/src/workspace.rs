@@ -284,6 +284,26 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
             caps.has_audio,
             caps.has_camera
         ));
+        if caps.shell_mode == hwd::ShellMode::Phone {
+            parts.push(
+                "## PHONE UI COMPOSER (/home/ui/ — 千人千面声明式重构)\n\n\
+你可以通过 `ui_write` 实时重构手机整屏布局与视觉风格（保存即热重载）：\n\
+- `theme.toml`：`mode = \"dark\"|\"light\"`, `accent = \"#hex\"`, `accent2 = \"#hex\"`, `style = \"aurora\"|\"cyber\"|\"zen\"`, `title`, `greeting`, `persona_label`\n\
+- `layout.toml`：通过有序 `[[block]]` 自由增删/重组整张屏幕结构（`style = \"aurora\"|\"cyber\"|\"zen\"`），支持 10 种原生积木：\n\
+  1. `status_bar` (`variant = \"pill\"|\"minimal\"|\"hidden\"`)\n\
+  2. `clock_hero` (`size = \"md\"|\"lg\"`, `subtext`)\n\
+  3. `beast_orb` (`size = \"compact\"|\"sm\"|\"md\"|\"lg\"`, `ring = \"orbit\"|\"minimal\"|\"none\"`, `show_greeting = true|false`)\n\
+  4. `metric_row` (`cols = 1..4`, `items = [{ source = \"battery\"|\"memory\"|\"turns\"|\"uptime\"|\"model\"|\"net\"|\"custom\", label, value, sub, bar = true|false }]`)\n\
+  5. `chat_feed` (`title`, `flex = 1`, `max_messages = 6` — 主屏常驻多轮对话气泡流)\n\
+  6. `widgets` (`cols = 1|2` — 渲染 `widgets/*.toml`)\n\
+  7. `quote` (`title`, `text` — 大字专注格言/焦点卡)\n\
+  8. `action_grid` (`cols = 1|2|3`, `size = \"compact\"|\"normal\"|\"large\"` — 渲染 `actions.toml`，可做 2×2 超大字按钮)\n\
+  9. `voice_bar` (`variant = \"bar\"|\"orb\"|\"compact\"`)\n\
+  10. `spacer` (`flex = 1`)\n\
+- `actions.toml`：`[[action]]` 含 `key`, `label`, `prompt`，可选 `app = \"<id>\"` 启动 `/home/ui/apps/<id>/index.html`（经 diting UI 引擎沙箱渲染）。\n\
+- `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎的离线 HTML+CSS+JS 自由整屏或微应用（如数独）。".to_string(),
+            );
+        }
     }
 
     parts.join("\n\n---\n\n")

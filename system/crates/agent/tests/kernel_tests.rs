@@ -203,6 +203,50 @@ async fn ui_write_rejects_invalid_toml_and_accepts_valid_toml() {
     .unwrap();
     assert!(out.ui_reload);
     assert!(tmp.path().join("ui/theme.toml").exists());
+
+    // Negative: layout.toml with unknown block type must be rejected before disk write
+    let err = execute_tool(
+        &ws,
+        "ui_write",
+        &json!({ "rel_path": "layout.toml", "content": "[[block]]\ntype = \"hallucinated\"\n" }),
+    )
+    .await
+    .expect_err("unknown layout block must be rejected");
+    assert!(err.to_string().contains("unknown type"));
+    assert!(!tmp.path().join("ui/layout.toml").exists());
+
+    // Positive: valid layout.toml and diting mini-app HTML both accepted
+    let out_l = execute_tool(
+        &ws,
+        "ui_write",
+        &json!({
+            "rel_path": "layout.toml",
+            "content": "style = \"zen\"\n[[block]]\ntype = \"clock_hero\"\n[[block]]\ntype = \"voice_bar\"\n"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(out_l.ui_reload);
+    assert!(tmp.path().join("ui/layout.toml").exists());
+
+    let err_html = execute_tool(
+        &ws,
+        "ui_write",
+        &json!({ "rel_path": "apps/sudoku/index.html", "content": "   " }),
+    )
+    .await
+    .expect_err("empty HTML must be rejected");
+    assert!(err_html.to_string().contains("invalid HTML"));
+
+    let out_h = execute_tool(
+        &ws,
+        "ui_write",
+        &json!({ "rel_path": "apps/sudoku/index.html", "content": "<html><body>sudoku</body></html>" }),
+    )
+    .await
+    .unwrap();
+    assert!(out_h.ui_reload);
+    assert!(tmp.path().join("ui/apps/sudoku/index.html").exists());
 }
 
 /// Negative: `bash` strips sensitive API keys from child environment.
