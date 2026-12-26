@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>数独 · baize</title>
+<style>
+  :root {
+    --bg: #0a0d0c;
+    --card: #161d1a;
+    --ink: #f3f6f4;
+    --dim: #9aa09c;
+    --accent: #38bdf8;
+    --danger: #ef4444;
+    --ok: #22c55e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: sans-serif;
+    overflow: hidden;
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    height: 100%;
+    padding: 36px 40px 56px;
+    gap: 28px;
+  }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .title {
+    font-size: 46px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .status {
+    font-size: 30px;
+    color: var(--dim);
+  }
+  .status.win { color: var(--ok); font-weight: 700; }
+  .board {
+    display: grid;
+    grid-template-columns: repeat(9, 1fr);
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    background: var(--card);
+    border: 4px solid var(--accent);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  .cell {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 44px;
+    font-weight: 600;
+    border-right: 1px solid #2a3430;
+    border-bottom: 1px solid #2a3430;
+    color: var(--accent);
+    background: var(--card);
+  }
+  .cell[data-fixed="1"] {
+    color: var(--ink);
+    font-weight: 700;
+    background: #1d2622;
+  }
+  .cell.box-right { border-right: 4px solid #52635c; }
+  .cell.box-bottom { border-bottom: 4px solid #52635c; }
+  .cell.selected { background: #1e3a4c; }
+  .cell.conflict { color: var(--danger); background: #3b1818; }
+  .hint-bar {
+    min-height: 54px;
+    font-size: 28px;
+    color: var(--dim);
+    text-align: center;
+  }
+  .pad {
+    display: grid;
+    grid-template-columns: repeat(9, 1fr);
+    gap: 10px;
+  }
+  .pad-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 108px;
+    font-size: 42px;
+    font-weight: 700;
+    color: var(--ink);
+    background: var(--card);
+    border: 2px solid #2b3833;
+    border-radius: 14px;
+  }
+  .pad-btn:active { background: var(--accent); color: var(--bg); }
+  .actions {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+  }
+  .act-btn {
+    height: 92px;
+    font-size: 32px;
+    font-weight: 600;
+    color: var(--ink);
+    background: var(--card);
+    border: 2px solid var(--accent);
+    border-radius: 16px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="header">
+    <div class="title">数独</div>
+    <div id="status" class="status">点击空格填入 1–9</div>
+  </div>
+
+  <div id="board" class="board"></div>
+
+  <div id="hint" class="hint-bar">baize × diting 验收金样本</div>
+
+  <div id="pad" class="pad"></div>
+
+  <div class="actions">
+    <button id="btn-clear" class="act-btn" type="button">擦除</button>
+    <button id="btn-hint" class="act-btn" type="button">问白泽</button>
+    <button id="btn-reset" class="act-btn" type="button">重开</button>
+  </div>
+</div>
+
+<script>
+(function () {
+  var PUZZLE = [
+    5,3,0, 0,7,0, 0,0,0,
+    6,0,0, 1,9,5, 0,0,0,
+    0,9,8, 0,0,0, 0,6,0,
+
+    8,0,0, 0,6,0, 0,0,3,
+    4,0,0, 8,0,3, 0,0,1,
+    7,0,0, 0,2,0, 0,0,6,
+
+    0,6,0, 0,0,0, 2,8,0,
+    0,0,0, 4,1,9, 0,0,5,
+    0,0,0, 0,8,0, 0,7,9
+  ];
+
+  var grid = PUZZLE.slice();
+  var selected = -1;
+
+  if (window.baize && window.baize.storage) {
+    var saved = window.baize.storage.get("grid");
+    if (Array.isArray(saved) && saved.length === 81) {
+      grid = saved;
+    }
+  }
+
+  var boardEl = document.getElementById("board");
+  var padEl = document.getElementById("pad");
+  var statusEl = document.getElementById("status");
+  var hintEl = document.getElementById("hint");
+
+  function saveState() {
+    if (window.baize && window.baize.storage) {
+      window.baize.storage.set("grid", grid);
+    }
+  }
+
+  function hasConflict(idx, val) {
+    if (val === 0) return false;
+    var r = Math.floor(idx / 9);
+    var c = idx % 9;
+    var br = Math.floor(r / 3) * 3;
+    var bc = Math.floor(c / 3) * 3;
+    for (var i = 0; i < 9; i++) {
+      var ri = r * 9 + i;
+      if (ri !== idx && grid[ri] === val) return true;
+      var ci = i * 9 + c;
+      if (ci !== idx && grid[ci] === val) return true;
+      var bi = (br + Math.floor(i / 3)) * 9 + (bc + (i % 3));
+      if (bi !== idx && grid[bi] === val) return true;
+    }
+    return false;
+  }
+
+  function renderBoard() {
+    boardEl.innerHTML = "";
+    var filled = 0;
+    var conflicts = 0;
+    for (var i = 0; i < 81; i++) {
+      var v = grid[i];
+      if (v > 0) filled++;
+      var bad = hasConflict(i, v);
+      if (bad) conflicts++;
+
+      var cell = document.createElement("div");
+      var r = Math.floor(i / 9);
+      var c = i % 9;
+      var cls = "cell";
+      if (c === 2 || c === 5) cls += " box-right";
+      if (r === 2 || r === 5) cls += " box-bottom";
+      if (i === selected) cls += " selected";
+      if (bad) cls += " conflict";
+      cell.className = cls;
+      cell.dataset.idx = String(i);
+      cell.dataset.fixed = PUZZLE[i] > 0 ? "1" : "0";
+      cell.textContent = v > 0 ? String(v) : "";
+      boardEl.appendChild(cell);
+    }
+
+    if (filled === 81 && conflicts === 0) {
+      statusEl.textContent = "恭喜通关！";
+      statusEl.className = "status win";
+    } else if (conflicts > 0) {
+      statusEl.textContent = "发现冲突格 (" + conflicts + ")";
+      statusEl.className = "status";
+    } else {
+      statusEl.textContent = "剩余空格 " + (81 - filled);
+      statusEl.className = "status";
+    }
+  }
+
+  function buildPad() {
+    padEl.innerHTML = "";
+    for (var n = 1; n <= 9; n++) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pad-btn";
+      btn.dataset.num = String(n);
+      btn.textContent = String(n);
+      padEl.appendChild(btn);
+    }
+  }
+
+  boardEl.addEventListener("click", function (e) {
+    var cell = e.target && e.target.closest ? e.target.closest(".cell") : e.target;
+    if (!cell || cell.dataset.idx === undefined) return;
+    selected = parseInt(cell.dataset.idx, 10);
+    renderBoard();
+  });
+
+  padEl.addEventListener("click", function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest(".pad-btn") : e.target;
+    if (!btn || btn.dataset.num === undefined) return;
+    if (selected < 0 || PUZZLE[selected] > 0) {
+      hintEl.textContent = "请先点击一个空白格";
+      return;
+    }
+    grid[selected] = parseInt(btn.dataset.num, 10);
+    saveState();
+    renderBoard();
+  });
+
+  document.getElementById("btn-clear").addEventListener("click", function () {
+    if (selected >= 0 && PUZZLE[selected] === 0) {
+      grid[selected] = 0;
+      saveState();
+      renderBoard();
+    }
+  });
+
+  document.getElementById("btn-reset").addEventListener("click", function () {
+    grid = PUZZLE.slice();
+    selected = -1;
+    saveState();
+    hintEl.textContent = "已重新开局";
+    renderBoard();
+  });
+
+  document.getElementById("btn-hint").addEventListener("click", function () {
+    if (window.baize && typeof window.baize.ask === "function") {
+      hintEl.textContent = "正在问白泽下一步…";
+      window.baize.ask("根据当前 9x9 数独盘面给出一个确定可填的格子和理由", {
+        grid: grid,
+        selected: selected
+      }).then(function (res) {
+        hintEl.textContent = (res && res.reply) ? res.reply : "暂无提示";
+      });
+    } else {
+      hintEl.textContent = "离线预览模式（真机接入 window.baize 后可问白泽）";
+    }
+  });
+
+  buildPad();
+  renderBoard();
+})();
+</script>
+</body>
+</html>
