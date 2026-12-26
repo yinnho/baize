@@ -17,7 +17,12 @@ use std::time::{Duration, Instant, SystemTime};
 pub const DEFAULT_WAKE_WORD: &str = "白泽";
 const DEFAULT_AWAKE_WINDOW_SECS: u64 = 10;
 const DEFAULT_BAIZE_ALIASES: &[&str] = &[
-    "百择", "白则", "百泽", "拜泽", "白哲", "白者", "派哲", "白着", "摆着", "麦德", "白德", "来德",
+    // 同音/近音（全部来自 Pixel 5 SenseVoice-small int8 真机实测日志，零常见闲聊句首冲突）
+    "百择", "白则", "百泽", "拜泽", "白哲", "白者", "白着", "摆着", "摆泽",
+    "派哲", "派泽", "拍哲", "拍泽",
+    "麦德", "麦泽", "白德", "百德",
+    "来德", "来泽", "戴子", "戴泽", "带泽", "白子", "百子", "拜子",
+    "白责", "百责", "白策", "拜哲", "百哲",
 ];
 const WAKE_LEADINS: &[&str] = &["嘿", "嗨", "喂", "你好", "请问", "嗯", "哎", "那个", "hey", "hi"];
 const STOP_WORDS: &[&str] = &[
@@ -385,7 +390,8 @@ fn is_cjk(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 
-/// 匹配句首唤醒词（支持可选礼貌前导如「嘿」「你好」、字间空格/标点，以及 ≥3 字中文唤醒词 1 字容错）。
+/// 匹配句首唤醒词（支持可选礼貌前导如「嘿」「你好」、字间空格/标点，以及 ≥3 字中文唤醒词 1 字容错；
+/// 带礼貌前导如「嘿/你好」时对 2 字自定义唤醒词也放宽到 1/2 字命中，显著提高唤醒率）。
 /// 返回 `(命中触发词, 去掉唤醒词与连接标点后的剩余指令)`。
 pub fn match_wake_prefix(raw: &str, cfg: &VoiceConfig) -> Option<(String, String)> {
     let mut work = trim_leading_seps(raw);
@@ -395,17 +401,21 @@ pub fn match_wake_prefix(raw: &str, cfg: &VoiceConfig) -> Option<(String, String
             let next = trim_leading_seps(after);
             if !next.is_empty() {
                 // 只有剥掉前导后能命中唤醒词时才采纳，防止把「你好，今天天气」里的「你好」剥坏
-                if let Some(hit) = match_trigger_at_start(next, cfg) {
+                if let Some(hit) = match_trigger_at_start(next, cfg, true) {
                     return Some(hit);
                 }
             }
         }
     }
     work = trim_leading_seps(work);
-    match_trigger_at_start(work, cfg)
+    match_trigger_at_start(work, cfg, false)
 }
 
-fn match_trigger_at_start(text: &str, cfg: &VoiceConfig) -> Option<(String, String)> {
+fn match_trigger_at_start(
+    text: &str,
+    cfg: &VoiceConfig,
+    has_leadin: bool,
+) -> Option<(String, String)> {
     if text.is_empty() {
         return None;
     }
@@ -427,12 +437,17 @@ fn match_trigger_at_start(text: &str, cfg: &VoiceConfig) -> Option<(String, Stri
         }
     }
 
-    // 2. 容错匹配：对 ≥3 字纯中文唤醒词（如「大肥鱼」「贾维斯」「小爱同学」），
-    // 若句首等长中文窗口至少 (n-1)/n 且 ≥66% 字一致，仍判命中唤醒词。
-    for trig in &triggers {
+    // 2. 容错匹配：
+    // - ≥3 字纯中文唤醒词（如「大肥鱼」「贾维斯」「小爱同学」）：允许 1 字偏差（≥66% 命中）
+    // - 带呼语前导（如「嘿/你好 + 2 字主唤醒词」）：允许 2 字主唤醒词命中其中 1 字
+    for trig in &cfg.wake_words {
         let tchars: Vec<char> = trig.chars().filter(|c| !is_sep(*c)).collect();
         let n = tchars.len();
-        if n < 3 || !tchars.iter().all(|&c| is_cjk(c)) {
+        if !tchars.iter().all(|&c| is_cjk(c)) {
+            continue;
+        }
+        let allow_fuzzy = n >= 3 || (has_leadin && n == 2);
+        if !allow_fuzzy {
             continue;
         }
         if let Some((prefix_chars, byte_end)) = take_n_nonsep_chars(text, n) {
@@ -442,7 +457,12 @@ fn match_trigger_at_start(text: &str, cfg: &VoiceConfig) -> Option<(String, Stri
                     .zip(tchars.iter())
                     .filter(|(a, b)| a == b)
                     .count();
-                if same + 1 >= n && same * 3 >= n * 2 {
+                let ok = if n == 2 {
+                    same >= 1
+                } else {
+                    same + 1 >= n && same * 3 >= n * 2
+                };
+                if ok {
                     let rest = trim_leading_seps(&text[byte_end..]).to_string();
                     return Some((trig.clone(), rest));
                 }
@@ -871,6 +891,41 @@ mod tests {
             router.decide("白泽打开数独", t0, &cfg),
             WakeDecision::IgnoreStandby
         );
+
+        // Positive: all real Pixel 5 SenseVoice slips on "白泽" wake reliably
+        let baize_cfg = VoiceConfig::default();
+        for slip in [
+            "戴子现在几点？",
+            "派哲，现在几点",
+            "麦德现在几点",
+            "来德连接无线网络",
+            "你好白纸，现在几点",
+        ] {
+            assert!(
+                matches!(
+                    router.decide(slip, t0, &baize_cfg),
+                    WakeDecision::Command { .. }
+                ),
+                "real slip should wake: {slip}"
+            );
+        }
+        // Negative: real ambient room sentences from Pixel 5 logs MUST stay ignored
+        for ambient in [
+            "来两杯。",
+            "说话，我赶紧的。",
+            "不用，我给我妈饭带子，你知道不说了。",
+            "马上去你记得了。",
+            "一个半小时吧。",
+            "我干完活。",
+            "来了。",
+            "嘘。",
+        ] {
+            assert_eq!(
+                router.decide(ambient, t0, &baize_cfg),
+                WakeDecision::IgnoreStandby,
+                "ambient chatter must NOT wake: {ambient}"
+            );
+        }
     }
 
     #[test]
