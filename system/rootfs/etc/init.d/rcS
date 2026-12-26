@@ -17,6 +17,18 @@ mount -t tmpfs tmpfs /tmp 2>/dev/null
 /bin/busybox --install -s /bin 2>/dev/null
 mdev -s 2>/dev/null
 
+# USB Gadget 稳定性（2026-12-26 实机根因收据）：精简 Linux 无 Android
+# usb.gadget HAL 接管 sys.usb.ffs.ready；USB 控制器默认 runtime PM
+# control=auto (autosuspend 1000ms) 会每 10-30s 触发 FUNCTIONFS_SUSPEND ->
+# FUNCTIONFS_DISABLE，adbd 关 ep0 后永不再绑 UDC 且每分钟狂写 33MB 日志。
+# 机型盲遍历 /sys/class/udc/*，把控制器及父总线钉死 power/control=on。
+for _u in /sys/class/udc/*; do
+  [ -e "$_u" ] || continue
+  for _p in "$_u/device/power/control" "$_u/device/../power/control"; do
+    [ -w "$_p" ] && echo on > "$_p" 2>/dev/null || true
+  done
+done
+
 # 机器时区（#62）：device.toml 的 tz 是 POSIX TZ 串（镜像无 tzdata，
 # bionic busybox 只认 TZ env、/etc/localtime 不读——09-10 活体收据）。
 # rcS 机型盲地读本机数据文件（与 hwd 同律，D14）——export 后 rcS 全部

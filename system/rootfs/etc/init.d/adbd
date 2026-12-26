@@ -1,21 +1,44 @@
 #!/bin/sh
 # Respawned by busybox init whenever adbd dies. adbd re-opens ep0 on the
 # ffs mount that survived the switch (bind-carried with /dev); its previous
-# death tore the UDC down, so re-bind it - adbd retries FUNCTIONFS_BIND
-# while this happens. Log to ext4: kmsg is unrecoverable (no pstore).
+# death tore the UDC down, so re-bind it once ep1 appears (descriptors written).
+# Log to ext4 (bounded to <=128KB so a stuck bind loop can never fill /var).
 export PATH=/system/bin:/sbin:/bin
 export LD_LIBRARY_PATH=/system/lib64
 G=/config/usb_gadget/g1
-# Unbind any stale UDC handle first so configfs does not fail re-bind with
-# EBUSY after a USB unplug/LPM wedge (2026-12-26 live kmsg receipt).
-[ -w "$G/UDC" ] && echo "" > "$G/UDC" 2>>/var/adbd.log || true
-( sleep 3
+LOG=/var/adbd.log
+
+# Keep log bounded (2026-12-26 receipt: unbounded adbd.log grew to 710MB).
+if [ -f "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt 131072 ]; then
+  tail -n 200 "$LOG" >"$LOG.t" 2>/dev/null && mv "$LOG.t" "$LOG"
+fi
+
+# Prevent runtime autosuspend on USB gadget controller (FUNCTIONFS_SUSPEND ->
+# FUNCTIONFS_DISABLE kills adbd's ffs session when Android init is absent).
+for _u in /sys/class/udc/*; do
+  [ -e "$_u" ] || continue
+  for _p in "$_u/device/power/control" "$_u/device/../power/control"; do
+    [ -w "$_p" ] && echo on > "$_p" 2>/dev/null || true
+  done
+done
+
+# Unbind any stale non-empty UDC handle first (read content — configfs st_size
+# is unreliable) so re-bind never fails with EBUSY after a USB wedge.
+[ -w "$G/UDC" ] && [ -n "$(cat "$G/UDC" 2>/dev/null)" ] && echo "" > "$G/UDC" 2>>"$LOG" || true
+
+# Bind UDC right after adbd opens ep0 and publishes ep1 (descriptors ready).
+( n=0
+  while [ $n -lt 10 ]; do
+    n=$((n+1))
+    [ -e /dev/usb-ffs/adb/ep1 ] && break
+    sleep 1
+  done
   n=0
   while [ $n -lt 5 ]; do
     n=$((n+1))
     UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
-    [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>>/var/adbd.log && break
-    sleep 2
+    [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>>"$LOG" && break
+    sleep 1
   done ) &
-exec >>/var/adbd.log 2>&1
+exec >>"$LOG" 2>&1
 exec /system/bin/adbd

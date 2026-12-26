@@ -347,8 +347,21 @@ usb_rebind_adbd() {
   fi
 }
 
+usb_keep_awake() {
+  for _u in "$USB_UDC_ROOT"/*; do
+    [ -e "$_u" ] || continue
+    for _p in "$_u/device/power/control" "$_u/device/../power/control"; do
+      [ -w "$_p" ] || continue
+      if [ "$(cat "$_p" 2>/dev/null)" != "on" ]; then
+        echo on >"$_p" 2>/dev/null && log "usb: pinned $_p=on"
+      fi
+    done
+  done
+}
+
 usb_check() {
   [ -e "$USB_GADGET_UDC" ] || return 0
+  usb_keep_awake
   udc=$(ls "$USB_UDC_ROOT" 2>/dev/null | head -n 1)
   [ -n "$udc" ] || return 0
   ust=$(cat "$USB_UDC_ROOT/$udc/state" 2>/dev/null)
@@ -483,9 +496,14 @@ while :; do
       log "probe fail $fail/$FAILS_TRIP (gw=${gw:-none})"
     fi
   fi
-  # keep the log bounded (no logd here)
+  # keep logs bounded (no logd here; adbd can spam on ffs disconnect)
   if [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt 65536 ]; then
     tail -n 300 "$LOG" >"$LOG.t" 2>/dev/null && mv "$LOG.t" "$LOG"
+  fi
+  if [ -f /var/adbd.log ] && [ "$(wc -c </var/adbd.log 2>/dev/null || echo 0)" -gt 262144 ]; then
+    tail -n 200 /var/adbd.log >/var/adbd.log.t 2>/dev/null \
+      && cat /var/adbd.log.t >/var/adbd.log 2>/dev/null
+    rm -f /var/adbd.log.t
   fi
   sleep 15
 done
