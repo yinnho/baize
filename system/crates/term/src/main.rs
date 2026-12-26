@@ -2569,46 +2569,40 @@ struct CardTouch {
     dragged: bool,
 }
 
-fn host_ppm_phone(out: &str) {
+fn host_ppm_phone(out: &str, reply_demo: bool) {
     let font = font::font_init();
     let (w, h) = host_panel();
     let pitch = w;
     let mut pix = vec![0u32; pitch * h];
     let home = phone_ui::resolve_home_dir();
     let mut cfg = phone_ui::PhoneUiConfig::load(&home);
-    if cfg.widgets.is_empty() && cfg.actions.is_empty() {
+    if cfg.widgets.is_empty() {
         cfg.widgets = vec![
             phone_ui::WidgetCard {
                 id: "morning".into(),
-                title: "今日晨报".into(),
-                subtitle: None,
-                content: "微信在线 · 昨日夜巡新增 2 条正典".into(),
+                title: "今日晨报 · 摘要".into(),
+                content: "机身全绿 · Wi-Fi 稳态运行 · 太史公大纲 v2.4 收官，第 1 集《刀环》待发令".into(),
+                badge: "LIVE".into(),
+                action_prompt: "给我一份极简晨报摘要".into(),
             },
             phone_ui::WidgetCard {
                 id: "research".into(),
-                title: "后台探索".into(),
-                subtitle: None,
-                content: "DRM 局部刷新研究已完成 (2/20 轮)".into(),
-            },
-        ];
-        cfg.actions = vec![
-            phone_ui::QuickAction {
-                key: "brief".into(),
-                label: "读晨报".into(),
-                prompt: "给我读今天的晨报".into(),
-            },
-            phone_ui::QuickAction {
-                key: "drafts".into(),
-                label: "查草稿".into(),
-                prompt: "查看公众号草稿箱".into(),
-            },
-            phone_ui::QuickAction {
-                key: "theme".into(),
-                label: "换主题".into(),
-                prompt: "帮我换一套护眼主题".into(),
+                title: "白泽后台探索".into(),
+                content: "三态内核在线 · 支持随时语音或一句话热改本机界面皮肤与快捷指令".into(),
+                badge: "OPUS".into(),
+                action_prompt: "简短汇报一下当前白泽状态和今天记忆库里最近的要点".into(),
             },
         ];
     }
+    let tel = phone_ui::DeviceTelemetry {
+        battery_pct: Some(78),
+        charging: true,
+        knowledge_count: 132,
+        today_turns: 8,
+        model_tag: "OPUS".into(),
+        uptime_label: "在线 2h18m".into(),
+    };
+    let reply_sample = "**晨报摘要 · 11月16日**（最近存档；今日待补跑）\n\n- **机身**：全绿。电量 78% 充电中，Wi-Fi 稳态 0 断链。\n- **短剧军火库**：9,079 轮全 rc0 零失败，库存 done 1408 / pending 0。\n- **太史公**：大纲 v2.4 收官，K3 终审通过，第 1 集《刀环》等发令。\n- **白泽建议**：要我现在手动补跑今日晨报，还是先查 11-17 触发器？";
     phone_ui::render_phone_shell(
         &mut pix,
         pitch,
@@ -2617,16 +2611,19 @@ fn host_ppm_phone(out: &str) {
         &font,
         &cfg,
         &phone_ui::FrameMeta {
-            time: "08:15",
+            time: "10:14",
             net: true,
             net_warn: None,
-            breath: 8,
+            breath: 12,
+            phase: if reply_demo { 10 } else { 5 },
             holding: false,
-            thinking: false,
-            active_action: None,
-            live_line: None,
-            reply_body: None,
-            tool_status: Some("[aginx-agent] ready · shell=phone"),
+            thinking: reply_demo,
+            active_action: if reply_demo { Some(0) } else { None },
+            prompt_echo: if reply_demo { Some("给我一份极简晨报摘要") } else { None },
+            live_line: if reply_demo { Some("已完成 · 用时 7.3s") } else { None },
+            reply_body: if reply_demo { Some(reply_sample) } else { None },
+            tool_status: if reply_demo { Some("[file_read] 读取晨报存档完成") } else { None },
+            telemetry: &tel,
             approval: None,
         },
     );
@@ -2686,11 +2683,13 @@ fn main() {
         host_ppm(args.get(2).map(|s| s.as_str()).unwrap_or("/tmp/aginx-term.ppm"));
         return;
     }
-    if args.len() > 1 && args[1] == "--ppm-phone" {
+    if args.len() > 1 && (args[1] == "--ppm-phone" || args[1] == "--ppm-phone-reply") {
+        let reply_demo = args[1] == "--ppm-phone-reply";
         host_ppm_phone(
             args.get(2)
                 .map(|s| s.as_str())
                 .unwrap_or("/tmp/baize-phone-shell.ppm"),
+            reply_demo,
         );
         return;
     }
@@ -2876,7 +2875,8 @@ fn main() {
                         &font,
                         &clock.time,
                         boot_state_has_internet(),
-                        16,
+                        12,
+                        4,
                         false,
                     );
                 } else {
@@ -3213,7 +3213,7 @@ fn main() {
                             if std::env::var("AGINX_TERM_DEBUG").is_ok() {
                                 eprintln!("aginx-term: touch down {x},{y} kbvis={kb_visible} mode={}", matches!(mode, Mode::Running(_)));
                             }
-                            // L3 Phone Shell quick-action touch pills (direct UDS to aginx-agent)
+                            // L3 Phone Shell quick-action touch pills & Bento widget cards
                             let phone_act = if matches!(mode, Mode::Talk | Mode::Home)
                                 && phone_shell.is_active()
                             {
@@ -3221,22 +3221,37 @@ fn main() {
                             } else {
                                 None
                             };
-                            // 刀C 卡片带：widget 优先于按住说话——短按开页；
-                            // 拖动滚（09-24 长按删卡已退役，挪刀3 确认步）。
-                            let card_idx = if phone_act.is_none() && matches!(mode, Mode::Talk) {
+                            let phone_widget = if phone_act.is_none()
+                                && matches!(mode, Mode::Talk | Mode::Home)
+                                && phone_shell.is_active()
+                            {
+                                phone_shell.hit_widget_action(x, y)
+                            } else {
+                                None
+                            };
+                            // 刀C 卡片带：仅传统 Talk 面生效，避免拦截 Phone Shell Bento 卡
+                            let card_idx = if phone_act.is_none()
+                                && phone_widget.is_none()
+                                && !phone_shell.is_active()
+                                && matches!(mode, Mode::Talk)
+                            {
                                 talk::card_row_at(w, h, cards_scroll, y)
                                     .filter(|i| *i < cards.len())
                             } else {
                                 None
                             };
                             if let Some((idx, act)) = phone_act {
-                                phone_shell.trigger_action(idx, &act);
+                                phone_shell.trigger_action(Some(idx), &act);
                                 consumed = true;
                                 redraw = true;
                             } else if matches!(mode, Mode::Talk | Mode::Home)
                                 && phone_shell.is_active()
                                 && phone_shell.dismiss_reply_if_tapped(y, h)
                             {
+                                consumed = true;
+                                redraw = true;
+                            } else if let Some(wact) = phone_widget {
+                                phone_shell.trigger_action(None, &wact);
                                 consumed = true;
                                 redraw = true;
                             } else if let Some(idx) = card_idx {
@@ -4375,6 +4390,7 @@ fn main() {
                                 &clock.time,
                                 boot_state_has_internet(),
                                 level,
+                                breath_tick,
                                 talk_holding,
                             );
                         } else {

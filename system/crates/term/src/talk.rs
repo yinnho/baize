@@ -121,6 +121,133 @@ fn blit_beast(
     }
 }
 
+/// Bilinear + alpha-feathered beast blit for OLED Aurora Phone Shell v2.
+/// Smoothly keys out the JPEG's dark background fringe so the white baize
+/// silhouette floats seamlessly over radial aurora glows with zero jagged halo.
+fn blit_beast_smooth(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    bm: &aginx_img::Bitmap,
+    cx: i32,
+    cy: i32,
+    dest_h: i32,
+) {
+    if bm.w < 2 || bm.h < 2 || dest_h <= 0 {
+        return;
+    }
+    let dest_w = (dest_h * bm.w as i32 / bm.h as i32).max(1);
+    let x0 = cx - dest_w / 2;
+    let y0 = cy - dest_h / 2;
+    let key = bm.pix[0] & 0x00ff_ffff;
+    let kr = ((key >> 16) & 0xff) as i32;
+    let kg = ((key >> 8) & 0xff) as i32;
+    let kb = (key & 0xff) as i32;
+
+    let bw = bm.w as usize;
+    let bh = bm.h as usize;
+    let max_sx = (bw - 1) as f32;
+    let max_sy = (bh - 1) as f32;
+
+    for dy in 0..dest_h {
+        let py = y0 + dy;
+        if py < 0 || py >= h as i32 {
+            continue;
+        }
+        let fy = (dy as f32 + 0.5) * bh as f32 / dest_h as f32 - 0.5;
+        let fy = fy.clamp(0.0, max_sy);
+        let sy0 = fy as usize;
+        let sy1 = (sy0 + 1).min(bh - 1);
+        let wy = ((fy - sy0 as f32) * 256.0) as i32;
+        let iwy = 256 - wy;
+        let row_dst = py as usize * pitch;
+        let srow0 = sy0 * bw;
+        let srow1 = sy1 * bw;
+
+        for dx in 0..dest_w {
+            let px = x0 + dx;
+            if px < 0 || px >= w as i32 {
+                continue;
+            }
+            let fx = (dx as f32 + 0.5) * bw as f32 / dest_w as f32 - 0.5;
+            let fx = fx.clamp(0.0, max_sx);
+            let sx0 = fx as usize;
+            let sx1 = (sx0 + 1).min(bw - 1);
+            let wx = ((fx - sx0 as f32) * 256.0) as i32;
+            let iwx = 256 - wx;
+
+            let c00 = bm.pix[srow0 + sx0];
+            let c10 = bm.pix[srow0 + sx1];
+            let c01 = bm.pix[srow1 + sx0];
+            let c11 = bm.pix[srow1 + sx1];
+
+            let bilerp = |sh: u32| -> i32 {
+                let v00 = ((c00 >> sh) & 0xff) as i32;
+                let v10 = ((c10 >> sh) & 0xff) as i32;
+                let v01 = ((c01 >> sh) & 0xff) as i32;
+                let v11 = ((c11 >> sh) & 0xff) as i32;
+                let top = (v00 * iwx + v10 * wx) >> 8;
+                let bot = (v01 * iwx + v11 * wx) >> 8;
+                (top * iwy + bot * wy) >> 8
+            };
+
+            let r = bilerp(16);
+            let g = bilerp(8);
+            let b = bilerp(0);
+
+            let diff = (r - kr).abs().max((g - kg).abs()).max((b - kb).abs());
+            if diff <= 18 {
+                continue;
+            }
+            let idx = row_dst + px as usize;
+            if diff >= 58 {
+                pix[idx] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            } else {
+                let a = (diff - 18) * 255 / 40;
+                let dst = pix[idx];
+                let dr = ((dst >> 16) & 0xff) as i32;
+                let dg = ((dst >> 8) & 0xff) as i32;
+                let db = (dst & 0xff) as i32;
+                let nr = (dr + (((r - dr) * a + 128) >> 8)).clamp(0, 255) as u32;
+                let ng = (dg + (((g - dg) * a + 128) >> 8)).clamp(0, 255) as u32;
+                let nb = (db + (((b - db) * a + 128) >> 8)).clamp(0, 255) as u32;
+                pix[idx] = (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+}
+
+/// Feathered smooth variant of `paint_beast` for OLED Aurora Phone Shell v2.
+pub(crate) fn paint_beast_smooth(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    d: Disc,
+    holding: bool,
+    breath: u8,
+    thinking: bool,
+) {
+    let frames = beast_frames();
+    let idx = if holding {
+        2
+    } else if !thinking && breath <= 1 {
+        1
+    } else {
+        0
+    };
+    let bob = if holding {
+        0
+    } else {
+        (breath as i32 - 8) * (d.r / 72).max(1)
+    };
+    let idle_h = (d.r * 2 * 98 / 100).max(56);
+    let dest_h = if holding { idle_h * 108 / 100 } else { idle_h };
+    let cy = d.cy + bob / 4;
+    blit_beast_smooth(pix, pitch, w, h, &frames[idx], d.cx, cy, dest_h);
+}
+
 /// 屏上的小兽来自 SCIS 设计稿的图生图帧，不再用几何圆去描。
 pub(crate) fn paint_beast(
     pix: &mut [u32],
