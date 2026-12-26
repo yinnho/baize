@@ -2460,8 +2460,13 @@ fn render_voice_bar(
         vd_top, vd_bot, vd_border, blend_rgb(pal.border_lo, vd_border, 90), 242, Some(vd_sheen),
     );
     let px_voice = 25.0 * sf;
+    let recognizing = meta.live_line == Some("识别语音中…");
     let voice_label = if meta.holding {
         "正在聆听 · 松开发送语音"
+    } else if recognizing {
+        "识别语音中 · 请稍候"
+    } else if meta.thinking {
+        "白泽思考中 · 按住可继续说"
     } else {
         "按住说话 · 随时唤醒白泽"
     };
@@ -2474,14 +2479,14 @@ fn render_voice_bar(
         group_x, cy as usize, (46.0 * sf).round() as usize,
         if meta.holding { pal.listen } else { primary_glow },
         if meta.holding { 0x00EB_3300 } else { secondary_glow },
-        meta.phase, meta.holding,
+        meta.phase, meta.holding || recognizing,
     );
     ui_text(
         pix, pitch, w, h, font,
         (group_x + wave_w + (24.0 * sf) as usize) as i32,
         (cy as f32 - px_voice * 0.56) as i32,
         voice_label, px_voice, 0, true,
-        if meta.holding { pal.listen } else { pal.ink },
+        if meta.holding { pal.listen } else if recognizing { primary_glow } else { pal.ink },
     );
 }
 
@@ -2574,11 +2579,14 @@ struct LiveAgentState {
     dirty: bool,
 }
 
+const DEFAULT_VOICE_DIR: &str = "/run/aginx-voice";
+
 /// Live Phone Shell runtime wired into `aginx-term`'s DRM event loop.
 pub struct PhoneShellRuntime {
     pub home_dir: PathBuf,
     pub socket_path: PathBuf,
     pub net_warn_path: PathBuf,
+    pub voice_dir: PathBuf,
     pub cfg: PhoneUiConfig,
     pub telemetry: DeviceTelemetry,
     pub chat_history: Vec<ChatMessage>,
@@ -2588,17 +2596,26 @@ pub struct PhoneShellRuntime {
     last_net_check: Instant,
     last_tel_check: Instant,
     last_net_warn: Option<String>,
+    voice_marker_at: Option<Instant>,
+    recognizing_until: Option<Instant>,
+    voice_notice_until: Option<Instant>,
 }
 
 impl PhoneShellRuntime {
     pub fn new(home_dir: PathBuf, socket_path: PathBuf) -> Self {
-        Self::with_warn_path(home_dir, socket_path, PathBuf::from(WARN_NET_PATH))
+        Self::with_paths(
+            home_dir,
+            socket_path,
+            PathBuf::from(WARN_NET_PATH),
+            PathBuf::from(DEFAULT_VOICE_DIR),
+        )
     }
 
-    pub fn with_warn_path(
+    pub fn with_paths(
         home_dir: PathBuf,
         socket_path: PathBuf,
         net_warn_path: PathBuf,
+        voice_dir: PathBuf,
     ) -> Self {
         let cfg = PhoneUiConfig::load(&home_dir);
         let telemetry = DeviceTelemetry::sample(&home_dir);
@@ -2608,6 +2625,7 @@ impl PhoneShellRuntime {
             home_dir,
             socket_path,
             net_warn_path,
+            voice_dir,
             cfg,
             telemetry,
             chat_history,
@@ -2617,6 +2635,9 @@ impl PhoneShellRuntime {
             last_net_check: Instant::now(),
             last_tel_check: Instant::now(),
             last_net_warn,
+            voice_marker_at: None,
+            recognizing_until: None,
+            voice_notice_until: None,
         }
     }
 
@@ -2627,8 +2648,94 @@ impl PhoneShellRuntime {
         self.home_dir.join("ui").is_dir() || self.socket_path.exists()
     }
 
+    fn ensure_voice_marker(&mut self) {
+        if !self.is_active() {
+            return;
+        }
+        let due = self
+            .voice_marker_at
+            .map_or(true, |t| t.elapsed() >= Duration::from_secs(10));
+        if due {
+            self.voice_marker_at = Some(Instant::now());
+            let marker = self.voice_dir.join("phone_ui");
+            if !marker.exists() {
+                let _ = fs::create_dir_all(&self.voice_dir);
+                let _ = fs::write(&marker, "1\n");
+            }
+        }
+    }
+
+    fn poll_voice_heard(&mut self) -> bool {
+        let heard = self.voice_dir.join("heard");
+        if !heard.exists() {
+            return false;
+        }
+        let claimed = self.voice_dir.join("heard.reading");
+        if fs::rename(&heard, &claimed).is_err() {
+            return false;
+        }
+        let raw = fs::read_to_string(&claimed).ok();
+        let _ = fs::remove_file(&claimed);
+        let Some(raw) = raw else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        self.recognizing_until = None;
+        if let Some(text) = v.get("text").and_then(|s| s.as_str()).map(str::trim) {
+            if !text.is_empty() {
+                self.voice_notice_until = None;
+                self.trigger_voice_prompt(text);
+                return true;
+            }
+        }
+        if let Some(err) = v.get("error").and_then(|s| s.as_str()).map(str::trim) {
+            if !err.is_empty() {
+                if let Ok(mut st) = self.shared.lock() {
+                    if !st.busy {
+                        st.live_line = Some(err.to_string());
+                        st.dirty = true;
+                    }
+                }
+                self.voice_notice_until = Some(Instant::now() + Duration::from_secs(3));
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        self.ensure_voice_marker();
+        if self.poll_voice_heard() {
+            changed = true;
+        }
+        if let Some(until) = self.recognizing_until {
+            if Instant::now() >= until {
+                self.recognizing_until = None;
+                if let Ok(mut st) = self.shared.lock() {
+                    if !st.busy && st.live_line.as_deref() == Some("识别语音中…") {
+                        st.live_line = Some("语音服务未响应，请重试".into());
+                        st.dirty = true;
+                    }
+                }
+                self.voice_notice_until = Some(Instant::now() + Duration::from_secs(3));
+                changed = true;
+            }
+        }
+        if let Some(until) = self.voice_notice_until {
+            if Instant::now() >= until {
+                self.voice_notice_until = None;
+                if let Ok(mut st) = self.shared.lock() {
+                    if !st.busy && st.reply_body.is_none() {
+                        st.live_line = None;
+                        st.dirty = true;
+                    }
+                }
+                changed = true;
+            }
+        }
         let mut need_reload = false;
         let mut need_chat = false;
         if let Ok(mut st) = self.shared.lock() {
@@ -2744,21 +2851,77 @@ impl PhoneShellRuntime {
         false
     }
 
+    /// Hit-test the declarative bottom Voice Bar / Voice Orb with generous thumb padding.
+    pub fn hit_voice_bar(&self, x: usize, y: usize) -> bool {
+        let Some(r) = self.last_layout.as_ref().and_then(|l| l.voice_dock) else {
+            return false;
+        };
+        let pad_x = 24usize;
+        let pad_y = 20usize;
+        let x0 = r.x.saturating_sub(pad_x);
+        let y0 = r.y.saturating_sub(pad_y);
+        x >= x0 && x <= r.x + r.w + pad_x && y >= y0 && y <= r.y + r.h + pad_y
+    }
+
+    pub fn on_voice_hold_start(&mut self) {
+        self.recognizing_until = None;
+        self.voice_notice_until = None;
+        let _ = fs::remove_file(self.voice_dir.join("speak"));
+        if let Ok(mut st) = self.shared.lock() {
+            if !st.busy {
+                st.live_line = Some("正在聆听，松开即可发送…".into());
+                st.dirty = true;
+            }
+        }
+    }
+
+    pub fn on_voice_released(&mut self) {
+        self.voice_notice_until = None;
+        self.recognizing_until = Some(Instant::now() + Duration::from_secs(12));
+        if let Ok(mut st) = self.shared.lock() {
+            if !st.busy {
+                st.live_line = Some("识别语音中…".into());
+                st.dirty = true;
+            }
+        }
+    }
+
     pub fn trigger_action(&mut self, idx: Option<usize>, act: &QuickAction) {
+        self.trigger_prompt_inner(idx, &act.label, &act.prompt, false);
+    }
+
+    pub fn trigger_voice_prompt(&mut self, text: &str) {
+        let short: String = text.chars().take(18).collect();
+        let label = if text.chars().count() > 18 {
+            format!("「{short}…」")
+        } else {
+            format!("「{short}」")
+        };
+        self.trigger_prompt_inner(None, &label, text, true);
+    }
+
+    fn trigger_prompt_inner(
+        &mut self,
+        idx: Option<usize>,
+        label: &str,
+        prompt_text: &str,
+        speak_reply: bool,
+    ) {
         if let Ok(mut st) = self.shared.lock() {
             if st.busy {
                 return;
             }
             st.busy = true;
             st.active_action = idx;
-            st.prompt_echo = Some(act.prompt.clone());
-            st.live_line = Some(format!("正在执行：{}…", act.label));
-            st.reply_body = Some(format!("已发送「{}」，白泽正在思考与调用工具…", act.label));
+            st.prompt_echo = Some(prompt_text.to_string());
+            st.live_line = Some(format!("正在执行：{label}…"));
+            st.reply_body = Some(format!("已发送「{label}」，白泽正在思考与调用工具…"));
             st.tool_status = Some("connecting aginx-agent".into());
             st.dirty = true;
         }
         let sock = self.socket_path.clone();
-        let prompt = act.prompt.clone();
+        let voice_dir = self.voice_dir.clone();
+        let prompt = prompt_text.to_string();
         let shared = Arc::clone(&self.shared);
         let inline_chat = self.cfg.layout.has_chat_feed();
         std::thread::spawn(move || {
@@ -2783,12 +2946,16 @@ impl PhoneShellRuntime {
                     }
                 }
             });
+            let mut tts_text: Option<String> = None;
             if let Ok(mut st) = shared.lock() {
                 st.busy = false;
                 st.active_action = None;
                 st.chat_reload_pending = true;
                 match res {
                     Ok(done) => {
+                        if speak_reply && !done.reply.trim().is_empty() {
+                            tts_text = Some(done.reply.clone());
+                        }
                         if inline_chat {
                             st.reply_body = None;
                             st.prompt_echo = None;
@@ -2809,6 +2976,14 @@ impl PhoneShellRuntime {
                     }
                 }
                 st.dirty = true;
+            }
+            if let Some(reply) = tts_text {
+                let _ = fs::create_dir_all(&voice_dir);
+                let tmp = voice_dir.join("speak.tmp");
+                let dst = voice_dir.join("speak");
+                if fs::write(&tmp, reply.as_bytes()).is_ok() {
+                    let _ = fs::rename(&tmp, &dst);
+                }
             }
         });
     }
@@ -3208,6 +3383,87 @@ variant = "orb"
 
         let _ = fs::remove_file(&warn);
         assert!(!live_net_ok(false, &warn));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phone_runtime_voice_handoff_runs_agent_emits_speak_and_handles_asr_error() {
+        let dir = std::env::temp_dir().join(format!("baize-phone-voice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let voice_dir = dir.join("voice");
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::create_dir_all(&voice_dir).unwrap();
+
+        let sock = dir.join("agent.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut req = String::new();
+            r.read_line(&mut req).unwrap();
+            let v: Value = serde_json::from_str(&req).unwrap();
+            assert_eq!(v["params"]["message"], "帮我改成禅意时钟");
+            writeln!(
+                s,
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"reply":"已为你切换禅意大时钟。","uiReloaded":false}}}}"#
+            )
+            .unwrap();
+            s.flush().unwrap();
+        });
+
+        let mut rt = PhoneShellRuntime::with_paths(
+            dir.clone(),
+            sock.clone(),
+            dir.join("net-warn"),
+            voice_dir.clone(),
+        );
+        // Render once so voice_dock geometry exists and test hit_voice_bar
+        let (w, h) = (720usize, 1280usize);
+        let mut pix = vec![0u32; w * h];
+        let font = [[0u8; 8]; 128];
+        rt.render(&mut pix, w, w, h, &font, "11:25", true, 8, 2, false);
+        let vd = rt.last_layout.as_ref().unwrap().voice_dock.unwrap();
+        assert!(rt.hit_voice_bar(vd.x + vd.w / 2, vd.y + vd.h / 2));
+        assert!(!rt.hit_voice_bar(vd.x + vd.w / 2, 40));
+
+        // Positive: poll writes phone_ui marker, consumes heard text, streams agent, emits speak
+        rt.on_voice_released();
+        fs::write(
+            voice_dir.join("heard"),
+            r#"{"seq":1,"text":"帮我改成禅意时钟"}"#,
+        )
+        .unwrap();
+
+        let speak_path = voice_dir.join("speak");
+        for _ in 0..80 {
+            rt.poll();
+            if speak_path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        srv.join().unwrap();
+        assert!(voice_dir.join("phone_ui").exists());
+        assert_eq!(
+            fs::read_to_string(&speak_path).unwrap(),
+            "已为你切换禅意大时钟。"
+        );
+        let _ = fs::remove_file(&speak_path);
+
+        // Negative: ASR miss error clears recognizing without emitting speak
+        rt.on_voice_released();
+        fs::write(
+            voice_dir.join("heard"),
+            r#"{"seq":2,"error":"没听清，请按住再说一次"}"#,
+        )
+        .unwrap();
+        assert!(rt.poll());
+        assert!(!speak_path.exists());
+        assert_eq!(
+            rt.shared.lock().unwrap().live_line.as_deref(),
+            Some("没听清，请按住再说一次")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

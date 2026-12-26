@@ -9,12 +9,21 @@
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const FACE_DIR: &str = "/run/aginx-voice";
 pub const FACE_FILE: &str = "/run/aginx-voice/face";
 /// term 按住说话圆：文件在 = 按下，消失 = 松开。与音量下 PTT 并列。
 pub const HOLD_FILE: &str = "/run/aginx-voice/hold";
+/// Phone Shell 在场标记：aginx-term Phone Shell 启动后写入，voice 见此标记
+/// 把自由语音转交 Phone Shell（流式调 aginx-agent + 热重载 + TTS 回播）。
+pub const PHONE_UI_FILE: &str = "/run/aginx-voice/phone_ui";
+/// ASR 转写交接文件（原子换名写，Phone Shell 消费后删除）。
+pub const HEARD_FILE: &str = "/run/aginx-voice/heard";
+/// Phone Shell 回播请求（原子换名写，voice 消费后走本地 TTS 播报）。
+pub const SPEAK_FILE: &str = "/run/aginx-voice/speak";
 /// 眼取景当前帧（M42g）。voice 原子换名写，term 轮询 mtime 重渲染。
 pub const EYE_JPG: &str = "/run/aginx-voice/eye.jpg";
 /// AF 握手（cam-shot --af-state 落笔）：scan=扫描中 / focus=终码落 /
@@ -109,4 +118,63 @@ pub fn result_standing() -> bool {
 /// aginx-term/调试读面
 pub fn read() -> Option<String> {
     fs::read_to_string(Path::new(FACE_FILE)).ok()
+}
+
+pub fn phone_ui_active() -> bool {
+    Path::new(PHONE_UI_FILE).exists()
+}
+
+fn next_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    ms.saturating_mul(1000).saturating_add(n % 1000)
+}
+
+fn write_heard_doc(val: serde_json::Value) {
+    let _ = fs::create_dir_all(FACE_DIR);
+    let tmp = format!("{HEARD_FILE}.tmp");
+    if let Ok(bytes) = serde_json::to_vec(&val) {
+        if fs::write(&tmp, &bytes).is_ok() {
+            let _ = fs::rename(&tmp, HEARD_FILE);
+        }
+    }
+}
+
+/// 原子发布 ASR 识别句给 Phone Shell。
+pub fn write_heard_text(text: &str) {
+    write_heard_doc(serde_json::json!({
+        "seq": next_seq(),
+        "text": text,
+    }));
+}
+
+/// 原子发布 ASR 未识别/静音反馈给 Phone Shell，防止屏幕久悬「识别语音中…」。
+pub fn write_heard_error(msg: &str) {
+    write_heard_doc(serde_json::json!({
+        "seq": next_seq(),
+        "error": msg,
+    }));
+}
+
+/// 原子取出 Phone Shell 写入的播报文本（读完即删，避免重复念）。
+pub fn take_speak_request() -> Option<String> {
+    let p = Path::new(SPEAK_FILE);
+    if !p.exists() {
+        return None;
+    }
+    let claimed = format!("{SPEAK_FILE}.reading");
+    if fs::rename(p, &claimed).is_err() {
+        return None;
+    }
+    let text = fs::read_to_string(&claimed).ok();
+    let _ = fs::remove_file(&claimed);
+    text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn clear_speak_request() {
+    let _ = fs::remove_file(SPEAK_FILE);
 }

@@ -191,6 +191,9 @@ struct EyeView {
     retries: u8,
 }
 
+/// L1 系统原生 Agent 内核 UDS 默认路径。
+const DEFAULT_AGENT_SOCK: &str = "/run/aginx-agent.sock";
+
 /// 前台模式开关：VOICED_FRONT=新前台路由器路径（aginx）→ 开。
 /// 只认这个 env，不猜 PATH——试跑期路由器在隔离树里，路径是显式合同。
 fn front_bin() -> Option<String> {
@@ -200,7 +203,26 @@ fn front_bin() -> Option<String> {
     }
 }
 
-/// Vm 构造口：前台模式开 with_front，否则老 Vm（行为分毫不动）。
+/// L1 原生 Agent UDS：显式 VOICED_AGENT_SOCK（存在即用）> 默认 /run/aginx-agent.sock（存在即用）。
+fn agent_sock() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("VOICED_AGENT_SOCK") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    let def = PathBuf::from(DEFAULT_AGENT_SOCK);
+    if def.exists() {
+        Some(def)
+    } else {
+        None
+    }
+}
+
+/// Vm 构造口：前台模式（原生 aginx-agent 或 VOICED_FRONT）开 with_front，否则老 Vm。
 /// 面法B：AGINX_POWER_KEY 从 /etc/aginx/env 经 unit env_file 进程环境，
 /// norm 后注入（与 Heard 同一归一化——口令怎么说的就怎么比）；空值/缺键
 /// = 未设置 = fail-closed。值只进 Vm，永不回显/入日志（日志只记 set/unset）。
@@ -213,7 +235,7 @@ fn make_vm() -> Vm {
         "aginx-voice: power key {}",
         if key.is_some() { "set" } else { "unset" }
     );
-    let vm = if front_bin().is_some() {
+    let vm = if agent_sock().is_some() || front_bin().is_some() || face::phone_ui_active() {
         Vm::with_front()
     } else {
         Vm::new()
@@ -471,6 +493,7 @@ fn daemon() {
                             continue;
                         }
                         ptt_down = Some(Instant::now());
+                        face::clear_speak_request();
                         // 刀4：PTT 无页上下文——清靶（新任务；清掉可能残留的
                         // 上一轮屏上 hold 靶）。
                         *CHAT_PAGE.lock().unwrap() = None;
@@ -565,6 +588,7 @@ fn daemon() {
             let want = std::path::Path::new(face::HOLD_FILE).exists();
             if want && !screen_hold {
                 screen_hold = true;
+                face::clear_speak_request();
                 // 按下沿读靶：文件由 term 一次写成，出现即内容完整。
                 let target = std::fs::read_to_string(face::HOLD_FILE)
                     .ok()
@@ -588,7 +612,7 @@ fn daemon() {
             } else if !want && screen_hold {
                 screen_hold = false;
                 if let Some(mut c) = capturing.take() {
-                    std::thread::sleep(Duration::from_millis(600));
+                    std::thread::sleep(Duration::from_millis(380));
                     let _ = c.kill();
                     let _ = c.wait();
                     if let Some(wav) = audio::capture_take() {
@@ -610,6 +634,18 @@ fn daemon() {
                         eprintln!("aginx-voice: cap empty");
                         miss_on_face();
                     }
+                }
+            }
+        }
+
+        // ---- Phone Shell TTS 回播请求（/run/aginx-voice/speak） ----
+        if capturing.is_none() && call.is_none() {
+            if let Some(req) = face::take_speak_request() {
+                let clean = clean_for_tts(&req);
+                if !clean.is_empty() {
+                    eprintln!("aginx-voice: speak_req {clean}");
+                    let _ = vm.inject_say(&clean);
+                    say(&clean, brain.as_ref());
                 }
             }
         }
@@ -748,10 +784,13 @@ fn daemon() {
     }
 }
 
-/// 静音闸 / ASR 失败：只上脸。Say 不出声（拉式语音：点名才 TTS）。
+/// 静音闸 / ASR 失败：只上脸；Phone Shell 在场时同步原子反馈，清掉「识别语音中…」。
 fn miss_on_face() {
     face::set_line(Some("没听懂"));
     face::write(false);
+    if face::phone_ui_active() {
+        face::write_heard_error("没听清，请按住再说一次");
+    }
 }
 
 /// 嘴：本地 aginx-tts 优先（M42d，离线即产品），失败/缺件落 brain TTS。
@@ -928,6 +967,16 @@ fn run_outs(
                 }
                 Act::Chat(text) => {
                     face::write(eye.is_some());
+                    // L3 Phone Shell 在场时，把自由语音直接交接给 aginx-term Phone Shell：
+                    // 由 Phone Shell 走 /run/aginx-agent.sock 流式对话、工具进度展示、
+                    // /home/ui/ 热重载，完成后通过 /run/aginx-voice/speak 回播 TTS。
+                    if face::phone_ui_active() {
+                        eprintln!("aginx-voice: handoff to phone_ui {text:?}");
+                        face::write_heard_text(&text);
+                        face::set_line(Some(&text));
+                        face::stage_result();
+                        continue;
+                    }
                     let hit = roster_hit(&text);
                     if let Some(n) = &hit {
                         eprintln!("aginx-voice: roster {n}");
@@ -944,6 +993,7 @@ fn run_outs(
                     if let Some(s) = &sess {
                         eprintln!("aginx-voice: session {s}");
                     }
+                    let via_native_agent = agent_sock().is_some();
                     let mut front_ok = true;
                     let reply = match chat_front(&text, sess.as_deref()) {
                         Ok(r) => r,
@@ -953,21 +1003,14 @@ fn run_outs(
                             "现在连不上母体。固定说法还在：连接无线网络，或扫码，或念一下。".to_string()
                         }
                     };
-                    // 刀D done 信封：信封 → 浏览器按模板出页；非 JSON →
-                    // reply 模板兜底。缺模板报母体安排写一次并登记。
-                    // 刀1 复修（09-24）：前台没答上（地板话）不开页——失败
-                    // 回合照样 /open 会在用户已划走结果页后 90s 内又把屏抢
-                    // 回去（「还是回不到主页」拉锯根因）。地板话只上脸+说。
-                    let (line, missing, shown) = if front_ok {
+                    let (line, missing, shown) = if front_ok && !via_native_agent {
                         screen::show_reply(&text, &reply)
                     } else {
-                        (reply.clone(), None, None)
+                        (clean_for_tts(&reply), None, None)
                     };
                     if let Some((tpl, known)) = missing {
                         report_missing_template(&tpl, &known);
                     }
-                    // 刀4 页=卡=会话：页开成了才落账——新任务新卡，页上
-                    // 追问原地重写同卡；前台没答上（地板话）不落卡。
                     if front_ok {
                         if let Some(sh) = shown {
                             let s = sess.unwrap_or_else(|| "system".into());
@@ -983,9 +1026,6 @@ fn run_outs(
                             }
                         }
                     }
-                    // 拉式：回复上脸不出声，点名（你说给我听）才 Speak。
-                    // #283 问句常驻：行=「问句\n上脸句」——信封时上脸句是
-                    // say 摘要，脸行永远不 dump JSON。
                     eprintln!("aginx-voice: say {line}");
                     face::set_line(Some(&format!("{text}\n{line}")));
                     face::stage_result();
@@ -1080,7 +1120,146 @@ fn roster_hit(text: &str) -> Option<String> {
     roster_hit_in(&root.join("workflows"), text)
 }
 
+/// 直连 L1 系统原生 Agent UDS（/run/aginx-agent.sock，JSON-RPC 2.0 NDJSON）。
+fn chat_agent_uds(sock: &std::path::Path, text: &str, conv: &str) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(sock)
+        .map_err(|e| format!("agent uds connect {}: {e}", sock.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(FRONT_BUDGET_SECS as u64)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "prompt",
+        "params": {
+            "agent": "system",
+            "conversation": conv,
+            "message": text,
+        }
+    });
+    let mut payload = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| format!("agent uds write: {e}"))?;
+    stream.flush().map_err(|e| format!("agent uds flush: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("agent uds read: {e}"))?;
+        if n == 0 {
+            return Err("agent uds closed before result".into());
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&line).map_err(|e| format!("agent uds json: {e}"))?;
+        if v.get("method").and_then(|m| m.as_str()) == Some("agent/event") {
+            continue;
+        }
+        if let Some(err) = v.get("error") {
+            return Err(err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("agent error")
+                .to_string());
+        }
+        if let Some(res) = v.get("result") {
+            let reply = res
+                .get("reply")
+                .and_then(|r| r.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if reply.is_empty() {
+                return Err("agent empty reply".into());
+            }
+            return Ok(reply);
+        }
+    }
+}
+
+/// 清理 Markdown 符号与过长正文，转为自然顺耳的 TTS 播报文本（≤180 字，优先在句末截断）。
+fn clean_for_tts(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_code = false;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || trimmed.is_empty() {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches('-')
+            .trim_start_matches('*')
+            .trim_start_matches('>')
+            .trim_start_matches('•')
+            .trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let mut line_clean = String::with_capacity(stripped.len());
+        let mut prev_space = false;
+        for ch in stripped.chars() {
+            if matches!(ch, '*' | '`' | '_' | '~' | '[' | ']' | '|') {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !prev_space && !line_clean.is_empty() {
+                    line_clean.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                line_clean.push(ch);
+                prev_space = false;
+            }
+        }
+        let line_clean = line_clean.trim();
+        if line_clean.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let ends_punct = out
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, '。' | '！' | '？' | '；' | '，' | '.' | '!' | '?'));
+            if !ends_punct {
+                out.push('。');
+            }
+        }
+        out.push_str(line_clean);
+    }
+
+    const MAX_CHARS: usize = 180;
+    let chars: Vec<char> = out.chars().collect();
+    if chars.len() <= MAX_CHARS {
+        return out;
+    }
+    // 优先在 60..=MAX_CHARS 之间找最后一个完整句末标点
+    let cut = (60..=MAX_CHARS)
+        .rev()
+        .find(|&i| matches!(chars[i - 1], '。' | '！' | '？' | '；' | '.' | '!' | '?'))
+        .unwrap_or(MAX_CHARS);
+    chars[..cut].iter().collect()
+}
+
 fn chat_front(text: &str, name: Option<&str>) -> Result<String, String> {
+    if let Some(sock) = agent_sock() {
+        let conv = match name {
+            Some("system") | None => "phone",
+            Some(other) => other,
+        };
+        return chat_agent_uds(&sock, text, conv);
+    }
     let bin = front_bin().ok_or_else(|| "VOICED_FRONT not set".to_string())?;
     let mut args: Vec<&str> = vec!["agent", "send"];
     if let Some(n) = name {
@@ -1534,7 +1713,9 @@ fn status_text() -> String {
 
 #[cfg(test)]
 mod roster_tests {
-    use super::roster_hit_in;
+    use super::{chat_agent_uds, clean_for_tts, roster_hit_in};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn roster_hit_matches_substring_sorted_first_dirs_only() {
@@ -1552,5 +1733,56 @@ mod roster_tests {
         // 文件不是化身（目录即注册）
         assert_eq!(roster_hit_in(&d, "读一下 zzz-not-avatar"), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn clean_for_tts_strips_markdown_and_caps_cleanly() {
+        let md = "## **晨报摘要**\n- `机身`：全绿。\n```sh\necho skip\n```\n- **太史公**：大纲已定。";
+        let out = clean_for_tts(md);
+        assert_eq!(out, "晨报摘要。机身：全绿。太史公：大纲已定。");
+
+        let long = format!("{}。{}", "白泽测试".repeat(30), "尾部追加".repeat(30));
+        let capped = clean_for_tts(&long);
+        assert!(capped.chars().count() <= 180);
+        assert!(capped.ends_with('。'));
+    }
+
+    #[test]
+    fn agent_uds_chat_roundtrip_and_closed_socket_error() {
+        let dir = std::env::temp_dir().join(format!("aginx-voice-uds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("agent.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            // Positive turn: stream event then final reply
+            let (mut s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["method"], "prompt");
+            assert_eq!(req["params"]["conversation"], "phone");
+            writeln!(s, r#"{{"jsonrpc":"2.0","method":"agent/event","params":{{"event":"chunk","text":"已切"}}}}"#).unwrap();
+            writeln!(s, r#"{{"jsonrpc":"2.0","id":1,"result":{{"reply":"已切换禅意时钟"}}}}"#).unwrap();
+            s.flush().unwrap();
+
+            // Negative turn: consume request then close before result
+            let (s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(s2);
+            let mut req2 = String::new();
+            let _ = r2.read_line(&mut req2);
+            drop(r2);
+        });
+
+        let ok = chat_agent_uds(&sock, "切禅意时钟", "phone").unwrap();
+        assert_eq!(ok, "已切换禅意时钟");
+
+        let err = chat_agent_uds(&sock, "再试一次", "phone").unwrap_err();
+        assert!(err.contains("closed"));
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

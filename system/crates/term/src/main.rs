@@ -2936,6 +2936,7 @@ fn main() {
     let mut snap_review: Option<aginx_img::Bitmap> = None;
     let mut cam: Option<CamSession> = None;
     let mut talk_holding = false;
+    let mut voice_bar_hold = false;
     // C7 装软件 job 槽（单飞）：auto 触发与清单面点击共用同一条引擎。
     // install_line 是 idle 面与清单面共用的状态行；install_auto 只点火一次
     // ——把 provision resync 在配网当靴补跑（蛋首启 provision 早退在
@@ -3338,6 +3339,7 @@ fn main() {
                             down_y = y;
                             slide_dx = 0;
                             slide_dy = 0;
+                            voice_bar_hold = false;
                             let mut consumed = false;
                             if std::env::var("AGINX_TERM_DEBUG").is_ok() {
                                 eprintln!("aginx-term: touch down {x},{y} kbvis={kb_visible} mode={}", matches!(mode, Mode::Running(_)));
@@ -3402,6 +3404,17 @@ fn main() {
                                 redraw = true;
                             } else if let Some(wact) = phone_widget {
                                 phone_shell.trigger_action(None, &wact);
+                                consumed = true;
+                                redraw = true;
+                            } else if matches!(mode, Mode::Talk | Mode::Home)
+                                && phone_shell.is_active()
+                                && phone_shell.hit_voice_bar(x, y)
+                            {
+                                // 专属底部语音条/语音球：按下即刻开录（0ms），无需傻等 2s
+                                talk_holding = true;
+                                voice_bar_hold = true;
+                                talk_hold_set("");
+                                phone_shell.on_voice_hold_start();
                                 consumed = true;
                                 redraw = true;
                             } else if let Some(idx) = card_idx {
@@ -3767,7 +3780,11 @@ fn main() {
                             }
                             if talk_holding {
                                 talk_holding = false;
+                                voice_bar_hold = false;
                                 talk_hold_clear();
+                                if phone_shell.is_active() {
+                                    phone_shell.on_voice_released();
+                                }
                                 // 对话框再留 90s——答完显示（09-24 起首页
                                 // 同样留守）
                                 hold_face_until = Some(Instant::now() + Duration::from_secs(90));
@@ -3826,7 +3843,11 @@ fn main() {
                             hold_pending = None; // 09-24 二修：滑动结束，成军计时作废
                             if talk_holding {
                                 talk_holding = false;
+                                voice_bar_hold = false;
                                 talk_hold_clear();
+                                if phone_shell.is_active() {
+                                    phone_shell.on_voice_released();
+                                }
                                 if !matches!(mode, Mode::Talk) {
                                     hold_face_until = Some(Instant::now() + Duration::from_secs(90));
                                 }
@@ -3852,10 +3873,12 @@ fn main() {
                             // 值即撤（计时的、已成军的都撤）
                             slide_dx = slide_dx.saturating_add(dx);
                             slide_dy = slide_dy.saturating_add(dy);
-                            if slide_dx.abs() > SLIDE_CANCEL_PX || slide_dy.abs() > SLIDE_CANCEL_PX {
+                            let cancel_px = if voice_bar_hold { 220 } else { SLIDE_CANCEL_PX };
+                            if slide_dx.abs() > cancel_px || slide_dy.abs() > cancel_px {
                                 hold_pending = None;
                                 if talk_holding {
                                     talk_holding = false;
+                                    voice_bar_hold = false;
                                     talk_hold_clear();
                                     redraw = true;
                                 }

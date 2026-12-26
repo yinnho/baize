@@ -17,5 +17,5 @@ url = "https://pkgs.aginx.net/aginx-voice/v0.2.2/aginx-voice-v0.2.2-4pc.tar"
 cmd = "/var/bin/aginx-voice"
 args = []
 type = "simple"
-envs = ["VOICED_FRONT=/var/bin/aginx"]
+envs = ["VOICED_AGENT_SOCK=/run/aginx-agent.sock", "VOICED_FRONT=/var/bin/aginx"]
 env_file = "/etc/aginx/env"
