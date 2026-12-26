@@ -5,6 +5,7 @@
 //! 2. Dual incremental / full-prefix-resend accumulation for `tool_calls[].function.arguments`.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_BRAIN_URL: &str = "https://brain.aginx.net";
-pub const DEFAULT_MODEL_TAG: &str = "auto";
+pub const DEFAULT_MODEL_TAG: &str = "opus";
 
 #[derive(Debug, Clone)]
 pub struct BrainConfig {
@@ -48,9 +49,10 @@ impl BrainConfig {
             base_url,
             api_key,
             model,
-            connect_timeout: Duration::from_secs(10),
-            first_token_timeout: Duration::from_secs(20),
-            frame_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(15),
+            // Reasoning models behind aginxbrain can take 20-35s before first token on tool chains.
+            first_token_timeout: Duration::from_secs(45),
+            frame_timeout: Duration::from_secs(45),
         }
     }
 }
@@ -298,27 +300,73 @@ impl SseAccumulator {
     }
 }
 
+/// Walk the full `std::error::Error::source()` chain so transport failures
+/// surface the real root cause (DNS, reset, TLS, unreachable) instead of
+/// stopping at `error sending request for url (...)`.
+pub fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        out.push_str(" -> ");
+        out.push_str(&src.to_string());
+        cur = src.source();
+    }
+    out
+}
+
+fn build_http_client(cfg: &BrainConfig) -> Result<reqwest::Client> {
+    // Match crates/channels mobile hardening: HTTP/1.1 + no ambient proxy +
+    // short idle pool so Wi-Fi AP drops shed half-open sockets quickly.
+    reqwest::Client::builder()
+        .no_proxy()
+        .http1_only()
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_nodelay(true)
+        .connect_timeout(cfg.connect_timeout)
+        .build()
+        .context("failed to build reqwest client")
+}
+
 #[derive(Clone)]
 pub struct BrainClient {
     config: BrainConfig,
-    http: reqwest::Client,
+    http: Arc<RwLock<reqwest::Client>>,
 }
 
 impl BrainClient {
     pub fn new(config: BrainConfig) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .build()
-            .context("failed to build reqwest client")?;
-        Ok(Self { config, http })
+        let http = build_http_client(&config)?;
+        Ok(Self {
+            config,
+            http: Arc::new(RwLock::new(http)),
+        })
     }
 
     pub fn config(&self) -> &BrainConfig {
         &self.config
     }
 
+    fn current_http(&self) -> reqwest::Client {
+        self.http
+            .read()
+            .expect("http client lock poisoned")
+            .clone()
+    }
+
+    /// Replace the pooled HTTP client with a fresh instance to discard
+    /// stale/half-open TCP sockets after a Wi-Fi or upstream hiccup.
+    pub fn refresh_http(&self) {
+        if let Ok(fresh) = build_http_client(&self.config) {
+            if let Ok(mut guard) = self.http.write() {
+                *guard = fresh;
+            }
+        }
+    }
+
     /// Stream a chat completion from `aginxbrain`.
-    /// Retries once automatically if the first token times out (guards against upstream stalls).
+    /// Retries up to 2 times (3 attempts total) with a fresh HTTP client pool
+    /// and brief backoff on transport/timeout/5xx errors before any token arrives.
     pub async fn stream_chat<F>(
         &self,
         messages: &[Value],
@@ -329,19 +377,26 @@ impl BrainClient {
     where
         F: FnMut(&str),
     {
+        const BACKOFF_MS: [u64; 2] = [500, 1500];
         let mut last_err = None;
-        for attempt in 0..2 {
+        for attempt in 0..=BACKOFF_MS.len() {
             match self
                 .stream_chat_once(messages, tools, model_override, &mut on_chunk)
                 .await
             {
                 Ok(resp) => return Ok(resp),
-                Err(FirstTokenTimeout(e)) if attempt == 0 => {
-                    tracing::warn!("first-token timeout on attempt 1, retrying: {e}");
+                Err(AttemptError::Retryable(e)) if attempt < BACKOFF_MS.len() => {
+                    tracing::warn!(
+                        "brain transport/timeout error on attempt {}, refreshing http client & retrying in {}ms: {e}",
+                        attempt + 1,
+                        BACKOFF_MS[attempt]
+                    );
+                    self.refresh_http();
+                    tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt])).await;
                     last_err = Some(e);
                     continue;
                 }
-                Err(FirstTokenTimeout(e)) => return Err(e),
+                Err(AttemptError::Retryable(e)) | Err(AttemptError::Fatal(e)) => return Err(e),
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow!("stream_chat failed")))
@@ -353,7 +408,7 @@ impl BrainClient {
         tools: &[Value],
         model_override: Option<&str>,
         on_chunk: &mut F,
-    ) -> std::result::Result<ChatResponse, FirstTokenTimeout>
+    ) -> std::result::Result<ChatResponse, AttemptError>
     where
         F: FnMut(&str),
     {
@@ -373,22 +428,29 @@ impl BrainClient {
             body["tools"] = Value::Array(tools.to_vec());
         }
 
-        let mut req = self.http.post(&url).json(&body);
+        let http = self.current_http();
+        let mut req = http.post(&url).json(&body);
         if !self.config.api_key.is_empty() {
             req = req.bearer_auth(&self.config.api_key);
         }
 
         let resp = tokio::time::timeout(self.config.first_token_timeout, req.send())
             .await
-            .map_err(|_| FirstTokenTimeout(anyhow!("first-token timeout waiting for HTTP headers")))?
-            .map_err(|e| FirstTokenTimeout(anyhow!("HTTP request failed: {e}")))?;
+            .map_err(|_| {
+                AttemptError::Retryable(anyhow!("first-token timeout waiting for HTTP headers"))
+            })?
+            .map_err(|e| {
+                AttemptError::Retryable(anyhow!("HTTP request failed: {}", format_error_chain(&e)))
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(FirstTokenTimeout(anyhow!(
-                "aginxbrain returned HTTP {status}: {text}"
-            )));
+            let err = anyhow!("aginxbrain returned HTTP {status}: {text}");
+            if status.is_server_error() || status.as_u16() == 429 {
+                return Err(AttemptError::Retryable(err));
+            }
+            return Err(AttemptError::Fatal(err));
         }
 
         let mut stream = resp.bytes_stream();
@@ -405,22 +467,26 @@ impl BrainClient {
             match next {
                 Err(_) => {
                     if !got_first {
-                        return Err(FirstTokenTimeout(anyhow!(
+                        return Err(AttemptError::Retryable(anyhow!(
                             "first-token timeout waiting for SSE body"
                         )));
                     }
-                    return Err(FirstTokenTimeout(anyhow!(
+                    return Err(AttemptError::Fatal(anyhow!(
                         "inter-frame timeout waiting for SSE chunk"
                     )));
                 }
                 Ok(None) => break,
                 Ok(Some(Err(e))) => {
-                    return Err(FirstTokenTimeout(anyhow!("SSE stream read error: {e}")));
+                    let err = anyhow!("SSE stream read error: {}", format_error_chain(&e));
+                    if !got_first {
+                        return Err(AttemptError::Retryable(err));
+                    }
+                    return Err(AttemptError::Fatal(err));
                 }
                 Ok(Some(Ok(chunk))) => {
                     got_first = true;
                     acc.push_bytes(&chunk, |s| on_chunk(s))
-                        .map_err(FirstTokenTimeout)?;
+                        .map_err(AttemptError::Fatal)?;
                     if acc.is_done() {
                         break;
                     }
@@ -428,8 +494,11 @@ impl BrainClient {
             }
         }
 
-        acc.finish(|s| on_chunk(s)).map_err(FirstTokenTimeout)
+        acc.finish(|s| on_chunk(s)).map_err(AttemptError::Fatal)
     }
 }
 
-struct FirstTokenTimeout(anyhow::Error);
+enum AttemptError {
+    Retryable(anyhow::Error),
+    Fatal(anyhow::Error),
+}

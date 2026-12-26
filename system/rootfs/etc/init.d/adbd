@@ -6,11 +6,15 @@
 export PATH=/system/bin:/sbin:/bin
 export LD_LIBRARY_PATH=/system/lib64
 G=/config/usb_gadget/g1
+# Unbind any stale UDC handle first so configfs does not fail re-bind with
+# EBUSY after a USB unplug/LPM wedge (2026-12-26 live kmsg receipt).
+[ -w "$G/UDC" ] && echo "" > "$G/UDC" 2>>/var/adbd.log || true
 ( sleep 3
   n=0
   while [ $n -lt 5 ]; do
     n=$((n+1))
-    echo "a600000.dwc3" > $G/UDC 2>>/var/adbd.log && break
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+    [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>>/var/adbd.log && break
     sleep 2
   done ) &
 exec >>/var/adbd.log 2>&1

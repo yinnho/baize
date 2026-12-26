@@ -19,6 +19,23 @@ use serde_json::{json, Value};
 use crate::{draw_centered, draw_text, fill_disk, fill_rect, talk, text_w};
 
 pub const DEFAULT_AGENT_SOCKET: &str = "/run/aginx-agent.sock";
+pub const WARN_NET_PATH: &str = "/run/aginx-warn/net";
+
+/// Read the active network warning written by `net-watch` (`/run/aginx-warn/net`), if any.
+pub fn read_net_warning(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let line = raw.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_string())
+    }
+}
+
+/// Real-time network health: boot `internet ok` AND no active `net-watch` warning file.
+pub fn live_net_ok(boot_state_ok: bool, warn_net_path: &Path) -> bool {
+    boot_state_ok && read_net_warning(warn_net_path).is_none()
+}
 
 /// D14/D18 hardware gate: Phone Shell only runs when `hwd` reports `ShellMode::Phone`.
 pub fn should_start_phone_shell(dev: &hwd::Device) -> bool {
@@ -368,12 +385,45 @@ impl PhoneLayout {
 pub struct FrameMeta<'a> {
     pub time: &'a str,
     pub net: bool,
+    pub net_warn: Option<&'a str>,
     pub breath: u8,
     pub holding: bool,
     pub thinking: bool,
+    pub active_action: Option<usize>,
     pub live_line: Option<&'a str>,
+    pub reply_body: Option<&'a str>,
     pub tool_status: Option<&'a str>,
     pub approval: Option<&'a ApprovalPrompt>,
+}
+
+/// Strip simple markdown punctuation and wrap text into pixel-bounded lines for the reply card.
+pub fn wrap_reply_lines(raw: &str, max_px: usize, scale: usize, max_lines: usize) -> Vec<String> {
+    let cleaned = raw.replace("**", "").replace('`', "");
+    let mut lines: Vec<String> = Vec::new();
+    for para in cleaned.lines() {
+        let p = para.trim().trim_start_matches('#').trim();
+        if p.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        for ch in p.chars() {
+            let next_w = text_w(&cur, scale) + text_w(&ch.to_string(), scale);
+            if next_w > max_px && !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+            }
+            cur.push(ch);
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+        }
+    }
+    lines
 }
 
 /// Render the full Doubao-style Phone Shell onto an in-memory DRM framebuffer (`&mut [u32]`).
@@ -400,8 +450,10 @@ pub fn render_phone_shell(
     let dot_col = if meta.net { pal.accent } else { pal.warn };
     fill_disk(pix, pitch, w, h, w as i32 - pad - 12, status_y + 14, 10, dot_col);
 
-    // 3. Safe-shell fallback pill (if any /home/ui/ file was malformed)
-    if cfg.fell_back {
+    // 3. Safe-shell fallback pill or live network warning banner
+    if let Some(nw) = meta.net_warn {
+        draw_centered(pix, pitch, w, h, font, 84, nw, 2, pal.warn);
+    } else if cfg.fell_back {
         draw_centered(pix, pitch, w, h, font, 84, "SAFE SHELL FALLBACK", 2, pal.warn);
     }
 
@@ -442,17 +494,28 @@ pub fn render_phone_shell(
         draw_centered(pix, pitch, w, h, font, line_y + 44, st, 2, pal.accent);
     }
 
-    // 7. Declarative `/home/ui/widgets/*.toml` cards
-    for (rect, widget) in layout.widget_rects.iter().zip(cfg.widgets.iter()) {
+    // 7. Either expanded multi-line Reply Card OR declarative `/home/ui/widgets/*.toml` cards
+    if let Some(reply) = meta.reply_body {
+        let mpad = (w / 18).max(24);
+        let card_x = mpad;
+        let card_y = (h * 43 / 100).max((line_y + 84) as usize);
+        let card_w = w.saturating_sub(mpad * 2);
+        let bottom_limit = layout
+            .action_rects
+            .first()
+            .map(|r| r.y.saturating_sub(28))
+            .unwrap_or(h * 82 / 100);
+        let card_h = bottom_limit.saturating_sub(card_y).max(160);
+
         fill_rect(
             pix,
             pitch,
             w,
             h,
-            rect.x as i32,
-            rect.y as i32,
-            rect.w as i32,
-            rect.h as i32,
+            card_x as i32,
+            card_y as i32,
+            card_w as i32,
+            card_h as i32,
             pal.card_bg,
         );
         fill_rect(
@@ -460,10 +523,10 @@ pub fn render_phone_shell(
             pitch,
             w,
             h,
-            rect.x as i32,
-            rect.y as i32,
+            card_x as i32,
+            card_y as i32,
             8,
-            rect.h as i32,
+            card_h as i32,
             pal.accent,
         );
         draw_text(
@@ -472,19 +535,68 @@ pub fn render_phone_shell(
             w,
             h,
             font,
-            (rect.x + 32) as i32,
-            (rect.y + 28) as i32,
-            &widget.title,
-            4,
-            pal.ink,
+            (card_x + 28) as i32,
+            (card_y + 20) as i32,
+            &format!("{} 回复", cfg.theme.persona_label),
+            3,
+            pal.accent,
         );
-        if let Some(sub) = &widget.subtitle {
-            let sw = text_w(sub, 2);
-            let sx = (rect.x + rect.w).saturating_sub(sw + 28) as i32;
-            draw_text(pix, pitch, w, h, font, sx, (rect.y + 36) as i32, sub, 2, pal.accent);
+        let dismiss_txt = "点此处收起";
+        let dw = text_w(dismiss_txt, 2);
+        draw_text(
+            pix,
+            pitch,
+            w,
+            h,
+            font,
+            (card_x + card_w).saturating_sub(dw + 24) as i32,
+            (card_y + 24) as i32,
+            dismiss_txt,
+            2,
+            pal.dim,
+        );
+
+        let line_h = 40usize;
+        let max_lines = card_h.saturating_sub(84) / line_h;
+        let wrapped = wrap_reply_lines(reply, card_w.saturating_sub(56), 3, max_lines.max(2));
+        for (i, line) in wrapped.iter().enumerate() {
+            draw_text(
+                pix,
+                pitch,
+                w,
+                h,
+                font,
+                (card_x + 28) as i32,
+                (card_y + 68 + i * line_h) as i32,
+                line,
+                3,
+                pal.ink,
+            );
         }
-        if let Some(first_line) = widget.content.lines().next() {
-            let body: String = first_line.chars().take(24).collect();
+    } else {
+        for (rect, widget) in layout.widget_rects.iter().zip(cfg.widgets.iter()) {
+            fill_rect(
+                pix,
+                pitch,
+                w,
+                h,
+                rect.x as i32,
+                rect.y as i32,
+                rect.w as i32,
+                rect.h as i32,
+                pal.card_bg,
+            );
+            fill_rect(
+                pix,
+                pitch,
+                w,
+                h,
+                rect.x as i32,
+                rect.y as i32,
+                8,
+                rect.h as i32,
+                pal.accent,
+            );
             draw_text(
                 pix,
                 pitch,
@@ -492,16 +604,39 @@ pub fn render_phone_shell(
                 h,
                 font,
                 (rect.x + 32) as i32,
-                (rect.y + 88) as i32,
-                &body,
-                3,
-                pal.dim,
+                (rect.y + 28) as i32,
+                &widget.title,
+                4,
+                pal.ink,
             );
+            if let Some(sub) = &widget.subtitle {
+                let sw = text_w(sub, 2);
+                let sx = (rect.x + rect.w).saturating_sub(sw + 28) as i32;
+                draw_text(pix, pitch, w, h, font, sx, (rect.y + 36) as i32, sub, 2, pal.accent);
+            }
+            if let Some(first_line) = widget.content.lines().next() {
+                let body: String = first_line.chars().take(24).collect();
+                draw_text(
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    font,
+                    (rect.x + 32) as i32,
+                    (rect.y + 88) as i32,
+                    &body,
+                    3,
+                    pal.dim,
+                );
+            }
         }
     }
 
-    // 8. Touchable `/home/ui/actions.toml` quick-action pills
-    for (rect, act) in layout.action_rects.iter().zip(cfg.actions.iter()) {
+    // 8. Touchable `/home/ui/actions.toml` quick-action pills (instant inverted highlight when active)
+    for (idx, (rect, act)) in layout.action_rects.iter().zip(cfg.actions.iter()).enumerate() {
+        let is_active = meta.active_action == Some(idx);
+        let bg_col = if is_active { pal.accent } else { pal.card_bg };
+        let fg_col = if is_active { pal.bg } else { pal.ink };
         fill_rect(
             pix,
             pitch,
@@ -511,9 +646,8 @@ pub fn render_phone_shell(
             rect.y as i32,
             rect.w as i32,
             rect.h as i32,
-            pal.card_bg,
+            bg_col,
         );
-        // Subtle accent top highlight bar
         fill_rect(
             pix,
             pitch,
@@ -528,7 +662,7 @@ pub fn render_phone_shell(
         let tw = text_w(&act.label, 3);
         let tx = (rect.x + rect.w.saturating_sub(tw) / 2) as i32;
         let ty = (rect.y + rect.h.saturating_sub(24) / 2) as i32;
-        draw_text(pix, pitch, w, h, font, tx, ty, &act.label, 3, pal.ink);
+        draw_text(pix, pitch, w, h, font, tx, ty, &act.label, 3, fg_col);
     }
 
     // 9. Optional high-risk approval modal overlay
@@ -600,7 +734,9 @@ pub fn render_phone_shell(
 #[derive(Debug, Default)]
 struct LiveAgentState {
     busy: bool,
+    active_action: Option<usize>,
     live_line: Option<String>,
+    reply_body: Option<String>,
     tool_status: Option<String>,
     ui_reload_pending: bool,
     dirty: bool,
@@ -610,22 +746,37 @@ struct LiveAgentState {
 pub struct PhoneShellRuntime {
     pub home_dir: PathBuf,
     pub socket_path: PathBuf,
+    pub net_warn_path: PathBuf,
     pub cfg: PhoneUiConfig,
     pub last_layout: Option<PhoneLayout>,
     shared: Arc<Mutex<LiveAgentState>>,
     last_fs_check: Instant,
+    last_net_check: Instant,
+    last_net_warn: Option<String>,
 }
 
 impl PhoneShellRuntime {
     pub fn new(home_dir: PathBuf, socket_path: PathBuf) -> Self {
+        Self::with_warn_path(home_dir, socket_path, PathBuf::from(WARN_NET_PATH))
+    }
+
+    pub fn with_warn_path(
+        home_dir: PathBuf,
+        socket_path: PathBuf,
+        net_warn_path: PathBuf,
+    ) -> Self {
         let cfg = PhoneUiConfig::load(&home_dir);
+        let last_net_warn = read_net_warning(&net_warn_path);
         Self {
             home_dir,
             socket_path,
+            net_warn_path,
             cfg,
             last_layout: None,
             shared: Arc::new(Mutex::new(LiveAgentState::default())),
             last_fs_check: Instant::now(),
+            last_net_check: Instant::now(),
+            last_net_warn,
         }
     }
 
@@ -638,7 +789,8 @@ impl PhoneShellRuntime {
         self.home_dir.join("ui").is_dir() || self.socket_path.exists()
     }
 
-    /// Poll worker updates and periodic `/home/ui/` reloads. Returns `true` if redraw needed.
+    /// Poll worker updates, real-time `/run/aginx-warn/net`, and `/home/ui/` reloads.
+    /// Returns `true` if redraw needed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         let mut need_reload = false;
@@ -650,6 +802,14 @@ impl PhoneShellRuntime {
             if st.ui_reload_pending {
                 st.ui_reload_pending = false;
                 need_reload = true;
+            }
+        }
+        if self.last_net_check.elapsed() >= Duration::from_secs(2) {
+            self.last_net_check = Instant::now();
+            let cur_warn = read_net_warning(&self.net_warn_path);
+            if cur_warn != self.last_net_warn {
+                self.last_net_warn = cur_warn;
+                changed = true;
             }
         }
         if need_reload || self.last_fs_check.elapsed() >= Duration::from_secs(5) {
@@ -667,19 +827,39 @@ impl PhoneShellRuntime {
         changed
     }
 
-    pub fn hit_action(&self, x: usize, y: usize) -> Option<QuickAction> {
+    pub fn hit_action(&self, x: usize, y: usize) -> Option<(usize, QuickAction)> {
         let layout = self.last_layout.as_ref()?;
-        layout.hit_action(&self.cfg, x, y).cloned()
+        for (i, r) in layout.action_rects.iter().enumerate() {
+            if r.contains(x, y) {
+                return self.cfg.actions.get(i).cloned().map(|a| (i, a));
+            }
+        }
+        None
+    }
+
+    /// Dismiss expanded reply card when owner taps the middle card band.
+    pub fn dismiss_reply_if_tapped(&mut self, y: usize, h: usize) -> bool {
+        if let Ok(mut st) = self.shared.lock() {
+            if !st.busy && st.reply_body.is_some() && y >= h * 42 / 100 && y <= h * 84 / 100 {
+                st.reply_body = None;
+                st.live_line = None;
+                st.dirty = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// Fire a quick action on a background thread so touch/DRM stays non-blocking.
-    pub fn trigger_action(&mut self, act: &QuickAction) {
+    pub fn trigger_action(&mut self, idx: usize, act: &QuickAction) {
         if let Ok(mut st) = self.shared.lock() {
             if st.busy {
                 return;
             }
             st.busy = true;
+            st.active_action = Some(idx);
             st.live_line = Some(format!("正在执行：{}…", act.label));
+            st.reply_body = Some(format!("已发送「{}」，白泽正在思考与调工具…", act.label));
             st.tool_status = Some("connecting aginx-agent".into());
             st.dirty = true;
         }
@@ -693,7 +873,8 @@ impl PhoneShellRuntime {
                     match ev {
                         ShellStreamEvent::Chunk(t) => {
                             acc.push_str(&t);
-                            st.live_line = Some(acc.clone());
+                            st.live_line = Some("正在回复…".into());
+                            st.reply_body = Some(acc.clone());
                             st.dirty = true;
                         }
                         ShellStreamEvent::ToolStatus { name, status } => {
@@ -709,10 +890,12 @@ impl PhoneShellRuntime {
             });
             if let Ok(mut st) = shared.lock() {
                 st.busy = false;
+                st.active_action = None;
                 match res {
                     Ok(done) => {
                         if !done.reply.is_empty() {
-                            st.live_line = Some(done.reply);
+                            st.live_line = Some("已完成".into());
+                            st.reply_body = Some(done.reply);
                         }
                         st.tool_status = None;
                         if done.ui_reloaded {
@@ -720,7 +903,8 @@ impl PhoneShellRuntime {
                         }
                     }
                     Err(e) => {
-                        st.live_line = Some(e);
+                        st.live_line = Some("执行失败".into());
+                        st.reply_body = Some(e);
                         st.tool_status = None;
                     }
                 }
@@ -741,12 +925,21 @@ impl PhoneShellRuntime {
         breath: u8,
         holding: bool,
     ) {
-        let (busy, live_line, tool_status) = self
+        let (busy, active_action, live_line, reply_body, tool_status) = self
             .shared
             .lock()
-            .map(|s| (s.busy, s.live_line.clone(), s.tool_status.clone()))
-            .unwrap_or((false, None, None));
+            .map(|s| {
+                (
+                    s.busy,
+                    s.active_action,
+                    s.live_line.clone(),
+                    s.reply_body.clone(),
+                    s.tool_status.clone(),
+                )
+            })
+            .unwrap_or((false, None, None, None, None));
 
+        let effective_net = net && self.last_net_warn.is_none();
         let layout = render_phone_shell(
             pix,
             pitch,
@@ -756,11 +949,14 @@ impl PhoneShellRuntime {
             &self.cfg,
             &FrameMeta {
                 time,
-                net,
+                net: effective_net,
+                net_warn: self.last_net_warn.as_deref(),
                 breath,
                 holding,
                 thinking: busy,
+                active_action,
                 live_line: live_line.as_deref(),
+                reply_body: reply_body.as_deref(),
                 tool_status: tool_status.as_deref(),
                 approval: None,
             },
@@ -795,7 +991,7 @@ where
 {
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("无法连接 aginx-agent ({}): {e}", socket_path.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let req = json!({
@@ -932,10 +1128,13 @@ mod tests {
             &FrameMeta {
                 time: "08:15",
                 net: true,
+                net_warn: None,
                 breath: 8,
                 holding: false,
                 thinking: false,
+                active_action: Some(0),
                 live_line: None,
+                reply_body: Some("这是多行自动换行的白泽回复内容测试。"),
                 tool_status: Some("[ui_write] running"),
                 approval: Some(&approval),
             },
@@ -1019,7 +1218,7 @@ mod tests {
         assert_eq!(rt.cfg.theme.title, "旧标题");
 
         let act = rt.cfg.actions[0].clone();
-        rt.trigger_action(&act);
+        rt.trigger_action(0, &act);
 
         // Poll until worker completes & hot-reloads
         for _ in 0..80 {
@@ -1033,6 +1232,34 @@ mod tests {
         srv.join().unwrap();
         assert_eq!(rt.cfg.theme.title, "白泽新皮肤");
         assert_eq!(rt.cfg.palette().accent, 0x00F9_7316);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: live network status must turn false (no fake green dot)
+    /// when `net-watch` writes `/run/aginx-warn/net`, and recover when cleared.
+    #[test]
+    fn live_net_status_tracks_net_watch_warn_file() {
+        let dir = std::env::temp_dir().join(format!("baize-phone-netwarn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let warn = dir.join("net");
+
+        // Positive: boot internet ok + no warn file => online
+        assert!(live_net_ok(true, &warn));
+        assert_eq!(read_net_warning(&warn), None);
+
+        // Negative: net-watch writes disconnect warning => offline + banner text
+        fs::write(&warn, "无网络 · 自动重连中\n").unwrap();
+        assert!(!live_net_ok(true, &warn));
+        assert_eq!(
+            read_net_warning(&warn).as_deref(),
+            Some("无网络 · 自动重连中")
+        );
+
+        // Negative: boot internet false even with no warn file => offline
+        let _ = fs::remove_file(&warn);
+        assert!(!live_net_ok(false, &warn));
 
         let _ = fs::remove_dir_all(&dir);
     }

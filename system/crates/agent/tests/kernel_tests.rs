@@ -10,6 +10,13 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+/// Positive + Negative: default model tag must be `opus`, never `auto`.
+#[test]
+fn default_model_tag_is_opus_not_auto() {
+    assert_eq!(aginx_agent::brain::DEFAULT_MODEL_TAG, "opus");
+    assert_ne!(aginx_agent::brain::DEFAULT_MODEL_TAG, "auto");
+}
+
 /// Positive: splitting multi-byte UTF-8 CJK characters across TCP chunks must never produce U+FFFD.
 #[test]
 fn sse_byte_buffering_preserves_split_cjk() {
@@ -108,6 +115,32 @@ fn session_repairs_orphan_tool_calls_and_strips_old_reasoning() {
         .as_str()
         .unwrap()
         .contains("interrupted"));
+}
+
+/// Regression test (phone 2026-12-26 receipt): consecutive user entries left by interrupted
+/// turns must coalesce so upstream never sees illegal `user -> user` sequences.
+#[test]
+fn session_coalesces_consecutive_user_messages() {
+    let tmp = TempDir::new().unwrap();
+    let mut store = SessionStore::open(tmp.path(), "system", "c2").unwrap();
+    for msg in ["给我一份极简晨报摘要", "给我一份极简晨报摘要", "再加一条"] {
+        store
+            .append(SessionEntry {
+                seq: 0,
+                ts: String::new(),
+                role: "user".into(),
+                content: Some(msg.into()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                usage: None,
+            })
+            .unwrap();
+    }
+    let msgs = store.assemble_messages("SYS").unwrap();
+    assert_eq!(msgs.len(), 2); // system + single coalesced user message
+    assert_eq!(msgs[1]["content"], "给我一份极简晨报摘要\n再加一条");
 }
 
 /// Negative: sandbox blocks `/etc/aginx`, `/var/lib/aginx/secret`, and escaping `/home`.
@@ -262,4 +295,79 @@ async fn mock_sse_end_to_end_tool_loop_and_ui_reload() {
     assert!(saw_ui_reload);
     assert!(tmp.path().join("ui/theme.toml").exists());
     assert!(session.log_path().exists());
+}
+
+/// Positive + Negative: BrainClient refreshes HTTP client and recovers from a dropped TCP
+/// socket on retry, while failing fast (1 attempt) on non-retryable HTTP 400.
+#[tokio::test]
+async fn brain_refreshes_http_on_transport_drop_and_fails_fast_on_400() {
+    // 1. Positive: drop connection on attempt 1, succeed on attempt 2.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let srv = tokio::spawn(async move {
+        for i in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            if i == 0 {
+                // Immediately drop TCP socket (simulates half-open / AP blip).
+                drop(sock);
+                continue;
+            }
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"恢复正常\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        }
+    });
+
+    let brain = BrainClient::new(BrainConfig {
+        base_url: format!("http://{addr}"),
+        api_key: "test-key".into(),
+        model: "opus".into(),
+        connect_timeout: Duration::from_secs(5),
+        first_token_timeout: Duration::from_secs(5),
+        frame_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let msgs = vec![json!({"role": "user", "content": "hi"})];
+    let resp = brain.stream_chat(&msgs, &[], None, |_| {}).await.unwrap();
+    srv.await.unwrap();
+    assert_eq!(resp.content, "恢复正常");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // 2. Negative: HTTP 400 fails immediately without retrying.
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let hits2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits2_srv = hits2.clone();
+    let srv2 = tokio::spawn(async move {
+        let (mut sock, _) = l2.accept().await.unwrap();
+        hits2_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut buf = vec![0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbad-input";
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.shutdown().await.unwrap();
+    });
+    let brain2 = BrainClient::new(BrainConfig {
+        base_url: format!("http://{addr2}"),
+        api_key: "test-key".into(),
+        model: "opus".into(),
+        connect_timeout: Duration::from_secs(5),
+        first_token_timeout: Duration::from_secs(5),
+        frame_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let err = brain2.stream_chat(&msgs, &[], None, |_| {}).await.unwrap_err();
+    srv2.await.unwrap();
+    assert!(err.to_string().contains("HTTP 400"));
+    assert_eq!(hits2.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

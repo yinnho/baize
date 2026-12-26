@@ -17,7 +17,7 @@ use crate::research::ResearchEngine;
 use crate::workspace::Workspace;
 
 const BASH_TIMEOUT_SECS: u64 = 120;
-const BASH_OUTPUT_CAP_BYTES: usize = 32 * 1024;
+const BASH_OUTPUT_CAP_BYTES: usize = 6 * 1024;
 
 const STRIPPED_ENV_VARS: &[&str] = &[
     "AGINXBRAIN_API_KEY",

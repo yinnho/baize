@@ -12,3 +12,11 @@ depends = "aginx-qr,aginx-pair"
 url = "https://pkgs.aginx.net/aginx-term/v0.1.0/aginx-term-v0.1.0-4pc.tar"
 
 exec = "bin/aginx-term"
+
+[service]
+cmd = "/var/bin/aginx-term"
+args = []
+type = "simple"
+envs = ["AGINX_HOME=/home", "BAIZE_HOME=/home", "TZ=CST-8"]
+env_file = "/etc/aginx/env"
+requires_weak = ["aginx-agent"]

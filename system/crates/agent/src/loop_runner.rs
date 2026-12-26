@@ -46,6 +46,8 @@ where
 {
     // Invariant 3: always repair orphan tool calls before dispatching.
     let _ = session.repair_orphans()?;
+    // Keep active conversation window bounded so multi-turn chats never snowball.
+    let _ = session.trim_window_to_user_boundary(ws.policy.retain_turns);
 
     session.append(SessionEntry {
         seq: 0,

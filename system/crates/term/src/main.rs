@@ -2619,10 +2619,13 @@ fn host_ppm_phone(out: &str) {
         &phone_ui::FrameMeta {
             time: "08:15",
             net: true,
+            net_warn: None,
             breath: 8,
             holding: false,
             thinking: false,
+            active_action: None,
             live_line: None,
+            reply_body: None,
             tool_status: Some("[aginx-agent] ready · shell=phone"),
             approval: None,
         },
@@ -2631,6 +2634,49 @@ fn host_ppm_phone(out: &str) {
         eprintln!("ppm-phone: {e}");
     } else {
         println!("wrote {out}");
+    }
+}
+
+/// Honor rcS contract: if headless `aginx-panel-off --hold` is still holding DRM
+/// MASTER (race on older rootfs), signal it to exit cleanly before `Drm::wait_up()`.
+fn release_panel_off_holder() {
+    let my_pid = std::process::id();
+    let mut victims: Vec<i32> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == my_pid {
+                continue;
+            }
+            let p = entry.path();
+            let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
+            let cmdline = std::fs::read(p.join("cmdline")).unwrap_or_default();
+            let cmd_str = String::from_utf8_lossy(&cmdline);
+            if comm.trim() == "aginx-panel-off" || cmd_str.contains("aginx-panel-off") {
+                victims.push(pid as i32);
+            }
+        }
+    }
+    if victims.is_empty() {
+        return;
+    }
+    for &pid in &victims {
+        eprintln!("aginx-term: releasing DRM holder aginx-panel-off (pid {pid})");
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    for _ in 0..12 {
+        let alive = victims
+            .iter()
+            .any(|&pid| std::path::Path::new(&format!("/proc/{pid}")).exists());
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -2662,6 +2708,7 @@ fn main() {
         eprintln!("aginx-term: browser holds the screen — starting yielded");
         None
     } else {
+        release_panel_off_holder();
         match Drm::wait_up() {
             Ok(d) => Some(d),
             Err(e) => {
@@ -3182,8 +3229,14 @@ fn main() {
                             } else {
                                 None
                             };
-                            if let Some(act) = phone_act {
-                                phone_shell.trigger_action(&act);
+                            if let Some((idx, act)) = phone_act {
+                                phone_shell.trigger_action(idx, &act);
+                                consumed = true;
+                                redraw = true;
+                            } else if matches!(mode, Mode::Talk | Mode::Home)
+                                && phone_shell.is_active()
+                                && phone_shell.dismiss_reply_if_tapped(y, h)
+                            {
                                 consumed = true;
                                 redraw = true;
                             } else if let Some(idx) = card_idx {
@@ -4284,7 +4337,7 @@ fn main() {
                 redraw = true;
             }
         }
-        if matches!(mode, Mode::Home)
+        if matches!(mode, Mode::Home | Mode::Talk)
             && boot_logo_until.is_none()
             && clock_at.elapsed() >= Duration::from_secs(15)
         {

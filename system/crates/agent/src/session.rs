@@ -181,7 +181,23 @@ impl SessionStore {
             .into_iter()
             .filter(|e| e.seq >= self.state.window_head_seq)
         {
-            msgs.push(entry_to_openai_message(&e));
+            let msg = entry_to_openai_message(&e);
+            // Coalesce consecutive user messages left by interrupted/restarted turns
+            // so strict OpenAI/Anthropic upstreams never reject or stall on user->user.
+            if msg["role"] == "user" {
+                if let Some(prev) = msgs.last_mut() {
+                    if prev["role"] == "user" {
+                        let prev_txt = prev["content"].as_str().unwrap_or("");
+                        let cur_txt = msg["content"].as_str().unwrap_or("");
+                        if prev_txt == cur_txt {
+                            continue;
+                        }
+                        prev["content"] = Value::String(format!("{prev_txt}\n{cur_txt}"));
+                        continue;
+                    }
+                }
+            }
+            msgs.push(msg);
         }
         Ok(msgs)
     }

@@ -124,6 +124,27 @@ while [ ! -e /mnt/modem/image/modem.mdt ] && [ $n -lt 15 ]; do
 done
 [ -e /mnt/modem/image/modem.mdt ] || echo "WARN: modem.mdt not visible after ${n}s"
 for f in /mnt/modem/image/* /vendor_a/firmware/*; do ln -sf "$f" /lib/firmware/ 2>/dev/null; done
+# Disable qcacld firmware autonomous roaming (FastRoam/BTM/DFS roam):
+# aginx-net-join is a one-shot WPA2 supplicant (no persistent wpa_supplicant
+# to answer EAPOL M1 on roam handoff), so firmware HIGH-RSSI / BTM roams
+# always time out on EAPOL M1 and drop wlan0 (QCA_DISCONNECT_REASON_EXTERNAL_ROAM_FAILURE,
+# 2026-12-26 live kmsg receipt). Stage a patched WCNSS_qcom_cfg.ini under
+# /lib/firmware/wlan/qca_cld/ before wlan.ko loads.
+if [ -f /vendor_a/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini ]; then
+  rm -f /lib/firmware/wlan
+  mkdir -p /lib/firmware/wlan/qca_cld
+  for wf in /vendor_a/firmware/wlan/qca_cld/*; do
+    [ "$(basename "$wf")" = "WCNSS_qcom_cfg.ini" ] && continue
+    ln -sf "$wf" /lib/firmware/wlan/qca_cld/ 2>/dev/null
+  done
+  sed -e 's/^FastRoamEnabled=1$/FastRoamEnabled=0/' \
+      -e 's/^roaming_scan_policy=1$/roaming_scan_policy=0/' \
+      -e 's/^btm_offload_config=.*/btm_offload_config=0/' \
+      -e 's/^gAllowDFSChannelRoam=1$/gAllowDFSChannelRoam=0/' \
+      /vendor_a/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini \
+      > /lib/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini
+  echo "wlan ini patched: FastRoamEnabled=0 btm_offload_config=0 roaming_scan_policy=0"
+fi
 ln -sfn /vendor_a /vendor
 # tftp_server serves firmware from /vendor/firmware_mnt; the same vfat is
 # already mounted twice, so mount --bind the working one (direct vfat
@@ -245,7 +266,12 @@ fi
     for d in /sys/class/firmware/*/; do
       [ -e "$d/data" ] || continue
       f=$(basename "$d" | tr '!' '/')
-      if [ -f "/vendor/firmware/$f" ]; then
+      if [ -f "/lib/firmware/$f" ]; then
+        echo 1 > "$d/loading" 2>/dev/null
+        cat "/lib/firmware/$f" > "$d/data" 2>/dev/null
+        echo 0 > "$d/loading" 2>/dev/null
+        echo "fwfallback: served $f (lib/firmware)"
+      elif [ -f "/vendor/firmware/$f" ]; then
         echo 1 > "$d/loading" 2>/dev/null
         cat "/vendor/firmware/$f" > "$d/data" 2>/dev/null
         echo 0 > "$d/loading" 2>/dev/null
