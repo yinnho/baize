@@ -357,6 +357,12 @@ impl WakeCapture {
             // 40ms @ 48kHz mono S16_LE = 3840 bytes；小块读保证 VAD 延迟 < 50ms
             let mut buf = vec![0u8; 3840 * ch.max(1) as usize];
             while !stop_bg.load(Ordering::SeqCst) {
+                // 开机时序屏障：等待 audio-bringup 完成混音器配置与 aDSP 预热（/run/audio.ready），
+                // 防止 aginx-voice 抢在混音器初始化前锁住 pcm0c 导致整小时读全零。
+                if !audio_bringup_ready() {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
                 let mut child = match Command::new(SND_CAP)
                     .args([pcm.as_str(), "3600", "-", &rate_s, &ch_s])
                     .stdout(Stdio::piped())
@@ -377,6 +383,8 @@ impl WakeCapture {
                     pid_bg.store(0, Ordering::SeqCst);
                     break;
                 }
+                let mut zero_bytes = 0usize;
+                let zero_reopen_bytes = (sr as usize * ch.max(1) as usize * 2) * 5; // 5s 连续全零
                 if let Some(mut out) = child.stdout.take() {
                     loop {
                         if stop_bg.load(Ordering::SeqCst) {
@@ -385,6 +393,17 @@ impl WakeCapture {
                         match out.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
+                                if is_all_zero_pcm(&buf[..n]) {
+                                    zero_bytes = zero_bytes.saturating_add(n);
+                                    if zero_bytes >= zero_reopen_bytes {
+                                        eprintln!(
+                                            "aginx-voice: wake stream all-zero for 5s (cold aDSP), reopening snd-cap"
+                                        );
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                zero_bytes = 0;
                                 for ev in vad.push_pcm(&buf[..n]) {
                                     match ev {
                                         crate::wake::VadEvent::SpeechStart => {
@@ -408,9 +427,9 @@ impl WakeCapture {
                 let _ = child.wait();
                 pid_bg.store(0, Ordering::SeqCst);
                 if !stop_bg.load(Ordering::SeqCst) {
-                    // snd-cap 意外退出或 EBUSY，短暂停顿后自动重连
+                    // snd-cap 意外退出、EBUSY 或冷启动全零流，短暂停顿后自动重连
                     vad = crate::wake::StreamVad::new(sr, ch);
-                    std::thread::sleep(Duration::from_millis(350));
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
         });
@@ -450,6 +469,26 @@ impl Drop for WakeCapture {
             let _ = h.join();
         }
     }
+}
+
+fn is_all_zero_pcm(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(|&b| b == 0)
+}
+
+/// 开机前 120s 若机型带 `/etc/init.d/audio-bringup`，必须等其写完 `/run/audio.ready`
+/// （混音器 + aDSP 预热全部完成后）才开连续麦；超过 120s 或无此脚本则直接放行。
+fn audio_bringup_ready() -> bool {
+    if std::path::Path::new("/run/audio.ready").exists() {
+        return true;
+    }
+    if !std::path::Path::new("/etc/init.d/audio-bringup").exists() {
+        return true;
+    }
+    let up = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .unwrap_or(f64::MAX);
+    up >= 120.0
 }
 
 /// 读采集产物并做语音前端 DSP 预处理后封 16kHz mono WAV：
@@ -1667,6 +1706,10 @@ mod tests {
         assert!(!pcm_has_signal(&[0, 0, 0, 0, 1, 0])); // 1 < 64
         let loud = 1000i16.to_le_bytes();
         assert!(pcm_has_signal(&[0, 0, loud[0], loud[1]]));
+        // Cold aDSP all-zero stream detection (positive & negative)
+        assert!(is_all_zero_pcm(&[0u8; 64]));
+        assert!(!is_all_zero_pcm(&[]));
+        assert!(!is_all_zero_pcm(&[0, 0, 1, 0]));
     }
 
     #[test]
