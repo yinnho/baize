@@ -13,7 +13,7 @@ license.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { workspace = true }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
 libc = "0.2"
 wificonf = { path = "../wificonf" } # #64 回退表：persist_wifi 换值不覆写
 # M42b: WIFI: 码载荷解析。default-features=false——只拿纯字符串解析，

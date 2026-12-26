@@ -833,6 +833,64 @@ impl CloudAsrConfig {
         })
     }
 
+    /// Resolve ordered fallback chain of configured free cloud ASR providers (primary -> secondary).
+    /// When `asr_provider = "auto"` and BOTH SiliconFlow & Groq keys are configured, returns both so
+    /// a transient 429 / geo-block / outage on one seamlessly fails over to the other!
+    pub fn resolve_chain(vcfg: &crate::wake::VoiceConfig) -> Vec<Self> {
+        let env_file_map = read_env_file("/etc/aginx/env");
+        Self::resolve_chain_with_env(vcfg, |k| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| env_file_map.get(k).cloned())
+        })
+    }
+
+    pub fn resolve_chain_with_env<F>(vcfg: &crate::wake::VoiceConfig, get_env: F) -> Vec<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut chain = Vec::new();
+        let Some(primary) = Self::resolve_with_env(vcfg, &get_env) else {
+            return chain;
+        };
+        let prov = vcfg.asr_provider.trim().to_ascii_lowercase();
+        let primary_prov = primary.provider.clone();
+        chain.push(primary);
+
+        // Only attach secondary cloud failover in "auto" mode (explicit provider honors user choice)
+        if prov == "auto" || prov.is_empty() {
+            let clean = |k: &str| {
+                get_env(k)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            if primary_prov != "groq" {
+                if let Some(k) = clean("GROQ_API_KEY") {
+                    chain.push(CloudAsrConfig {
+                        provider: "groq".into(),
+                        url: GROQ_ASR_URL.into(),
+                        model: GROQ_ASR_MODEL.into(),
+                        api_key: k,
+                        language: vcfg.asr_language.trim().to_string(),
+                    });
+                }
+            }
+            if primary_prov != "siliconflow" {
+                if let Some(k) = clean("SILICONFLOW_API_KEY") {
+                    chain.push(CloudAsrConfig {
+                        provider: "siliconflow".into(),
+                        url: SILICONFLOW_ASR_URL.into(),
+                        model: SILICONFLOW_ASR_MODEL.into(),
+                        api_key: k,
+                        language: vcfg.asr_language.trim().to_string(),
+                    });
+                }
+            }
+        }
+        chain
+    }
+
     pub fn describe(&self) -> String {
         format!("{}:{}", self.provider, self.model)
     }
@@ -871,13 +929,78 @@ fn read_env_file(path: &str) -> std::collections::HashMap<String, String> {
     map
 }
 
-fn asr_http_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(8)))
-        .timeout_recv_body(Some(Duration::from_secs(20)))
-        .build();
-    ureq::Agent::new_with_config(config)
+fn local_socks_proxy_open(addr: &str) -> bool {
+    let Ok(sock_addr) = addr.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_millis(120)).is_ok()
+}
+
+/// Choose proxy URI for a Cloud ASR target:
+/// - Explicit `BAIZE_ASR_PROXY` / `ALL_PROXY` / `HTTPS_PROXY` wins (set `"none"` to force direct);
+/// - Domestic `.cn` endpoints (e.g. SiliconFlow) stay direct IPv4 for lowest latency;
+/// - Overseas endpoints (e.g. Groq / OpenAI) auto-detect local `socks5h://127.0.0.1:8800`
+///   (same convention as `diting` on Pixel 5) so geo-blocked APIs work out of the box!
+fn resolve_asr_proxy_uri(cfg: &CloudAsrConfig) -> Option<String> {
+    let env_map = read_env_file("/etc/aginx/env");
+    let get = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| env_map.get(k).cloned())
+    };
+    if let Some(explicit) = get("BAIZE_ASR_PROXY") {
+        let t = explicit.trim();
+        if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("direct") {
+            return None;
+        }
+        return Some(t.to_string());
+    }
+    let is_local_or_cn = cfg.url.contains("127.0.0.1")
+        || cfg.url.contains("localhost")
+        || cfg.url.contains(".cn/")
+        || cfg.provider == "siliconflow";
+    if is_local_or_cn {
+        return None;
+    }
+    if let Some(p) = get("ALL_PROXY").or_else(|| get("HTTPS_PROXY")) {
+        let t = p.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("none") {
+            return Some(t.to_string());
+        }
+    }
+    if local_socks_proxy_open("127.0.0.1:8800") {
+        return Some("socks5h://127.0.0.1:8800".to_string());
+    }
+    None
+}
+
+fn asr_http_agent_direct() -> &'static ureq::Agent {
+    static DIRECT: OnceLock<ureq::Agent> = OnceLock::new();
+    DIRECT.get_or_init(|| {
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .ip_family(ureq::config::IpFamily::Ipv4Only)
+            .timeout_connect(Some(Duration::from_secs(8)))
+            .timeout_recv_body(Some(Duration::from_secs(20)))
+            .build();
+        ureq::Agent::new_with_config(config)
+    })
+}
+
+fn asr_http_agent_for(cfg: &CloudAsrConfig) -> ureq::Agent {
+    if let Some(proxy_uri) = resolve_asr_proxy_uri(cfg) {
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_uri) {
+            let config = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .proxy(Some(proxy))
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_recv_body(Some(Duration::from_secs(20)))
+                .build();
+            return ureq::Agent::new_with_config(config);
+        }
+    }
+    asr_http_agent_direct().clone()
 }
 
 /// Build an RFC 7578 `multipart/form-data` payload for OpenAI-compatible `/v1/audio/transcriptions`.
@@ -938,9 +1061,10 @@ pub fn cloud_asr(wav: &[u8], cfg: &CloudAsrConfig, wake_word: &str) -> Result<St
     let body = build_asr_multipart(boundary, wav, cfg, wake_word);
     let content_type = format!("multipart/form-data; boundary={boundary}");
 
-    let resp = asr_http_agent()
+    let resp = asr_http_agent_for(cfg)
         .post(&cfg.url)
         .header("Authorization", &format!("Bearer {}", cfg.api_key))
+        .header("User-Agent", "baize-voice/0.2")
         .header("Content-Type", &content_type)
         .send(&body[..])
         .map_err(|e| format!("cloud asr ({}) request failed: {e}", cfg.provider))?;
@@ -2153,6 +2277,16 @@ mod tests {
         // Negative: auto with no keys returns None (graceful local fallback)
         vcfg.asr_provider = "auto".into();
         assert!(CloudAsrConfig::resolve_with_env(&vcfg, |_| None).is_none());
+
+        // Positive: when BOTH SiliconFlow and Groq keys exist in auto mode, chain includes both for failover!
+        let chain = CloudAsrConfig::resolve_chain_with_env(&vcfg, |k| match k {
+            "SILICONFLOW_API_KEY" => Some("sf-key".into()),
+            "GROQ_API_KEY" => Some("gsk-key".into()),
+            _ => None,
+        });
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].provider, "siliconflow");
+        assert_eq!(chain[1].provider, "groq");
     }
 
     #[test]

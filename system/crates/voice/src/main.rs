@@ -466,9 +466,16 @@ fn daemon() {
     let mut wake_in_speech = false;
     {
         let cfg = voice_cfg_watch.config();
-        let cloud_desc = audio::CloudAsrConfig::resolve(cfg)
-            .map(|c| c.describe())
-            .unwrap_or_else(|| "none".to_string());
+        let chain = audio::CloudAsrConfig::resolve_chain(cfg);
+        let cloud_desc = if chain.is_empty() {
+            "none".to_string()
+        } else {
+            chain
+                .iter()
+                .map(|c| c.describe())
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        };
         eprintln!(
             "aginx-voice: wake mode={} wake_words={:?} awake_window={}s auto_speak={} asr_provider={} cloud_asr={} local_asr={}",
             cfg.mode.as_str(),
@@ -1099,21 +1106,26 @@ fn hear_with_cfg(
     if prefer_local_for_standby && audio::local_asr_ready() {
         return audio::local_asr(wav);
     }
-    if let Some(cloud) = audio::CloudAsrConfig::resolve(cfg) {
-        match audio::cloud_asr(wav, &cloud, cfg.primary_wake_word()) {
-            Ok(text) => {
-                eprintln!("aginx-voice: cloud asr ({}) -> {:?}", cloud.describe(), text);
-                return Ok(text);
-            }
-            Err(e) => {
-                eprintln!("aginx-voice: {e}");
-                if audio::local_asr_ready() {
-                    eprintln!("aginx-voice: falling back to local aginx-asr");
-                    return audio::local_asr(wav);
+    let cloud_chain = audio::CloudAsrConfig::resolve_chain(cfg);
+    if !cloud_chain.is_empty() {
+        let mut last_err = String::new();
+        for cloud in &cloud_chain {
+            match audio::cloud_asr(wav, cloud, cfg.primary_wake_word()) {
+                Ok(text) => {
+                    eprintln!("aginx-voice: cloud asr ({}) -> {:?}", cloud.describe(), text);
+                    return Ok(text);
                 }
-                return Err(e);
+                Err(e) => {
+                    eprintln!("aginx-voice: {e}");
+                    last_err = e;
+                }
             }
         }
+        if audio::local_asr_ready() {
+            eprintln!("aginx-voice: falling back to local aginx-asr");
+            return audio::local_asr(wav);
+        }
+        return Err(last_err);
     }
     if audio::local_asr_ready() {
         return audio::local_asr(wav);
