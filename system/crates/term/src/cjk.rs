@@ -55,23 +55,69 @@ fn font_path() -> String {
     }
 }
 
-/// Terminal cell width of `ch` in 6x8-cell units: 2 for CJK / fullwidth
-/// forms / most emoji, 0 for combining marks, 1 otherwise. Hand-rolled
-/// range table — the standard `unicode-width` rules minus the edge cases
-/// a phone terminal does not meet (no BiDi, no grapheme joining).
+/// Terminal cell width of `ch` in monospace cells: 0 for combining marks,
+/// variation selectors, and zero-width formatters; 2 for CJK, fullwidth forms,
+/// and standard wide emoji (matching Rust `unicode-width` used by Grok/Ratatui);
+/// 1 otherwise (including box drawing, block elements, braille, geometric arrows).
 pub fn char_width(ch: char) -> usize {
     let c = ch as u32;
     if c == 0 {
         return 0;
     }
     match c {
-        0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F => 0,
+        // Zero-width combining marks, variation selectors, ZWJ/ZWNJ, soft hyphen, BOM
+        0x00AD
+        | 0x0300..=0x036F
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x206F
+        | 0x20D0..=0x20FF
+        | 0xFE00..=0xFE0F
+        | 0xFE20..=0xFE2F
+        | 0xFEFF
+        | 0xE0100..=0xE01EF => 0,
+        // Wide CJK, fullwidth punctuation, and standard wide emoji
         0x1100..=0x115F
+        | 0x231A..=0x231B
+        | 0x2329..=0x232A
+        | 0x23E9..=0x23EC
+        | 0x23F0
+        | 0x23F3
+        | 0x25FD..=0x25FE
+        | 0x2614..=0x2615
+        | 0x2648..=0x2653
+        | 0x267F
+        | 0x2693
+        | 0x26A1
+        | 0x26AA..=0x26AB
+        | 0x26BD..=0x26BE
+        | 0x26C4..=0x26C5
+        | 0x26CE
+        | 0x26D4
+        | 0x26EA
+        | 0x26F2..=0x26F3
+        | 0x26F5
+        | 0x26FA
+        | 0x26FD
+        | 0x2705
+        | 0x270A..=0x270B
+        | 0x2728
+        | 0x274C
+        | 0x274E
+        | 0x2753..=0x2755
+        | 0x2757
+        | 0x2795..=0x2797
+        | 0x27B0
+        | 0x27BF
+        | 0x2B1B..=0x2B1C
+        | 0x2B50
+        | 0x2B55
         | 0x2E80..=0x303E
         | 0x3041..=0x33FF
         | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF
-        | 0xA000..=0xA4CF
+        | 0x4E00..=0xA4CF
         | 0xA960..=0xA97F
         | 0xAC00..=0xD7A3
         | 0xF900..=0xFAFF
@@ -79,9 +125,16 @@ pub fn char_width(ch: char) -> usize {
         | 0xFE30..=0xFE6F
         | 0xFF00..=0xFF60
         | 0xFFE0..=0xFFE6
+        | 0x1F004
+        | 0x1F0CF
+        | 0x1F18E
+        | 0x1F191..=0x1F19A
+        | 0x1F200..=0x1F2FF
         | 0x1F300..=0x1F64F
         | 0x1F680..=0x1F6FF
+        | 0x1F7E0..=0x1F7EB
         | 0x1F900..=0x1F9FF
+        | 0x1FA70..=0x1FAFF
         | 0x20000..=0x3FFFD => 2,
         _ => 1,
     }
@@ -383,4 +436,84 @@ pub fn draw_prop(
         cur_x += g.adv + tracking;
     }
     cur_x
+}
+
+/// Draw a single baseline-aligned, anti-aliased glyph inside a monospace terminal cell
+/// `(x..x+box_w, y..y+box_h)` clipped strictly to the cell box so adjacent cells never bleed.
+/// Returns `false` if `agterm-cjk.otf` is absent or lacks `ch` (caller falls back to bitmap).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mono_cell(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    box_w: usize,
+    box_h: usize,
+    px: f32,
+    ch: char,
+    bold: bool,
+    color: u32,
+) -> bool {
+    let Some(g) = raster_prop(ch, px) else {
+        return false;
+    };
+    if g.w == 0 || g.h == 0 {
+        return true;
+    }
+    let fr = ((color >> 16) & 0xFF) as i32;
+    let fg = ((color >> 8) & 0xFF) as i32;
+    let fb = (color & 0xFF) as i32;
+
+    // Center horizontally inside the monospace cell (preserving natural advance balance
+    // while keeping baseline exact vertically via `g.min_y`).
+    let gx0 = if g.w as i32 <= box_w as i32 {
+        x + (box_w as i32 - g.w as i32) / 2
+    } else {
+        x
+    };
+    // Position baseline so both tall brackets/ascenders and deep descenders (g, y, p, q, [])
+    // fit cleanly inside `box_h` with breathing room for underlines at the bottom edge.
+    let y_pad = ((box_h as f32 - px * 1.16) * 0.35).round().max(0.0) as i32;
+    let gy0 = y + y_pad + g.min_y;
+    let clip_x0 = x.max(0);
+    let clip_x1 = (x + box_w as i32).min(w as i32);
+    let clip_y0 = y.max(0);
+    let clip_y1 = (y + box_h as i32).min(h as i32);
+
+    let passes = if bold { 2 } else { 1 };
+    for pass in 0..passes {
+        for j in 0..g.h {
+            let py = gy0 + j as i32;
+            if py < clip_y0 || py >= clip_y1 {
+                continue;
+            }
+            let row_off = py as usize * pitch;
+            let cov_row = j * g.w;
+            for i in 0..g.w {
+                let pxx = gx0 + i as i32 + pass;
+                if pxx < clip_x0 || pxx >= clip_x1 {
+                    continue;
+                }
+                let mut a = g.cov[cov_row + i] as i32;
+                if a == 0 {
+                    continue;
+                }
+                if bold && pass == 1 {
+                    a = (a * 150) >> 8;
+                }
+                let idx = row_off + pxx as usize;
+                let dst = pix[idx];
+                let dr = ((dst >> 16) & 0xFF) as i32;
+                let dg = ((dst >> 8) & 0xFF) as i32;
+                let db = (dst & 0xFF) as i32;
+                let nr = (dr + (((fr - dr) * a + 128) >> 8)).clamp(0, 255) as u32;
+                let ng = (dg + (((fg - dg) * a + 128) >> 8)).clamp(0, 255) as u32;
+                let nb = (db + (((fb - db) * a + 128) >> 8)).clamp(0, 255) as u32;
+                pix[idx] = (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+    true
 }

@@ -37,12 +37,334 @@ use pty::{
 use std::io::Write as _;
 use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
-use term::{Style, Term};
+use term::Term;
 
 const BG: u32 = 0x0000_0000;
 const GREEN: u32 = 0x0034_D399;
 const WHITE: u32 = 0x00F5_F7FA;
 const ROW_GAP: usize = 8;
+
+#[derive(Clone, Copy)]
+struct CellGeom {
+    cell_w: usize,
+    cell_h: usize,
+    stride: usize,
+    x_off: usize,
+}
+
+fn term_cell_geom(w: usize, scale: usize) -> CellGeom {
+    let (cell_w, cell_h, gap, margin) = match scale {
+        0..=3 => (16, 24, 6, 24),
+        4 => (22, 32, 8, 24),
+        _ => (6 * scale, 8 * scale, ROW_GAP, kb::KB_M),
+    };
+    let cols = (w.saturating_sub(2 * margin) / cell_w).max(20);
+    let x_off = w.saturating_sub(cols * cell_w) / 2;
+    CellGeom {
+        cell_w,
+        cell_h,
+        stride: cell_h + gap,
+        x_off,
+    }
+}
+
+#[inline]
+fn blend_rgb(fg: u32, bg: u32, alpha: u32) -> u32 {
+    let a = alpha.min(255) as i32;
+    let mix = |shift: u32| -> u32 {
+        let f = ((fg >> shift) & 0xFF) as i32;
+        let b = ((bg >> shift) & 0xFF) as i32;
+        (b + (((f - b) * a + 128) >> 8)).clamp(0, 255) as u32
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Seamless geometric renderer for box drawing (`U+2500..U+257F`), block elements
+/// (`U+2580..U+259F`), braille (`U+2800..U+28FF`), and key TUI UI symbols (`▲▼◀▶❯•·✓✗`).
+/// Draws across the full `(cell_w, stride)` cell so horizontal and vertical borders connect
+/// continuously with zero dashes or row-gap breaks.
+#[allow(clippy::too_many_arguments)]
+fn draw_tui_special_glyph(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    cell_w: usize,
+    cell_h: usize,
+    stride: usize,
+    ch: char,
+    fg: u32,
+    bg: u32,
+) -> bool {
+    let cw = cell_w as i32;
+    let ch_i = cell_h as i32;
+    let st = stride as i32;
+    let cx = x + cw / 2;
+    let cy = y + st / 2;
+    let t = (cell_w / 8).max(2) as i32;
+    let ht = (t + 1).min(cw / 3).max(2);
+    let half_t = t / 2;
+    let half_ht = ht / 2;
+
+    let arm = |pix: &mut [u32], left: bool, right: bool, up: bool, down: bool, thick: i32| {
+        let ht0 = thick / 2;
+        if left {
+            fill_rect(pix, pitch, w, h, x, cy - ht0, (cx - x) + thick - ht0, thick, fg);
+        }
+        if right {
+            fill_rect(pix, pitch, w, h, cx - ht0, cy - ht0, (x + cw) - (cx - ht0), thick, fg);
+        }
+        if up {
+            fill_rect(pix, pitch, w, h, cx - ht0, y, thick, (cy - y) + thick - ht0, fg);
+        }
+        if down {
+            fill_rect(pix, pitch, w, h, cx - ht0, cy - ht0, thick, (y + st) - (cy - ht0), fg);
+        }
+    };
+
+    match ch {
+        // Light & heavy box drawing
+        '─' | '━' => {
+            let th = if ch == '━' { ht } else { t };
+            fill_rect(pix, pitch, w, h, x, cy - th / 2, cw, th, fg);
+            true
+        }
+        '╌' | '┄' | '┈' => {
+            let seg = (cw / 3).max(2);
+            fill_rect(pix, pitch, w, h, x, cy - half_t, seg, t, fg);
+            fill_rect(pix, pitch, w, h, x + cw - seg, cy - half_t, seg, t, fg);
+            true
+        }
+        '│' | '┃' => {
+            let th = if ch == '┃' { ht } else { t };
+            fill_rect(pix, pitch, w, h, cx - th / 2, y, th, st, fg);
+            true
+        }
+        '┆' | '┊' | '╎' => {
+            let seg = (st / 3).max(3);
+            fill_rect(pix, pitch, w, h, cx - half_t, y + 1, t, seg, fg);
+            fill_rect(pix, pitch, w, h, cx - half_t, y + st - seg - 1, t, seg, fg);
+            true
+        }
+        '┌' => { arm(pix, false, true, false, true, t); true }
+        '┐' => { arm(pix, true, false, false, true, t); true }
+        '└' => { arm(pix, false, true, true, false, t); true }
+        '┘' => { arm(pix, true, false, true, false, t); true }
+        '├' => { arm(pix, false, true, true, true, t); true }
+        '┤' => { arm(pix, true, false, true, true, t); true }
+        '┬' => { arm(pix, true, true, false, true, t); true }
+        '┴' => { arm(pix, true, true, true, false, t); true }
+        '┼' => { arm(pix, true, true, true, true, t); true }
+        '┏' => { arm(pix, false, true, false, true, ht); true }
+        '┓' => { arm(pix, true, false, false, true, ht); true }
+        '┗' => { arm(pix, false, true, true, false, ht); true }
+        '┛' => { arm(pix, true, false, true, false, ht); true }
+        '┣' => { arm(pix, false, true, true, true, ht); true }
+        '┫' => { arm(pix, true, false, true, true, ht); true }
+        '┳' => { arm(pix, true, true, false, true, ht); true }
+        '┻' => { arm(pix, true, true, true, false, ht); true }
+        '╋' => { arm(pix, true, true, true, true, ht); true }
+        // Rounded corners with subtle 2px arc bevel connecting cleanly to neighbors
+        '╭' => {
+            fill_rect(pix, pitch, w, h, cx + 2, cy - half_t, (x + cw) - (cx + 2), t, fg);
+            fill_rect(pix, pitch, w, h, cx - half_t, cy + 2, t, (y + st) - (cy + 2), fg);
+            fill_rect(pix, pitch, w, h, cx, cy, t + 1, t + 1, fg);
+            true
+        }
+        '╮' => {
+            fill_rect(pix, pitch, w, h, x, cy - half_t, (cx - 1) - x, t, fg);
+            fill_rect(pix, pitch, w, h, cx - half_t, cy + 2, t, (y + st) - (cy + 2), fg);
+            fill_rect(pix, pitch, w, h, cx - t, cy, t + 1, t + 1, fg);
+            true
+        }
+        '╰' => {
+            fill_rect(pix, pitch, w, h, cx + 2, cy - half_t, (x + cw) - (cx + 2), t, fg);
+            fill_rect(pix, pitch, w, h, cx - half_t, y, t, (cy - 1) - y, fg);
+            fill_rect(pix, pitch, w, h, cx, cy - t, t + 1, t + 1, fg);
+            true
+        }
+        '╯' => {
+            fill_rect(pix, pitch, w, h, x, cy - half_t, (cx - 1) - x, t, fg);
+            fill_rect(pix, pitch, w, h, cx - half_t, y, t, (cy - 1) - y, fg);
+            fill_rect(pix, pitch, w, h, cx - t, cy - t, t + 1, t + 1, fg);
+            true
+        }
+        // Double box drawing
+        '═' => {
+            fill_rect(pix, pitch, w, h, x, cy - t - 1, cw, t, fg);
+            fill_rect(pix, pitch, w, h, x, cy + 1, cw, t, fg);
+            true
+        }
+        '║' => {
+            fill_rect(pix, pitch, w, h, cx - t - 1, y, t, st, fg);
+            fill_rect(pix, pitch, w, h, cx + 1, y, t, st, fg);
+            true
+        }
+        '╔' => { arm(pix, false, true, false, true, ht); true }
+        '╗' => { arm(pix, true, false, false, true, ht); true }
+        '╚' => { arm(pix, false, true, true, false, ht); true }
+        '╝' => { arm(pix, true, false, true, false, ht); true }
+        '╠' => { arm(pix, false, true, true, true, ht); true }
+        '╣' => { arm(pix, true, false, true, true, ht); true }
+        '╦' => { arm(pix, true, true, false, true, ht); true }
+        '╩' => { arm(pix, true, true, true, false, ht); true }
+        '╬' => { arm(pix, true, true, true, true, ht); true }
+        // Block elements (seamless across full cell_w x stride)
+        '█' => { fill_rect(pix, pitch, w, h, x, y, cw, st, fg); true }
+        '▀' => { fill_rect(pix, pitch, w, h, x, y, cw, st / 2, fg); true }
+        '▄' => { fill_rect(pix, pitch, w, h, x, y + st / 2, cw, st - st / 2, fg); true }
+        '▌' => { fill_rect(pix, pitch, w, h, x, y, cw / 2, st, fg); true }
+        '▐' => { fill_rect(pix, pitch, w, h, x + cw / 2, y, cw - cw / 2, st, fg); true }
+        c @ '\u{2581}'..='\u{2587}' => {
+            let frac = (c as u32 - 0x2580) as i32; // 1..7 eighths from bottom
+            let bh = (st * frac / 8).max(1);
+            fill_rect(pix, pitch, w, h, x, y + st - bh, cw, bh, fg);
+            true
+        }
+        c @ '\u{2589}'..='\u{258F}' => {
+            let frac = (0x2590 - c as u32) as i32; // 7..1 eighths from left
+            let bw = (cw * frac / 8).max(1);
+            fill_rect(pix, pitch, w, h, x, y, bw, st, fg);
+            true
+        }
+        '░' => { fill_rect(pix, pitch, w, h, x, y, cw, st, blend_rgb(fg, bg, 64)); true }
+        '▒' => { fill_rect(pix, pitch, w, h, x, y, cw, st, blend_rgb(fg, bg, 128)); true }
+        '▓' => { fill_rect(pix, pitch, w, h, x, y, cw, st, blend_rgb(fg, bg, 192)); true }
+        // Geometric triangles & bullets (Grok scroll arrows, bullets, prompt chevron)
+        '▲' | '▴' => {
+            let th = (ch_i * 5 / 10).max(6);
+            let top = y + (ch_i - th) / 2;
+            for r in 0..th {
+                let half = (r * (cw - 4) / (2 * th.max(1))).max(0);
+                fill_rect(pix, pitch, w, h, cx - half, top + r, half * 2 + 1, 1, fg);
+            }
+            true
+        }
+        '▼' | '▾' => {
+            let th = (ch_i * 5 / 10).max(6);
+            let top = y + (ch_i - th) / 2;
+            for r in 0..th {
+                let inv = th - 1 - r;
+                let half = (inv * (cw - 4) / (2 * th.max(1))).max(0);
+                fill_rect(pix, pitch, w, h, cx - half, top + r, half * 2 + 1, 1, fg);
+            }
+            true
+        }
+        '▶' | '▸' => {
+            let tw = (cw * 6 / 10).max(5);
+            let left = x + (cw - tw) / 2;
+            let mid_y = y + ch_i / 2;
+            for c_i in 0..tw {
+                let half = ((tw - 1 - c_i) * (ch_i * 4 / 10) / tw.max(1)).max(0);
+                fill_rect(pix, pitch, w, h, left + c_i, mid_y - half, 1, half * 2 + 1, fg);
+            }
+            true
+        }
+        '◀' | '◂' => {
+            let tw = (cw * 6 / 10).max(5);
+            let left = x + (cw - tw) / 2;
+            let mid_y = y + ch_i / 2;
+            for c_i in 0..tw {
+                let half = (c_i * (ch_i * 4 / 10) / tw.max(1)).max(0);
+                fill_rect(pix, pitch, w, h, left + c_i, mid_y - half, 1, half * 2 + 1, fg);
+            }
+            true
+        }
+        '❯' | '›' => {
+            let sz = (ch_i * 5 / 10).max(6);
+            let mid_y = y + ch_i / 2;
+            let half = sz / 2;
+            for i in 0..=half {
+                let px = cx - half / 2 + i * (cw / 3) / half.max(1);
+                fill_rect(pix, pitch, w, h, px, mid_y - half + i, t, t, fg);
+                fill_rect(pix, pitch, w, h, px, mid_y + half - i - half_t, t, t, fg);
+            }
+            true
+        }
+        '●' | '•' => {
+            let r = if ch == '●' { (cw / 3).max(3) } else { (cw / 4).max(2) };
+            let mid_y = y + ch_i / 2;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx * dx + dy * dy <= r * r {
+                        fill_rect(pix, pitch, w, h, cx + dx, mid_y + dy, 1, 1, fg);
+                    }
+                }
+            }
+            true
+        }
+        '○' => {
+            let r = (cw / 3).max(3);
+            let mid_y = y + ch_i / 2;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= r * r && d2 >= (r - 2).max(1) * (r - 2).max(1) {
+                        fill_rect(pix, pitch, w, h, cx + dx, mid_y + dy, 1, 1, fg);
+                    }
+                }
+            }
+            true
+        }
+        '·' => {
+            let d = (cw / 5).max(2);
+            fill_rect(pix, pitch, w, h, cx - d / 2, y + ch_i / 2 - d / 2, d, d, fg);
+            true
+        }
+        '▪' | '▫' => {
+            let d = (cw * 4 / 10).max(4);
+            let bx = cx - d / 2;
+            let by = y + ch_i / 2 - d / 2;
+            if ch == '▪' {
+                fill_rect(pix, pitch, w, h, bx, by, d, d, fg);
+            } else {
+                fill_rect(pix, pitch, w, h, bx, by, d, 1, fg);
+                fill_rect(pix, pitch, w, h, bx, by + d - 1, d, 1, fg);
+                fill_rect(pix, pitch, w, h, bx, by, 1, d, fg);
+                fill_rect(pix, pitch, w, h, bx + d - 1, by, 1, d, fg);
+            }
+            true
+        }
+        // Braille patterns U+2800..U+28FF (spinners & ASCII-art logos)
+        c @ '\u{2800}'..='\u{28FF}' => {
+            let b = c as u32 - 0x2800;
+            if b == 0 {
+                return true;
+            }
+            let dot = (cw / 5).max(2);
+            let col0 = x + cw / 4 - dot / 2;
+            let col1 = x + (cw * 3) / 4 - dot / 2;
+            let ys = [
+                y + ch_i / 8,
+                y + (ch_i * 3) / 8,
+                y + (ch_i * 5) / 8,
+                y + (ch_i * 7) / 8,
+            ];
+            let bits = [
+                (0x01, col0, ys[0]),
+                (0x02, col0, ys[1]),
+                (0x04, col0, ys[2]),
+                (0x40, col0, ys[3]),
+                (0x08, col1, ys[0]),
+                (0x10, col1, ys[1]),
+                (0x20, col1, ys[2]),
+                (0x80, col1, ys[3]),
+            ];
+            for (mask, dx, dy) in bits {
+                if b & mask != 0 {
+                    fill_rect(pix, pitch, w, h, dx, dy - dot / 2, dot, dot, fg);
+                }
+            }
+            true
+        }
+        _ => {
+            let _ = half_ht;
+            false
+        }
+    }
+}
 
 // Power management: short press toggles blank; hold >= 1.2s shuts down; 60s idle blanks non-Desktop modes.
 const POWER_HOLD: Duration = Duration::from_millis(1200);
@@ -959,28 +1281,41 @@ impl<'a> Render<'a> {
         area_top: usize,
         scale: usize,
         blink_on: bool,
-        x_off: usize,
+        cg: CellGeom,
     ) {
         let (w, h) = (self.w, self.h);
-        let cell_w = 6 * scale;
-        let cell_h = 8 * scale;
-        let stride = cell_h + ROW_GAP;
+        let cell_w = cg.cell_w;
+        let cell_h = cg.cell_h;
+        let stride = cg.stride;
+        let x_off = cg.x_off;
+        let outer_bg = t.canvas_bg();
+        let grid_w = t.cols * cell_w;
+        let narrow_px = (cell_h as f32 * 0.84).max(12.0);
+        let wide_px = (cell_h as f32 * 0.90).max(14.0);
+
         for row in 0..t.rows {
             if !t.row_dirty()[row] {
                 continue;
             }
             let y = area_top + row * stride;
-            fill_rect(
-                pix,
-                self.pitch,
-                w,
-                h,
-                x_off as i32,
-                y as i32,
-                (w - 2 * x_off) as i32,
-                stride as i32,
-                BG,
-            );
+            // Paint side margins smoothly with the active TUI canvas background
+            if x_off > 0 {
+                fill_rect(pix, self.pitch, w, h, 0, y as i32, x_off as i32, stride as i32, outer_bg);
+            }
+            let right_x = x_off + grid_w;
+            if right_x < w {
+                fill_rect(
+                    pix,
+                    self.pitch,
+                    w,
+                    h,
+                    right_x as i32,
+                    y as i32,
+                    (w - right_x) as i32,
+                    stride as i32,
+                    outer_bg,
+                );
+            }
             let line = t.render_line(row);
             let mut x = x_off;
             for cell in &line {
@@ -988,63 +1323,48 @@ impl<'a> Render<'a> {
                     x += cell_w;
                     continue;
                 }
+                let is_wide = cjk::char_width(cell.ch) == 2;
+                let wcells = if is_wide { 2 * cell_w } else { cell_w };
+                let (mut fg, mut bg) = (cell.fg, cell.bg);
+                if cell.attrs & term::ATTR_INVERSE != 0 {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let bold = cell.attrs & term::ATTR_BOLD != 0;
+                if cell.attrs & term::ATTR_DIM != 0 {
+                    fg = blend_rgb(fg, bg, 145);
+                } else if bold && fg == term::DEFAULT_FG {
+                    fg = WHITE;
+                }
+
+                // Full-stride cell background fill so dark TUI cards & selections have zero gaps.
+                fill_rect(pix, self.pitch, w, h, x as i32, y as i32, wcells as i32, stride as i32, bg);
+
                 if cell.ch != ' ' {
-                    let mut c = match cell.style {
-                        Style::Normal => GREEN,
-                        Style::Bright => WHITE,
-                        Style::Inverse => GREEN,
-                    };
-                    if matches!(cell.style, Style::Inverse) {
-                        let wcells = if cjk::char_width(cell.ch) == 2 {
-                            2 * cell_w
-                        } else {
-                            cell_w
-                        };
-                        fill_rect(
-                            pix,
-                            self.pitch,
-                            w,
-                            h,
-                            x as i32,
-                            y as i32,
-                            wcells as i32,
-                            cell_h as i32,
-                            GREEN,
-                        );
-                        c = BG;
-                    }
-                    if cjk::char_width(cell.ch) == 2
-                        && cjk::draw(
-                            pix,
-                            self.pitch,
-                            w,
-                            h,
-                            x as i32,
-                            y as i32,
-                            2 * cell_w,
-                            cell_h,
-                            cell_h as f32,
-                            cell.ch,
-                            c,
+                    if !is_wide
+                        && draw_tui_special_glyph(
+                            pix, self.pitch, w, h, x as i32, y as i32, cell_w, cell_h, stride,
+                            cell.ch, fg, bg,
                         )
                     {
-                    } else if (cell.ch as u32) >= 0x80
-                        && cjk::draw(
-                            pix,
-                            self.pitch,
-                            w,
-                            h,
-                            x as i32,
-                            y as i32,
-                            cell_w,
-                            cell_h,
-                            cell_h as f32 * 0.8,
-                            cell.ch,
-                            c,
-                        )
-                    {
+                    } else if cjk::draw_mono_cell(
+                        pix,
+                        self.pitch,
+                        w,
+                        h,
+                        x as i32,
+                        y as i32,
+                        wcells,
+                        stride,
+                        if is_wide { wide_px } else { narrow_px },
+                        cell.ch,
+                        bold,
+                        fg,
+                    ) {
                     } else {
                         let g = glyph(self.font, cell.ch);
+                        let bmp_sc = (cell_w / 6).max(1).min(scale.max(1));
+                        let bx = x + cell_w.saturating_sub(5 * bmp_sc) / 2;
+                        let by = y + stride.saturating_sub(8 * bmp_sc) / 2;
                         for r in 0..8 {
                             for col in 0..5 {
                                 if g[r] & (0x10 >> col) != 0 {
@@ -1053,16 +1373,30 @@ impl<'a> Render<'a> {
                                         self.pitch,
                                         w,
                                         h,
-                                        (x + col * scale) as i32,
-                                        (y + r * scale) as i32,
-                                        scale as i32,
-                                        scale as i32,
-                                        c,
+                                        (bx + col * bmp_sc) as i32,
+                                        (by + r * bmp_sc) as i32,
+                                        bmp_sc as i32,
+                                        bmp_sc as i32,
+                                        fg,
                                     );
                                 }
                             }
                         }
                     }
+                }
+
+                if cell.attrs & term::ATTR_UNDERLINE != 0 {
+                    fill_rect(
+                        pix,
+                        self.pitch,
+                        w,
+                        h,
+                        x as i32,
+                        (y + stride.saturating_sub(3)) as i32,
+                        wcells as i32,
+                        2,
+                        fg,
+                    );
                 }
                 x += cell_w;
             }
@@ -1073,10 +1407,10 @@ impl<'a> Render<'a> {
                     w,
                     h,
                     (x_off + t.cursor_x * cell_w) as i32,
-                    (y + cell_h - 2) as i32,
-                    cell_w as i32,
-                    2,
-                    GREEN,
+                    (y + 2) as i32,
+                    3,
+                    stride.saturating_sub(4) as i32,
+                    WHITE,
                 );
             }
         }
@@ -1218,20 +1552,39 @@ fn host_ppm(out: &str) {
 
     let area_top0 = tui_bar_h + 16;
     let area_h0 = KeyboardMode::Tui.top_y(&kg).saturating_sub(area_top0);
-    let sc0 = 4usize;
-    let mut t = Term::new((w - 2 * kb::KB_M) / (6 * sc0), (area_h0 / (8 * sc0 + ROW_GAP)).max(4));
+    let sc0: usize = std::env::var("AGINX_TERM_PPM_SCALE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    let cg0 = term_cell_geom(w, sc0);
+    let cols0: usize = std::env::var("AGINX_TERM_PPM_COLS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| (w.saturating_sub(2 * cg0.x_off) / cg0.cell_w).max(20));
+    let rows0: usize = std::env::var("AGINX_TERM_PPM_ROWS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| (area_h0 / cg0.stride).max(4));
+    let mut t = Term::new(cols0, rows0);
     let mut parser = vte::Parser::new();
-    let demo_owned = std::env::var("AGINX_TERM_PPM_DEMO").unwrap_or_else(|_| {
-        "root@baize:~# uname -a\r\nLinux baize 5.4.61-android13 aarch64\r\nroot@baize:~# \x1b[1mecho '你好，白泽'\x1b[0m\r\n你好，白泽 — 原生终端在线\r\nroot@baize:~# ".to_string()
-    });
-    for &b in demo_owned.as_bytes() {
+    let demo_bytes: Vec<u8> = if let Ok(path) = std::env::var("AGINX_TERM_PPM_FILE") {
+        std::fs::read(&path).unwrap_or_default()
+    } else {
+        std::env::var("AGINX_TERM_PPM_DEMO")
+            .unwrap_or_else(|_| {
+                "root@baize:~# uname -a\r\nLinux baize 5.4.61-android13 aarch64\r\nroot@baize:~# \x1b[1mecho '你好，白泽'\x1b[0m\r\n你好，白泽 — 原生终端在线\r\nroot@baize:~# ".to_string()
+            })
+            .into_bytes()
+    };
+    for &b in &demo_bytes {
         parser.advance(&mut t, b);
     }
+    let title0 = std::env::var("AGINX_TERM_PPM_TITLE").unwrap_or_else(|_| "终端".into());
     let dictation = DictationController::new();
     let mut pix = vec![0u32; pitch * h];
-    fill_rect(&mut pix, pitch, w, h, 0, 0, w as i32, h as i32, BG);
-    r.tui_toolbar(&mut pix, tui_bar_h, "终端", true, &cfg);
-    r.terminal(&mut pix, &t, area_top0, sc0, true, kb::KB_M);
+    fill_rect(&mut pix, pitch, w, h, 0, 0, w as i32, h as i32, t.canvas_bg());
+    r.tui_toolbar(&mut pix, tui_bar_h, &title0, true, &cfg);
+    r.terminal(&mut pix, &t, area_top0, sc0, true, cg0);
     ime_ui::paint_keyboard(
         &mut pix,
         pitch,
@@ -1261,7 +1614,7 @@ fn host_ppm(out: &str) {
         let mut pix_ime = vec![0u32; pitch * h];
         fill_rect(&mut pix_ime, pitch, w, h, 0, 0, w as i32, h as i32, cfg.palette().bg);
         r.tui_toolbar(&mut pix_ime, tui_bar_h, "白泽 · 输入法预览", true, &cfg);
-        r.terminal(&mut pix_ime, &t, area_top0, sc0, true, kb::KB_M);
+        r.terminal(&mut pix_ime, &t, area_top0, sc0, true, cg0);
         ime_ui::paint_keyboard(
             &mut pix_ime,
             pitch,
@@ -1601,12 +1954,20 @@ fn main() {
 
     let mut scale = 5usize;
     let tui_bar_h = tui_toolbar_height(h);
-    let area_top = tui_bar_h + 16;
+    let area_top = tui_bar_h + 12;
     let area_bottom = |vis: bool| if vis { KeyboardMode::Tui.top_y(&kg) } else { h - 24 };
-    let rows_for = |vis: bool, sc: usize| ((area_bottom(vis) - area_top) / (8 * sc + ROW_GAP)).max(4);
-    let cols_for = |sc: usize| ((w - 2 * kb::KB_M) / (6 * sc)).max(20);
+    let rows_for = |vis: bool, sc: usize| {
+        let cg = term_cell_geom(w, sc);
+        ((area_bottom(vis).saturating_sub(area_top)) / cg.stride).max(4)
+    };
+    let cols_for = |sc: usize| {
+        let cg = term_cell_geom(w, sc);
+        (w.saturating_sub(2 * cg.x_off) / cg.cell_w).max(20)
+    };
     let mut term_cols = cols_for(scale);
     let mut kb_visible = false;
+    let mut tui_scroll_accum: isize = 0;
+    let mut sync_wait_since: Option<Instant> = None;
 
     let mut term = Term::new(term_cols, rows_for(kb_visible, scale));
     let mut parser = vte::Parser::new();
@@ -1689,9 +2050,10 @@ fn main() {
             }
             Mode::Eye => r.eye(buf, &voice, &lg),
             Mode::TuiApp(sess) => {
-                fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, BG);
+                let cg = term_cell_geom(w, scale);
+                fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, term.canvas_bg());
                 r.tui_toolbar(buf, tui_bar_h, &sess.title, kb_visible, &phone_shell.cfg);
-                r.terminal(buf, &term, area_top, scale, true, lg.m);
+                r.terminal(buf, &term, area_top, scale, true, cg);
             }
         }
         if kb_visible {
@@ -1789,7 +2151,9 @@ fn main() {
             nfds += 1;
         }
 
-        let timeout: libc::c_int = if redraw {
+        let timeout: libc::c_int = if matches!(mode, Mode::TuiApp(_)) && term.sync_output {
+            10
+        } else if redraw {
             0
         } else if held.is_some() || power_down.is_some() {
             30
@@ -1826,6 +2190,7 @@ fn main() {
                                 down_y = y;
                                 slide_dx = 0;
                                 slide_dy = 0;
+                                tui_scroll_accum = 0;
                                 voice_bar_hold = false;
                                 match &mut mode {
                                     Mode::Desktop => {
@@ -2267,16 +2632,51 @@ fn main() {
                                             }
                                         }
                                     }
-                                    Mode::TuiApp(_) => {
+                                    Mode::TuiApp(sess) => {
                                         let kb_bot = if kb_visible {
                                             KeyboardMode::Tui.top_y(&kg)
                                         } else {
                                             h
                                         };
                                         if down_y < kb_bot {
-                                            let lines = dy / (8 * scale) as isize;
+                                            let cg = term_cell_geom(w, scale);
+                                            tui_scroll_accum = tui_scroll_accum.saturating_add(dy);
+                                            let step = cg.stride as isize;
+                                            let lines = tui_scroll_accum / step;
                                             if lines != 0 {
-                                                term.scroll_view(lines);
+                                                tui_scroll_accum -= lines * step;
+                                                if term.is_alt_screen() {
+                                                    let wheel_up = lines > 0;
+                                                    let count = lines.unsigned_abs().min(6);
+                                                    let col = (term.cols / 2).max(1);
+                                                    let row = (term.rows / 2).max(1);
+                                                    for _ in 0..count {
+                                                        if term.mouse_tracking {
+                                                            let btn = if wheel_up { 64 } else { 65 };
+                                                            if term.mouse_sgr {
+                                                                let seq = format!("\x1b[<{btn};{col};{row}M");
+                                                                let _ = sess.child.master.write_all(seq.as_bytes());
+                                                            } else {
+                                                                let raw = [
+                                                                    0x1b,
+                                                                    b'[',
+                                                                    b'M',
+                                                                    (btn + 32) as u8,
+                                                                    (col.min(223) + 32) as u8,
+                                                                    (row.min(223) + 32) as u8,
+                                                                ];
+                                                                let _ = sess.child.master.write_all(&raw);
+                                                            }
+                                                        } else {
+                                                            let ev = InputEvent::Key(input::KeyEvent::Arrow(
+                                                                if wheel_up { input::Dir::Up } else { input::Dir::Down },
+                                                            ));
+                                                            inject_child(&mut sess.child, &mut term, &mut parser, &ev);
+                                                        }
+                                                    }
+                                                } else {
+                                                    term.scroll_view(lines);
+                                                }
                                                 redraw = true;
                                             }
                                         }
@@ -2725,8 +3125,15 @@ fn main() {
         }
         web_ime_was_active = web_ime_now;
 
-        // 9. Present frame
-        if !blanked && (redraw || term.dirty) {
+        // 9. Present frame (honor synchronized output ?2026h for up to 40ms to prevent TUI tearing)
+        let sync_hold = if matches!(mode, Mode::TuiApp(_)) && term.sync_output {
+            let started = *sync_wait_since.get_or_insert_with(Instant::now);
+            started.elapsed() < Duration::from_millis(40)
+        } else {
+            sync_wait_since = None;
+            false
+        };
+        if !blanked && !sync_hold && (redraw || term.dirty) {
             term.dirty = false;
             let r = Render { font: &font, w, h, pitch };
             let buf = &mut canvas[..];
@@ -2802,7 +3209,54 @@ fn main() {
                     }
                 }
                 Mode::TuiApp(sess) => {
-                    r.terminal(buf, &term, area_top, scale, blink_on, lg.m);
+                    let cg = term_cell_geom(w, scale);
+                    let outer_bg = term.canvas_bg();
+                    if kb_dirty {
+                        let term_bot = area_bottom(kb_visible);
+                        fill_rect(
+                            buf,
+                            pitch,
+                            w,
+                            h,
+                            0,
+                            tui_bar_h as i32,
+                            w as i32,
+                            term_bot.saturating_sub(tui_bar_h) as i32,
+                            outer_bg,
+                        );
+                        term.mark_all();
+                    } else {
+                        // Keep top & bottom micro-padding strips matched to TUI background
+                        if area_top > tui_bar_h {
+                            fill_rect(
+                                buf,
+                                pitch,
+                                w,
+                                h,
+                                0,
+                                tui_bar_h as i32,
+                                w as i32,
+                                (area_top - tui_bar_h) as i32,
+                                outer_bg,
+                            );
+                        }
+                        let grid_bot = area_top + term.rows * cg.stride;
+                        let term_bot = area_bottom(kb_visible);
+                        if term_bot > grid_bot {
+                            fill_rect(
+                                buf,
+                                pitch,
+                                w,
+                                h,
+                                0,
+                                grid_bot as i32,
+                                w as i32,
+                                (term_bot - grid_bot) as i32,
+                                outer_bg,
+                            );
+                        }
+                    }
+                    r.terminal(buf, &term, area_top, scale, blink_on, cg);
                     if kb_dirty {
                         r.tui_toolbar(buf, tui_bar_h, &sess.title, kb_visible, &phone_shell.cfg);
                         if kb_visible {

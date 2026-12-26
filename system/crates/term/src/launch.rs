@@ -14,14 +14,13 @@ pub fn scale_for(bin: &str) -> usize {
 }
 
 pub struct Geom {
-    pub m: usize,
     pub w: usize,
     pub h: usize,
 }
 
 impl Geom {
     pub fn new(w: usize, h: usize) -> Geom {
-        Geom { m: 28, w, h }
+        Geom { w, h }
     }
 
     /// Fullscreen eye viewfinder box `(0, 0, w, h)`.
