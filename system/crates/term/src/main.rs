@@ -3426,6 +3426,14 @@ fn main() {
                                 diting.handle_touch("down", x, y, h);
                                 consumed = true;
                                 redraw = true;
+                            } else if matches!(mode, Mode::Talk | Mode::Home)
+                                && phone_shell.is_active()
+                                && phone_shell.handle_reply_overlay_tap(x, y)
+                            {
+                                // Topmost modal layer: consumes touch strictly so underlying
+                                // action pills / widgets / voice bar can NEVER click through.
+                                consumed = true;
+                                redraw = true;
                             } else if let Some((idx, act)) = phone_act {
                                 if !act.app.is_empty() {
                                     if let Err(e) = diting.open_app(
@@ -3437,21 +3445,11 @@ fn main() {
                                         &phone_shell.cfg,
                                     ) {
                                         eprintln!("aginx-term: diting open_app failed: {e}");
-                                        if !act.prompt.is_empty() {
-                                            phone_shell.trigger_action(Some(idx), &act);
-                                        } else {
-                                            phone_shell.show_notice("微应用引擎未就绪，等待 diting 升级");
-                                        }
+                                        phone_shell.show_notice("微应用合成器未就绪 (/run/diting-ui.sock)");
                                     }
                                 } else {
                                     phone_shell.trigger_action(Some(idx), &act);
                                 }
-                                consumed = true;
-                                redraw = true;
-                            } else if matches!(mode, Mode::Talk | Mode::Home)
-                                && phone_shell.is_active()
-                                && phone_shell.dismiss_reply_if_tapped(y, h)
-                            {
                                 consumed = true;
                                 redraw = true;
                             } else if let Some(wact) = phone_widget {

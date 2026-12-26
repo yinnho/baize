@@ -844,6 +844,22 @@ impl PhoneLayout {
         let sum_flex: u32 = flexes.iter().sum();
 
         let mut final_heights = base_heights.clone();
+        let mut top_content_spacer = 0usize;
+        let mut footer_dock_spacer = 0usize;
+        let mut footer_start = blocks.len();
+        while footer_start > 0
+            && matches!(
+                blocks[footer_start - 1].kind.as_str(),
+                "action_grid" | "voice_bar"
+            )
+        {
+            footer_start -= 1;
+        }
+        let first_content_idx = blocks
+            .iter()
+            .position(|b| b.kind != "status_bar")
+            .unwrap_or(0);
+
         if sum_base + total_gaps < avail_h {
             let extra = avail_h - (sum_base + total_gaps);
             if sum_flex > 0 {
@@ -852,6 +868,13 @@ impl PhoneLayout {
                         final_heights[i] += extra * (flexes[i] as usize) / (sum_flex as usize);
                     }
                 }
+            } else if footer_start > first_content_idx && footer_start < blocks.len() {
+                // Layouts without explicit `flex` blocks (e.g. Zen Clock):
+                // gently lift hero content off the top bar and dock trailing controls
+                // (`action_grid` + `voice_bar`) cleanly into the bottom thumb zone so
+                // controls never crowd into mid-screen or collide with overlays.
+                top_content_spacer = (extra * 26 / 100).min(h * 10 / 100);
+                footer_dock_spacer = extra.saturating_sub(top_content_spacer);
             }
         } else if sum_base + total_gaps > avail_h && sum_base > 0 {
             // Gracefully scale down proportional heights on shorter screens (e.g. 720x1280)
@@ -869,6 +892,12 @@ impl PhoneLayout {
         let mut cur_y = top_pad;
 
         for (i, b) in blocks.iter().enumerate() {
+            if i == first_content_idx && top_content_spacer > 0 {
+                cur_y += top_content_spacer;
+            }
+            if i == footer_start && footer_dock_spacer > 0 {
+                cur_y += footer_dock_spacer;
+            }
             let bh = final_heights[i];
             if bh == 0 {
                 block_rects.push(Rect { x: pad, y: cur_y, w: usable_w, h: 0 });
@@ -932,24 +961,21 @@ impl PhoneLayout {
             cur_y += bh + gap;
         }
 
-        // Reply Sheet overlay bounds (for layouts without an inline `chat_feed`)
-        let sheet_top = (h * 40 / 100).max(top_pad + 120);
-        let sheet_bot = action_rects
-            .first()
-            .map(|r| r.y.saturating_sub(gap))
-            .or_else(|| voice_dock.map(|r| r.y.saturating_sub(gap)))
-            .unwrap_or(h * 84 / 100);
+        // Full modal Reply Sheet overlay bounds (independent of underlying block positions;
+        // rendered over a full-screen dim scrim so underlying controls never bleed or collide).
+        let sheet_top = (h * 18 / 100).max(top_pad + 92);
+        let sheet_bot = (h * 86 / 100).min(h.saturating_sub(bot_pad + 44));
         let reply_sheet = Rect {
             x: pad,
             y: sheet_top,
             w: usable_w,
-            h: sheet_bot.saturating_sub(sheet_top).max(240),
+            h: sheet_bot.saturating_sub(sheet_top).max(320),
         };
-        let dp_w = (w * 105 / 1000).clamp(84, 118);
-        let dp_h = (h * 20 / 1000).clamp(36, 48);
+        let dp_w = (w * 150 / 1000).clamp(118, 176);
+        let dp_h = (h * 26 / 1000).clamp(44, 62);
         let dismiss_pill = Rect {
             x: reply_sheet.x + reply_sheet.w.saturating_sub(dp_w + 24),
-            y: reply_sheet.y + 22,
+            y: reply_sheet.y + 34,
             w: dp_w,
             h: dp_h,
         };
@@ -1044,6 +1070,19 @@ pub(crate) fn blend_rgb(dst: u32, src: u32, alpha: u32) -> u32 {
     let ng = (dg + (((sg - dg) * a + 128) >> 8)).clamp(0, 255) as u32;
     let nb = (db + (((sb - db) * a + 128) >> 8)).clamp(0, 255) as u32;
     (nr << 16) | (ng << 8) | nb
+}
+
+/// Full-screen translucent modal backdrop scrim separating floating modals from home controls.
+fn fill_scrim(pix: &mut [u32], pitch: usize, w: usize, h: usize, tint: u32, alpha: u32) {
+    for y in 0..h {
+        let row_off = y * pitch;
+        if row_off + w > pix.len() {
+            break;
+        }
+        for px in &mut pix[row_off..row_off + w] {
+            *px = blend_rgb(*px, tint, alpha);
+        }
+    }
 }
 
 #[inline(always)]
@@ -1688,12 +1727,6 @@ pub fn render_phone_shell(
         if rect.h == 0 {
             continue;
         }
-        // When a non-chat layout displays the floating Reply Sheet, skip hidden middle blocks
-        if show_reply_overlay
-            && matches!(block.kind.as_str(), "metric_row" | "widgets" | "quote")
-        {
-            continue;
-        }
 
         match block.kind.as_str() {
             "status_bar" => {
@@ -1758,9 +1791,15 @@ pub fn render_phone_shell(
         }
     }
 
-    // 3. Floating Glass Reply Sheet (when layout does NOT have an inline `chat_feed`)
+    // 3. Full Modal Floating Reply Sheet (when layout does NOT have an inline `chat_feed`)
     if show_reply_overlay {
         if let Some(reply) = meta.reply_body {
+            let (scrim_tint, scrim_alpha) = if pal.is_light {
+                (0x000F_172A, 150)
+            } else {
+                (0x0002_0408, 212)
+            };
+            fill_scrim(pix, pitch, w, h, scrim_tint, scrim_alpha);
             render_reply_sheet(
                 pix, pitch, w, h, font, cfg, meta, &pal,
                 layout.reply_sheet, layout.dismiss_pill, reply, primary_glow, text_sf,
@@ -1779,6 +1818,7 @@ pub fn render_phone_shell(
 
     // 5. Optional High-Risk Approval Modal Overlay (always owned by Phone Shell / Safe Shell)
     if let Some(ap) = meta.approval {
+        fill_scrim(pix, pitch, w, h, 0x0002_0408, 215);
         render_approval_modal(
             pix, pitch, w, h, font, &pal, &layout, ap, pad, card_r, sf,
         );
@@ -2560,42 +2600,55 @@ fn render_reply_sheet(
     cfg: &PhoneUiConfig, meta: &FrameMeta<'_>, pal: &Palette,
     sheet: Rect, dp: Rect, reply: &str, primary_glow: u32, sf: f32,
 ) {
-    let r = if pal.style == VisualStyle::Cyber { (14.0 * sf) as usize } else { (34.0 * sf) as usize };
+    let r = if pal.style == VisualStyle::Cyber { (16.0 * sf) as usize } else { (38.0 * sf) as usize };
     fill_glass_rect(
         pix, pitch, w, h, sheet, r,
-        pal.card_top, pal.card_bot, primary_glow, pal.border_lo, 244, Some(primary_glow),
+        pal.card_top, pal.card_bot, primary_glow, pal.border_hi, 253, Some(primary_glow),
     );
+    // Top modal drag-handle pill
+    let handle_w = (88.0 * sf).round() as usize;
+    let handle_h = 6usize;
+    fill_glass_rect(
+        pix, pitch, w, h,
+        Rect { x: sheet.x + sheet.w.saturating_sub(handle_w) / 2, y: sheet.y + 14, w: handle_w, h: handle_h },
+        3, pal.border_hi, pal.border_hi, pal.border_hi, pal.border_hi, 180, None,
+    );
+
     let hdr_mid = dp.y + dp.h / 2;
-    fill_circle_aa(pix, pitch, w, h, (sheet.x + (32.0 * sf) as usize) as f32, hdr_mid as f32, 6.0 * sf, primary_glow, 255);
+    fill_circle_aa(pix, pitch, w, h, (sheet.x + (32.0 * sf) as usize) as f32, hdr_mid as f32, 6.5 * sf, primary_glow, 255);
     let hdr_title = format!("{} · {}", cfg.theme.persona_label, meta.telemetry.model_tag);
     ui_text(
         pix, pitch, w, h, font,
-        (sheet.x + (50.0 * sf) as usize) as i32,
+        (sheet.x + (52.0 * sf) as usize) as i32,
         (hdr_mid as f32 - 27.0 * sf * 0.56) as i32,
         &hdr_title, 27.0 * sf, 0, true, primary_glow,
     );
-    fill_glass_rect(pix, pitch, w, h, dp, dp.h / 2, pal.pill_top, pal.pill_bot, pal.border_hi, pal.border_lo, 220, None);
-    let dp_px = (20.0 * sf).min((dp.h as f32) * 0.62);
+    fill_glass_rect(
+        pix, pitch, w, h, dp, dp.h / 2,
+        pal.pill_top, pal.pill_bot, primary_glow, pal.border_hi, 245, Some(primary_glow),
+    );
+    let dp_px = (22.0 * sf).min((dp.h as f32) * 0.54);
     ui_text_centered(
         pix, pitch, w, h, font,
         (dp.x + dp.w / 2) as i32,
         (dp.y as f32 + (dp.h as f32 - dp_px) * 0.44) as i32,
-        "收起", dp_px, 1, true, pal.ink_sub,
+        "X 收起", dp_px, 1, true, pal.ink,
     );
 
     let div_y = dp.y + dp.h + (16.0 * sf) as usize;
     fill_rect(pix, pitch, w, h, (sheet.x + (28.0 * sf) as usize) as i32, div_y as i32, sheet.w.saturating_sub((56.0 * sf) as usize) as i32, 1, pal.border_lo);
 
-    let mut body_y = div_y + (18.0 * sf) as usize;
+    let mut body_y = div_y + (20.0 * sf) as usize;
     if let Some(pe) = meta.prompt_echo {
         let clipped: String = format!("问：{pe}").chars().take(34).collect();
         ui_text(pix, pitch, w, h, font, (sheet.x + (30.0 * sf) as usize) as i32, body_y as i32, &clipped, 20.0 * sf, 0, false, pal.dim);
-        body_y += (36.0 * sf) as usize;
+        body_y += (38.0 * sf) as usize;
     }
 
+    let footer_h = (54.0 * sf).round() as usize;
     let px_body = 26.0 * sf;
     let line_h = (42.0 * sf).round() as usize;
-    let avail_h = (sheet.y + sheet.h).saturating_sub(body_y + (24.0 * sf) as usize);
+    let avail_h = (sheet.y + sheet.h).saturating_sub(body_y + footer_h);
     let styled = wrap_styled_lines(reply, sheet.w.saturating_sub((64.0 * sf) as usize) as i32, px_body, (avail_h / line_h).max(2));
     for (i, line) in styled.iter().enumerate() {
         let ly = body_y + i * line_h;
@@ -2606,6 +2659,14 @@ fn render_reply_sheet(
         }
         ui_text(pix, pitch, w, h, font, tx, ly as i32, &line.text, px_body, 0, line.is_heading, if line.is_heading { pal.ink } else { pal.ink_sub });
     }
+
+    let hint_y = sheet.y + sheet.h.saturating_sub((38.0 * sf).round() as usize);
+    ui_text_centered(
+        pix, pitch, w, h, font,
+        (sheet.x + sheet.w / 2) as i32,
+        hint_y as i32,
+        "轻点「收起」或空白处关闭浮窗", 18.0 * sf, 0, false, pal.dim,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2952,7 +3013,21 @@ impl PhoneShellRuntime {
         changed
     }
 
+    /// True when the full-modal floating Reply Sheet is currently displayed above the home screen.
+    pub fn is_reply_overlay_open(&self) -> bool {
+        if self.cfg.layout.has_chat_feed() {
+            return false;
+        }
+        self.shared
+            .lock()
+            .map(|st| st.reply_body.is_some())
+            .unwrap_or(false)
+    }
+
     pub fn hit_action(&self, x: usize, y: usize) -> Option<(usize, QuickAction)> {
+        if self.is_reply_overlay_open() {
+            return None;
+        }
         let layout = self.last_layout.as_ref()?;
         for (i, r) in layout.action_rects.iter().enumerate() {
             if r.contains(x, y) {
@@ -2963,8 +3038,11 @@ impl PhoneShellRuntime {
     }
 
     pub fn hit_widget_action(&self, x: usize, y: usize) -> Option<QuickAction> {
+        if self.is_reply_overlay_open() {
+            return None;
+        }
         if let Ok(st) = self.shared.lock() {
-            if st.busy || (st.reply_body.is_some() && !self.cfg.layout.has_chat_feed()) {
+            if st.busy {
                 return None;
             }
         }
@@ -2989,25 +3067,38 @@ impl PhoneShellRuntime {
         None
     }
 
-    pub fn dismiss_reply_if_tapped(&mut self, y: usize, h: usize) -> bool {
-        if self.cfg.layout.has_chat_feed() {
+    /// Strict modal touch capture for the floating Reply Sheet.
+    ///
+    /// When the overlay is open, ALWAYS returns `true` so touches NEVER click through
+    /// to underlying `action_grid`, `widgets`, or `voice_bar` buttons.
+    /// - Tapping the `X 收起` pill (with generous thumb padding) always dismisses.
+    /// - When idle (`!busy`), tapping anywhere (sheet or dimmed backdrop) dismisses.
+    pub fn handle_reply_overlay_tap(&mut self, x: usize, y: usize) -> bool {
+        if !self.is_reply_overlay_open() {
             return false;
         }
-        let in_sheet = self
-            .last_layout
-            .as_ref()
-            .map(|l| y >= l.reply_sheet.y && y <= l.reply_sheet.y + l.reply_sheet.h)
-            .unwrap_or(y >= h * 38 / 100 && y <= h * 80 / 100);
+        let hit_dismiss = self.last_layout.as_ref().map_or(false, |l| {
+            let pad = 28usize;
+            let x0 = l.dismiss_pill.x.saturating_sub(pad);
+            let y0 = l.dismiss_pill.y.saturating_sub(pad);
+            x >= x0
+                && x <= l.dismiss_pill.x + l.dismiss_pill.w + pad
+                && y >= y0
+                && y <= l.dismiss_pill.y + l.dismiss_pill.h + pad
+        });
         if let Ok(mut st) = self.shared.lock() {
-            if !st.busy && st.reply_body.is_some() && in_sheet {
+            if st.reply_body.is_some() && (hit_dismiss || !st.busy) {
                 st.reply_body = None;
                 st.prompt_echo = None;
                 st.live_line = None;
                 st.dirty = true;
-                return true;
             }
         }
-        false
+        true
+    }
+
+    pub fn dismiss_reply_if_tapped(&mut self, y: usize, _h: usize) -> bool {
+        self.handle_reply_overlay_tap(0, y)
     }
 
     /// Hit-test the declarative bottom Voice Bar / Voice Orb with generous thumb padding.
@@ -3965,6 +4056,141 @@ variant = "orb"
         assert!(rt.try_instant_local_command("把字号放大一点然后查天气").is_none());
         assert!(rt.try_instant_local_command("明天上海天气怎么样").is_none());
         assert!(rt.try_instant_local_command("帮我做一个数独小游戏放在主屏上").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zen_layout_docks_footer_and_modal_reply_blocks_clickthrough() {
+        let dir = std::env::temp_dir().join(format!("baize-modal-zorder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let voice_dir = dir.join("voice");
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::create_dir_all(&voice_dir).unwrap();
+        // Exact Zen layout (no flex blocks) + 4 actions (2 rows in 3 cols, matching redfin!)
+        fs::write(
+            dir.join("ui/layout.toml"),
+            r#"
+style = "zen"
+[[block]]
+type = "status_bar"
+variant = "minimal"
+[[block]]
+type = "clock_hero"
+size = "lg"
+[[block]]
+type = "quote"
+title = "今日一言"
+text = "应无所住"
+[[block]]
+type = "beast_orb"
+size = "compact"
+[[block]]
+type = "action_grid"
+cols = 3
+size = "compact"
+[[block]]
+type = "voice_bar"
+variant = "orb"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ui/actions.toml"),
+            r#"
+[[action]]
+key = "brief"
+label = "读晨报"
+prompt = "晨报"
+[[action]]
+key = "status"
+label = "看状态"
+prompt = "状态"
+[[action]]
+key = "morph"
+label = "变形"
+prompt = "变形"
+[[action]]
+key = "speedgame"
+label = "手速挑战"
+app = "speedgame"
+prompt = "游戏"
+"#,
+        )
+        .unwrap();
+
+        let mut rt = PhoneShellRuntime::with_paths(
+            dir.clone(),
+            dir.join("missing.sock"),
+            dir.join("net-warn"),
+            voice_dir.clone(),
+        );
+        let (w, h) = (1080usize, 2340usize);
+        let font = [[0u8; 8]; 128];
+
+        // 1. Positive: base render without modal — trailing action_grid + voice_bar must dock
+        //    to the bottom thumb zone (below 70% of screen), never piled up at mid-screen.
+        let mut pix_base = vec![0u32; w * h];
+        rt.render(&mut pix_base, w, w, h, &font, "16:38", true, 8, 4, false);
+        let layout = rt.last_layout.as_ref().unwrap().clone();
+        assert_eq!(layout.action_rects.len(), 4);
+        let game_rect = layout.action_rects[3];
+        assert!(
+            game_rect.y > h * 75 / 100,
+            "action_grid row 2 must dock near bottom thumb zone, got y={}",
+            game_rect.y
+        );
+        assert!(
+            layout.reply_sheet.h >= 1200,
+            "modal reply sheet must have generous readable height, got h={}",
+            layout.reply_sheet.h
+        );
+        // Dismiss pill must be nowhere near the bottom action buttons!
+        assert!(
+            layout.dismiss_pill.y + layout.dismiss_pill.h + 400 < game_rect.y,
+            "dismiss_pill (y={}) must never sit on top of game button (y={})",
+            layout.dismiss_pill.y,
+            game_rect.y
+        );
+        // When modal is closed, tapping game_rect hits `speedgame`
+        assert_eq!(
+            rt.hit_action(game_rect.x + 20, game_rect.y + 20)
+                .map(|(_, a)| a.key),
+            Some("speedgame".to_string())
+        );
+
+        // 2. Negative (click-through prevention) + modal scrim verification:
+        //    Open floating Reply Sheet -> scrim dims screen outside sheet, hit_action MUST
+        //    return None even at exact game button coords, and modal handler consumes + closes!
+        rt.shared.lock().unwrap().reply_body = Some("测试浮窗回复内容".into());
+        let mut pix_modal = vec![0u32; w * h];
+        rt.render(&mut pix_modal, w, w, h, &font, "16:38", true, 8, 4, false);
+        assert!(rt.is_reply_overlay_open());
+        // Full-screen scrim must visually darken pixels outside the modal sheet (e.g. top status area)
+        assert_ne!(pix_base[60 * w + 100], pix_modal[60 * w + 100]);
+
+        // Even tapping directly on the underlying game button MUST NOT fire hit_action!
+        assert!(
+            rt.hit_action(game_rect.x + 20, game_rect.y + 20).is_none(),
+            "hit_action must not click through an open modal reply sheet"
+        );
+        // Modal handler consumes tap on dimmed backdrop and closes cleanly
+        assert!(rt.handle_reply_overlay_tap(game_rect.x + 20, game_rect.y + 20));
+        assert!(!rt.is_reply_overlay_open());
+
+        // 3. Positive: even while busy, tapping `X 收起` still closes (never traps user),
+        //    while tapping outside still swallows click-through without firing underlying actions.
+        {
+            let mut st = rt.shared.lock().unwrap();
+            st.busy = true;
+            st.reply_body = Some("正在思考…".into());
+        }
+        assert!(rt.hit_action(game_rect.x + 20, game_rect.y + 20).is_none());
+        assert!(rt.handle_reply_overlay_tap(game_rect.x + 20, game_rect.y + 20));
+        assert!(rt.is_reply_overlay_open(), "busy backdrop tap swallows without dismiss");
+        let dp = layout.dismiss_pill;
+        assert!(rt.handle_reply_overlay_tap(dp.x + dp.w / 2, dp.y + dp.h / 2));
+        assert!(!rt.is_reply_overlay_open(), "dismiss pill always closes modal");
 
         let _ = fs::remove_dir_all(&dir);
     }
