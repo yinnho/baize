@@ -3772,7 +3772,12 @@ fn main() {
                         // Finger lifted: everything fired at Down already.
                         // A tap in the terminal area (no drag) summons or
                         // dismisses the keyboard; rows resize + SIGWINCH.
-                        Touch::Tap(_x, y) => {
+                        Touch::Tap(x, y) => {
+                            if diting.is_active() {
+                                diting.handle_touch("up", x, y, h);
+                                redraw = true;
+                                continue;
+                            }
                             held = None;
                             hold_pending = None; // 09-24 二修：2s 内抬手 = 短按，不是语音
                             // 刀C 卡片：没拖过的短按 = 点开（POST /open，浏览器

@@ -59,6 +59,7 @@ pub struct DitingHost {
     writer: Option<UnixStream>,
     shared: Arc<Mutex<SurfaceShared>>,
     back_rect: Rect,
+    touch_in_content: bool,
     home_html_dismissed: bool,
     last_home_probe: Instant,
     last_theme_accent: String,
@@ -72,6 +73,7 @@ impl DitingHost {
             writer: None,
             shared: Arc::new(Mutex::new(SurfaceShared::default())),
             back_rect: Rect { x: 24, y: 12, w: 132, h: 56 },
+            touch_in_content: false,
             home_html_dismissed: false,
             last_home_probe: Instant::now() - Duration::from_secs(10),
             last_theme_accent: String::new(),
@@ -261,15 +263,40 @@ impl DitingHost {
         screen_h: usize,
     ) -> bool {
         if !self.is_active() {
+            self.touch_in_content = false;
             return false;
         }
         let bar_h = top_bar_height(screen_h);
-        if y < bar_h {
-            if phase == "down" && self.back_rect.contains(x, y) {
-                self.home_html_dismissed = true;
-                self.close();
+        match phase {
+            "down" => {
+                if y < bar_h {
+                    self.touch_in_content = false;
+                    let pad = 18usize;
+                    let hit_back = x >= self.back_rect.x.saturating_sub(pad)
+                        && x <= self.back_rect.x + self.back_rect.w + pad
+                        && y >= self.back_rect.y.saturating_sub(pad)
+                        && y <= self.back_rect.y + self.back_rect.h + pad;
+                    if hit_back {
+                        self.home_html_dismissed = true;
+                        self.close();
+                    }
+                    return true;
+                }
+                self.touch_in_content = true;
             }
-            return true;
+            "move" => {
+                if !self.touch_in_content {
+                    return true;
+                }
+            }
+            "up" | "cancel" => {
+                if !self.touch_in_content {
+                    // Ignore orphan lift from the launcher tap that just opened this surface.
+                    return true;
+                }
+                self.touch_in_content = false;
+            }
+            _ => {}
         }
         let session = self
             .shared
@@ -285,7 +312,7 @@ impl DitingHost {
             "session": session,
             "phase": phase,
             "x": x,
-            "y": y - bar_h,
+            "y": y.saturating_sub(bar_h),
             "ts_ms": ts_ms,
         });
         if self.send_json(&cmd).is_err() {
@@ -326,6 +353,7 @@ impl DitingHost {
     }
 
     pub fn close(&mut self) {
+        self.touch_in_content = false;
         let session = self
             .shared
             .lock()
@@ -687,7 +715,7 @@ mod tests {
             .unwrap();
             s.flush().unwrap();
 
-            // 2. Expect content-relative `touch`
+            // 2. Expect content-relative `touch` down AND up (orphan up before down must be suppressed!)
             line.clear();
             r.read_line(&mut line).unwrap();
             let touch_msg: Value = serde_json::from_str(&line).unwrap();
@@ -695,6 +723,14 @@ mod tests {
             assert_eq!(touch_msg["phase"], "down");
             assert_eq!(touch_msg["x"], 360);
             assert_eq!(touch_msg["y"], 400 - bar_h);
+
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let up_msg: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(up_msg["op"], "touch");
+            assert_eq!(up_msg["phase"], "up");
+            assert_eq!(up_msg["x"], 360);
+            assert_eq!(up_msg["y"], 400 - bar_h);
 
             // 3. Expect `close` when `< 返回` is tapped
             line.clear();
@@ -726,8 +762,11 @@ mod tests {
         assert_eq!(pix[(bar_h + 20) * w + 100], test_color);
         assert_ne!(pix[10 * w + 10], test_color);
 
-        // Touch in content area -> forwarded with y - bar_h
+        // Negative: orphan `up` right after opening (from launcher button release) must NOT forward
+        assert!(host.handle_touch("up", 360, 400, h));
+        // Positive: real tap (`down` + `up`) in content area -> both forwarded with y - bar_h
         assert!(host.handle_touch("down", 360, 400, h));
+        assert!(host.handle_touch("up", 360, 400, h));
         // Touch on `< 返回` pill -> immediately closes & returns to Safe Shell
         assert!(host.handle_touch("down", host.back_rect.x + 10, host.back_rect.y + 10, h));
         assert!(!host.is_active());
