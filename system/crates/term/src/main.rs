@@ -314,14 +314,93 @@ struct Child {
     pid: libc::pid_t,
 }
 
-fn spawn_shell(cols: u16, rows: u16, argv: &[&str]) -> Result<Child, String> {
-    spawn_shell_in(cols, rows, argv, None)
+const DEFAULT_SOCKS_PROXY_ADDR: &str = "127.0.0.1:8800";
+const DEFAULT_SOCKS_PROXY_URL: &str = "socks5h://127.0.0.1:8800";
+const DEFAULT_TUI_NO_PROXY: &str =
+    "127.0.0.1,localhost,brain.aginx.net,api.siliconflow.cn,*.cn";
+
+fn local_socks_proxy_open(addr: &str) -> bool {
+    let Ok(sock) = addr.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(60)).is_ok()
 }
 
-fn spawn_shell_in(cols: u16, rows: u16, argv: &[&str], cwd: Option<&str>) -> Result<Child, String> {
+/// Compute default proxy env vars for native TUI children (e.g. Grok / Codex / git) when
+/// local `aginx-proxy` (`127.0.0.1:8800`) is listening and no explicit proxy is already set.
+/// Keeps domestic/local endpoints (`127.0.0.1`, `brain.aginx.net`, `*.cn`) direct via `NO_PROXY`.
+fn default_tui_proxy_env(proxy_open: bool, already_has_proxy: bool) -> Vec<(String, String)> {
+    if !proxy_open || already_has_proxy {
+        return Vec::new();
+    }
+    vec![
+        ("HTTPS_PROXY".into(), DEFAULT_SOCKS_PROXY_URL.into()),
+        ("HTTP_PROXY".into(), DEFAULT_SOCKS_PROXY_URL.into()),
+        ("ALL_PROXY".into(), DEFAULT_SOCKS_PROXY_URL.into()),
+        ("https_proxy".into(), DEFAULT_SOCKS_PROXY_URL.into()),
+        ("http_proxy".into(), DEFAULT_SOCKS_PROXY_URL.into()),
+        ("all_proxy".into(), DEFAULT_SOCKS_PROXY_URL.into()),
+        ("NO_PROXY".into(), DEFAULT_TUI_NO_PROXY.into()),
+        ("no_proxy".into(), DEFAULT_TUI_NO_PROXY.into()),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuiToolbarBtn {
+    Back,
+    ToggleKb,
+}
+
+/// Top bar height for native TUI apps (`Claude Code`, `Grok`, `Codex`, `终端`).
+/// Includes a ~50px top safe-area inset on Pixel 5 so `< 返回` and `收起键盘` clear
+/// the curved OLED corners and front punch-hole camera completely.
+fn tui_toolbar_height(screen_h: usize) -> usize {
+    (screen_h * 64 / 1000).clamp(112, 152)
+}
+
+/// Generous thumb-reachable hit zones for TUI top bar pills (`< 返回` on left, `收起键盘`/`弹出键盘` on right).
+fn tui_toolbar_hit(x: usize, y: usize, w: usize, strip_h: usize) -> Option<TuiToolbarBtn> {
+    if y >= strip_h + 24 {
+        return None;
+    }
+    let side_hit = (w * 28 / 100).clamp(220, 310);
+    if x < side_hit {
+        Some(TuiToolbarBtn::Back)
+    } else if x >= w.saturating_sub(side_hit) {
+        Some(TuiToolbarBtn::ToggleKb)
+    } else {
+        None
+    }
+}
+
+fn spawn_shell(cols: u16, rows: u16, argv: &[&str]) -> Result<Child, String> {
+    spawn_shell_in(cols, rows, argv, None, &[])
+}
+
+fn spawn_shell_in(
+    cols: u16,
+    rows: u16,
+    argv: &[&str],
+    cwd: Option<&str>,
+    extra_env: &[(String, String)],
+) -> Result<Child, String> {
     if argv.is_empty() {
         return Err("empty argv".into());
     }
+    let has_explicit_proxy = ["HTTPS_PROXY", "ALL_PROXY", "https_proxy", "all_proxy"]
+        .iter()
+        .any(|k| {
+            std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty())
+                || extra_env.iter().any(|(ek, ev)| ek == k && !ev.trim().is_empty())
+        });
+    let mut child_env =
+        default_tui_proxy_env(local_socks_proxy_open(DEFAULT_SOCKS_PROXY_ADDR), has_explicit_proxy);
+    child_env.extend(extra_env.iter().cloned());
+    let child_env_c: Vec<(std::ffi::CString, std::ffi::CString)> = child_env
+        .into_iter()
+        .filter_map(|(k, v)| Some((std::ffi::CString::new(k).ok()?, std::ffi::CString::new(v).ok()?)))
+        .collect();
+
     let mut master: libc::c_int = -1;
     let mut slave: libc::c_int = -1;
     let mut ws = libc::winsize {
@@ -394,6 +473,9 @@ fn spawn_shell_in(cols: u16, rows: u16, argv: &[&str], cwd: Option<&str>) -> Res
                 b"/home/apps/bin:/var/bin:/usr/bin:/bin\0".as_ptr() as *const _,
                 1,
             );
+            for (k, v) in &child_env_c {
+                libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+            }
             let target_dir = cwd.unwrap_or("/home");
             if let Ok(cdir) = std::ffi::CString::new(target_dir) {
                 if libc::chdir(cdir.as_ptr()) != 0 {
@@ -1399,8 +1481,9 @@ impl<'a> Render<'a> {
     }
 
     /// Unified Phone OS top bar for native CLI/TUI apps (`Claude Code`, `Grok`, `Codex`, `终端`):
-    /// matches `diting_host.rs`'s glass System Top Bar with `< 返回` (left), app title (center),
-    /// and `键盘` / `收起` toggle pill (right).
+    /// matches `diting_host.rs`'s glass System Top Bar with generous safe-area top margin
+    /// (clears Pixel 5 punch-hole camera + rounded bezel), large `< 返回` (left), app title (center),
+    /// and `收起键盘` / `弹出键盘` toggle pill (right).
     fn tui_toolbar(
         &self,
         pix: &mut [u32],
@@ -1426,16 +1509,19 @@ impl<'a> Render<'a> {
             pal.border_lo,
         );
 
-        let pill_w = (128.0 * sf).round() as usize;
-        let pill_h = (48.0 * sf).round().min(strip_h.saturating_sub(8) as f32) as usize;
-        let pill_y = strip_h.saturating_sub(pill_h) / 2;
+        let top_inset = (strip_h * 34 / 100).min(52);
+        let usable_h = strip_h.saturating_sub(top_inset);
+        let pill_h = (74.0 * sf).round().min(usable_h.saturating_sub(10) as f32) as usize;
+        let pill_y = top_inset + usable_h.saturating_sub(pill_h) / 2;
         let side_pad = (24.0 * sf) as usize;
+        let back_w = (196.0 * sf).round() as usize;
+        let kb_w = (212.0 * sf).round() as usize;
 
-        // Left: `< 返回` pill
+        // Left: `< 返回` pill (large & below punch-hole safe inset)
         let back_rect = phone_ui::Rect {
             x: side_pad,
             y: pill_y,
-            w: pill_w,
+            w: back_w,
             h: pill_h,
         };
         phone_ui::fill_glass_rect(
@@ -1449,7 +1535,7 @@ impl<'a> Render<'a> {
             pal.pill_bot,
             pal.border_hi,
             pal.border_lo,
-            235,
+            240,
             Some(pal.accent),
         );
         phone_ui::ui_text_centered(
@@ -1459,9 +1545,9 @@ impl<'a> Render<'a> {
             h,
             self.font,
             (back_rect.x + back_rect.w / 2) as i32,
-            (back_rect.y as f32 + (pill_h as f32 - 22.0 * sf) * 0.44) as i32,
+            (back_rect.y as f32 + (pill_h as f32 - 26.0 * sf) * 0.44) as i32,
             "< 返回",
-            22.0 * sf,
+            26.0 * sf,
             0,
             true,
             pal.ink,
@@ -1475,19 +1561,19 @@ impl<'a> Render<'a> {
             h,
             self.font,
             w as i32 / 2,
-            ((strip_h as f32 - 26.0 * sf) * 0.44) as i32,
+            (pill_y as f32 + (pill_h as f32 - 28.0 * sf) * 0.44) as i32,
             title,
-            26.0 * sf,
+            28.0 * sf,
             0,
             true,
             pal.ink,
         );
 
-        // Right: `键盘` / `收起` toggle pill
+        // Right: `收起键盘` / `弹出键盘` toggle pill
         let kb_rect = phone_ui::Rect {
-            x: w.saturating_sub(side_pad + pill_w),
+            x: w.saturating_sub(side_pad + kb_w),
             y: pill_y,
-            w: pill_w,
+            w: kb_w,
             h: pill_h,
         };
         phone_ui::fill_glass_rect(
@@ -1501,7 +1587,7 @@ impl<'a> Render<'a> {
             pal.pill_bot,
             if kb_visible { pal.accent } else { pal.border_hi },
             pal.border_lo,
-            235,
+            240,
             if kb_visible { Some(pal.accent) } else { None },
         );
         phone_ui::ui_text_centered(
@@ -1511,9 +1597,9 @@ impl<'a> Render<'a> {
             h,
             self.font,
             (kb_rect.x + kb_rect.w / 2) as i32,
-            (kb_rect.y as f32 + (pill_h as f32 - 22.0 * sf) * 0.44) as i32,
-            if kb_visible { "收起" } else { "键盘" },
-            22.0 * sf,
+            (kb_rect.y as f32 + (pill_h as f32 - 26.0 * sf) * 0.44) as i32,
+            if kb_visible { "收起键盘" } else { "弹出键盘" },
+            26.0 * sf,
             0,
             true,
             if kb_visible { pal.accent } else { pal.ink },
@@ -3146,7 +3232,8 @@ fn main() {
     // cells, 34 cols inside the 28 px side margins), the PC-designed TUIs
     // (codex/grok) get 3 (18x24 px, ~56 cols) so their 80-col layouts fit.
     let mut scale = 5usize;
-    let area_top = lg.toolbar_h + 20;
+    let tui_bar_h = tui_toolbar_height(h);
+    let area_top = tui_bar_h + 16;
     // Keyboard starts hidden; a tap in the terminal area summons/dismisses
     // it and the terminal rows grow/shrink to match (child gets SIGWINCH).
     let area_bottom = |vis: bool| if vis { kg.extra_y } else { h - 24 };
@@ -3177,6 +3264,7 @@ fn main() {
     let mut diting = diting_host::DitingHost::new(diting_host::resolve_diting_socket());
     let mut diting_last_xy: (usize, usize) = (0, 0);
     let mut diting_kb_touch = false;
+    let mut tui_toolbar_touch = false;
     let mut tui_app_title: Option<String> = None;
     let mut tui_return_to_home = false;
     let mut clock_at = Instant::now();
@@ -3652,7 +3740,7 @@ fn main() {
                             } else {
                                 None
                             };
-                            if diting.is_active() {
+                            if matches!(mode, Mode::Home | Mode::Talk) && diting.is_active() {
                                 let web_ime_on = diting.ime_active();
                                 let strip_top = if web_ime_on && kb.pinyin_on() {
                                     kg.extra_y.saturating_sub(IME_STRIP_H)
@@ -3679,6 +3767,12 @@ fn main() {
                                             kb.extra_key_at(&kg, x, y)
                                         };
                                         if let Some(ev) = ev {
+                                            // In Web IME mode, slot 0 (`收起` / Esc) ALWAYS dismisses the keyboard immediately,
+                                            // even if Pinyin composing buffer has pending letters.
+                                            if matches!(ev, InputEvent::Key(input::KeyEvent::Esc)) {
+                                                ime.clear();
+                                                diting.clear_ime();
+                                            } else {
                                             match if py_was {
                                                 ime.feed(&ev)
                                             } else {
@@ -3705,6 +3799,7 @@ fn main() {
                                             }
                                             if py_was != kb.pinyin_on() {
                                                 ime.clear();
+                                            }
                                             }
                                         }
                                         kb.press_locate(&kg, x, y);
@@ -3770,9 +3865,10 @@ fn main() {
                                 // 时刻，成军在循环顶
                                 hold_pending = Some(Instant::now());
                                 consumed = true;
-                            } else if y < lg.toolbar_h {
-                                if matches!(mode, Mode::Running(_)) {
-                                    if x < 210 {
+                            } else if matches!(mode, Mode::Running(_)) && y < tui_bar_h + 24 {
+                                tui_toolbar_touch = true;
+                                match tui_toolbar_hit(x, y, w, tui_bar_h) {
+                                    Some(TuiToolbarBtn::Back) => {
                                         // Left `< 返回` pill: exit TUI app immediately and return to Web Desktop
                                         let prev = std::mem::replace(&mut mode, Mode::Talk);
                                         if let Mode::Running(c) = prev {
@@ -3791,8 +3887,9 @@ fn main() {
                                         }
                                         consumed = true;
                                         redraw = true;
-                                    } else if x >= w.saturating_sub(210) {
-                                        // Right `键盘`/`收起` pill: explicitly toggle on-screen keyboard
+                                    }
+                                    Some(TuiToolbarBtn::ToggleKb) => {
+                                        // Right `收起键盘`/`弹出键盘` pill: toggle once (guarded against lift double-toggle!)
                                         if let Mode::Running(c) = &mode {
                                             kb_visible = !kb_visible;
                                             let nr = rows_for(kb_visible, scale);
@@ -3816,9 +3913,9 @@ fn main() {
                                                 w,
                                                 h,
                                                 0,
-                                                lg.toolbar_h as i32,
+                                                tui_bar_h as i32,
                                                 w as i32,
-                                                (h - lg.toolbar_h) as i32,
+                                                (h - tui_bar_h) as i32,
                                                 BG,
                                             );
                                             kb_dirty = true;
@@ -3826,7 +3923,12 @@ fn main() {
                                             redraw = true;
                                         }
                                     }
-                                } else if lg.toolbar_hit(x, y, toolbar_mode(&mode))
+                                    None => {
+                                        consumed = true;
+                                    }
+                                }
+                            } else if y < lg.toolbar_h {
+                                if lg.toolbar_hit(x, y, toolbar_mode(&mode))
                                     == Some(launch::Toolbar::Back)
                                 {
                                     if matches!(mode, Mode::Install(_)) {
@@ -3844,6 +3946,7 @@ fn main() {
                                     redraw = true;
                                 }
                             } else if y < kg.extra_y {
+                                tui_toolbar_touch = false;
                                 // M40 candidate strip floats over this band
                                 // while 拼 is on and a session runs: slot 0
                                 // is the buffer (display only), 1-6 commit a
@@ -4121,7 +4224,7 @@ fn main() {
                         // A tap in the terminal area (no drag) summons or
                         // dismisses the keyboard; rows resize + SIGWINCH.
                         Touch::Tap(x, y) => {
-                            if diting.is_active() {
+                            if matches!(mode, Mode::Home | Mode::Talk) && diting.is_active() {
                                 held = None;
                                 if kb.clear_pressed_if_any() {
                                     kb_dirty = true;
@@ -4217,8 +4320,15 @@ fn main() {
                                 && kb.pinyin_on()
                                 && matches!(mode, Mode::Running(_))
                                 && y >= kg.extra_y.saturating_sub(IME_STRIP_H);
+                            let was_toolbar_touch = tui_toolbar_touch;
+                            tui_toolbar_touch = false;
                             if let Mode::Running(c) = &mode {
-                                if y >= lg.toolbar_h && y < kb_bot && !in_strip {
+                                if !was_toolbar_touch
+                                    && down_y >= tui_bar_h + 24
+                                    && y >= tui_bar_h + 24
+                                    && y < kb_bot
+                                    && !in_strip
+                                {
                                     kb_visible = !kb_visible;
                                     let nr = rows_for(kb_visible, scale);
                                     term.resize_rows(nr);
@@ -4233,7 +4343,7 @@ fn main() {
                                     }
                                     // layout changed — wipe everything below
                                     // the header and repaint from scratch
-                                    fill_rect(&mut canvas, pitch, w, h, 0, lg.toolbar_h as i32, w as i32, (h - lg.toolbar_h) as i32, BG);
+                                    fill_rect(&mut canvas, pitch, w, h, 0, tui_bar_h as i32, w as i32, (h - tui_bar_h) as i32, BG);
                                     kb_dirty = true;
                                     redraw = true;
                                 }
@@ -4244,7 +4354,7 @@ fn main() {
                         // in the terminal area (dragging across keys types
                         // nothing and scrolls nothing).
                         Touch::Up => {
-                            if diting.is_active() {
+                            if matches!(mode, Mode::Home | Mode::Talk) && diting.is_active() {
                                 held = None;
                                 if kb.clear_pressed_if_any() {
                                     kb_dirty = true;
@@ -4258,6 +4368,7 @@ fn main() {
                                 redraw = true;
                             } else {
                             held = None;
+                            tui_toolbar_touch = false;
                             card_touch = None; // 拖完不算点开
                             hold_pending = None; // 09-24 二修：滑动结束，成军计时作废
                             if talk_holding {
@@ -4281,7 +4392,7 @@ fn main() {
                             }
                         }
                         Touch::Drag(dy, dx) => {
-                            if diting.is_active() {
+                            if matches!(mode, Mode::Home | Mode::Talk) && diting.is_active() {
                                 held = None;
                                 if !diting_kb_touch {
                                     let nx = (diting_last_xy.0 as isize + dx).clamp(0, w.saturating_sub(1) as isize) as usize;
@@ -4419,7 +4530,7 @@ fn main() {
         // hold-to-repeat for DEL / arrows (works for both TUI PTY and Web IME overlay!)
         if let Some((ev, next)) = &mut held {
             if Instant::now() >= *next {
-                if diting.is_active() && diting.ime_active() {
+                if matches!(mode, Mode::Home | Mode::Talk) && diting.is_active() && diting.ime_active() {
                     dispatch_diting_ime_event(&mut diting, &mut ime, ev);
                 } else {
                     inject(&mut mode, &mut term, &mut parser, ev);
@@ -5063,7 +5174,9 @@ fn main() {
                         title,
                         exec,
                         cwd,
+                        env,
                     } => {
+                        diting.close();
                         let bin0 = exec.first().map(String::as_str).unwrap_or("");
                         scale = if bin0.ends_with("/sh") || bin0.ends_with("/bash") {
                             4
@@ -5082,6 +5195,7 @@ fn main() {
                             nr as u16,
                             &argv_refs,
                             Some(cwd.as_str()),
+                            &env,
                         ) {
                             Ok(c) => {
                                 mode = Mode::Running(c);
@@ -5306,7 +5420,7 @@ fn main() {
                         if kb_dirty {
                             r.tui_toolbar(
                                 buf,
-                                lg.toolbar_h,
+                                tui_bar_h,
                                 tui_app_title.as_deref().unwrap_or("终端"),
                                 kb_visible,
                                 &phone_shell.cfg,
@@ -5843,5 +5957,36 @@ mod tests {
         assert_eq!(install_page_hit(100, kb - 70, w, kb), None, "below the strip (bottom edge exclusive)");
         // 小面板不炸：饱和减法把条顶到 y0=0——只钉住不 panic
         let _ = install_page_hit(100, 10, 400, 100);
+    }
+
+    #[test]
+    fn tui_proxy_env_positive_and_negative() {
+        // Positive: when 127.0.0.1:8800 is open and no proxy is set, inject socks5h + NO_PROXY
+        let env = default_tui_proxy_env(true, false);
+        assert!(env.iter().any(|(k, v)| k == "HTTPS_PROXY" && v == DEFAULT_SOCKS_PROXY_URL));
+        assert!(env.iter().any(|(k, v)| k == "ALL_PROXY" && v == DEFAULT_SOCKS_PROXY_URL));
+        assert!(env.iter().any(|(k, v)| k == "NO_PROXY" && v.contains("brain.aginx.net") && v.contains("127.0.0.1")));
+
+        // Negative 1: when local proxy is closed, inject nothing
+        assert!(default_tui_proxy_env(false, false).is_empty());
+
+        // Negative 2: when caller already configured proxy, do not override
+        assert!(default_tui_proxy_env(true, true).is_empty());
+    }
+
+    #[test]
+    fn tui_toolbar_hit_clears_bezel_and_matches_left_right_pills() {
+        let (w, h) = (1080usize, 2340usize);
+        let bar_h = tui_toolbar_height(h);
+        assert!(bar_h >= 140, "Pixel 5 toolbar must clear punch-hole camera inset");
+        // Positive: generous thumb hits on `< 返回` and `收起键盘` including slight downward offset
+        assert_eq!(tui_toolbar_hit(110, 95, w, bar_h), Some(TuiToolbarBtn::Back));
+        assert_eq!(tui_toolbar_hit(150, bar_h + 10, w, bar_h), Some(TuiToolbarBtn::Back));
+        assert_eq!(tui_toolbar_hit(960, 95, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
+        assert_eq!(tui_toolbar_hit(920, bar_h + 10, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
+        // Negative: middle title & terminal body below toolbar return None
+        assert_eq!(tui_toolbar_hit(540, 95, w, bar_h), None);
+        assert_eq!(tui_toolbar_hit(110, bar_h + 30, w, bar_h), None);
+        assert_eq!(tui_toolbar_hit(960, bar_h + 30, w, bar_h), None);
     }
 }

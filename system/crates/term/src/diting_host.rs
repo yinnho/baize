@@ -67,8 +67,10 @@ pub fn resolve_diting_socket() -> PathBuf {
 }
 
 /// System top bar height owned exclusively by `aginx-term` while compositing a mini-app surface.
+/// Includes Pixel 5 punch-hole / rounded-corner top safe inset (~44px) so `< 返回` sits comfortably
+/// in the thumb-reachable band rather than under the bezel.
 pub fn top_bar_height(screen_h: usize) -> usize {
-    (screen_h * 38 / 1000).clamp(64, 92)
+    (screen_h * 58 / 1000).clamp(96, 140)
 }
 
 /// Side-effect actions requested by the Web Desktop surface for `main.rs` to perform.
@@ -81,6 +83,7 @@ pub enum HostAction {
         title: String,
         exec: Vec<String>,
         cwd: String,
+        env: Vec<(String, String)>,
     },
 }
 
@@ -92,6 +95,7 @@ pub struct TuiAppSpec {
     pub exec: Vec<String>,
     pub cwd: String,
     pub icon: String,
+    pub env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -459,6 +463,11 @@ impl DitingHost {
                             if let Some(tui_res) = try_prepare_tui_app(app_id, title, home_dir) {
                                 match tui_res {
                                     Ok(act) => {
+                                        // Suppress auto-reattach of fullscreen `home` at the bottom of
+                                        // `poll_core` while the native TUI owns the panel; `main.rs`
+                                        // calls `diting.resume_home()` when exiting the TUI.
+                                        self.home_html_dismissed = true;
+                                        self.return_to_home_pending = false;
                                         self.close();
                                         active_now = false;
                                         cur_session.clear();
@@ -623,6 +632,8 @@ impl DitingHost {
                 if let Some(tui_res) = try_prepare_tui_app(id, title, home_dir) {
                     match tui_res {
                         Ok(act) => {
+                            self.home_html_dismissed = true;
+                            self.return_to_home_pending = false;
                             self.close();
                             return (true, Some(act), true, false);
                         }
@@ -918,9 +929,9 @@ impl DitingHost {
         let bar_h = if fullscreen { 0 } else { top_bar_height(screen_h) };
         match phase {
             "down" => {
-                if bar_h > 0 && y < bar_h {
+                if bar_h > 0 && y < bar_h + 24 {
                     self.touch_in_content = false;
-                    let pad = 18usize;
+                    let pad = 28usize;
                     let hit_back = x >= self.back_rect.x.saturating_sub(pad)
                         && x <= self.back_rect.x + self.back_rect.w + pad
                         && y >= self.back_rect.y.saturating_sub(pad)
@@ -1124,11 +1135,13 @@ impl DitingHost {
                 pal.border_lo,
             );
 
-            let back_w = (128.0 * sf).round() as usize;
-            let back_h = (48.0 * sf).round() as usize;
+            let top_inset = (bar_h * 32 / 100).min(46);
+            let usable_h = bar_h.saturating_sub(top_inset);
+            let back_w = (168.0 * sf).round() as usize;
+            let back_h = (64.0 * sf).round().min(usable_h.saturating_sub(10) as f32) as usize;
             let back_rect = Rect {
                 x: (28.0 * sf) as usize,
-                y: bar_h.saturating_sub(back_h) / 2,
+                y: top_inset + usable_h.saturating_sub(back_h) / 2,
                 w: back_w,
                 h: back_h,
             };
@@ -1154,14 +1167,15 @@ impl DitingHost {
                 h,
                 font,
                 (back_rect.x + back_rect.w / 2) as i32,
-                (back_rect.y as f32 + (back_h as f32 - 22.0 * sf) * 0.44) as i32,
+                (back_rect.y as f32 + (back_h as f32 - 24.0 * sf) * 0.44) as i32,
                 "< 返回",
-                22.0 * sf,
+                24.0 * sf,
                 0,
                 true,
                 pal.ink,
             );
 
+            let row_cy = top_inset + usable_h / 2;
             ui_text_centered(
                 pix,
                 pitch,
@@ -1169,9 +1183,9 @@ impl DitingHost {
                 h,
                 font,
                 w as i32 / 2,
-                ((bar_h as f32 - 26.0 * sf) * 0.44) as i32,
+                (row_cy as f32 - 14.0 * sf) as i32,
                 &title,
-                26.0 * sf,
+                28.0 * sf,
                 0,
                 true,
                 pal.ink,
@@ -1185,7 +1199,7 @@ impl DitingHost {
                 w,
                 h,
                 (w.saturating_sub(right_pad + 8)) as f32,
-                (bar_h / 2) as f32,
+                row_cy as f32,
                 5.5 * sf,
                 if net { pal.accent } else { pal.warn },
                 255,
@@ -1197,7 +1211,7 @@ impl DitingHost {
                 h,
                 font,
                 w.saturating_sub(right_pad + 26 + tw) as i32,
-                ((bar_h as f32 - 24.0 * sf) * 0.46) as i32,
+                (row_cy as f32 - 12.0 * sf) as i32,
                 time,
                 24.0 * sf,
                 0,
@@ -1343,12 +1357,27 @@ pub fn parse_tui_app_spec(id: &str, meta: &Value) -> Option<TuiAppSpec> {
         .filter(|s| !s.is_empty())
         .unwrap_or(id)
         .to_string();
+    let mut env = Vec::new();
+    if let Some(obj) = meta.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let kt = k.trim();
+            if kt.is_empty() || kt.contains('\0') || kt.contains('=') {
+                continue;
+            }
+            if let Some(vs) = v.as_str() {
+                if !vs.contains('\0') {
+                    env.push((kt.to_string(), vs.to_string()));
+                }
+            }
+        }
+    }
     Some(TuiAppSpec {
         id: id.to_string(),
         title,
         exec,
         cwd,
         icon,
+        env,
     })
 }
 
@@ -1417,6 +1446,7 @@ pub fn try_prepare_tui_app(
         title: final_title,
         exec: spec.exec,
         cwd: spec.cwd,
+        env: spec.env,
     }))
 }
 
@@ -2670,16 +2700,25 @@ mod tests {
                 title: "Claude Code".into(),
                 exec: vec![managed.to_string_lossy().into_owned(), "--version".into()],
                 cwd: "/home".into(),
+                env: Vec::new(),
             }
         );
 
-        // Positive 3: `.open_app` signal for TUI app emits OpenTuiApp action
+        // Positive 3: `.open_app` signal for TUI app emits OpenTuiApp AND MUST NOT auto-reattach `home`!
+        fs::create_dir_all(dir.join("ui/home")).unwrap();
+        fs::write(dir.join("ui/home/index.html"), "<html><title>home</title></html>").unwrap();
+        let sock = dir.join("tui-no-reattach.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
         let cfg = PhoneUiConfig::load(&dir);
-        let mut host = DitingHost::new(dir.join("unused.sock"));
+        let mut host = DitingHost::new(sock);
         fs::write(dir.join("ui/.open_app"), r#"{"app":"claude"}"#).unwrap();
         let (changed, acts) = host.poll_core(&dir, 720, 1280, &cfg, None, "12:00", "today", true);
         assert!(changed);
         assert_eq!(acts, vec![act]);
+        assert!(
+            !host.is_active(),
+            "diting MUST stay closed after launching a TUI app (must not auto-reattach home)"
+        );
 
         // Negative 1: missing TUI binary returns clean Err without crashing
         let missing = try_prepare_tui_app("broken", "幽灵软件", &dir).expect("recognized as TUI");
