@@ -320,8 +320,10 @@ pub fn capture_start() -> std::io::Result<Child> {
         .spawn()
 }
 
-/// 读采集产物并封 WAV。过短（<0.1s）或全静音返回 None。
-/// 静音仍喂 sense-voice 会听成「我。」「。」（enchilada 2026-09-19）。 // D14-exempt
+/// 读采集产物并做语音前端 DSP 预处理后封 16kHz mono WAV：
+/// 切首 45ms 按屏咚声 → 去直流 + 120Hz 高通 → 48k→16k 低通降采样 →
+/// 头尾静音裁剪 → 目标电平 15% RMS 自适应增益（AGC，解决裸 DMIC 仅 1% RMS 过小导致的吞字/幻听）。
+/// 过短（<0.12s）或底噪静音返回 None。
 pub fn capture_take() -> Option<Vec<u8>> {
     let raw = fs::read("/tmp/aginx-voice-cap.raw").ok()?;
     let raw = &raw[..raw.len() - raw.len() % 2]; // 整样本截齐
@@ -331,7 +333,121 @@ pub fn capture_take() -> Option<Vec<u8>> {
     if !pcm_has_signal(raw) {
         return None;
     }
-    Some(wav_wrap(raw, rate(), chans()))
+    let (clean, out_rate) = preprocess_for_asr(raw, rate(), chans())?;
+    Some(wav_wrap(&clean, out_rate, 1))
+}
+
+/// 面向离线/云端中文 ASR 的语音前端 DSP：
+/// 1. 混单声道 + 切首 45ms 触摸按屏瞬态（含 15ms 淡入防爆音）
+/// 2. 120 Hz 一阶高通滤波（彻底去直流偏置与手持低频震动）
+/// 3. 48 kHz → 16 kHz 5-tap 低通 + 3:1 降采样（直供 sherpa-onnx 原生 16kHz）
+/// 4. 50ms 帧能量头尾静音裁剪（保留 150ms 前导 + 200ms 尾音）
+/// 5. 噪声门（有效 RMS < 35 判静音拒收）+ 自适应 AGC 归一至 ~15% RMS（上限 16x，峰值 ≤ 85%）
+pub fn preprocess_for_asr(raw: &[u8], src_rate: u32, chans: u32) -> Option<(Vec<u8>, u32)> {
+    let ch = chans.max(1) as usize;
+    let total_frames = raw.len() / (2 * ch);
+    if src_rate == 0 || total_frames < (src_rate as usize / 10) {
+        return None;
+    }
+
+    // 1. 转为 f32 mono；时长 >350ms 时裁掉前 45ms 按屏瞬态
+    let skip = if total_frames * 1000 / src_rate as usize > 350 {
+        (src_rate as usize * 45 / 1000).min(total_frames / 4)
+    } else {
+        0
+    };
+    let mut mono = Vec::with_capacity(total_frames - skip);
+    for f in skip..total_frames {
+        let mut acc = 0.0f32;
+        for c in 0..ch {
+            let off = (f * ch + c) * 2;
+            acc += i16::from_le_bytes([raw[off], raw[off + 1]]) as f32;
+        }
+        mono.push(acc / ch as f32);
+    }
+    if mono.is_empty() {
+        return None;
+    }
+
+    // 2. 120 Hz 一阶高通（去 DC 与低频手持/风噪）
+    let rc = 1.0f32 / (2.0 * std::f32::consts::PI * 120.0);
+    let dt = 1.0f32 / src_rate as f32;
+    let alpha = rc / (rc + dt);
+    let mut hp = vec![0.0f32; mono.len()];
+    for i in 1..mono.len() {
+        hp[i] = alpha * (hp[i - 1] + mono[i] - mono[i - 1]);
+    }
+    // 15ms 线性淡入，消掉截断沿
+    let fade = (src_rate as usize * 15 / 1000).min(hp.len());
+    for (i, sample) in hp.iter_mut().take(fade).enumerate() {
+        *sample *= i as f32 / fade.max(1) as f32;
+    }
+
+    // 3. 48kHz -> 16kHz 5-tap 低通降采样（直喂 ASR 原生采样率）
+    let (mut ds, out_rate) = if src_rate == 48_000 && hp.len() >= 16 {
+        let mut out = Vec::with_capacity(hp.len() / 3);
+        let mut i = 2usize;
+        while i + 2 < hp.len() {
+            out.push((hp[i - 2] + 2.0 * hp[i - 1] + 3.0 * hp[i] + 2.0 * hp[i + 1] + hp[i + 2]) / 9.0);
+            i += 3;
+        }
+        (out, 16_000u32)
+    } else {
+        (hp, src_rate)
+    };
+
+    // 4. 50ms 帧能量头尾静音裁剪（留 300ms 前导保住 sh/s/f 轻辅音 + 200ms 尾音，
+    // 借鉴 dsh-skydive-win capture() 保护句首轻音的经验）
+    let fstep = (out_rate as usize / 20).max(1);
+    let mut frms: Vec<f32> = Vec::with_capacity(ds.len().div_ceil(fstep));
+    let mut max_f = 0.0f32;
+    for chunk in ds.chunks(fstep) {
+        let e = (chunk.iter().map(|&x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
+        if e > max_f {
+            max_f = e;
+        }
+        frms.push(e);
+    }
+    let thr = (max_f * 0.08).max(55.0);
+    let first_act = frms.iter().position(|&v| v >= thr);
+    let last_act = frms.iter().rposition(|&v| v >= thr);
+    if let (Some(a), Some(b)) = (first_act, last_act) {
+        let i0 = a.saturating_sub(6) * fstep;
+        let i1 = ((b + 5) * fstep).min(ds.len());
+        if i1 > i0 {
+            ds = ds[i0..i1].to_vec();
+        }
+    }
+
+    // 5. 噪声门 + 自适应 AGC（目标 RMS=5000 ≈ 15%，增益上限 16x，峰值 ≤ 85%）
+    if ds.len() < (out_rate as usize * 12 / 100) {
+        return None;
+    }
+    let cur_rms = (ds.iter().map(|&x| x * x).sum::<f32>() / ds.len() as f32).sqrt();
+    if cur_rms < 35.0 {
+        return None;
+    }
+    let cur_peak = ds.iter().fold(1.0f32, |m, &x| m.max(x.abs()));
+    let gain = (5000.0 / cur_rms)
+        .min(28_000.0 / cur_peak)
+        .min(16.0)
+        .max(1.0);
+
+    let mut out = Vec::with_capacity(ds.len() * 2);
+    for &x in &ds {
+        let v = (x * gain).round().clamp(-32767.0, 32767.0) as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    eprintln!(
+        "aginx-voice: dsp {}Hz->{}Hz {:.2}s rms={:.0}->{:.0} gain={:.1}x",
+        src_rate,
+        out_rate,
+        ds.len() as f32 / out_rate as f32,
+        cur_rms,
+        cur_rms * gain,
+        gain
+    );
+    Some((out, out_rate))
 }
 
 fn pcm_has_signal(raw: &[u8]) -> bool {
@@ -592,13 +708,171 @@ pub fn local_asr(wav: &[u8]) -> Result<String, String> {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         }
     };
+    let text = tidy_asr_text(&text);
     if !asr_text_ok(&text) {
         return Err(format!("aginx-asr unusable {text:?}"));
     }
     Ok(text)
 }
 
-/// sense-voice `auto` 把安静中文听成 Oh/The/I/"。"。中文机只收下汉字或较长文本。
+/// 借鉴 dsh-skydive-win/asr.py 的 SenseVoice 后处理流水线（纯 Rust 零开销）：
+/// 1. 剥离 SenseVoice `<|...|>` 标签、句首语气口头禅（嗯/呃/啊/哦/那个/就是）与汉字间误插空格
+/// 2. 应用内置高频同音纠偏表 + `/home/ui/voice-hotwords.txt`（支持每行 `错词=正词` 或热词模糊吸附）
+pub fn tidy_asr_text(raw: &str) -> String {
+    let home = std::env::var("AGINX_HOME")
+        .or_else(|_| std::env::var("BAIZE_HOME"))
+        .unwrap_or_else(|_| "/home".to_string());
+    let custom = std::path::PathBuf::from(home).join("ui/voice-hotwords.txt");
+    tidy_asr_text_with_file(raw, Some(&custom))
+}
+
+fn tidy_asr_text_with_file(raw: &str, hotwords_path: Option<&std::path::Path>) -> String {
+    // 1. 去掉 `<|zh|><|NEUTRAL|><|Speech|>` 等 SenseVoice 内部标签
+    let mut s = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(a) = rest.find("<|") {
+        s.push_str(&rest[..a]);
+        if let Some(b) = rest[a + 2..].find("|>") {
+            rest = &rest[a + 2 + b + 2..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    s.push_str(rest);
+
+    // 2. 去掉两个汉字之间的多余空格
+    let chars: Vec<char> = s.trim().chars().collect();
+    let mut compact = String::with_capacity(s.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == ' '
+            && i > 0
+            && i + 1 < chars.len()
+            && is_cjk(chars[i - 1])
+            && is_cjk(chars[i + 1])
+        {
+            continue;
+        }
+        compact.push(c);
+    }
+
+    // 3. 剥离句首口头禅填充词（如「嗯，」「那个，」「呃」）
+    let mut text = compact.trim().to_string();
+    loop {
+        let before = text.clone();
+        let trimmed = text.trim_start_matches(['，', ',', '。', '！', '？', '、', '：', ':', ' ']);
+        text = trimmed.to_string();
+        for head in ["那个", "然后", "就是", "这个", "嗯", "呃", "啊", "哦", "唉", "哎"] {
+            if let Some(after) = text.strip_prefix(head) {
+                let after_clean = after.trim_start_matches(['，', ',', '。', '！', '？', '、', '：', ':', ' ']);
+                // 仅当后面还有实质内容时才剥离句首口头禅，避免把纯单字误删成空串
+                if !after_clean.is_empty() {
+                    text = after_clean.to_string();
+                    break;
+                }
+            }
+        }
+        if text == before {
+            break;
+        }
+    }
+
+    // 4. 内置白泽高频同音纠偏（SenseVoice int8 真机实测高频错词）
+    const BUILTIN_FIXES: &[(&str, &str)] = &[
+        ("百择", "白泽"),
+        ("白则", "白泽"),
+        ("百泽", "白泽"),
+        ("拜泽", "白泽"),
+        ("基面", "界面"),
+        ("镜面", "界面"),
+        ("把姿势放大", "把字号放大"),
+        ("把姿势调大", "把字号调大"),
+        ("字耗", "字号"),
+        ("禅艺大师中", "禅意大时钟"),
+        ("禅一档时钟", "禅意大时钟"),
+        ("禅意大师中", "禅意大时钟"),
+        ("禅意大师钟", "禅意大时钟"),
+        ("禅艺大时钟", "禅意大时钟"),
+        ("速读游戏", "数独游戏"),
+        ("速读小游戏", "数独小游戏"),
+        ("速度小游戏", "数独小游戏"),
+        ("数读游戏", "数独游戏"),
+        ("数读有戏", "数独游戏"),
+        ("数独有戏", "数独游戏"),
+        ("已军训", "已就绪"),
+        ("赛博监控仓", "赛博监控舱"),
+        ("极光生命和", "极光生命核"),
+    ];
+    for &(wrong, right) in BUILTIN_FIXES {
+        if text.contains(wrong) {
+            text = text.replace(wrong, right);
+        }
+    }
+
+    // 5. 热词与用户自定义映射（/home/ui/voice-hotwords.txt：每行 `错词=正词` 或单个热词）
+    let mut hotwords: Vec<String> = vec![
+        "白泽".into(),
+        "禅意大时钟".into(),
+        "赛博监控舱".into(),
+        "极光生命核".into(),
+        "常驻对话流".into(),
+        "数独游戏".into(),
+        "极简晨报".into(),
+        "变形换脸".into(),
+    ];
+    if let Some(p) = hotwords_path {
+        if let Ok(content) = fs::read_to_string(p) {
+            for line in content.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') {
+                    continue;
+                }
+                if let Some((w, r)) = l.split_once('=') {
+                    let (w, r) = (w.trim(), r.trim());
+                    if !w.is_empty() && !r.is_empty() && text.contains(w) {
+                        text = text.replace(w, r);
+                    }
+                } else if !hotwords.iter().any(|h| h == l) {
+                    hotwords.push(l.to_string());
+                }
+            }
+        }
+    }
+
+    // 3..=6 字中文热词高相似度窗口吸附（≥75% 字一致且非完全相同，同 dsh-skydive-win nearby）
+    for term in hotwords.iter().filter(|t| !t.is_ascii()) {
+        let tchars: Vec<char> = term.chars().collect();
+        let n = tchars.len();
+        if !(3..=6).contains(&n) {
+            continue;
+        }
+        let mut tvec: Vec<char> = text.chars().collect();
+        if tvec.len() < n {
+            continue;
+        }
+        for i in 0..=(tvec.len() - n) {
+            let win = &tvec[i..i + n];
+            if win == tchars.as_slice() || win.iter().any(|c| !is_cjk(*c)) {
+                continue;
+            }
+            let same = win.iter().zip(tchars.iter()).filter(|(a, b)| a == b).count();
+            if same * 4 >= n * 3 {
+                tvec.splice(i..i + n, tchars.iter().copied());
+                text = tvec.into_iter().collect();
+                break;
+            }
+        }
+    }
+
+    text
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+/// sense-voice 在静音/低电平按屏杂音上会幻听出 Oh/The/I/"。"/"嗯。"。
+/// 中文机只收下有效汉字或较长文本，并拒收单字语气词杂音幻听。
 fn asr_text_ok(text: &str) -> bool {
     let kept: String = text
         .chars()
@@ -609,6 +883,9 @@ fn asr_text_ok(text: &str) -> bool {
     }
     let n = kept.chars().count();
     if n <= 3 && kept.is_ascii() {
+        return false;
+    }
+    if n == 1 && matches!(kept.as_str(), "嗯" | "啊" | "哦" | "呃" | "唉" | "唔" | "哼" | "呀" | "嘛") {
         return false;
     }
     true
@@ -1209,9 +1486,85 @@ mod tests {
         assert!(asr_text_ok("你好。"));
         assert!(asr_text_ok("好"));
         assert!(!asr_text_ok("。"));
+        assert!(!asr_text_ok("嗯。"));
+        assert!(!asr_text_ok("啊"));
         assert!(!asr_text_ok("I."));
         assert!(!asr_text_ok("Oh."));
         assert!(!asr_text_ok("The."));
         assert!(!asr_text_ok(""));
+    }
+
+    #[test]
+    fn preprocess_for_asr_boosts_quiet_speech_strips_dc_and_rejects_silence() {
+        // Positive: 2.0s 48kHz buffer with 0.6s quiet 1kHz speech in [0.7s..1.3s]
+        // (amp=400, ~1.2% peak + huge +2000 DC offset) must be HPF'd (DC removed),
+        // downsampled to 16kHz, silence-trimmed well below 2.0s, and AGC-boosted cleanly.
+        let sr = 48_000usize;
+        let total = sr * 2;
+        let mut raw = Vec::with_capacity(total * 2);
+        for i in 0..total {
+            let t = i as f32 / sr as f32;
+            let tone = if (0.7..1.3).contains(&t) {
+                (2.0 * std::f32::consts::PI * 1000.0 * t).sin() * 400.0
+            } else {
+                0.0
+            };
+            let s = (2000.0 + tone).clamp(-32767.0, 32767.0) as i16;
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        let (clean, out_rate) = preprocess_for_asr(&raw, 48_000, 1).expect("quiet speech kept");
+        assert_eq!(out_rate, 16_000);
+        let samples: Vec<f32> = clean
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32)
+            .collect();
+        let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+        let rms = (samples.iter().map(|&x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
+        assert!(mean.abs() < 120.0, "DC offset not removed: mean={mean}");
+        assert!(rms > 2500.0, "quiet speech not boosted: rms={rms}");
+        assert!(
+            samples.len() < 20_000,
+            "leading/trailing silence not trimmed from 2.0s (32k): len={}",
+            samples.len()
+        );
+
+        // Negative: pure near-silence noise floor (amp=10) must be rejected as None
+        let quiet = vec![10i16.to_le_bytes(); sr / 2].concat();
+        assert!(preprocess_for_asr(&quiet, 48_000, 1).is_none());
+    }
+
+    #[test]
+    fn tidy_asr_text_fixes_homophones_fillers_and_custom_hotwords() {
+        let dir = std::env::temp_dir().join(format!("baize-hotwords-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hw = dir.join("voice-hotwords.txt");
+        fs::write(&hw, "# comment\n大纲=太史公大纲\n短剧产线\n").unwrap();
+
+        // Real Pixel 5 SenseVoice slips from 2026-12-26 logs
+        assert_eq!(
+            tidy_asr_text_with_file("<|zh|><|NEUTRAL|>嗯，把基面换成禅艺大师中。", Some(&hw)),
+            "把界面换成禅意大时钟。"
+        );
+        assert_eq!(
+            tidy_asr_text_with_file("那个，做一个速读游戏。", Some(&hw)),
+            "做一个数独游戏。"
+        );
+        assert_eq!(
+            tidy_asr_text_with_file("把姿势放大一点点。", Some(&hw)),
+            "把字号放大一点点。"
+        );
+        // Custom mapping + 3/4-char fuzzy hotword snap (3/4 = 75%)
+        assert_eq!(
+            tidy_asr_text_with_file("看一下大纲和短剧产现", Some(&hw)),
+            "看一下太史公大纲和短剧产线"
+        );
+        // Negative: ordinary unrelated sentence stays untouched
+        assert_eq!(
+            tidy_asr_text_with_file("今天天津天气怎么样？", Some(&hw)),
+            "今天天津天气怎么样？"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

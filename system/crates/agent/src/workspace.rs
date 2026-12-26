@@ -304,6 +304,7 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
 - `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎的离线 HTML+CSS+JS 自由整屏或微应用（如数独）。\n\n\
 ## LOCAL RUNTIME & VOICE STYLE\n\n\
 - 本机为精简嵌入式 Linux（无 `curl`，busybox `awk`/`wget` 不可靠）；凡需 HTTP/天气/网页抓取或 JSON 处理，请直接调用 `/var/bin/python3`（标准库 `urllib.request` / `json`），一次直出不试错。\n\
+- 手机语音来自离线中文 ASR（SenseVoice），偶尔有同音近音偏差（常见映射：白泽←百择/白则、界面←基面/镜面、字号←姿势/字耗、数独←速读/速度、禅意大时钟←禅艺大师中/禅一档时钟、晨报←城堡）。请按拼音与手机上下文自动纠偏理解（例如用户说「做一个速读/速度小游戏」大概率是要「数独游戏」），不死抠字面。\n\
 - 手机语音对话的回复会由本地 TTS 自动朗读：请用自然口语回复，不要念出 `#hex` 色码或底层配置键名。".to_string(),
             );
         }
