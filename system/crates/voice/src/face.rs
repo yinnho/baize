@@ -122,8 +122,24 @@ pub fn read() -> Option<String> {
     fs::read_to_string(Path::new(FACE_FILE)).ok()
 }
 
+/// Phone Shell 活跃判据：不仅要求 `/run/aginx-voice/phone_ui` 存在，还要求
+/// mtime 在 30 秒内刷新过（aginx-term 每 10 秒心跳写一次）。防止 aginx-term
+/// 意外重启或失屏时，voice 把识别句投进无人消费的 `/run/aginx-voice/heard`。
 pub fn phone_ui_active() -> bool {
-    Path::new(PHONE_UI_FILE).exists()
+    phone_ui_active_at(Path::new(PHONE_UI_FILE), std::time::Duration::from_secs(30))
+}
+
+fn phone_ui_active_at(path: &Path, max_age: std::time::Duration) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    mtime
+        .elapsed()
+        .map(|age| age <= max_age)
+        .unwrap_or(true)
 }
 
 fn next_seq() -> u64 {
@@ -202,5 +218,31 @@ pub fn write_voice_state(mode: &str, state: &str, wake_word: &str) {
     let tmp = format!("{STATE_FILE}.tmp");
     if fs::write(&tmp, payload.as_bytes()).is_ok() {
         let _ = fs::rename(&tmp, STATE_FILE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_ui_active_requires_fresh_heartbeat() {
+        let dir = std::env::temp_dir().join(format!("baize-face-hb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("phone_ui");
+
+        // Missing marker -> false
+        assert!(!phone_ui_active_at(&marker, std::time::Duration::from_secs(30)));
+
+        // Fresh marker -> true
+        fs::write(&marker, "1\n").unwrap();
+        assert!(phone_ui_active_at(&marker, std::time::Duration::from_secs(30)));
+
+        // Expired budget -> false (simulates stale marker after term exit/restart)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!phone_ui_active_at(&marker, std::time::Duration::from_millis(5)));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

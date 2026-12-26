@@ -2747,11 +2747,19 @@ impl PhoneShellRuntime {
         if due {
             self.voice_marker_at = Some(Instant::now());
             let marker = self.voice_dir.join("phone_ui");
-            if !marker.exists() {
-                let _ = fs::create_dir_all(&self.voice_dir);
-                let _ = fs::write(&marker, "1\n");
+            let _ = fs::create_dir_all(&self.voice_dir);
+            let _ = fs::write(&marker, "1\n");
+        }
+    }
+
+    pub fn show_notice(&mut self, msg: &str) {
+        if let Ok(mut st) = self.shared.lock() {
+            if !st.busy {
+                st.live_line = Some(msg.to_string());
+                st.dirty = true;
             }
         }
+        self.voice_notice_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
     fn poll_voice_state(&mut self) -> bool {
@@ -3051,6 +3059,28 @@ impl PhoneShellRuntime {
             }
             return;
         }
+        // 0-LLM 极速本地快车道（借鉴 dsh-skydive-win/instant.mjs）：纯本机可立即完成的
+        // 独立短指令（字号/风格/明暗/时间/电量/朗读开关）<20ms 直接生效，不走大模型。
+        if let Some((reply, should_speak)) = self.try_instant_local_command(trimmed) {
+            if let Ok(mut st) = self.shared.lock() {
+                st.prompt_echo = Some(trimmed.to_string());
+                st.live_line = Some(reply.clone());
+                if !self.cfg.layout.has_chat_feed() {
+                    st.reply_body = Some(reply.clone());
+                }
+                st.dirty = true;
+            }
+            self.voice_notice_until = Some(Instant::now() + Duration::from_secs(4));
+            if should_speak {
+                let _ = fs::create_dir_all(&self.voice_dir);
+                let tmp = self.voice_dir.join("speak.tmp");
+                let dst = self.voice_dir.join("speak");
+                if fs::write(&tmp, reply.as_bytes()).is_ok() {
+                    let _ = fs::rename(&tmp, &dst);
+                }
+            }
+            return;
+        }
         if let Ok(mut st) = self.shared.lock() {
             if st.busy {
                 st.queued_voice_prompt = Some(trimmed.to_string());
@@ -3067,6 +3097,167 @@ impl PhoneShellRuntime {
             format!("「{short}」")
         };
         self.trigger_prompt_inner(None, &label, trimmed, true);
+    }
+
+    /// 0-LLM 本地快车道：仅匹配独立短指令（≤14 字且不含多步连接词），直接修改
+    /// `/home/ui/{theme,voice}.toml` 或读取本机实时状态并立刻热重载。
+    pub fn try_instant_local_command(&mut self, raw: &str) -> Option<(String, bool)> {
+        let clean: String = raw
+            .chars()
+            .filter(|c| {
+                !c.is_whitespace()
+                    && !matches!(c, '，' | ',' | '。' | '.' | '！' | '!' | '？' | '?' | '、')
+            })
+            .collect();
+        if clean.is_empty() || clean.chars().count() > 14 {
+            return None;
+        }
+        // 多步复合句一律交给大模型，绝不误截
+        for multi in ["然后", "并且", "顺便", "接着", "再帮", "帮我写", "游戏", "晨报", "天气"] {
+            if clean.contains(multi) {
+                return None;
+            }
+        }
+
+        // 1. 本地时间直报
+        if matches!(
+            clean.as_str(),
+            "现在几点" | "现在几点了" | "几点了" | "几点" | "看下时间" | "看看时间" | "报时"
+        ) {
+            let tz = std::env::var("TZ")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| fs::read_to_string("/etc/TZ").ok().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "CST-8".to_string());
+            let clk = crate::home::read_clock(&tz);
+            let spoken = clk.time.replace(':', "点");
+            return Some((format!("现在是 {spoken} 分（{}）。", clk.date), true));
+        }
+
+        // 2. 电量直报
+        if matches!(
+            clean.as_str(),
+            "电量多少" | "还有多少电" | "电量" | "看看电量" | "看下电量" | "电池多少"
+        ) {
+            self.telemetry = DeviceTelemetry::sample(&self.home_dir);
+            let msg = match self.telemetry.battery_pct {
+                Some(pct) if self.telemetry.charging => format!("当前电量 {pct}%，正在充电。"),
+                Some(pct) => format!("当前电量 {pct}%。"),
+                None => "暂时读不到电池电量。".into(),
+            };
+            return Some((msg, true));
+        }
+
+        // 3. 全局字号秒调（font_scale）
+        let is_font = clean.contains("字号") || clean.contains("字体") || clean.contains("字调");
+        if is_font {
+            let cur = self.cfg.effective_font_scale();
+            let target = if clean.contains("恢复") || clean.contains("默认") || clean.contains("重置") {
+                Some(1.0f32)
+            } else if clean.contains("放大") || clean.contains("调大") || clean.contains("大一点") || clean.contains("变大") {
+                Some((cur + 0.15).min(1.65))
+            } else if clean.contains("缩小") || clean.contains("调小") || clean.contains("小一点") || clean.contains("变小") {
+                Some((cur - 0.15).max(0.8))
+            } else {
+                None
+            };
+            if let Some(next_scale) = target {
+                let rounded = (next_scale * 100.0).round() / 100.0;
+                if self.patch_toml_kv("theme.toml", "font_scale", toml::Value::Float(rounded as f64)).is_ok() {
+                    let _ = self.remove_toml_key("layout.toml", "font_scale");
+                    self.cfg = PhoneUiConfig::load(&self.home_dir);
+                    return Some((format!("已将全局字号调为 {:.2} 倍。", rounded), true));
+                }
+            }
+        }
+
+        // 4. 视觉风格 / 明暗模式秒切
+        let style_hit = if clean.contains("禅意") {
+            Some(("zen", "禅意"))
+        } else if clean.contains("赛博") {
+            Some(("cyber", "赛博"))
+        } else if clean.contains("极光") {
+            Some(("aurora", "极光"))
+        } else {
+            None
+        };
+        if let Some((style_key, style_cn)) = style_hit {
+            if clean.contains("切") || clean.contains("换") || clean.contains("模式") || clean.contains("风格") {
+                if self.patch_toml_kv("theme.toml", "style", toml::Value::String(style_key.into())).is_ok() {
+                    let _ = self.patch_toml_kv("layout.toml", "style", toml::Value::String(style_key.into()));
+                    self.cfg = PhoneUiConfig::load(&self.home_dir);
+                    return Some((format!("已切换为{style_cn}风格。"), true));
+                }
+            }
+        }
+        if matches!(clean.as_str(), "浅色模式" | "亮色模式" | "切浅色模式" | "换成浅色模式" | "白色主题") {
+            if self.patch_toml_kv("theme.toml", "mode", toml::Value::String("light".into())).is_ok() {
+                self.cfg = PhoneUiConfig::load(&self.home_dir);
+                return Some(("已切换为浅色模式。".into(), true));
+            }
+        }
+        if matches!(clean.as_str(), "深色模式" | "暗色模式" | "切深色模式" | "换成深色模式" | "黑色主题") {
+            if self.patch_toml_kv("theme.toml", "mode", toml::Value::String("dark".into())).is_ok() {
+                self.cfg = PhoneUiConfig::load(&self.home_dir);
+                return Some(("已切换为深色模式。".into(), true));
+            }
+        }
+
+        // 5. 语音开关秒切（/home/ui/voice.toml 热重载）
+        if matches!(clean.as_str(), "关闭自动朗读" | "关闭语音播报" | "静音播报" | "不要朗读") {
+            if self.patch_toml_kv("voice.toml", "auto_speak", toml::Value::Boolean(false)).is_ok() {
+                return Some(("已关闭语音自动朗读。".into(), false));
+            }
+        }
+        if matches!(clean.as_str(), "开启自动朗读" | "打开自动朗读" | "开启语音播报") {
+            if self.patch_toml_kv("voice.toml", "auto_speak", toml::Value::Boolean(true)).is_ok() {
+                return Some(("已开启语音自动朗读。".into(), true));
+            }
+        }
+        if matches!(clean.as_str(), "切回按住说话" | "关闭语音唤醒" | "关闭唤醒模式") {
+            if self.patch_toml_kv("voice.toml", "mode", toml::Value::String("ptt".into())).is_ok() {
+                return Some(("已切回按住说话模式。".into(), true));
+            }
+        }
+        if matches!(clean.as_str(), "开启语音唤醒" | "打开语音唤醒" | "切回唤醒模式") {
+            if self.patch_toml_kv("voice.toml", "mode", toml::Value::String("wake".into())).is_ok() {
+                return Some(("已开启免手触语音唤醒。".into(), true));
+            }
+        }
+
+        None
+    }
+
+    fn patch_toml_kv(&self, rel: &str, key: &str, val: toml::Value) -> Result<(), String> {
+        let ui_dir = self.home_dir.join("ui");
+        fs::create_dir_all(&ui_dir).map_err(|e| e.to_string())?;
+        let path = ui_dir.join(rel);
+        let mut table = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
+            .unwrap_or_default();
+        table.insert(key.to_string(), val);
+        let out = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+        let tmp = ui_dir.join(format!("{rel}.tmp"));
+        fs::write(&tmp, out).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn remove_toml_key(&self, rel: &str, key: &str) -> Result<(), String> {
+        let path = self.home_dir.join("ui").join(rel);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Ok(());
+        };
+        let Ok(mut table) = toml::from_str::<toml::Table>(&raw) else {
+            return Ok(());
+        };
+        if table.remove(key).is_some() {
+            let out = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+            fs::write(&path, out).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     fn trigger_prompt_inner(
@@ -3732,6 +3923,48 @@ variant = "orb"
         );
         rt.trigger_voice_prompt("取消排队");
         assert!(rt.shared.lock().unwrap().queued_voice_prompt.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instant_local_fast_path_handles_simple_commands_and_passes_complex_to_llm() {
+        let dir = std::env::temp_dir().join(format!("baize-instant-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let voice_dir = dir.join("voice");
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::create_dir_all(&voice_dir).unwrap();
+        fs::write(dir.join("ui/theme.toml"), "mode = \"dark\"\nstyle = \"aurora\"\nfont_scale = 1.0\n").unwrap();
+
+        let mut rt = PhoneShellRuntime::with_paths(
+            dir.clone(),
+            dir.join("missing.sock"),
+            dir.join("net-warn"),
+            voice_dir.clone(),
+        );
+
+        // Positive 1: font scale bump runs locally without touching socket
+        let (msg, speak) = rt.try_instant_local_command("把字号放大一点。").expect("instant font bump");
+        assert!(speak && msg.contains("1.15"));
+        assert!((rt.cfg.effective_font_scale() - 1.15).abs() < 1e-3);
+
+        // Positive 2: style & light mode switch locally
+        let (msg, _) = rt.try_instant_local_command("切禅意风格").expect("instant style");
+        assert!(msg.contains("禅意"));
+        assert_eq!(rt.cfg.effective_style(), VisualStyle::Zen);
+        let (msg, _) = rt.try_instant_local_command("浅色模式").expect("instant light");
+        assert!(msg.contains("浅色"));
+        assert_eq!(rt.cfg.theme.mode, "light");
+
+        // Positive 3: mute auto_speak writes voice.toml and sets should_speak=false
+        let (_, speak) = rt.try_instant_local_command("关闭自动朗读").expect("instant mute");
+        assert!(!speak);
+        assert!(fs::read_to_string(dir.join("ui/voice.toml")).unwrap().contains("auto_speak = false"));
+
+        // Negative: compound / weather / long queries MUST return None so LLM handles them
+        assert!(rt.try_instant_local_command("把字号放大一点然后查天气").is_none());
+        assert!(rt.try_instant_local_command("明天上海天气怎么样").is_none());
+        assert!(rt.try_instant_local_command("帮我做一个数独小游戏放在主屏上").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

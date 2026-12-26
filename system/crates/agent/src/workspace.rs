@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawAgentPolicy {
     pub model: Option<String>,
+    /// Fast model tier used for short conversational / quick utility turns (default `"fast"`).
+    pub fast_model: Option<String>,
+    /// Enable automatic `fast` vs flagship (`opus`) dual-tier routing when `model` is not pinned.
+    pub auto_fast_route: Option<bool>,
     pub synth_model: Option<String>,
     pub judge_model: Option<String>,
     pub meta_model: Option<String>,
@@ -33,6 +37,8 @@ pub struct RawAgentPolicy {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPolicy {
     pub model: Option<String>,
+    pub fast_model: String,
+    pub auto_fast_route: bool,
     /// Model tag used by foreground/research synth execution.
     pub synth_model: String,
     /// Model tag used by independent evaluator (MUST differ from `synth_model`).
@@ -55,6 +61,8 @@ impl Default for AgentPolicy {
     fn default() -> Self {
         Self {
             model: None,
+            fast_model: "fast".to_string(),
+            auto_fast_route: true,
             synth_model: "sonnet".to_string(),
             judge_model: "opus".to_string(),
             meta_model: "opus".to_string(),
@@ -78,6 +86,12 @@ impl AgentPolicy {
         if let Some(r) = root {
             if r.model.is_some() {
                 p.model = r.model.clone();
+            }
+            if let Some(v) = &r.fast_model {
+                p.fast_model = v.clone();
+            }
+            if let Some(v) = r.auto_fast_route {
+                p.auto_fast_route = v;
             }
             if let Some(v) = &r.synth_model {
                 p.synth_model = v.clone();
@@ -117,6 +131,12 @@ impl AgentPolicy {
         if let Some(c) = child {
             if c.model.is_some() {
                 p.model = c.model.clone();
+            }
+            if let Some(v) = &c.fast_model {
+                p.fast_model = v.clone();
+            }
+            if let Some(v) = c.auto_fast_route {
+                p.auto_fast_route = v;
             }
             if let Some(v) = &c.synth_model {
                 p.synth_model = v.clone();
@@ -307,7 +327,7 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
   - `wake_aliases = [\"百择\", \"白则\", ...]`（改名时请顺手填入 3~6 个常见中文同音近音字，大幅提升离线语音唤醒率！）\n\
   - `awake_window_secs = 10`（单喊唤醒词后的免唤醒聆听秒数，3..60）、`followup_window_secs = 0`（回复播报完后是否自动延续聆听秒数）、`auto_speak = true|false`\n\
   - 当主人说「以后叫你 XX」「把唤醒词改成 XX」「给你改名叫 XX」时，请同时用 `ui_write` 更新 `voice.toml`（写入新 `wake_words` 与同音 `wake_aliases`）和 `theme.toml` 的 `persona_label` / `title`（保留原有 `style`/`accent`/`font_scale`）。\n\
-- `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎的离线 HTML+CSS+JS 自由整屏或微应用（如数独）。\n\n\
+- `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎的离线 HTML+CSS+JS 自由整屏或微应用（如数独）。注意：**严禁**通过 `bash` 调用旧版 `http://127.0.0.1:8089/open` 或写入 `/run/diting/show.html`，旧面板会抢占 Phone Shell 屏幕导致黑屏；一切主屏改造只写 `/home/ui/*.toml`。\n\n\
 ## LOCAL RUNTIME & VOICE STYLE\n\n\
 - 本机为精简嵌入式 Linux（无 `curl`，busybox `awk`/`wget` 不可靠）；凡需 HTTP/天气/网页抓取或 JSON 处理，请直接调用 `/var/bin/python3`（标准库 `urllib.request` / `json`），一次直出不试错。\n\
 - 手机语音来自离线中文 ASR（SenseVoice），偶尔有同音近音偏差（常见映射：白泽←百择/白则、界面←基面/镜面、字号←姿势/字耗、数独←速读/速度、禅意大时钟←禅艺大师中/禅一档时钟、晨报←城堡）。请按拼音与手机上下文自动纠偏理解（例如用户说「做一个速读/速度小游戏」大概率是要「数独游戏」），不死抠字面。\n\

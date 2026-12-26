@@ -2753,11 +2753,25 @@ variant = "compact"
     }
 }
 
-/// Honor rcS contract: if headless `aginx-panel-off --hold` is still holding DRM
-/// MASTER (race on older rootfs), signal it to exit cleanly before `Drm::wait_up()`.
+/// Honor rcS + Phone Shell DRM ownership contract before `Drm::wait_up()`:
+/// 1. Release headless `aginx-panel-off --hold` if still holding DRM MASTER.
+/// 2. Remove stale legacy `show.html` markers (`/run/diting/show.html` &
+///    `/run/aginxbrowser/show.html`) and, if `diting` is still holding
+///    `/dev/dri/card0` (stuck legacy panel hijack across `aginx-term` restart),
+///    signal `diting` cleanly so `aginx-svc` respawns it without locking out
+///    Phone Shell.
 fn release_panel_off_holder() {
+    // Clear stale legacy show.html so diting releases any queued panel-on loop.
+    for stale in ["/run/diting/show.html", "/run/aginxbrowser/show.html"] {
+        if std::path::Path::new(stale).exists() {
+            eprintln!("aginx-term: clearing stale legacy panel marker {stale}");
+            let _ = std::fs::remove_file(stale);
+        }
+    }
+
     let my_pid = std::process::id();
-    let mut victims: Vec<i32> = Vec::new();
+    let mut victims: Vec<(i32, String)> = Vec::new();
+    let mut diting_pids: Vec<i32> = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for entry in rd.flatten() {
             let name = entry.file_name();
@@ -2772,28 +2786,63 @@ fn release_panel_off_holder() {
             let cmdline = std::fs::read(p.join("cmdline")).unwrap_or_default();
             let cmd_str = String::from_utf8_lossy(&cmdline);
             if comm.trim() == "aginx-panel-off" || cmd_str.contains("aginx-panel-off") {
-                victims.push(pid as i32);
+                victims.push((pid as i32, "aginx-panel-off".into()));
+            } else if comm.trim() == "diting" && proc_holds_drm_card(&p) {
+                diting_pids.push(pid as i32);
             }
         }
     }
+
+    // Give diting up to 400ms to drop DRM voluntarily after show.html removal.
+    if !diting_pids.is_empty() {
+        for _ in 0..8 {
+            if !diting_pids
+                .iter()
+                .any(|&pid| proc_holds_drm_card(std::path::Path::new(&format!("/proc/{pid}"))))
+            {
+                diting_pids.clear();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for pid in diting_pids {
+            victims.push((pid, "diting(drm-hijack)".into()));
+        }
+    }
+
     if victims.is_empty() {
         return;
     }
-    for &pid in &victims {
-        eprintln!("aginx-term: releasing DRM holder aginx-panel-off (pid {pid})");
+    for (pid, label) in &victims {
+        eprintln!("aginx-term: releasing DRM holder {label} (pid {pid})");
         unsafe {
-            libc::kill(pid, libc::SIGTERM);
+            libc::kill(*pid, libc::SIGTERM);
         }
     }
-    for _ in 0..12 {
-        let alive = victims
-            .iter()
-            .any(|&pid| std::path::Path::new(&format!("/proc/{pid}")).exists());
-        if !alive {
+    for _ in 0..16 {
+        let still_holding = victims.iter().any(|(pid, _)| {
+            let p = std::path::PathBuf::from(format!("/proc/{pid}"));
+            p.exists() && proc_holds_drm_card(&p)
+        });
+        if !still_holding {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn proc_holds_drm_card(proc_dir: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(proc_dir.join("fd")) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            if target.to_string_lossy().contains("/dev/dri/card") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn main() {
@@ -3390,6 +3439,8 @@ fn main() {
                                         eprintln!("aginx-term: diting open_app failed: {e}");
                                         if !act.prompt.is_empty() {
                                             phone_shell.trigger_action(Some(idx), &act);
+                                        } else {
+                                            phone_shell.show_notice("微应用引擎未就绪，等待 diting 升级");
                                         }
                                     }
                                 } else {

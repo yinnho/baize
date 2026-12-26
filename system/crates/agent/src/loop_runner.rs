@@ -63,6 +63,12 @@ where
 
     let started = Instant::now();
     let tools = tool_definitions(ws);
+    let chosen_model = choose_turn_model(ws, user_message);
+    tracing::info!(
+        agent = %ws.agent_id,
+        model = chosen_model.as_deref().unwrap_or("default(opus)"),
+        "starting agent turn"
+    );
     let mut call_counts: HashMap<(String, String), usize> = HashMap::new();
     let mut final_reply = String::new();
     let mut ui_reloaded = false;
@@ -79,7 +85,7 @@ where
             .stream_chat(
                 &messages,
                 &tools,
-                ws.policy.model.as_deref(),
+                chosen_model.as_deref(),
                 |delta| {
                     on_event(AgentEvent::Chunk {
                         text: delta.to_string(),
@@ -220,11 +226,7 @@ where
     }
 
     // Mechanical quality ledger (D19 / Harness²): append-only `/home/sessions/quality.jsonl`.
-    let model_used = ws
-        .policy
-        .model
-        .clone()
-        .unwrap_or_else(|| brain.config().model.clone());
+    let model_used = chosen_model.unwrap_or_else(|| brain.config().model.clone());
     let _ = append_quality(
         &ws.home_dir,
         &QualityRecord {
@@ -259,4 +261,87 @@ where
         ui_reloaded,
         usage: last_usage,
     })
+}
+
+/// Dual-tier model router (`fast` vs flagship `opus`, inspired by `dsh-skydive-win/config.mjs`).
+///
+/// Rules:
+/// 1. Explicit `policy.model` always wins (user or workflow pinned a model).
+/// 2. If `auto_fast_route` is disabled, use default (`opus`).
+/// 3. Explicit deep-thinking cues (`用opus` / `深度思考` / `仔细分析`) or complex/long tasks
+///    (`> 45` chars or deep keywords such as 晨报/研究/开发/游戏/重构/分析/规划/排查) stay on `opus`.
+/// 4. Short conversational / quick utility voice requests route to `ws.policy.fast_model` (`"fast"`),
+///    cutting response time by ~2.5x–4x while preserving full tool calling.
+pub fn choose_turn_model(ws: &Workspace, user_message: &str) -> Option<String> {
+    if let Some(pinned) = &ws.policy.model {
+        let p = pinned.trim();
+        if !p.is_empty() {
+            return Some(p.to_string());
+        }
+    }
+    if !ws.policy.auto_fast_route {
+        return None;
+    }
+    let fast = ws.policy.fast_model.trim();
+    if fast.is_empty() {
+        return None;
+    }
+
+    let trimmed = user_message.trim();
+    let lower = trimmed.to_lowercase();
+    if trimmed.is_empty() {
+        return Some(fast.to_string());
+    }
+    // Explicit flagship override cues
+    if lower.contains("opus") || trimmed.contains("深度思考") || trimmed.contains("仔细分析") {
+        return Some("opus".to_string());
+    }
+    // Long prompts or complex multi-step tasks stay on flagship model
+    if trimmed.chars().count() > 45 {
+        return None;
+    }
+    const DEEP_KEYWORDS: &[&str] = &[
+        "晨报", "研报", "研究", "规划", "代码", "编程", "开发", "游戏", "数独",
+        "重构", "重写", "重做", "分析", "方案", "写一篇", "写个", "写一个", "做个",
+        "做一个", "总结", "大纲", "排查", "诊断", "自检", "进化", "对比", "深度",
+        "布局", "整屏", "生成", "架构", "设计", "调试", "脚本", "报告",
+    ];
+    if DEEP_KEYWORDS.iter().any(|k| trimmed.contains(k)) {
+        return None;
+    }
+    Some(fast.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_turn_model_routes_quick_queries_to_fast_and_deep_tasks_to_opus() {
+        let dir = std::env::temp_dir().join(format!("baize-model-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ws = Workspace::load(&dir, "system");
+
+        // Positive: short utility / conversational / rename turns -> fast
+        assert_eq!(choose_turn_model(&ws, "你好").as_deref(), Some("fast"));
+        assert_eq!(choose_turn_model(&ws, "看看上海天气预报是多少").as_deref(), Some("fast"));
+        assert_eq!(choose_turn_model(&ws, "以后改叫你小星").as_deref(), Some("fast"));
+
+        // Negative: complex/deep/long/explicit-opus turns stay on opus (None or Some("opus"))
+        assert_eq!(choose_turn_model(&ws, "给我读今天的极简晨报"), None);
+        assert_eq!(choose_turn_model(&ws, "帮我做一个数独小游戏"), None);
+        assert_eq!(choose_turn_model(&ws, "帮我把主屏布局重构成极客监控舱"), None);
+        assert_eq!(choose_turn_model(&ws, "用opus帮我看看这个问题").as_deref(), Some("opus"));
+        assert_eq!(
+            choose_turn_model(&ws, "这是一段明确超过四十五个字的复杂多步骤任务描述，需要你一步步读取历史知识文件、核对最近记录并进行多维度归纳与决策建议"),
+            None
+        );
+
+        // Explicit policy.model always overrides auto_fast_route
+        ws.policy.model = Some("opus".to_string());
+        assert_eq!(choose_turn_model(&ws, "你好").as_deref(), Some("opus"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
