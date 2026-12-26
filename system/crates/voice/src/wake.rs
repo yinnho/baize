@@ -390,25 +390,92 @@ fn is_cjk(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 
-/// 匹配句首唤醒词（支持可选礼貌前导如「嘿」「你好」、字间空格/标点，以及 ≥3 字中文唤醒词 1 字容错；
-/// 带礼貌前导如「嘿/你好」时对 2 字自定义唤醒词也放宽到 1/2 字命中，显著提高唤醒率）。
+/// 匹配句首唤醒词（支持可选礼貌前导如「嘿」「你好」、字间空格/标点、
+/// SenseVoice 句首轻音重复/杂音前导 1~2 字如「小小白泽」「全小白泽」，以及
+/// ≥3 字中文唤醒词 1 字容错与呼语前导下 2 字主唤醒词 1 字容错）。
 /// 返回 `(命中触发词, 去掉唤醒词与连接标点后的剩余指令)`。
 pub fn match_wake_prefix(raw: &str, cfg: &VoiceConfig) -> Option<(String, String)> {
-    let mut work = trim_leading_seps(raw);
-    // 允许最多剥一层前导呼语（如「嘿，白泽…」「你好，小星…」）
+    let work = trim_leading_seps(raw);
+    // 1. 允许最多剥一层前导呼语（如「嘿，白泽…」「你好，小白泽…」）
     for &lead in WAKE_LEADINS {
         if let Some(after) = strip_prefix_ci(work, lead) {
             let next = trim_leading_seps(after);
             if !next.is_empty() {
-                // 只有剥掉前导后能命中唤醒词时才采纳，防止把「你好，今天天气」里的「你好」剥坏
                 if let Some(hit) = match_trigger_at_start(next, cfg, true) {
                     return Some(hit);
                 }
             }
         }
     }
-    work = trim_leading_seps(work);
-    match_trigger_at_start(work, cfg, false)
+    // 2. 句首直接匹配
+    if let Some(hit) = match_trigger_at_start(work, cfg, false) {
+        return Some(hit);
+    }
+    // 3. 容忍 SenseVoice CTC 句首重叠/呼吸杂音（偏移 1~2 个非分隔字符，如「小小白泽」「全小白泽」）：
+    //    仅接受精确触发词（≥3 字任意触发词，或 2 字主唤醒词）及 ≥3 字主唤醒词 1 字容错，防误唤醒。
+    let nonsep_starts: Vec<usize> = work
+        .char_indices()
+        .filter(|&(_, c)| !is_sep(c))
+        .map(|(i, _)| i)
+        .take(3)
+        .collect();
+    for &byte_off in nonsep_starts.iter().skip(1) {
+        let sub = &work[byte_off..];
+        if let Some(hit) = match_trigger_at_offset(sub, cfg) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn match_trigger_at_offset(text: &str, cfg: &VoiceConfig) -> Option<(String, String)> {
+    if text.is_empty() {
+        return None;
+    }
+    // 精确匹配：≥3 字允许所有 triggers（含别名）；2 字仅允许主 wake_words 防闲聊子串误触
+    for trig in &cfg.all_triggers() {
+        let tchars: Vec<char> = trig
+            .chars()
+            .filter(|c| !is_sep(*c))
+            .flat_map(char::to_lowercase)
+            .collect();
+        if tchars.is_empty() {
+            continue;
+        }
+        let is_primary = cfg
+            .wake_words
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(trig));
+        if tchars.len() < 3 && !is_primary {
+            continue;
+        }
+        if let Some(byte_end) = consume_exact_prefix(text, &tchars) {
+            let rest = trim_leading_seps(&text[byte_end..]).to_string();
+            return Some((trig.clone(), rest));
+        }
+    }
+    // ≥3 字中文主唤醒词允许 1 字容错
+    for trig in &cfg.wake_words {
+        let tchars: Vec<char> = trig.chars().filter(|c| !is_sep(*c)).collect();
+        let n = tchars.len();
+        if n < 3 || !tchars.iter().all(|&c| is_cjk(c)) {
+            continue;
+        }
+        if let Some((prefix_chars, byte_end)) = take_n_nonsep_chars(text, n) {
+            if prefix_chars.iter().all(|&c| is_cjk(c)) {
+                let same = prefix_chars
+                    .iter()
+                    .zip(tchars.iter())
+                    .filter(|(a, b)| a == b)
+                    .count();
+                if same + 1 >= n && same * 3 >= n * 2 {
+                    let rest = trim_leading_seps(&text[byte_end..]).to_string();
+                    return Some((trig.clone(), rest));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn match_trigger_at_start(
@@ -924,6 +991,41 @@ mod tests {
                 router.decide(ambient, t0, &baize_cfg),
                 WakeDecision::IgnoreStandby,
                 "ambient chatter must NOT wake: {ambient}"
+            );
+        }
+
+        // Positive: real SenseVoice CTC stutter / breath onset before renamed "小白泽"
+        let xbz_cfg = VoiceConfig {
+            wake_words: vec!["小白泽".into()],
+            wake_aliases: vec!["小百择".into(), "小白则".into()],
+            ..VoiceConfig::default()
+        };
+        assert_eq!(
+            router.decide("小小白泽把之前的游戏大厅去掉。", t0, &xbz_cfg),
+            WakeDecision::Command {
+                text: "把之前的游戏大厅去掉。".into(),
+                woke_by: Some("小白泽".into()),
+            }
+        );
+        assert_eq!(
+            router.decide("小小白泽。", t0, &xbz_cfg),
+            WakeDecision::WakeAck {
+                wake_word: "小白泽".into(),
+            }
+        );
+        router.reset();
+        assert_eq!(
+            router.decide("全小白泽。", t0, &xbz_cfg),
+            WakeDecision::WakeAck {
+                wake_word: "小白泽".into(),
+            }
+        );
+        router.reset();
+        for ambient in ["干活啊，跟谁说话呢？", "你啥事啊？", "喝睡。", "对别你别。"] {
+            assert_eq!(
+                router.decide(ambient, t0, &xbz_cfg),
+                WakeDecision::IgnoreStandby,
+                "ambient chatter must NOT wake 小白泽: {ambient}"
             );
         }
     }
