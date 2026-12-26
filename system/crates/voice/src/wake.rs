@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub const DEFAULT_WAKE_WORD: &str = "白泽";
 const DEFAULT_AWAKE_WINDOW_SECS: u64 = 10;
 const DEFAULT_BAIZE_ALIASES: &[&str] = &[
-    "百择", "白则", "百泽", "拜泽", "白哲", "白者", "派哲", "白着", "摆着",
+    "百择", "白则", "百泽", "拜泽", "白哲", "白者", "派哲", "白着", "摆着", "麦德", "白德", "来德",
 ];
 const WAKE_LEADINS: &[&str] = &["嘿", "嗨", "喂", "你好", "请问", "嗯", "哎", "那个", "hey", "hi"];
 const STOP_WORDS: &[&str] = &[

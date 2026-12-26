@@ -288,17 +288,41 @@ impl Vm {
                 }
             }
             Ev::NetState(ns) => match ns {
-                NetState::Up => self.say(&mut outs, "网已连。"),
+                NetState::Up => {
+                    if self.phone_ui {
+                        self.say_loud(&mut outs, "网络已连接。");
+                    } else {
+                        self.say(&mut outs, "网已连。");
+                    }
+                }
                 NetState::ConfFail | NetState::NoConf => {
                     // 机器自己走下一步：不开清单不问人，直接睁眼等码。
                     // 配对码是超集（连网+身份），WIFI: 码只连网，都是拉式。
-                    self.say(&mut outs, "对准配对码或无线码。");
+                    if self.phone_ui {
+                        self.say_loud(&mut outs, "对准配对码或无线码。");
+                    } else {
+                        self.say(&mut outs, "对准配对码或无线码。");
+                    }
                     outs.push(Out::Act(Act::Eye));
                 }
             },
             Ev::JoinDone(r) => match r {
-                Ok(ip) => self.say(&mut outs, &format!("连上了，地址{ip}。")),
-                Err(e) => self.say(&mut outs, &format!("没连上，{e}。再说连网重试。")),
+                Ok(ip) => {
+                    let msg = format!("连上了，地址{ip}。");
+                    if self.phone_ui {
+                        self.say_loud(&mut outs, &msg);
+                    } else {
+                        self.say(&mut outs, &msg);
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("没连上，{e}。再说连网重试。");
+                    if self.phone_ui {
+                        self.say_loud(&mut outs, &msg);
+                    } else {
+                        self.say(&mut outs, &msg);
+                    }
+                }
             },
             Ev::PairDone(r) => match r {
                 Ok(msg) => {
@@ -454,7 +478,7 @@ impl Vm {
         } else if is_wifi(text) {
             self.say(outs, "看一下网络。");
             outs.push(Out::Act(Act::NetConnect));
-        } else if is_status(text) {
+        } else if !self.phone_ui && is_status(text) {
             self.say(outs, "看一下。");
             outs.push(Out::Act(Act::Status));
         } else if is_shutdown(text) || is_reboot(text) {
@@ -1422,16 +1446,28 @@ mod tests {
         let mut vm = Vm::with_front();
         vm.set_phone_ui(true);
 
-        // Positive: natural greetings reach baize brain instead of legacy canned reply
+        // Positive: natural greetings & status/clock/battery queries reach Phone Shell
+        // (where 0-LLM instant fast path renders on screen + speaks aloud via TTS)
         let o = heard(&mut vm, "你好");
         assert_eq!(acts(&o), vec![Act::Chat("你好".into())]);
         let o2 = heard(&mut vm, "你在吗");
         assert_eq!(acts(&o2), vec![Act::Chat("你在吗".into())]);
+        let o_time = heard(&mut vm, "现在几点？");
+        assert_eq!(acts(&o_time), vec![Act::Chat("现在几点".into())]);
+        let o_batt = heard(&mut vm, "电量多少");
+        assert_eq!(acts(&o_batt), vec![Act::Chat("电量多少".into())]);
 
-        // Offline survival commands still stay local
+        // Offline survival commands still stay local, and NetState::Up speaks aloud in phone_ui
         let o3 = heard(&mut vm, "连接无线网络");
         assert!(acts(&o3).contains(&Act::NetConnect));
+        let o_net = vm.step(Ev::NetState(NetState::Up));
+        assert_eq!(speaks(&o_net), vec!["网络已连接。"]);
         let o4 = heard(&mut vm, "找mac语音");
         assert_eq!(acts(&o4), vec![Act::Call { target: "mac".into() }]);
+
+        // Negative: headless / non-phone_ui keeps legacy Act::Status behavior untouched
+        let mut legacy = Vm::with_front();
+        let o_leg = heard(&mut legacy, "现在几点");
+        assert_eq!(acts(&o_leg), vec![Act::Status]);
     }
 }

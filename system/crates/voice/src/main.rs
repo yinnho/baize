@@ -236,11 +236,12 @@ fn make_vm() -> Vm {
         "aginx-voice: power key {}",
         if key.is_some() { "set" } else { "unset" }
     );
-    let vm = if agent_sock().is_some() || front_bin().is_some() || face::phone_ui_active() {
+    let mut vm = if agent_sock().is_some() || front_bin().is_some() || face::phone_ui_active() {
         Vm::with_front()
     } else {
         Vm::new()
     };
+    vm.set_phone_ui(face::phone_ui_active());
     vm.with_power_key(key)
 }
 
