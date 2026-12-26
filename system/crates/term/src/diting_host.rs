@@ -1676,22 +1676,22 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                 }
             }
             "frame_ready" => {
-                let dirty_rect = v.get("dirty").and_then(|d| {
-                    Some((
-                        d.get("x")?.as_u64()? as usize,
-                        d.get("y")?.as_u64()? as usize,
-                        d.get("w")?.as_u64()? as usize,
-                        d.get("h")?.as_u64()? as usize,
-                    ))
-                });
+                let dirty_rects = parse_dirty_rects(&v);
                 let snapshot = shared
                     .lock()
                     .ok()
                     .and_then(|s| Some((s.shm_path.clone()?, s.width, s.height, s.stride)));
                 if let Some((shm_path, rw, rh, stride)) = snapshot {
                     if let Ok(mut st) = shared.lock() {
-                        if read_shm_into(&shm_path, rw, rh, stride, dirty_rect, &mut st.pixels)
-                            .is_ok()
+                        if read_shm_rects_into(
+                            &shm_path,
+                            rw,
+                            rh,
+                            stride,
+                            &dirty_rects,
+                            &mut st.pixels,
+                        )
+                        .is_ok()
                         {
                             st.dirty = true;
                         }
@@ -1756,33 +1756,68 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
     }
 }
 
-fn read_shm_into(
+fn parse_one_rect(d: &Value) -> Option<(usize, usize, usize, usize)> {
+    Some((
+        d.get("x")?.as_u64()? as usize,
+        d.get("y")?.as_u64()? as usize,
+        d.get("w")?.as_u64()? as usize,
+        d.get("h")?.as_u64()? as usize,
+    ))
+}
+
+/// Prefer `diting 2de225df+`'s disjoint `dirty_rects` array so SHM reads skip untouched
+/// gaps between distant updates (e.g. top HUD score + bottom moving sprite); falls back
+/// to legacy single `dirty` rect or full frame when absent.
+fn parse_dirty_rects(v: &Value) -> Vec<(usize, usize, usize, usize)> {
+    if let Some(arr) = v.get("dirty_rects").and_then(|d| d.as_array()) {
+        let rects: Vec<_> = arr.iter().filter_map(parse_one_rect).collect();
+        if !rects.is_empty() {
+            return rects;
+        }
+    }
+    if let Some(one) = v.get("dirty").and_then(parse_one_rect) {
+        return vec![one];
+    }
+    Vec::new()
+}
+
+fn read_shm_rects_into(
     path: &Path,
     width: usize,
     height: usize,
     stride: usize,
-    dirty: Option<(usize, usize, usize, usize)>,
+    dirty_rects: &[(usize, usize, usize, usize)],
     dst: &mut [u32],
 ) -> std::io::Result<()> {
     let mut f = File::open(path)?;
-    let (dx, dy, dw, dh) = dirty.unwrap_or((0, 0, width, height));
-    let x0 = dx.min(width);
-    let y0 = dy.min(height);
-    let x1 = (dx + dw).min(width);
-    let y1 = (dy + dh).min(height);
-    if x0 >= x1 || y0 >= y1 {
-        return Ok(());
-    }
-    let row_bytes = (x1 - x0) * 4;
-    let mut raw = vec![0u8; row_bytes];
-    for y in y0..y1 {
-        let off = (y * stride + x0 * 4) as u64;
-        f.seek(SeekFrom::Start(off))?;
-        f.read_exact(&mut raw)?;
-        let dst_row = y * width + x0;
-        for (i, chunk) in raw.chunks_exact(4).enumerate() {
-            dst[dst_row + i] =
-                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x00FF_FFFF;
+    let full = [(0, 0, width, height)];
+    let rects: &[(usize, usize, usize, usize)] = if dirty_rects.is_empty() {
+        &full
+    } else {
+        dirty_rects
+    };
+    let mut raw: Vec<u8> = Vec::new();
+    for &(dx, dy, dw, dh) in rects {
+        let x0 = dx.min(width);
+        let y0 = dy.min(height);
+        let x1 = dx.saturating_add(dw).min(width);
+        let y1 = dy.saturating_add(dh).min(height);
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        let row_bytes = (x1 - x0) * 4;
+        if raw.len() != row_bytes {
+            raw.resize(row_bytes, 0);
+        }
+        for y in y0..y1 {
+            let off = (y * stride + x0 * 4) as u64;
+            f.seek(SeekFrom::Start(off))?;
+            f.read_exact(&mut raw)?;
+            let dst_row = y * width + x0;
+            for (i, chunk) in raw.chunks_exact(4).enumerate() {
+                dst[dst_row + i] =
+                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x00FF_FFFF;
+            }
         }
     }
     Ok(())
@@ -2192,6 +2227,64 @@ mod tests {
         assert!(!host.is_active());
 
         srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: `dirty_rects` updates ONLY the disjoint dirty sub-rects (preserving
+    /// untouched pixels in the gap between them) and safely clamps out-of-bounds/empty rects.
+    #[test]
+    fn dirty_rects_reads_only_disjoint_regions_and_clamps_oob() {
+        let dir = std::env::temp_dir().join(format!("baize-dirty-rects-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (w, h) = (160usize, 240usize);
+        let shm = dir.join("frame.raw");
+        let new_col: u32 = 0x0022_D3EE;
+        let bg_col: u32 = 0x0011_2233;
+
+        // Paint entire SHM file with `new_col`
+        let mut raw = Vec::with_capacity(w * h * 4);
+        let px = new_col.to_le_bytes();
+        for _ in 0..(w * h) {
+            raw.extend_from_slice(&px);
+        }
+        fs::write(&shm, &raw).unwrap();
+
+        // Start destination buffer filled with `bg_col`
+        let mut dst = vec![bg_col; w * h];
+
+        // Positive: disjoint top HUD rect + bottom sprite rect; union would have overwritten (50, 100)
+        let msg = json!({
+            "event": "frame_ready",
+            "dirty": { "x": 10, "y": 10, "w": 120, "h": 210 },
+            "dirty_rects": [
+                { "x": 10, "y": 10, "w": 20, "h": 15 },
+                { "x": 100, "y": 190, "w": 30, "h": 30 },
+                { "x": 9999, "y": 9999, "w": 50, "h": 50 },
+                { "x": 0, "y": 0, "w": 0, "h": 20 }
+            ]
+        });
+        let rects = parse_dirty_rects(&msg);
+        assert_eq!(rects.len(), 4);
+        read_shm_rects_into(&shm, w, h, w * 4, &rects, &mut dst).unwrap();
+
+        // Both valid dirty sub-rects updated from SHM
+        assert_eq!(dst[15 * w + 15], new_col);
+        assert_eq!(dst[200 * w + 115], new_col);
+        // Untouched gap inside the bounding union MUST NOT be overwritten!
+        assert_eq!(dst[100 * w + 50], bg_col);
+        // Untouched corner outside all rects preserved
+        assert_eq!(dst[0], bg_col);
+
+        // Negative: empty dirty_rects falls back cleanly to legacy single `dirty` rect
+        let legacy_msg = json!({
+            "event": "frame_ready",
+            "dirty": { "x": 0, "y": 0, "w": 4, "h": 4 },
+            "dirty_rects": []
+        });
+        assert_eq!(parse_dirty_rects(&legacy_msg), vec![(0, 0, 4, 4)]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
