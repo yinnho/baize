@@ -368,16 +368,39 @@
     color: var(--accent);
   }
 
+  .dock-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    width: 100%;
+    flex-shrink: 0;
+  }
   .voice-dock {
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 20px 28px;
+    padding: 20px 26px;
     border-radius: 999px;
     background: linear-gradient(135deg, rgba(34, 211, 238, 0.16), rgba(129, 140, 248, 0.14));
     border: 1px solid var(--border-accent);
     height: 126px;
-    width: 100%;
+  }
+  .kb-btn {
+    width: 126px;
+    height: 126px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border-accent);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: var(--accent);
+    font-size: 20px;
+    font-weight: 700;
     flex-shrink: 0;
   }
   .voice-dock.live {
@@ -631,6 +654,93 @@
     border-color: var(--danger);
     color: #fff;
   }
+
+  /* Upper-screen Keyboard Composer Modal (stays well above system keyboard at y=1628..2340!) */
+  .ask-bg {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 4, 8, 0.84);
+    align-items: flex-start;
+    justify-content: center;
+    padding: 156px 44px 0;
+    z-index: 60;
+  }
+  .ask-bg.open { display: flex; }
+  .ask-box {
+    width: 100%;
+    background: #0f172a;
+    border: 2px solid var(--accent);
+    border-radius: 36px;
+    padding: 36px 34px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+  .ask-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .ask-title {
+    font-size: 34px;
+    font-weight: 800;
+    color: var(--ink);
+  }
+  .ask-sub {
+    font-size: 21px;
+    color: var(--dim);
+  }
+  .ask-input {
+    width: 100%;
+    height: 104px;
+    border-radius: 22px;
+    background: #060b14;
+    border: 2px solid rgba(34, 211, 238, 0.55);
+    color: #f8fafc;
+    font-size: 30px;
+    padding: 0 26px;
+    outline: none;
+    user-select: text;
+  }
+  .ask-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .ask-chip {
+    padding: 10px 20px;
+    border-radius: 999px;
+    background: rgba(34, 211, 238, 0.12);
+    border: 1px solid rgba(34, 211, 238, 0.35);
+    color: var(--accent);
+    font-size: 22px;
+    font-weight: 600;
+  }
+  .ask-btns {
+    display: grid;
+    grid-template-columns: 1fr 1.5fr;
+    gap: 18px;
+    margin-top: 4px;
+  }
+  .m-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #030712;
+  }
+  .kind-pill {
+    position: absolute;
+    bottom: 10px;
+    right: 10px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(3, 7, 18, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    color: #e2e8f0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+  }
 </style>
 </head>
 <body>
@@ -655,7 +765,7 @@
   <!-- Top Switcher (tap OR swipe left/right anywhere!) -->
   <div class="nav-tabs" id="navTabs">
     <div class="nav-tab on" data-page="0">白泽主屏</div>
-    <div class="nav-tab" data-page="1">微应用 <span class="badge-cnt" id="appCnt">0</span></div>
+    <div class="nav-tab" data-page="1">应用桌面 <span class="badge-cnt" id="appCnt">0</span></div>
   </div>
 
   <!-- Swipeable Stage -->
@@ -665,7 +775,7 @@
       <div class="hero">
         <div class="hero-clock" id="heroClock">--:--</div>
         <div class="hero-date" id="heroDate">白泽原生 Agent 手机</div>
-        <div class="hero-greet" id="heroGreet">左滑进入微应用桌面 · 随时喊我造新应用</div>
+        <div class="hero-greet" id="heroGreet">左滑进入应用桌面 · 随时喊我装软件或造新应用</div>
       </div>
 
       <div class="metrics" id="metricsBox">
@@ -689,7 +799,7 @@
 
       <div class="recent-card" id="recentCard" style="display:none">
         <div class="recent-head">
-          <span class="recent-title">我的微应用</span>
+          <span class="recent-title">我的应用</span>
           <span class="recent-more" id="btnRecentMore">左滑管理全部 &gt;</span>
         </div>
         <div class="recent-row" id="recentRow"></div>
@@ -722,21 +832,39 @@
           </div>
         </div>
 
-        <div class="voice-dock" id="voiceDock">
-          <div class="vd-left">
-            <div class="vd-orb">
-              <svg width="40" height="40" viewBox="0 0 24 24" fill="none">
-                <rect x="9" y="3" width="6" height="11" rx="3" fill="#030712"/>
-                <path d="M6 11 C6 15.2 8.7 17.8 12 17.8 C15.3 17.8 18 15.2 18 11" stroke="#030712" stroke-width="2.4" stroke-linecap="round"/>
-                <path d="M12 18 L12 21 M9 21 L15 21" stroke="#030712" stroke-width="2.4" stroke-linecap="round"/>
-              </svg>
+        <div class="dock-row">
+          <div class="voice-dock" id="voiceDock">
+            <div class="vd-left">
+              <div class="vd-orb">
+                <svg width="40" height="40" viewBox="0 0 24 24" fill="none">
+                  <rect x="9" y="3" width="6" height="11" rx="3" fill="#030712"/>
+                  <path d="M6 11 C6 15.2 8.7 17.8 12 17.8 C15.3 17.8 18 15.2 18 11" stroke="#030712" stroke-width="2.4" stroke-linecap="round"/>
+                  <path d="M12 18 L12 21 M9 21 L15 21" stroke="#030712" stroke-width="2.4" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="vd-text">
+                <div class="vd-title" id="vdTitle">喊「小白泽」直接说话</div>
+                <div class="vd-sub" id="vdSub">也可长按此处语音 · 右侧打字</div>
+              </div>
             </div>
-            <div class="vd-text">
-              <div class="vd-title" id="vdTitle">喊「小白泽」直接说话</div>
-              <div class="vd-sub" id="vdSub">也可长按此处直接语音吩咐</div>
-            </div>
+            <div class="vd-badge" id="vdBadge">免手触</div>
           </div>
-          <div class="vd-badge" id="vdBadge">免手触</div>
+
+          <div class="kb-btn" id="btnOpenAsk">
+            <svg width="42" height="32" viewBox="0 0 36 26" fill="none">
+              <rect x="2" y="2" width="32" height="22" rx="5" stroke="#22d3ee" stroke-width="2.4"/>
+              <rect x="6" y="7" width="4" height="3.5" rx="1" fill="#22d3ee"/>
+              <rect x="12" y="7" width="4" height="3.5" rx="1" fill="#22d3ee"/>
+              <rect x="18" y="7" width="4" height="3.5" rx="1" fill="#22d3ee"/>
+              <rect x="24" y="7" width="6" height="3.5" rx="1" fill="#22d3ee"/>
+              <rect x="6" y="13" width="5" height="3.5" rx="1" fill="#22d3ee"/>
+              <rect x="13" y="13" width="4" height="3.5" rx="1" fill="#22d3ee"/>
+              <rect x="19" y="13" width="4" height="3.5" rx="1" fill="#22d3ee"/>
+              <rect x="25" y="13" width="5" height="3.5" rx="1" fill="#22d3ee"/>
+              <rect x="10" y="18.5" width="16" height="2.8" rx="1.2" fill="#818cf8"/>
+            </svg>
+            <span>打字</span>
+          </div>
         </div>
       </div>
     </div>
@@ -761,12 +889,32 @@
       </div>
 
       <div class="app-grid" id="appGrid"></div>
-      <div class="apps-tip" id="appsTip">每个应用都是独立沙盒微应用 · 自己造，也能扫码装别人分享的</div>
+      <div class="apps-tip" id="appsTip">自建微应用 · 扫码分享 · 语音安装 Claude Code / Grok / 任意 musl 软件</div>
     </div>
   </div>
 
   <!-- Bottom Page Indicator Dots -->
   <div class="pager" id="pager"></div>
+</div>
+
+<!-- Silent Keyboard Composer Modal -->
+<div class="ask-bg" id="askModal">
+  <div class="ask-box">
+    <div class="ask-head">
+      <div class="ask-title">打字吩咐小白泽</div>
+      <div class="ask-sub">支持拼音中文与英文输入</div>
+    </div>
+    <input id="askInput" class="ask-input" type="text" placeholder="输入指令，如：安装 Claude Code" />
+    <div class="ask-chips" id="askChips">
+      <div class="ask-chip" data-text="读晨报">读晨报</div>
+      <div class="ask-chip" data-text="打开 Claude Code">打开 Claude Code</div>
+      <div class="ask-chip" data-text="帮我做个2048小游戏">做个 2048</div>
+    </div>
+    <div class="ask-btns">
+      <div class="m-btn" id="btnCancelAsk">取消</div>
+      <div class="m-btn primary" id="btnSendAsk">发送给小白泽</div>
+    </div>
+  </div>
 </div>
 
 <!-- Delete Confirmation Modal -->
@@ -822,10 +970,43 @@
     return Math.abs(h) % PALETTES.length;
   }
 
+  function paletteFor(app) {
+    var key = ((app.icon || app.id || "")).toLowerCase();
+    if (key.indexOf("claude") >= 0) return ["#c25934", "#5c2112", "#fde68a"];
+    if (key.indexOf("grok") >= 0) return ["#27272a", "#1e1b4b", "#e2e8f0"];
+    if (key.indexOf("codex") >= 0) return ["#047857", "#022c22", "#34d399"];
+    if (key.indexOf("term") >= 0 || key === "sh" || key === "bash") return ["#0f172a", "#064e3b", "#34d399"];
+    return PALETTES[hashIdx(app.id || "app")];
+  }
+
   function iconSvgFor(app, stroke, size) {
     var sz = size || 88;
-    var id = (app.id || "").toLowerCase();
+    var id = ((app.icon || app.id || "")).toLowerCase();
     var title = app.title || "";
+    if (id.indexOf("claude") >= 0 || title.toLowerCase().indexOf("claude") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M32 10 L32 54 M10 32 L54 32 M16.5 16.5 L47.5 47.5 M47.5 16.5 L16.5 47.5" stroke="' + stroke + '" stroke-width="5" stroke-linecap="round"/>' +
+        '<circle cx="32" cy="32" r="7" fill="#ffffff"/>' +
+        '</svg>';
+    }
+    if (id.indexOf("grok") >= 0 || title.toLowerCase().indexOf("grok") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="32" r="20" stroke="' + stroke + '" stroke-width="4.2"/>' +
+        '<path d="M16 48 L48 16" stroke="#22d3ee" stroke-width="5" stroke-linecap="round"/>' +
+        '<circle cx="43" cy="21" r="4" fill="#ffffff"/>' +
+        '</svg>';
+    }
+    if (id.indexOf("codex") >= 0 || title.toLowerCase().indexOf("codex") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M23 20 L11 32 L23 44 M41 20 L53 32 L41 44 M35 16 L29 48" stroke="' + stroke + '" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '</svg>';
+    }
+    if (id.indexOf("term") >= 0 || id === "sh" || id === "bash" || title.indexOf("终端") >= 0 || app.kind === "tui") {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="8" y="12" width="48" height="40" rx="10" fill="' + stroke + '" fill-opacity="0.14" stroke="#ffffff" stroke-width="3.2"/>' +
+        '<path d="M19 26 L28 33 L19 40 M33 40 L45 40" stroke="' + stroke + '" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '</svg>';
+    }
     if (id.indexOf("sudoku") >= 0 || title.indexOf("数独") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
         '<rect x="8" y="8" width="48" height="48" rx="10" stroke="' + stroke + '" stroke-width="3.6"/>' +
@@ -917,7 +1098,7 @@
     var top = apps.slice(0, 4);
     for (var i = 0; i < top.length; i++) {
       var app = top[i];
-      var pal = PALETTES[hashIdx(app.id)];
+      var pal = paletteFor(app);
       var chip = document.createElement("div");
       chip.className = "r-chip";
       chip.dataset.quickAppId = app.id;
@@ -1035,7 +1216,7 @@
 
     for (var i = 0; i < slice.length; i++) {
       var app = slice[i];
-      var pal = PALETTES[hashIdx(app.id)];
+      var pal = paletteFor(app);
       var tile = document.createElement("div");
       tile.className = "app-tile" + (editMode ? " editing" : "");
       tile.dataset.appId = app.id;
@@ -1044,7 +1225,8 @@
       var icon = document.createElement("div");
       icon.className = "app-icon";
       icon.style.background = "linear-gradient(145deg, " + pal[0] + ", " + pal[1] + ")";
-      icon.innerHTML = iconSvgFor(app, pal[2], 88) + '<div class="del-badge">×</div>';
+      var kindTag = (app.kind === "tui") ? '<div class="kind-pill">TUI</div>' : '';
+      icon.innerHTML = iconSvgFor(app, pal[2], 88) + kindTag + '<div class="del-badge">×</div>';
 
       var name = document.createElement("div");
       name.className = "app-name";
@@ -1052,7 +1234,7 @@
 
       var meta = document.createElement("div");
       meta.className = "app-meta";
-      meta.textContent = app.author ? ("来自 " + app.author) : "自建微应用";
+      meta.textContent = app.author ? ("来自 " + app.author) : (app.kind === "tui" ? "原生软件" : "自建微应用");
 
       tile.appendChild(icon);
       tile.appendChild(name);
@@ -1068,7 +1250,7 @@
         '<div class="app-icon">' +
         '<svg width="74" height="74" viewBox="0 0 64 64" fill="none"><path d="M32 16 L32 48 M16 32 L48 32" stroke="#7c8aa5" stroke-width="4" stroke-linecap="round"/></svg>' +
         '</div>' +
-        '<div class="app-name" style="color:#94a3b8">造新应用</div>' +
+        '<div class="app-name" style="color:#94a3b8">造新/装软件</div>' +
         '<div class="app-meta">说话或扫码</div>';
       grid.appendChild(addTile);
     }
@@ -1176,7 +1358,7 @@
       activeTileEl = null;
       if (tile.dataset.addNew === "1") {
         if (window.baize && window.baize.toast) {
-          window.baize.toast("喊「" + (sysState.wake_word || "小白泽") + "，做个2048」即可自动生成");
+          window.baize.toast("喊「" + (sysState.wake_word || "小白泽") + "，安装 Claude Code」或「做个2048」");
         }
         return;
       }
@@ -1311,6 +1493,43 @@
       window.baize.scanInstall();
     } else if (window.baize && window.baize.toast) {
       window.baize.toast("扫码安装就绪");
+    }
+  });
+
+  // Silent Keyboard Composer Modal (triggers `diting` ime_focus -> Unified System Keyboard!)
+  var askModal = document.getElementById("askModal");
+  var askInput = document.getElementById("askInput");
+  function openAskModal() {
+    askInput.value = "";
+    askModal.className = "ask-bg open";
+    try { askInput.focus(); } catch (e) {}
+  }
+  function closeAskModal() {
+    try { askInput.blur(); } catch (e) {}
+    askModal.className = "ask-bg";
+  }
+  function submitAskModal() {
+    var txt = (askInput.value || "").trim();
+    closeAskModal();
+    if (!txt) return;
+    if (window.baize && window.baize.ask) {
+      window.baize.ask(txt);
+    }
+  }
+  document.getElementById("btnOpenAsk").addEventListener("click", function (e) {
+    e.stopPropagation();
+    openAskModal();
+  });
+  document.getElementById("btnCancelAsk").addEventListener("click", closeAskModal);
+  document.getElementById("btnSendAsk").addEventListener("click", submitAskModal);
+  askInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") submitAskModal();
+  });
+  document.getElementById("askChips").addEventListener("click", function (e) {
+    var chip = e.target && e.target.closest ? e.target.closest(".ask-chip") : null;
+    if (chip && chip.dataset.text) {
+      askInput.value = chip.dataset.text;
+      try { askInput.focus(); } catch (err) {}
     }
   });
 

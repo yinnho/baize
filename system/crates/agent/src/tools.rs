@@ -95,12 +95,12 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
         ),
         fn_schema(
             "ui_write",
-            "Write or update a customizable UI or voice file under /home/ui/ (theme.toml, layout.toml, actions.toml, voice.toml, voice-hotwords.txt, widgets/*.toml, home/index.html, or apps/<id>/index.html) and trigger instant hot-reload.",
+            "Write or update a customizable UI, voice, or desktop app file under /home/ui/ (theme.toml, layout.toml, actions.toml, voice.toml, voice-hotwords.txt, widgets/*.toml, home/index.html, apps/<id>/index.html, or apps/<id>/app.json for native ARM64-musl TUI apps) and trigger instant hot-reload.",
             json!({
                 "type": "object",
                 "properties": {
-                    "rel_path": { "type": "string", "description": "Relative path under /home/ui/, e.g. layout.toml, theme.toml, actions.toml, voice.toml, voice-hotwords.txt, widgets/brief.toml, home/index.html, or apps/sudoku/index.html" },
-                    "content": { "type": "string", "description": "Valid TOML (for .toml), plain text (for .txt), or self-contained HTML/CSS/JS (for .html/.css/.js)" }
+                    "rel_path": { "type": "string", "description": "Relative path under /home/ui/, e.g. layout.toml, theme.toml, actions.toml, voice.toml, voice-hotwords.txt, widgets/brief.toml, home/index.html, apps/sudoku/index.html, or apps/claude/app.json" },
+                    "content": { "type": "string", "description": "Valid TOML (for .toml), JSON (for app.json/.open_app), plain text (for .txt), or self-contained HTML/CSS/JS (for .html/.css/.js)" }
                 },
                 "required": ["rel_path", "content"]
             }),
@@ -497,9 +497,16 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
             bail!("invalid .open_app payload: require {{\"close\":true}} or valid {{\"app\":\"<id>\"}}");
         }
         if !is_close {
-            let entry = ws.home_dir.join("ui/apps").join(app_id).join("index.html");
-            if !entry.is_file() {
-                bail!("app '{app_id}' not found at {}", entry.display());
+            let app_dir = ws.home_dir.join("ui/apps").join(app_id);
+            let web_entry = app_dir.join("index.html");
+            let tui_meta = app_dir.join("app.json");
+            let is_tui = std::fs::read_to_string(&tui_meta)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|m| m.get("kind").and_then(|k| k.as_str()).map(|k| k == "tui"))
+                .unwrap_or(false);
+            if !web_entry.is_file() && !is_tui {
+                bail!("app '{app_id}' not found at {}", app_dir.display());
             }
         }
         let ui_root = ws.home_dir.join("ui");
@@ -514,6 +521,82 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
             } else {
                 format!("signaled Phone Shell to open app '{app_id}' on screen")
             },
+            ui_reload: true,
+        });
+    } else if let Some(app_id) = parse_app_manifest_id(rel) {
+        let v: Value = serde_json::from_str(content)
+            .map_err(|e| anyhow!("invalid JSON for /home/ui/{rel}: {e}"))?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| anyhow!("app.json must be a JSON object"))?;
+        let name = obj
+            .get("name")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("app.json requires non-empty 'name'"))?;
+        let kind = obj
+            .get("kind")
+            .and_then(|s| s.as_str())
+            .unwrap_or("web");
+        if kind != "tui" && kind != "web" {
+            bail!("app.json 'kind' must be 'tui' or 'web', got '{kind}'");
+        }
+        if kind == "tui" {
+            let exec = obj
+                .get("exec")
+                .and_then(|e| e.as_array())
+                .ok_or_else(|| anyhow!("TUI app.json requires non-empty 'exec' string array"))?;
+            if exec.is_empty() {
+                bail!("TUI app.json 'exec' array cannot be empty");
+            }
+            for (i, arg) in exec.iter().enumerate() {
+                let s = arg
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or_else(|| anyhow!("TUI app.json exec[{i}] must be a string"))?;
+                if s.is_empty() || s.contains('\0') {
+                    bail!("TUI app.json exec[{i}] must be a non-empty string");
+                }
+            }
+            if let Some(mb) = obj.get("managed_bin").and_then(|b| b.as_str()) {
+                let apps_bin = ws.home_dir.join("apps/bin");
+                let mb_path = Path::new(mb);
+                if !mb_path.is_absolute()
+                    || mb.contains("..")
+                    || mb_path.parent() != Some(apps_bin.as_path())
+                {
+                    bail!(
+                        "app.json 'managed_bin' must be a direct file inside {} (never /var/bin)",
+                        apps_bin.display()
+                    );
+                }
+            }
+        }
+
+        let ui_root = ws.home_dir.join("ui");
+        let target = ui_root.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, content)?;
+        let sig = json!({
+            "refresh_apps": true,
+            "toast": format!("已添加应用「{name}」到桌面"),
+        })
+        .to_string();
+        let tmp = ui_root.join(".open_app.tmp");
+        let dst = ui_root.join(".open_app");
+        if std::fs::write(&tmp, sig.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+        return Ok(ToolOutput {
+            content: format!(
+                "registered {} app '{}' at {} (desktop refreshed)",
+                kind,
+                app_id,
+                target.display()
+            ),
             ui_reload: true,
         });
     } else if rel.ends_with(".html") {
@@ -574,6 +657,23 @@ fn parse_mini_app_id(rel: &str) -> Option<&str> {
     let rest = rel.strip_prefix("apps/")?;
     let id = rest.strip_suffix("/index.html")?;
     if !id.is_empty() && !id.contains('/') && !id.contains("..") {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn parse_app_manifest_id(rel: &str) -> Option<&str> {
+    let rest = rel.strip_prefix("apps/")?;
+    let id = rest.strip_suffix("/app.json")?;
+    if !id.is_empty()
+        && id.len() <= 48
+        && !id.starts_with('.')
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         Some(id)
     } else {
         None
@@ -814,6 +914,69 @@ mod tests {
         assert!(preserved.contains("2048 · baize"), "previous good HTML must be rolled back");
 
         unsafe { std::env::remove_var("DITING_BIN") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_write_validates_tui_app_json_positive_and_negative() {
+        let dir = std::env::temp_dir().join(format!("baize-ui-tui-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        let ws = Workspace::load(&dir, "system");
+
+        // Positive 1: valid TUI app manifest registers icon + refreshes desktop
+        let managed = dir.join("apps/bin/mycli");
+        let ok = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "apps/claude/app.json",
+                "content": json!({
+                    "name": "Claude Code",
+                    "kind": "tui",
+                    "exec": ["/var/bin/claude"],
+                    "cwd": "/home",
+                    "icon": "claude",
+                    "managed_bin": managed.to_string_lossy(),
+                }).to_string()
+            }),
+        )
+        .expect("valid tui app.json accepted");
+        assert!(ok.ui_reload);
+        assert!(dir.join("ui/apps/claude/app.json").is_file());
+        let sig = std::fs::read_to_string(dir.join("ui/.open_app")).unwrap();
+        assert!(sig.contains("refresh_apps") && sig.contains("Claude Code"));
+
+        // Positive 2: `.open_app` targeting a registered TUI app passes validation
+        let launch = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": ".open_app",
+                "content": r#"{"app":"claude"}"#
+            }),
+        )
+        .expect("opening registered TUI app allowed");
+        assert!(launch.ui_reload);
+
+        // Negative 1: empty exec rejected
+        let bad_exec = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "apps/bad/app.json",
+                "content": r#"{"name":"Bad","kind":"tui","exec":[]}"#
+            }),
+        );
+        assert!(bad_exec.is_err(), "empty exec must be rejected");
+
+        // Negative 2: managed_bin pointing outside <home>/apps/bin/ (e.g. /var/bin) rejected
+        let bad_bin = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "apps/evil/app.json",
+                "content": r#"{"name":"Evil","kind":"tui","exec":["/var/bin/claude"],"managed_bin":"/var/bin/aginx-term"}"#
+            }),
+        );
+        assert!(bad_bin.is_err(), "managed_bin outside <home>/apps/bin/ must be rejected");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

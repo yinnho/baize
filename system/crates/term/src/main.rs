@@ -315,6 +315,13 @@ struct Child {
 }
 
 fn spawn_shell(cols: u16, rows: u16, argv: &[&str]) -> Result<Child, String> {
+    spawn_shell_in(cols, rows, argv, None)
+}
+
+fn spawn_shell_in(cols: u16, rows: u16, argv: &[&str], cwd: Option<&str>) -> Result<Child, String> {
+    if argv.is_empty() {
+        return Err("empty argv".into());
+    }
     let mut master: libc::c_int = -1;
     let mut slave: libc::c_int = -1;
     let mut ws = libc::winsize {
@@ -376,7 +383,23 @@ fn spawn_shell(cols: u16, rows: u16, argv: &[&str]) -> Result<Child, String> {
                 b"xterm-256color\0".as_ptr() as *const _,
                 1,
             );
+            libc::setenv(
+                b"COLORTERM\0".as_ptr() as *const _,
+                b"truecolor\0".as_ptr() as *const _,
+                1,
+            );
             libc::setenv(b"HOME\0".as_ptr() as *const _, b"/home\0".as_ptr() as *const _, 1);
+            libc::setenv(
+                b"PATH\0".as_ptr() as *const _,
+                b"/home/apps/bin:/var/bin:/usr/bin:/bin\0".as_ptr() as *const _,
+                1,
+            );
+            let target_dir = cwd.unwrap_or("/home");
+            if let Ok(cdir) = std::ffi::CString::new(target_dir) {
+                if libc::chdir(cdir.as_ptr()) != 0 {
+                    let _ = libc::chdir(b"/home\0".as_ptr() as *const _);
+                }
+            }
             let prog = std::ffi::CString::new(argv[0]).unwrap();
             let owned: Vec<std::ffi::CString> =
                 argv.iter().map(|a| std::ffi::CString::new(*a).unwrap()).collect();
@@ -399,6 +422,67 @@ fn spawn_shell(cols: u16, rows: u16, argv: &[&str]) -> Result<Child, String> {
         master: unsafe { std::fs::File::from_raw_fd(master) },
         pid,
     })
+}
+
+/// Immediately release the PTY master (sending SIGHUP to the foreground pgrp) and
+/// reap the child asynchronously so `< 返回` returns to Web Desktop with 0ms latency
+/// and zero zombie processes even if a TUI traps SIGHUP.
+fn terminate_child_async(child: Child) {
+    let pid = child.pid;
+    drop(child.master);
+    unsafe {
+        libc::kill(pid, libc::SIGHUP);
+        libc::kill(pid, libc::SIGTERM);
+    }
+    std::thread::spawn(move || {
+        for _ in 0..30 {
+            if child_exited(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut status: libc::c_int = 0;
+            libc::waitpid(pid, &mut status, 0);
+        }
+    });
+}
+
+/// Route an `InputEvent` from the Unified System Keyboard into a focused `diting` Web `<input>`/`<textarea>`.
+fn dispatch_diting_ime_event(
+    diting: &mut diting_host::DitingHost,
+    ime: &mut pinyin::Ime,
+    ev: &InputEvent,
+) {
+    use crate::input::{Dir, KeyEvent};
+    match ev {
+        InputEvent::Text(s) => {
+            if !s.is_empty() {
+                diting.send_text_input(s, false);
+            }
+        }
+        InputEvent::Key(KeyEvent::Backspace) => diting.send_key("Backspace"),
+        InputEvent::Key(KeyEvent::Enter) => {
+            if diting.ime_input_type() == "textarea" {
+                diting.send_key("Enter");
+            } else {
+                diting.send_text_input("", true);
+                ime.clear();
+                diting.clear_ime();
+            }
+        }
+        InputEvent::Key(KeyEvent::Esc) => {
+            ime.clear();
+            diting.clear_ime();
+        }
+        InputEvent::Key(KeyEvent::Tab) => diting.send_key("Tab"),
+        InputEvent::Key(KeyEvent::Arrow(Dir::Left)) => diting.send_key("ArrowLeft"),
+        InputEvent::Key(KeyEvent::Arrow(Dir::Right)) => diting.send_key("ArrowRight"),
+        InputEvent::Key(KeyEvent::Arrow(Dir::Up)) => diting.send_key("ArrowUp"),
+        InputEvent::Key(KeyEvent::Arrow(Dir::Down)) => diting.send_key("ArrowDown"),
+        InputEvent::Key(KeyEvent::Ctrl(_)) => {}
+    }
 }
 
 fn child_exited(pid: libc::pid_t) -> bool {
@@ -1314,6 +1398,128 @@ impl<'a> Render<'a> {
         draw_text(pix, self.pitch, w, h, self.font, (w - m) as i32 - text_w("BACK", 3) as i32, ty, "BACK", 3, GREEN);
     }
 
+    /// Unified Phone OS top bar for native CLI/TUI apps (`Claude Code`, `Grok`, `Codex`, `终端`):
+    /// matches `diting_host.rs`'s glass System Top Bar with `< 返回` (left), app title (center),
+    /// and `键盘` / `收起` toggle pill (right).
+    fn tui_toolbar(
+        &self,
+        pix: &mut [u32],
+        strip_h: usize,
+        title: &str,
+        kb_visible: bool,
+        cfg: &phone_ui::PhoneUiConfig,
+    ) {
+        let (w, h) = (self.w, self.h);
+        let pal = cfg.palette();
+        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+
+        fill_rect(pix, self.pitch, w, h, 0, 0, w as i32, strip_h as i32, pal.bg);
+        fill_rect(
+            pix,
+            self.pitch,
+            w,
+            h,
+            0,
+            strip_h.saturating_sub(1) as i32,
+            w as i32,
+            1,
+            pal.border_lo,
+        );
+
+        let pill_w = (128.0 * sf).round() as usize;
+        let pill_h = (48.0 * sf).round().min(strip_h.saturating_sub(8) as f32) as usize;
+        let pill_y = strip_h.saturating_sub(pill_h) / 2;
+        let side_pad = (24.0 * sf) as usize;
+
+        // Left: `< 返回` pill
+        let back_rect = phone_ui::Rect {
+            x: side_pad,
+            y: pill_y,
+            w: pill_w,
+            h: pill_h,
+        };
+        phone_ui::fill_glass_rect(
+            pix,
+            self.pitch,
+            w,
+            h,
+            back_rect,
+            pill_h / 2,
+            pal.pill_top,
+            pal.pill_bot,
+            pal.border_hi,
+            pal.border_lo,
+            235,
+            Some(pal.accent),
+        );
+        phone_ui::ui_text_centered(
+            pix,
+            self.pitch,
+            w,
+            h,
+            self.font,
+            (back_rect.x + back_rect.w / 2) as i32,
+            (back_rect.y as f32 + (pill_h as f32 - 22.0 * sf) * 0.44) as i32,
+            "< 返回",
+            22.0 * sf,
+            0,
+            true,
+            pal.ink,
+        );
+
+        // Center: Active TUI app title
+        phone_ui::ui_text_centered(
+            pix,
+            self.pitch,
+            w,
+            h,
+            self.font,
+            w as i32 / 2,
+            ((strip_h as f32 - 26.0 * sf) * 0.44) as i32,
+            title,
+            26.0 * sf,
+            0,
+            true,
+            pal.ink,
+        );
+
+        // Right: `键盘` / `收起` toggle pill
+        let kb_rect = phone_ui::Rect {
+            x: w.saturating_sub(side_pad + pill_w),
+            y: pill_y,
+            w: pill_w,
+            h: pill_h,
+        };
+        phone_ui::fill_glass_rect(
+            pix,
+            self.pitch,
+            w,
+            h,
+            kb_rect,
+            pill_h / 2,
+            pal.pill_top,
+            pal.pill_bot,
+            if kb_visible { pal.accent } else { pal.border_hi },
+            pal.border_lo,
+            235,
+            if kb_visible { Some(pal.accent) } else { None },
+        );
+        phone_ui::ui_text_centered(
+            pix,
+            self.pitch,
+            w,
+            h,
+            self.font,
+            (kb_rect.x + kb_rect.w / 2) as i32,
+            (kb_rect.y as f32 + (pill_h as f32 - 22.0 * sf) * 0.44) as i32,
+            if kb_visible { "收起" } else { "键盘" },
+            22.0 * sf,
+            0,
+            true,
+            if kb_visible { pal.accent } else { pal.ink },
+        );
+    }
+
     /// Row-damaged render: only rows the Term marked dirty are repainted
     /// (bg fill + glyphs + cursor). The full-screen fill is gone — the
     /// canvas in main() persists between frames.
@@ -1395,22 +1601,37 @@ impl<'a> Render<'a> {
     }
 
     fn keyboard(&self, pix: &mut [u32], kg: &KeyGeom, kb: &Kb) {
+        self.keyboard_ext(pix, kg, kb, false);
+    }
+
+    fn keyboard_ext(&self, pix: &mut [u32], kg: &KeyGeom, kb: &Kb, web_mode: bool) {
         let (w, h) = (self.w, self.h);
         let m = kg.x_off;
-        fill_rect(pix, self.pitch, w, h, m as i32, kg.extra_y as i32, (w - 2 * m) as i32, (h - kg.extra_y) as i32, 0x00050A08);
-        fill_rect(pix, self.pitch, w, h, m as i32, kg.extra_y as i32 - 2, (w - 2 * m) as i32, 2, DIM);
+        if web_mode {
+            // Cover edge-to-edge when overlaid over Web surfaces so bright page content never leaks at margins
+            fill_rect(pix, self.pitch, w, h, 0, kg.extra_y as i32, w as i32, (h - kg.extra_y) as i32, 0x00050A08);
+            fill_rect(pix, self.pitch, w, h, 0, kg.extra_y as i32 - 2, w as i32, 2, DIM);
+        } else {
+            fill_rect(pix, self.pitch, w, h, m as i32, kg.extra_y as i32, (w - 2 * m) as i32, (h - kg.extra_y) as i32, 0x00050A08);
+            fill_rect(pix, self.pitch, w, h, m as i32, kg.extra_y as i32 - 2, (w - 2 * m) as i32, 2, DIM);
+        }
         // One gap constant spaces every keycap on the keyboard (2026-09-02):
         // caps are cells inset by gap/2, so H and V seams are all gap wide.
         let gi = kg.gap / 2;
-        // extra-keys row (Termux): ESC TAB CTL < v ^ > — labels from the
-        // key table, arrows drawn bigger than text labels
+        // extra-keys row (Termux): ESC TAB CTL < v ^ > — in Web IME mode, slot 0 displays "收起"
         let ekw = (w - 2 * m) / kb::EXTRA_KEYS.len();
         for (i, kd) in kb::EXTRA_KEYS.iter().enumerate() {
             let x0 = m + i * ekw + gi;
             let y0 = kg.extra_y + gi;
             let active = self.mod_active(kd, kb) || kb.is_pressed(kb::AREA_EXTRA, 0, i as u8);
-            let ks = if i >= 3 { 5 } else { 3 };
-            self.keycap(pix, x0, y0, ekw - kg.gap, kg.extra_h - kg.gap, kd.label, ks, active);
+            let (lbl, ks) = if web_mode && i == 0 {
+                ("收起", 3)
+            } else if i >= 3 {
+                (kd.label, 5)
+            } else {
+                (kd.label, 3)
+            };
+            self.keycap(pix, x0, y0, ekw - kg.gap, kg.extra_h - kg.gap, lbl, ks, active);
         }
         // M40b iOS letter block. Grid rows 0-1: uniform cells (10 then 9
         // keys); lowercase labels, shift shows caps.
@@ -2955,6 +3176,9 @@ fn main() {
     );
     let mut diting = diting_host::DitingHost::new(diting_host::resolve_diting_socket());
     let mut diting_last_xy: (usize, usize) = (0, 0);
+    let mut diting_kb_touch = false;
+    let mut tui_app_title: Option<String> = None;
+    let mut tui_return_to_home = false;
     let mut clock_at = Instant::now();
     let mut boot_logo_until = None;
     let sg = launch::Geom::new(w, h, kg.extra_y, home::SETTINGS.len());
@@ -3254,10 +3478,16 @@ fn main() {
             if child_exited(child.pid) {
                 mode = Mode::Talk;
                 kb_visible = false;
+                ime.clear();
                 scale = 5;
                 term_cols = cols_for(scale);
                 term = Term::new(term_cols, rows_for(false, scale));
                 parser = vte::Parser::new();
+                if tui_return_to_home {
+                    tui_return_to_home = false;
+                    tui_app_title = None;
+                    diting.resume_home();
+                }
                 redraw = true;
             }
         }
@@ -3423,10 +3653,71 @@ fn main() {
                                 None
                             };
                             if diting.is_active() {
-                                diting_last_xy = (x, y);
-                                diting.handle_touch("down", x, y, h);
-                                consumed = true;
-                                redraw = true;
+                                let web_ime_on = diting.ime_active();
+                                let strip_top = if web_ime_on && kb.pinyin_on() {
+                                    kg.extra_y.saturating_sub(IME_STRIP_H)
+                                } else {
+                                    kg.extra_y
+                                };
+                                if web_ime_on && y >= strip_top {
+                                    diting_kb_touch = true;
+                                    if y < kg.extra_y {
+                                        // Pinyin candidate strip over `diting` surface
+                                        let slot = (x / (w / 8)).min(7);
+                                        if slot == 7 {
+                                            ime.next_page();
+                                        } else if slot >= 1 {
+                                            if let Some(ch) = ime.take_candidate(slot - 1) {
+                                                diting.send_text_input(&ch.to_string(), false);
+                                            }
+                                        }
+                                    } else {
+                                        let py_was = kb.pinyin_on();
+                                        let ev = if y >= kg.panel_y {
+                                            kb.key_at(&kg, x, y)
+                                        } else {
+                                            kb.extra_key_at(&kg, x, y)
+                                        };
+                                        if let Some(ev) = ev {
+                                            match if py_was {
+                                                ime.feed(&ev)
+                                            } else {
+                                                pinyin::Outcome::Pass
+                                            } {
+                                                pinyin::Outcome::Commit(s) => {
+                                                    diting.send_text_input(&s, false);
+                                                }
+                                                pinyin::Outcome::Consumed => {}
+                                                pinyin::Outcome::Pass => {
+                                                    dispatch_diting_ime_event(
+                                                        &mut diting,
+                                                        &mut ime,
+                                                        &ev,
+                                                    );
+                                                    if input::repeatable(&ev) {
+                                                        held = Some((
+                                                            ev,
+                                                            Instant::now()
+                                                                + Duration::from_millis(400),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            if py_was != kb.pinyin_on() {
+                                                ime.clear();
+                                            }
+                                        }
+                                        kb.press_locate(&kg, x, y);
+                                    }
+                                    consumed = true;
+                                    redraw = true;
+                                } else {
+                                    diting_kb_touch = false;
+                                    diting_last_xy = (x, y);
+                                    diting.handle_touch("down", x, y, h);
+                                    consumed = true;
+                                    redraw = true;
+                                }
                             } else if matches!(mode, Mode::Talk | Mode::Home)
                                 && phone_shell.is_active()
                                 && phone_shell.handle_reply_overlay_tap(x, y)
@@ -3480,13 +3771,65 @@ fn main() {
                                 hold_pending = Some(Instant::now());
                                 consumed = true;
                             } else if y < lg.toolbar_h {
-                                // BACK fires on press, same as keys
-                                if lg.toolbar_hit(x, y, toolbar_mode(&mode))
+                                if matches!(mode, Mode::Running(_)) {
+                                    if x < 210 {
+                                        // Left `< 返回` pill: exit TUI app immediately and return to Web Desktop
+                                        let prev = std::mem::replace(&mut mode, Mode::Talk);
+                                        if let Mode::Running(c) = prev {
+                                            terminate_child_async(c);
+                                        }
+                                        kb_visible = false;
+                                        ime.clear();
+                                        scale = 5;
+                                        term_cols = cols_for(scale);
+                                        term = Term::new(term_cols, rows_for(false, scale));
+                                        parser = vte::Parser::new();
+                                        if tui_return_to_home {
+                                            tui_return_to_home = false;
+                                            tui_app_title = None;
+                                            diting.resume_home();
+                                        }
+                                        consumed = true;
+                                        redraw = true;
+                                    } else if x >= w.saturating_sub(210) {
+                                        // Right `键盘`/`收起` pill: explicitly toggle on-screen keyboard
+                                        if let Mode::Running(c) = &mode {
+                                            kb_visible = !kb_visible;
+                                            let nr = rows_for(kb_visible, scale);
+                                            term.resize_rows(nr);
+                                            let ws = libc::winsize {
+                                                ws_row: nr as u16,
+                                                ws_col: term_cols as u16,
+                                                ws_xpixel: 0,
+                                                ws_ypixel: 0,
+                                            };
+                                            unsafe {
+                                                libc::ioctl(
+                                                    c.master.as_raw_fd(),
+                                                    libc::TIOCSWINSZ as _,
+                                                    &ws,
+                                                );
+                                            }
+                                            fill_rect(
+                                                &mut canvas,
+                                                pitch,
+                                                w,
+                                                h,
+                                                0,
+                                                lg.toolbar_h as i32,
+                                                w as i32,
+                                                (h - lg.toolbar_h) as i32,
+                                                BG,
+                                            );
+                                            kb_dirty = true;
+                                            consumed = true;
+                                            redraw = true;
+                                        }
+                                    }
+                                } else if lg.toolbar_hit(x, y, toolbar_mode(&mode))
                                     == Some(launch::Toolbar::Back)
                                 {
-                                    if let Mode::Running(c) = &mode {
-                                        unsafe { libc::kill(c.pid, libc::SIGHUP) };
-                                    } else if matches!(mode, Mode::Install(_)) {
+                                    if matches!(mode, Mode::Install(_)) {
                                         mode = Mode::Settings;
                                     } else if matches!(mode, Mode::Settings) {
                                         mode = Mode::Talk;
@@ -3779,10 +4122,17 @@ fn main() {
                         // dismisses the keyboard; rows resize + SIGWINCH.
                         Touch::Tap(x, y) => {
                             if diting.is_active() {
-                                diting.handle_touch("up", x, y, h);
+                                held = None;
+                                if kb.clear_pressed_if_any() {
+                                    kb_dirty = true;
+                                }
+                                if diting_kb_touch {
+                                    diting_kb_touch = false;
+                                } else {
+                                    diting.handle_touch("up", x, y, h);
+                                }
                                 redraw = true;
-                                continue;
-                            }
+                            } else {
                             held = None;
                             hold_pending = None; // 09-24 二修：2s 内抬手 = 短按，不是语音
                             // 刀C 卡片：没拖过的短按 = 点开（POST /open，浏览器
@@ -3888,16 +4238,25 @@ fn main() {
                                     redraw = true;
                                 }
                             }
+                            }
                         }
                         // Scrollback drag only counts if the touch STARTED
                         // in the terminal area (dragging across keys types
                         // nothing and scrolls nothing).
                         Touch::Up => {
                             if diting.is_active() {
-                                let (lx, ly) = diting_last_xy;
-                                diting.handle_touch("up", lx, ly, h);
+                                held = None;
+                                if kb.clear_pressed_if_any() {
+                                    kb_dirty = true;
+                                }
+                                if diting_kb_touch {
+                                    diting_kb_touch = false;
+                                } else {
+                                    let (lx, ly) = diting_last_xy;
+                                    diting.handle_touch("up", lx, ly, h);
+                                }
                                 redraw = true;
-                            }
+                            } else {
                             held = None;
                             card_touch = None; // 拖完不算点开
                             hold_pending = None; // 09-24 二修：滑动结束，成军计时作废
@@ -3919,15 +4278,18 @@ fn main() {
                                 kb_dirty = true;
                                 redraw = true;
                             }
+                            }
                         }
                         Touch::Drag(dy, dx) => {
                             if diting.is_active() {
-                                let nx = (diting_last_xy.0 as isize + dx).clamp(0, w.saturating_sub(1) as isize) as usize;
-                                let ny = (diting_last_xy.1 as isize + dy).clamp(0, h.saturating_sub(1) as isize) as usize;
-                                diting_last_xy = (nx, ny);
-                                diting.handle_touch("move", nx, ny, h);
-                                continue;
-                            }
+                                held = None;
+                                if !diting_kb_touch {
+                                    let nx = (diting_last_xy.0 as isize + dx).clamp(0, w.saturating_sub(1) as isize) as usize;
+                                    let ny = (diting_last_xy.1 as isize + dy).clamp(0, h.saturating_sub(1) as isize) as usize;
+                                    diting_last_xy = (nx, ny);
+                                    diting.handle_touch("move", nx, ny, h);
+                                }
+                            } else {
                             held = None; // finger slid off the key
                             // 09-24 二修：滑动不算语音输入——累计净位移过阈
                             // 值即撤（计时的、已成军的都撤）
@@ -3976,6 +4338,7 @@ fn main() {
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                         Touch::None => {}
@@ -4053,10 +4416,14 @@ fn main() {
             d.as_mut().unwrap().dpms(false);
         }
 
-        // hold-to-repeat for DEL / arrows
+        // hold-to-repeat for DEL / arrows (works for both TUI PTY and Web IME overlay!)
         if let Some((ev, next)) = &mut held {
             if Instant::now() >= *next {
-                inject(&mut mode, &mut term, &mut parser, ev);
+                if diting.is_active() && diting.ime_active() {
+                    dispatch_diting_ime_event(&mut diting, &mut ime, ev);
+                } else {
+                    inject(&mut mode, &mut term, &mut parser, ev);
+                }
                 *next = Instant::now() + Duration::from_millis(60);
                 redraw = true;
             }
@@ -4691,6 +5058,58 @@ fn main() {
                         }
                         redraw = true;
                     }
+                    diting_host::HostAction::OpenTuiApp {
+                        id: _,
+                        title,
+                        exec,
+                        cwd,
+                    } => {
+                        let bin0 = exec.first().map(String::as_str).unwrap_or("");
+                        scale = if bin0.ends_with("/sh") || bin0.ends_with("/bash") {
+                            4
+                        } else {
+                            3
+                        };
+                        kb_visible = true;
+                        term_cols = cols_for(scale);
+                        let nr = rows_for(true, scale);
+                        term = Term::new(term_cols, nr);
+                        parser = vte::Parser::new();
+                        ime.clear();
+                        let argv_refs: Vec<&str> = exec.iter().map(String::as_str).collect();
+                        match spawn_shell_in(
+                            term_cols as u16,
+                            nr as u16,
+                            &argv_refs,
+                            Some(cwd.as_str()),
+                        ) {
+                            Ok(c) => {
+                                mode = Mode::Running(c);
+                                tui_app_title = Some(title);
+                                tui_return_to_home = true;
+                                fill_rect(
+                                    &mut canvas,
+                                    pitch,
+                                    w,
+                                    h,
+                                    0,
+                                    0,
+                                    w as i32,
+                                    h as i32,
+                                    BG,
+                                );
+                                kb_dirty = true;
+                                redraw = true;
+                            }
+                            Err(e) => {
+                                eprintln!("aginx-term: open TUI app spawn failed: {e}");
+                                kb_visible = false;
+                                diting.resume_home();
+                                diting.show_toast(format!("启动失败: {e}"));
+                                redraw = true;
+                            }
+                        }
+                    }
                     diting_host::HostAction::ScanInstall => {
                         if term_eye.is_none() {
                             diting.close();
@@ -4748,6 +5167,12 @@ fn main() {
                                     &phone_shell.net_warn_path,
                                 ),
                             );
+                            if diting.ime_active() {
+                                r.keyboard_ext(buf, &kg, &kb, true);
+                                if kb.pinyin_on() {
+                                    r.ime_strip(buf, &ime, &kg);
+                                }
+                            }
                         } else if phone_shell.is_active() {
                             phone_shell.render(
                                 buf,
@@ -4879,7 +5304,13 @@ fn main() {
                     Mode::Running(_) => {
                         r.terminal(buf, &term, area_top, scale, blink_on, lg.m);
                         if kb_dirty {
-                            r.toolbar(buf, lg.m, lg.toolbar_h);
+                            r.tui_toolbar(
+                                buf,
+                                lg.toolbar_h,
+                                tui_app_title.as_deref().unwrap_or("终端"),
+                                kb_visible,
+                                &phone_shell.cfg,
+                            );
                             if kb_visible {
                                 r.keyboard(buf, &kg, &kb);
                             }

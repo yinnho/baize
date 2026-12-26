@@ -76,6 +76,22 @@ pub fn top_bar_height(screen_h: usize) -> usize {
 pub enum HostAction {
     VoiceHold(bool),
     ScanInstall,
+    OpenTuiApp {
+        id: String,
+        title: String,
+        exec: Vec<String>,
+        cwd: String,
+    },
+}
+
+/// Parsed manifest for an installed native CLI/TUI application (`/home/ui/apps/<id>/app.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiAppSpec {
+    pub id: String,
+    pub title: String,
+    pub exec: Vec<String>,
+    pub cwd: String,
+    pub icon: String,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +129,10 @@ struct SurfaceShared {
     app_closed_by_page: bool,
     /// Set when `session == "home"` itself errors/disconnects so we stay on Safe Shell.
     home_crashed: bool,
+    /// True while a `<input>` / `<textarea>` inside the active `diting` surface holds focus.
+    ime_active: bool,
+    ime_value: String,
+    ime_input_type: String,
 }
 
 /// Non-blocking UDS + XRGB8888 shm compositor client embedded in `aginx-term`.
@@ -167,6 +187,65 @@ impl DitingHost {
 
     pub fn is_fullscreen(&self) -> bool {
         self.shared.lock().map(|s| s.active && s.fullscreen).unwrap_or(false)
+    }
+
+    pub fn ime_active(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|s| s.active && s.ime_active)
+            .unwrap_or(false)
+    }
+
+    pub fn ime_input_type(&self) -> String {
+        self.shared
+            .lock()
+            .map(|s| s.ime_input_type.clone())
+            .unwrap_or_default()
+    }
+
+    /// Dismiss the overlaid system keyboard locally (e.g. user tapped `收起` / `ESC` or submitted).
+    pub fn clear_ime(&mut self) {
+        if let Ok(mut st) = self.shared.lock() {
+            if st.ime_active {
+                st.ime_active = false;
+                st.dirty = true;
+            }
+        }
+    }
+
+    /// Send composed UTF-8 text (Chinese Pinyin or Latin) directly into the focused `diting` input.
+    pub fn send_text_input(&mut self, text: &str, submit: bool) {
+        if !self.is_active() {
+            return;
+        }
+        let session = self
+            .shared
+            .lock()
+            .map(|s| s.session.clone())
+            .unwrap_or_default();
+        let _ = self.send_json(&json!({
+            "op": "text_input",
+            "session": session,
+            "text": text,
+            "submit": submit,
+        }));
+    }
+
+    /// Send a named key (`"Backspace"`, `"Enter"`, `"Tab"`, `"ArrowLeft"`, ...) to `diting`.
+    pub fn send_key(&mut self, key: &str) {
+        if !self.is_active() {
+            return;
+        }
+        let session = self
+            .shared
+            .lock()
+            .map(|s| s.session.clone())
+            .unwrap_or_default();
+        let _ = self.send_json(&json!({
+            "op": "key",
+            "session": session,
+            "key": key,
+        }));
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -377,15 +456,34 @@ impl DitingHost {
                                 .and_then(|s| s.as_str())
                                 .filter(|s| !s.trim().is_empty())
                                 .unwrap_or(app_id);
-                            match self.open_app(app_id, title, home_dir, screen_w, screen_h, cfg) {
-                                Ok(()) => {
-                                    active_now = true;
-                                    cur_session = format!("app-{app_id}");
-                                    self.invalidate_apps_cache();
-                                    changed = true;
+                            if let Some(tui_res) = try_prepare_tui_app(app_id, title, home_dir) {
+                                match tui_res {
+                                    Ok(act) => {
+                                        self.close();
+                                        active_now = false;
+                                        cur_session.clear();
+                                        self.invalidate_apps_cache();
+                                        actions.push(act);
+                                        changed = true;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("aginx-term: .open_app TUI '{app_id}' failed: {e}");
+                                        self.show_toast(e);
+                                        changed = true;
+                                    }
                                 }
-                                Err(e) => {
-                                    eprintln!("aginx-term: .open_app '{app_id}' failed: {e}");
+                            } else {
+                                match self.open_app(app_id, title, home_dir, screen_w, screen_h, cfg)
+                                {
+                                    Ok(()) => {
+                                        active_now = true;
+                                        cur_session = format!("app-{app_id}");
+                                        self.invalidate_apps_cache();
+                                        changed = true;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("aginx-term: .open_app '{app_id}' failed: {e}");
+                                    }
                                 }
                             }
                         }
@@ -522,6 +620,18 @@ impl DitingHost {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(id);
                 let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                if let Some(tui_res) = try_prepare_tui_app(id, title, home_dir) {
+                    match tui_res {
+                        Ok(act) => {
+                            self.close();
+                            return (true, Some(act), true, false);
+                        }
+                        Err(e) => {
+                            self.show_toast(e);
+                            return (true, None, false, false);
+                        }
+                    }
+                }
                 match self.open_app(id, title, home_dir, screen_w, screen_h, cfg) {
                     Ok(()) => (true, None, false, true),
                     Err(e) => {
@@ -752,6 +862,9 @@ impl DitingHost {
             st.pending_calls.clear();
             st.app_closed_by_page = false;
             st.home_crashed = false;
+            st.ime_active = false;
+            st.ime_value.clear();
+            st.ime_input_type.clear();
         }
         self.writer = Some(stream);
         self.active_entry = Some(entry.to_path_buf());
@@ -950,6 +1063,7 @@ impl DitingHost {
             .map(|mut s| {
                 s.active = false;
                 s.fullscreen = false;
+                s.ime_active = false;
                 s.dirty = true;
                 s.pending_calls.clear();
                 s.session.clone()
@@ -1188,14 +1302,134 @@ pub fn is_valid_app_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Discover all installed mini-apps under `<home_dir>/ui/apps/<id>/index.html`, newest-first.
-/// Optional `app.json` (`{ "name", "author", "version", "source" }`) enriches shared/installed apps.
+/// Parse an optional native TUI app manifest from `/home/ui/apps/<id>/app.json`.
+///
+/// Expected JSON shape:
+/// `{"name":"Claude Code","kind":"tui","exec":["/var/bin/claude"],"cwd":"/home","icon":"claude"}`
+pub fn parse_tui_app_spec(id: &str, meta: &Value) -> Option<TuiAppSpec> {
+    if meta.get("kind").and_then(|v| v.as_str()) != Some("tui") {
+        return None;
+    }
+    let exec_arr = meta.get("exec").and_then(|v| v.as_array())?;
+    let mut exec = Vec::with_capacity(exec_arr.len());
+    for item in exec_arr {
+        let s = item.as_str()?.trim();
+        if s.is_empty() || s.contains('\0') {
+            return None;
+        }
+        exec.push(s.to_string());
+    }
+    if exec.is_empty() {
+        return None;
+    }
+    let title = meta
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    let cwd = meta
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .unwrap_or("/home")
+        .to_string();
+    let icon = meta
+        .get("icon")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    Some(TuiAppSpec {
+        id: id.to_string(),
+        title,
+        exec,
+        cwd,
+        icon,
+    })
+}
+
+/// Resolve a TUI binary either from an absolute path or from standard on-device bin dirs
+/// (`/home/apps/bin`, `/var/bin`, `/usr/bin`, `/bin`).
+pub fn resolve_tui_binary(bin: &str, home_dir: &Path) -> Result<String, String> {
+    let b = bin.trim();
+    if b.is_empty() || b.contains("..") || b.contains('\0') {
+        return Err(format!("非法程序路径: {bin}"));
+    }
+    if b.contains('/') {
+        if !b.starts_with('/') {
+            return Err(format!("程序路径必须为绝对路径或裸命令名: {bin}"));
+        }
+        if Path::new(b).is_file() {
+            return Ok(b.to_string());
+        }
+        return Err(format!("未找到程序文件: {b}（可对白泽说「安装 {b}」）"));
+    }
+    let search_dirs = [
+        home_dir.join("apps/bin"),
+        PathBuf::from("/var/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    for dir in search_dirs {
+        let cand = dir.join(b);
+        if cand.is_file() {
+            return Ok(cand.to_string_lossy().into_owned());
+        }
+    }
+    Err(format!("未找到程序「{b}」，可对白泽说「安装 {b}」"))
+}
+
+/// Check whether `<home_dir>/ui/apps/<id>/app.json` declares a native `kind = "tui"` app.
+/// Returns `None` for normal Web micro-apps (so caller launches them via `diting`).
+pub fn try_prepare_tui_app(
+    app_id: &str,
+    title_override: &str,
+    home_dir: &Path,
+) -> Option<Result<HostAction, String>> {
+    if !is_valid_app_id(app_id) {
+        return None;
+    }
+    let meta_path = home_dir.join("ui/apps").join(app_id).join("app.json");
+    let raw = std::fs::read_to_string(&meta_path).ok()?;
+    let meta: Value = serde_json::from_str(&raw).ok()?;
+    if meta.get("kind").and_then(|v| v.as_str()) != Some("tui") {
+        return None;
+    }
+    let Some(mut spec) = parse_tui_app_spec(app_id, &meta) else {
+        return Some(Err(format!("终端应用配置无效: {app_id}/app.json")));
+    };
+    let resolved_bin = match resolve_tui_binary(&spec.exec[0], home_dir) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    spec.exec[0] = resolved_bin;
+    let final_title = if !title_override.is_empty() && title_override != app_id {
+        title_override.to_string()
+    } else {
+        spec.title
+    };
+    Some(Ok(HostAction::OpenTuiApp {
+        id: spec.id,
+        title: final_title,
+        exec: spec.exec,
+        cwd: spec.cwd,
+    }))
+}
+
+/// Discover all installed desktop apps under `<home_dir>/ui/apps/<id>/`, newest-first.
+/// Unifies both:
+/// - **Web micro-apps** (`index.html`, `kind = "web"`)
+/// - **Native ARM64-musl CLI/TUI apps** (`app.json` with `"kind": "tui"` & `"exec"`, `kind = "tui"`)
 pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
     let apps_dir = home_dir.join("ui/apps");
     let Ok(rd) = std::fs::read_dir(&apps_dir) else {
         return Vec::new();
     };
-    let mut rows: Vec<(SystemTime, String, PathBuf, PathBuf)> = Vec::new();
+    let mut rows: Vec<(SystemTime, String, Value)> = Vec::new();
     for entry in rd.flatten() {
         let dir = entry.path();
         if !dir.is_dir() {
@@ -1207,6 +1441,42 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
         if !is_valid_app_id(&id) {
             continue;
         }
+        let meta_path = dir.join("app.json");
+        let meta: Value = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        let author = meta
+            .get("author")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let version = meta
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+
+        if let Some(spec) = parse_tui_app_spec(&id, &meta) {
+            let mtime = std::fs::metadata(&meta_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            rows.push((
+                mtime,
+                id.clone(),
+                json!({
+                    "id": id,
+                    "title": spec.title,
+                    "kind": "tui",
+                    "icon": spec.icon,
+                    "author": author,
+                    "version": version,
+                }),
+            ));
+            continue;
+        }
+
         let index = dir.join("index.html");
         if !index.is_file() {
             continue;
@@ -1214,47 +1484,41 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
         let mtime = std::fs::metadata(&index)
             .and_then(|m| m.modified())
             .unwrap_or(UNIX_EPOCH);
-        rows.push((mtime, id, dir, index));
-    }
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    rows.into_iter()
-        .map(|(_, id, dir, index)| {
-            let meta: Value = std::fs::read_to_string(dir.join("app.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or(Value::Null);
-            let title = meta
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| extract_html_title(&index))
-                .unwrap_or_else(|| id.clone());
-            let author = meta
-                .get("author")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("");
-            let version = meta
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
+        let title = meta
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| extract_html_title(&index))
+            .unwrap_or_else(|| id.clone());
+        let icon = meta
+            .get("icon")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id);
+        rows.push((
+            mtime,
+            id.clone(),
             json!({
                 "id": id,
                 "title": title,
+                "kind": "web",
+                "icon": icon,
                 "author": author,
                 "version": version,
-            })
-        })
-        .collect()
+            }),
+        ));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter().map(|(_, _, v)| v).collect()
 }
 
 /// Strictly jailed uninstall: ONLY deletes `<home_dir>/ui/apps/<id>` after verifying canonical
-/// parent == canonical `<home_dir>/ui/apps`. Never touches knowledge, sessions, or home shell.
+/// parent == canonical `<home_dir>/ui/apps`. If `app.json` declares a `managed_bin` file whose
+/// canonical parent is strictly `<home_dir>/apps/bin`, also removes that user-installed binary.
+/// Never touches `/var/bin`, knowledge, sessions, or home shell.
 pub fn delete_app_jailed(home_dir: &Path, id: &str) -> Result<Vec<Value>, String> {
     if !is_valid_app_id(id) {
         return Err(format!("非法应用 ID: {id}"));
@@ -1271,6 +1535,24 @@ pub fn delete_app_jailed(home_dir: &Path, id: &str) -> Result<Vec<Value>, String
     if target_canon.parent() != Some(apps_canon.as_path()) {
         return Err("安全拦截：禁止删除 /home/ui/apps 之外的路径".into());
     }
+
+    // Optional jailed cleanup of user-installed external musl binary strictly inside `<home>/apps/bin/`
+    if let Some(managed_bin) = std::fs::read_to_string(target_canon.join("app.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("managed_bin").and_then(|b| b.as_str()).map(str::to_string))
+    {
+        let bin_dir = home_dir.join("apps/bin");
+        if let (Ok(bin_dir_canon), Ok(bin_canon)) = (
+            std::fs::canonicalize(&bin_dir),
+            std::fs::canonicalize(&managed_bin),
+        ) {
+            if bin_canon.parent() == Some(bin_dir_canon.as_path()) && bin_canon.is_file() {
+                let _ = std::fs::remove_file(&bin_canon);
+            }
+        }
+    }
+
     std::fs::remove_dir_all(&target_canon)
         .map_err(|e| format!("删除应用失败: {e}"))?;
     prune_action_entry(&home_dir.join("ui/actions.toml"), id);
@@ -1627,6 +1909,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                     if st.session == session && st.active {
                         st.active = false;
                         st.fullscreen = false;
+                        st.ime_active = false;
                         if session == "home" {
                             st.home_crashed = true;
                         }
@@ -1726,10 +2009,33 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                     }
                 }
             }
+            "ime_focus" => {
+                if let Ok(mut st) = shared.lock() {
+                    st.ime_active = true;
+                    st.ime_value = v
+                        .get("value")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    st.ime_input_type = v
+                        .get("input_type")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("text")
+                        .to_string();
+                    st.dirty = true;
+                }
+            }
+            "ime_blur" => {
+                if let Ok(mut st) = shared.lock() {
+                    st.ime_active = false;
+                    st.dirty = true;
+                }
+            }
             "close_request" => {
                 if let Ok(mut st) = shared.lock() {
                     st.active = false;
                     st.fullscreen = false;
+                    st.ime_active = false;
                     if session.starts_with("app-") {
                         st.app_closed_by_page = true;
                     }
@@ -1743,6 +2049,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                 if let Ok(mut st) = shared.lock() {
                     st.active = false;
                     st.fullscreen = false;
+                    st.ime_active = false;
                     if session == "home" {
                         st.home_crashed = true;
                     }
@@ -2285,6 +2592,216 @@ mod tests {
         });
         assert_eq!(parse_dirty_rects(&legacy_msg), vec![(0, 0, 4, 4)]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: Unified `web` + `tui` desktop apps discover, launch via `HostAction::OpenTuiApp`,
+    /// reject missing binaries safely, and enforce `managed_bin` jail strictly inside `<home>/apps/bin/`.
+    #[test]
+    fn unified_web_and_tui_apps_discover_launch_and_jailed_uninstall() {
+        let dir = std::env::temp_dir().join(format!("baize-tui-apps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/apps/sudoku")).unwrap();
+        fs::create_dir_all(dir.join("ui/apps/claude")).unwrap();
+        fs::create_dir_all(dir.join("ui/apps/broken")).unwrap();
+        fs::create_dir_all(dir.join("ui/apps/evil")).unwrap();
+        fs::create_dir_all(dir.join("apps/bin")).unwrap();
+
+        let managed = dir.join("apps/bin/claude-demo");
+        let sacred_outside = dir.join("sacred-system-bin");
+        fs::write(&managed, "#!/bin/sh\necho claude\n").unwrap();
+        fs::write(&sacred_outside, "do-not-delete").unwrap();
+
+        fs::write(dir.join("ui/apps/sudoku/index.html"), "<html><title>数独</title></html>")
+            .unwrap();
+        fs::write(
+            dir.join("ui/apps/claude/app.json"),
+            json!({
+                "name": "Claude Code",
+                "kind": "tui",
+                "exec": ["claude-demo", "--version"],
+                "cwd": "/home",
+                "icon": "claude",
+                "managed_bin": managed.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ui/apps/broken/app.json"),
+            json!({
+                "name": "幽灵软件",
+                "kind": "tui",
+                "exec": ["/nonexistent/definitely-missing-bin"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ui/apps/evil/app.json"),
+            json!({
+                "name": "越界测试",
+                "kind": "tui",
+                "exec": ["claude-demo"],
+                "managed_bin": sacred_outside.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Positive 1: discover_apps unifies both web and tui apps with explicit `kind` & `icon`
+        let apps = discover_apps(&dir);
+        let sudoku = apps.iter().find(|a| a["id"] == "sudoku").expect("web app found");
+        assert_eq!(sudoku["kind"], "web");
+        assert_eq!(sudoku["title"], "数独");
+        let claude = apps.iter().find(|a| a["id"] == "claude").expect("tui app found");
+        assert_eq!(claude["kind"], "tui");
+        assert_eq!(claude["title"], "Claude Code");
+        assert_eq!(claude["icon"], "claude");
+
+        // Positive 2: try_prepare_tui_app resolves bare binary from `<home>/apps/bin` into OpenTuiApp
+        let act = try_prepare_tui_app("claude", "Claude Code", &dir)
+            .expect("recognized as TUI")
+            .expect("binary resolved");
+        assert_eq!(
+            act,
+            HostAction::OpenTuiApp {
+                id: "claude".into(),
+                title: "Claude Code".into(),
+                exec: vec![managed.to_string_lossy().into_owned(), "--version".into()],
+                cwd: "/home".into(),
+            }
+        );
+
+        // Positive 3: `.open_app` signal for TUI app emits OpenTuiApp action
+        let cfg = PhoneUiConfig::load(&dir);
+        let mut host = DitingHost::new(dir.join("unused.sock"));
+        fs::write(dir.join("ui/.open_app"), r#"{"app":"claude"}"#).unwrap();
+        let (changed, acts) = host.poll_core(&dir, 720, 1280, &cfg, None, "12:00", "today", true);
+        assert!(changed);
+        assert_eq!(acts, vec![act]);
+
+        // Negative 1: missing TUI binary returns clean Err without crashing
+        let missing = try_prepare_tui_app("broken", "幽灵软件", &dir).expect("recognized as TUI");
+        assert!(missing.is_err());
+
+        // Negative 2: jailed uninstall MUST NOT delete `managed_bin` outside `<home>/apps/bin/`
+        delete_app_jailed(&dir, "evil").unwrap();
+        assert!(!dir.join("ui/apps/evil").exists());
+        assert!(
+            sacred_outside.is_file(),
+            "file outside <home>/apps/bin/ MUST survive uninstall"
+        );
+
+        // Positive 4: jailed uninstall DOES remove legitimate `managed_bin` inside `<home>/apps/bin/`
+        delete_app_jailed(&dir, "claude").unwrap();
+        assert!(!dir.join("ui/apps/claude").exists());
+        assert!(!managed.exists(), "managed_bin inside <home>/apps/bin/ cleaned up");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: `ime_focus` arms system keyboard overlay, `send_text_input` / `send_key`
+    /// forward wire ops, `ime_blur` disarms, and `clear_ime` force-dismisses locally.
+    #[test]
+    fn diting_host_ime_focus_text_input_key_and_blur() {
+        let dir = std::env::temp_dir().join(format!("baize-diting-ime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/apps/note")).unwrap();
+        fs::write(dir.join("ui/apps/note/index.html"), "<html><input/></html>").unwrap();
+
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let open_msg: Value = serde_json::from_str(&line).unwrap();
+            let sess = open_msg["session"].as_str().unwrap().to_string();
+
+            // Emit ime_focus
+            writeln!(
+                s,
+                "{}",
+                json!({
+                    "event": "ime_focus",
+                    "session": sess,
+                    "input_type": "text",
+                    "value": ""
+                })
+            )
+            .unwrap();
+            s.flush().unwrap();
+
+            // Expect text_input + key(Backspace) + text_input(submit:true)
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let m1: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(m1["op"], "text_input");
+            assert_eq!(m1["text"], "白泽");
+            assert_eq!(m1["submit"], false);
+
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let m2: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(m2["op"], "key");
+            assert_eq!(m2["key"], "Backspace");
+
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let m3: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(m3["op"], "text_input");
+            assert_eq!(m3["submit"], true);
+
+            // Emit ime_blur, then keep socket open until host closes cleanly
+            writeln!(s, "{}", json!({ "event": "ime_blur", "session": sess })).unwrap();
+            s.flush().unwrap();
+            line.clear();
+            let _ = r.read_line(&mut line);
+        });
+
+        let cfg = PhoneUiConfig::load(&dir);
+        let mut host = DitingHost::new(sock.clone());
+        host.open_app("note", "便签", &dir, 720, 1280, &cfg).unwrap();
+        assert!(!host.ime_active());
+
+        for _ in 0..80 {
+            host.poll(&dir, 720, 1280, &cfg);
+            if host.ime_active() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.ime_active());
+        assert_eq!(host.ime_input_type(), "text");
+
+        host.send_text_input("白泽", false);
+        host.send_key("Backspace");
+        host.send_text_input("", true);
+
+        for _ in 0..80 {
+            host.poll(&dir, 720, 1280, &cfg);
+            if !host.ime_active() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host.is_active());
+        assert!(!host.ime_active(), "ime_blur must dismiss keyboard");
+
+        // Negative: local clear_ime() dismisses keyboard immediately even without blur
+        if let Ok(mut st) = host.shared.lock() {
+            st.ime_active = true;
+        }
+        assert!(host.ime_active());
+        host.clear_ime();
+        assert!(!host.ime_active());
+        host.close();
+
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
