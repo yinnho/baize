@@ -1,0 +1,1386 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>baize · 白泽桌面</title>
+<link rel="stylesheet" href="../tokens.css" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 22% 14%, var(--bg-glow-1), transparent 48%),
+      radial-gradient(circle at 82% 28%, var(--bg-glow-2), transparent 52%),
+      var(--bg);
+    color: var(--ink);
+    font-family: sans-serif;
+  }
+
+  .shell {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    padding: 46px 44px 36px;
+    gap: 24px;
+    position: relative;
+  }
+
+  /* 1. Top System Status Bar */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 68px;
+    flex-shrink: 0;
+  }
+  .tb-time {
+    font-size: 36px;
+    font-weight: 700;
+    letter-spacing: -0.5px;
+    color: var(--ink);
+    min-width: 140px;
+  }
+  .tb-pill {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 26px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 24px;
+    font-weight: 600;
+    color: var(--ink-sub);
+  }
+  .tb-pill.active {
+    border-color: var(--accent);
+    color: var(--ink);
+    background: rgba(34, 211, 238, 0.14);
+  }
+  .dot {
+    width: 13px;
+    height: 13px;
+    border-radius: 999px;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+  .dot.busy { background: var(--warn); }
+  .dot.live { background: var(--accent); }
+  .dot.off  { background: var(--danger); }
+
+  .tb-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 14px;
+    min-width: 160px;
+    font-size: 26px;
+    font-weight: 600;
+    color: var(--ink-sub);
+  }
+
+  /* 2. Page Switcher Tabs (tap OR horizontal swipe!) */
+  .nav-tabs {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    flex-shrink: 0;
+  }
+  .nav-tab {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 12px 28px;
+    border-radius: 999px;
+    font-size: 24px;
+    font-weight: 600;
+    color: var(--dim);
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid transparent;
+  }
+  .nav-tab.on {
+    color: var(--ink);
+    background: var(--surface);
+    border-color: var(--border-accent);
+  }
+  .badge-cnt {
+    padding: 2px 12px;
+    border-radius: 999px;
+    background: rgba(34, 211, 238, 0.18);
+    color: var(--accent);
+    font-size: 20px;
+    font-weight: 700;
+  }
+
+  /* 3. Swipeable Content Stage */
+  .stage {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .page {
+    display: none;
+    flex-direction: column;
+    width: 100%;
+    flex: 1;
+    min-height: 0;
+    gap: 26px;
+  }
+  .page.active {
+    display: flex;
+  }
+
+  /* === PAGE 0: Companion Home === */
+  .hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    padding: 58px 16px 26px;
+    gap: 14px;
+  }
+  .hero-clock {
+    width: 100%;
+    text-align: center;
+    font-size: 168px;
+    font-weight: 800;
+    letter-spacing: -6px;
+    line-height: 1.02;
+    color: var(--ink);
+  }
+  .hero-date {
+    width: 100%;
+    text-align: center;
+    font-size: 30px;
+    color: var(--ink-sub);
+    font-weight: 500;
+  }
+  .hero-greet {
+    width: 100%;
+    text-align: center;
+    font-size: 25px;
+    color: var(--accent);
+    margin-top: 6px;
+  }
+
+  .metrics {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 22px;
+    width: 100%;
+    flex-shrink: 0;
+  }
+  .m-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 30px 30px 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .m-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 24px;
+    color: var(--dim);
+    font-weight: 600;
+  }
+  .m-val {
+    font-size: 48px;
+    font-weight: 800;
+    color: var(--ink);
+  }
+  .m-sub {
+    font-size: 22px;
+    color: var(--ink-sub);
+  }
+  .m-bar {
+    width: 100%;
+    height: 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    margin-top: 4px;
+  }
+  .m-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+  }
+
+  /* Compact Pinned Apps Preview Strip on Home (tap to open, or swipe left for full desktop) */
+  .recent-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 24px 28px 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    width: 100%;
+    flex-shrink: 0;
+  }
+  .recent-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .recent-title {
+    font-size: 24px;
+    font-weight: 700;
+    color: var(--ink-sub);
+  }
+  .recent-more {
+    font-size: 22px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+  .recent-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 18px;
+    width: 100%;
+  }
+  .r-chip {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+  }
+  .r-ico {
+    width: 118px;
+    height: 118px;
+    margin: 0 auto;
+    border-radius: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1.5px solid rgba(255, 255, 255, 0.16);
+  }
+  .r-lbl {
+    width: 100%;
+    text-align: center;
+    font-size: 22px;
+    font-weight: 600;
+    color: var(--ink-sub);
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .reply-card {
+    background: var(--surface-strong);
+    border: 1px solid var(--border-accent);
+    border-radius: var(--radius-lg);
+    padding: 28px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    width: 100%;
+    flex: 1;
+    min-height: 280px;
+    overflow: hidden;
+  }
+  .reply-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .reply-tag {
+    font-size: 24px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .reply-close {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px 22px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.09);
+    border: 1px solid var(--border);
+    color: var(--ink);
+    font-size: 22px;
+    font-weight: 600;
+  }
+  .reply-q {
+    font-size: 22px;
+    color: var(--dim);
+    flex-shrink: 0;
+  }
+  .reply-body {
+    font-size: 27px;
+    line-height: 1.55;
+    color: var(--ink-sub);
+    overflow-y: auto;
+    white-space: pre-wrap;
+    flex: 1;
+  }
+
+  .home-spacer {
+    flex: 1;
+    min-height: 16px;
+  }
+
+  .bottom-dock {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    width: 100%;
+    flex-shrink: 0;
+  }
+
+  .quick-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+    width: 100%;
+  }
+  .q-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    height: 94px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--ink);
+    font-size: 27px;
+    font-weight: 700;
+  }
+  .q-btn.accent {
+    border-color: var(--border-accent);
+    background: rgba(34, 211, 238, 0.12);
+    color: var(--accent);
+  }
+
+  .voice-dock {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 20px 28px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, rgba(34, 211, 238, 0.16), rgba(129, 140, 248, 0.14));
+    border: 1px solid var(--border-accent);
+    height: 126px;
+    width: 100%;
+    flex-shrink: 0;
+  }
+  .voice-dock.live {
+    background: linear-gradient(135deg, rgba(34, 211, 238, 0.32), rgba(129, 140, 248, 0.26));
+    border-color: var(--accent);
+  }
+  .vd-left {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+  }
+  .vd-orb {
+    width: 78px;
+    height: 78px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .vd-text {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .vd-title {
+    font-size: 28px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .vd-sub {
+    font-size: 21px;
+    color: var(--ink-sub);
+  }
+  .vd-badge {
+    padding: 10px 20px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    font-size: 21px;
+    color: var(--ink-sub);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  /* === PAGE 1+: Smartphone App Grid === */
+  .apps-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 4px 0;
+    width: 100%;
+    flex-shrink: 0;
+  }
+  .apps-title-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .apps-title {
+    font-size: 40px;
+    font-weight: 800;
+    color: var(--ink);
+  }
+  .apps-sub {
+    font-size: 22px;
+    color: var(--dim);
+  }
+  .apps-head-btns {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .head-pill {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    height: 68px;
+    padding: 0 26px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border-accent);
+    color: var(--ink);
+    font-size: 24px;
+    font-weight: 700;
+  }
+  .head-pill.done {
+    background: var(--accent);
+    color: #030712;
+    border-color: var(--accent);
+  }
+
+  .app-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 42px 26px;
+    padding: 24px 8px;
+    align-content: start;
+    width: 100%;
+    flex: 1;
+  }
+  .app-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    width: 100%;
+    position: relative;
+  }
+  .app-icon {
+    width: 196px;
+    height: 196px;
+    margin: 0 auto;
+    border-radius: var(--radius-squircle);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid rgba(255, 255, 255, 0.16);
+    position: relative;
+  }
+  .app-tile.editing .app-icon {
+    border-color: var(--danger);
+  }
+  .del-badge {
+    display: none;
+    position: absolute;
+    top: -12px;
+    right: -12px;
+    width: 58px;
+    height: 58px;
+    border-radius: 999px;
+    background: var(--danger);
+    color: #fff;
+    border: 4px solid var(--bg);
+    font-size: 32px;
+    font-weight: 800;
+    align-items: center;
+    justify-content: center;
+  }
+  .app-tile.editing .del-badge {
+    display: flex;
+  }
+  .app-name {
+    width: 100%;
+    text-align: center;
+    font-size: 27px;
+    font-weight: 700;
+    color: var(--ink);
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .app-meta {
+    width: 100%;
+    text-align: center;
+    font-size: 20px;
+    color: var(--dim);
+    margin-top: -8px;
+  }
+
+  .app-tile.add-tile .app-icon {
+    background: rgba(255, 255, 255, 0.04);
+    border: 2px dashed rgba(255, 255, 255, 0.24);
+  }
+
+  .apps-tip {
+    width: 100%;
+    text-align: center;
+    font-size: 22px;
+    color: var(--dim);
+    padding-bottom: 6px;
+    flex-shrink: 0;
+  }
+
+  /* Pager Dots Footer */
+  .pager {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    height: 44px;
+    flex-shrink: 0;
+  }
+  .p-dot {
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.22);
+  }
+  .p-dot.on {
+    width: 48px;
+    background: var(--accent);
+  }
+
+  /* Fullscreen Delete Confirm Modal */
+  .modal-bg {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 4, 8, 0.84);
+    align-items: center;
+    justify-content: center;
+    padding: 56px;
+    z-index: 50;
+  }
+  .modal-bg.open { display: flex; }
+  .modal-box {
+    width: 100%;
+    background: #111827;
+    border: 2px solid var(--danger);
+    border-radius: 36px;
+    padding: 44px 38px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+  .modal-title {
+    width: 100%;
+    font-size: 38px;
+    font-weight: 800;
+    color: var(--ink);
+    text-align: center;
+  }
+  .modal-desc {
+    width: 100%;
+    font-size: 26px;
+    color: var(--ink-sub);
+    text-align: center;
+    line-height: 1.5;
+  }
+  .modal-btns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 20px;
+    margin-top: 12px;
+  }
+  .m-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 96px;
+    border-radius: 24px;
+    font-size: 30px;
+    font-weight: 700;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--ink);
+  }
+  .m-btn.danger {
+    background: var(--danger);
+    border-color: var(--danger);
+    color: #fff;
+  }
+</style>
+</head>
+<body>
+<div class="shell" id="shell">
+  <!-- Top Status Bar -->
+  <div class="topbar">
+    <div class="tb-time" id="tbTime">--:--</div>
+    <div class="tb-pill" id="tbPill">
+      <span class="dot" id="tbDot"></span>
+      <span id="tbStatus">小白泽 · 待命</span>
+    </div>
+    <div class="tb-right">
+      <svg width="30" height="24" viewBox="0 0 24 20" fill="none">
+        <path d="M2 7.5C7.5 2.5 16.5 2.5 22 7.5" stroke="#34d399" stroke-width="2.4" stroke-linecap="round" id="wifiArc1"/>
+        <path d="M6 12C9.5 8.8 14.5 8.8 18 12" stroke="#34d399" stroke-width="2.4" stroke-linecap="round" id="wifiArc2"/>
+        <circle cx="12" cy="16.5" r="2.2" fill="#34d399" id="wifiDot"/>
+      </svg>
+      <span id="tbBat">--%</span>
+    </div>
+  </div>
+
+  <!-- Top Switcher (tap OR swipe left/right anywhere!) -->
+  <div class="nav-tabs" id="navTabs">
+    <div class="nav-tab on" data-page="0">白泽主屏</div>
+    <div class="nav-tab" data-page="1">微应用 <span class="badge-cnt" id="appCnt">0</span></div>
+  </div>
+
+  <!-- Swipeable Stage -->
+  <div class="stage" id="stage">
+    <!-- Page 0: Companion Home -->
+    <div class="page active" id="page0">
+      <div class="hero">
+        <div class="hero-clock" id="heroClock">--:--</div>
+        <div class="hero-date" id="heroDate">白泽原生 Agent 手机</div>
+        <div class="hero-greet" id="heroGreet">左滑进入微应用桌面 · 随时喊我造新应用</div>
+      </div>
+
+      <div class="metrics" id="metricsBox">
+        <div class="m-card">
+          <div class="m-head">
+            <span>机身能量</span>
+            <span id="mBatSub">检测中</span>
+          </div>
+          <div class="m-val" id="mBatVal">--%</div>
+          <div class="m-bar"><div class="m-fill" id="mBatFill" style="width:60%"></div></div>
+        </div>
+        <div class="m-card">
+          <div class="m-head">
+            <span>记忆与大脑</span>
+            <span id="mModel">OPUS</span>
+          </div>
+          <div class="m-val" id="mMemVal">--</div>
+          <div class="m-sub" id="mTurns">今日对话 0 轮</div>
+        </div>
+      </div>
+
+      <div class="recent-card" id="recentCard" style="display:none">
+        <div class="recent-head">
+          <span class="recent-title">我的微应用</span>
+          <span class="recent-more" id="btnRecentMore">左滑管理全部 &gt;</span>
+        </div>
+        <div class="recent-row" id="recentRow"></div>
+      </div>
+
+      <div class="reply-card" id="replyCard" style="display:none">
+        <div class="reply-top">
+          <span class="reply-tag" id="replyTag">小白泽回复</span>
+          <div class="reply-close" id="btnCloseReply">X 收起</div>
+        </div>
+        <div class="reply-q" id="replyQ"></div>
+        <div class="reply-body" id="replyBody"></div>
+      </div>
+
+      <div class="home-spacer" id="homeSpacer"></div>
+
+      <div class="bottom-dock">
+        <div class="quick-row">
+          <div class="q-btn" id="btnBrief">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><rect x="4" y="3" width="16" height="18" rx="3" stroke="#22d3ee" stroke-width="2.2"/><path d="M8 8h8M8 12h8M8 16h5" stroke="#22d3ee" stroke-width="2.2" stroke-linecap="round"/></svg>
+            <span>读晨报</span>
+          </div>
+          <div class="q-btn" id="btnStatus">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path d="M3 12h4l3-7 4 14 3-7h4" stroke="#818cf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>看状态</span>
+          </div>
+          <div class="q-btn accent" id="btnGoApps">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="7" height="7" rx="2" stroke="#22d3ee" stroke-width="2.2"/><rect x="14" y="3" width="7" height="7" rx="2" stroke="#22d3ee" stroke-width="2.2"/><rect x="3" y="14" width="7" height="7" rx="2" stroke="#22d3ee" stroke-width="2.2"/><rect x="14" y="14" width="7" height="7" rx="2" stroke="#22d3ee" stroke-width="2.2"/></svg>
+            <span>应用桌面</span>
+          </div>
+        </div>
+
+        <div class="voice-dock" id="voiceDock">
+          <div class="vd-left">
+            <div class="vd-orb">
+              <svg width="40" height="40" viewBox="0 0 24 24" fill="none">
+                <rect x="9" y="3" width="6" height="11" rx="3" fill="#030712"/>
+                <path d="M6 11 C6 15.2 8.7 17.8 12 17.8 C15.3 17.8 18 15.2 18 11" stroke="#030712" stroke-width="2.4" stroke-linecap="round"/>
+                <path d="M12 18 L12 21 M9 21 L15 21" stroke="#030712" stroke-width="2.4" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <div class="vd-text">
+              <div class="vd-title" id="vdTitle">喊「小白泽」直接说话</div>
+              <div class="vd-sub" id="vdSub">也可长按此处直接语音吩咐</div>
+            </div>
+          </div>
+          <div class="vd-badge" id="vdBadge">免手触</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Page 1+: Dynamic Swipeable App Pages -->
+    <div class="page" id="pageApps">
+      <div class="apps-head">
+        <div class="apps-title-wrap">
+          <div class="apps-title" id="appsTitle">我的应用</div>
+          <div class="apps-sub" id="appsSub">轻点打开 · 长按图标删除 · 右滑回主屏</div>
+        </div>
+        <div class="apps-head-btns">
+          <div class="head-pill done" id="btnEditDone" style="display:none">完成</div>
+          <div class="head-pill" id="btnScan">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+              <path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16" stroke="#22d3ee" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M7 12 L17 12" stroke="#22d3ee" stroke-width="2.4" stroke-linecap="round"/>
+            </svg>
+            <span>扫码安装</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="app-grid" id="appGrid"></div>
+      <div class="apps-tip" id="appsTip">每个应用都是独立沙盒微应用 · 自己造，也能扫码装别人分享的</div>
+    </div>
+  </div>
+
+  <!-- Bottom Page Indicator Dots -->
+  <div class="pager" id="pager"></div>
+</div>
+
+<!-- Delete Confirmation Modal -->
+<div class="modal-bg" id="delModal">
+  <div class="modal-box">
+    <div class="modal-title" id="delTitle">删除应用？</div>
+    <div class="modal-desc" id="delDesc">将彻底移除该微应用文件，之后随时可重新语音生成或扫码装回。</div>
+    <div class="modal-btns">
+      <div class="m-btn" id="btnCancelDel">取消</div>
+      <div class="m-btn danger" id="btnConfirmDel">确认删除</div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var APPS_PER_PAGE = 9;
+  var curPage = 0;       // 0 = Home, 1..N = App Desktop pages
+  var editMode = false;
+  var apps = [];
+  var pendingDelete = null;
+  var sysState = {
+    time: "12:00",
+    date: "白泽原生手机",
+    battery_pct: 80,
+    charging: false,
+    net: true,
+    knowledge_count: 0,
+    today_turns: 0,
+    model_tag: "OPUS",
+    persona_label: "小白泽",
+    wake_word: "小白泽",
+    voice_state: "standby",
+    voice_mode: "wake",
+    busy: false,
+    prompt_echo: "",
+    reply_body: "",
+    live_line: ""
+  };
+
+  var PALETTES = [
+    ["#0e7490", "#1e3a8a", "#22d3ee"],
+    ["#b45309", "#7c2d12", "#fbbf24"],
+    ["#9f1239", "#581c87", "#fb7185"],
+    ["#047857", "#064e3b", "#34d399"],
+    ["#4338ca", "#312e81", "#a5b4fc"],
+    ["#6d28d9", "#4c1d95", "#c4b5fd"]
+  ];
+
+  function hashIdx(str) {
+    var h = 0;
+    for (var i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+    return Math.abs(h) % PALETTES.length;
+  }
+
+  function iconSvgFor(app, stroke, size) {
+    var sz = size || 88;
+    var id = (app.id || "").toLowerCase();
+    var title = app.title || "";
+    if (id.indexOf("sudoku") >= 0 || title.indexOf("数独") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="8" y="8" width="48" height="48" rx="10" stroke="' + stroke + '" stroke-width="3.6"/>' +
+        '<path d="M24 8 L24 56 M40 8 L40 56 M8 24 L56 24 M8 40 L56 40" stroke="' + stroke + '" stroke-width="2.6"/>' +
+        '<circle cx="16" cy="16" r="3.2" fill="' + stroke + '"/>' +
+        '<circle cx="32" cy="32" r="3.8" fill="#ffffff"/>' +
+        '<circle cx="48" cy="48" r="3.2" fill="' + stroke + '"/>' +
+        '</svg>';
+    }
+    if (id.indexOf("rac") >= 0 || id.indexOf("car") >= 0 || title.indexOf("飞车") >= 0 || title.indexOf("赛车") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="20" y="10" width="24" height="44" rx="10" fill="' + stroke + '" fill-opacity="0.24" stroke="#ffffff" stroke-width="3.2"/>' +
+        '<rect x="25" y="19" width="14" height="11" rx="3" fill="#ffffff" fill-opacity="0.88"/>' +
+        '<rect x="26" y="34" width="12" height="12" rx="3" fill="' + stroke + '"/>' +
+        '<rect x="13" y="16" width="6" height="12" rx="2.5" fill="' + stroke + '"/>' +
+        '<rect x="45" y="16" width="6" height="12" rx="2.5" fill="' + stroke + '"/>' +
+        '<rect x="13" y="36" width="6" height="12" rx="2.5" fill="' + stroke + '"/>' +
+        '<rect x="45" y="36" width="6" height="12" rx="2.5" fill="' + stroke + '"/>' +
+        '</svg>';
+    }
+    if (id.indexOf("speed") >= 0 || title.indexOf("手速") >= 0 || title.indexOf("速度") >= 0 || title.indexOf("游戏厅") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<polygon points="36,8 15,35 30,35 27,56 49,27 34,27" fill="' + stroke + '" fill-opacity="0.28" stroke="#ffffff" stroke-width="3.2" stroke-linejoin="round"/>' +
+        '</svg>';
+    }
+    if (id.indexOf("2048") >= 0 || title.indexOf("2048") >= 0 || id.indexOf("tetris") >= 0 || title.indexOf("方块") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="10" y="10" width="19" height="19" rx="5" fill="#ffffff" fill-opacity="0.9"/>' +
+        '<rect x="35" y="10" width="19" height="19" rx="5" fill="' + stroke + '" fill-opacity="0.5" stroke="' + stroke + '" stroke-width="2.6"/>' +
+        '<rect x="10" y="35" width="19" height="19" rx="5" fill="' + stroke + '" fill-opacity="0.3" stroke="#ffffff" stroke-width="2.6"/>' +
+        '<rect x="35" y="35" width="19" height="19" rx="5" fill="' + stroke + '"/>' +
+        '</svg>';
+    }
+    if (id.indexOf("clock") >= 0 || id.indexOf("pomodoro") >= 0 || id.indexOf("timer") >= 0 || title.indexOf("番茄") >= 0 || title.indexOf("计时") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="34" r="21" fill="' + stroke + '" fill-opacity="0.2" stroke="#ffffff" stroke-width="3.4"/>' +
+        '<path d="M32 22 L32 34 L41 39" stroke="' + stroke + '" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<path d="M26 9 L38 9" stroke="' + stroke + '" stroke-width="3.4" stroke-linecap="round"/>' +
+        '</svg>';
+    }
+    if (id.indexOf("calc") >= 0 || title.indexOf("计算") >= 0 || id.indexOf("ledger") >= 0 || title.indexOf("记账") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="13" y="8" width="38" height="48" rx="9" fill="' + stroke + '" fill-opacity="0.2" stroke="#ffffff" stroke-width="3.2"/>' +
+        '<rect x="20" y="15" width="24" height="10" rx="3" fill="' + stroke + '"/>' +
+        '<circle cx="24" cy="35" r="3" fill="#ffffff"/><circle cx="32" cy="35" r="3" fill="#ffffff"/><circle cx="40" cy="35" r="3" fill="' + stroke + '"/>' +
+        '<circle cx="24" cy="45" r="3" fill="#ffffff"/><circle cx="32" cy="45" r="3" fill="#ffffff"/><circle cx="40" cy="45" r="3" fill="' + stroke + '"/>' +
+        '</svg>';
+    }
+    if (id.indexOf("snake") >= 0 || title.indexOf("蛇") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M16 46 L16 28 L34 28 L34 18 L48 18" stroke="' + stroke + '" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<circle cx="48" cy="18" r="5" fill="#ffffff"/>' +
+        '<circle cx="46" cy="44" r="5" fill="#fb7185"/>' +
+        '</svg>';
+    }
+    return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+      '<rect x="12" y="12" width="40" height="40" rx="12" fill="' + stroke + '" fill-opacity="0.24" stroke="#ffffff" stroke-width="3.2"/>' +
+      '<circle cx="32" cy="32" r="9" fill="' + stroke + '"/>' +
+      '</svg>';
+  }
+
+  function totalPages() {
+    var appPages = Math.max(1, Math.ceil((apps.length + 1) / APPS_PER_PAGE));
+    return 1 + appPages;
+  }
+
+  function setPage(p) {
+    var maxP = totalPages() - 1;
+    if (p < 0) p = 0;
+    if (p > maxP) p = maxP;
+    curPage = p;
+    if (curPage === 0) editMode = false;
+    renderPages();
+  }
+
+  function renderRecentStrip() {
+    var hasReply = !!(sysState.reply_body && sysState.reply_body.trim());
+    var card = document.getElementById("recentCard");
+    var row = document.getElementById("recentRow");
+    var spacer = document.getElementById("homeSpacer");
+    if (hasReply || apps.length === 0) {
+      card.style.display = "none";
+      spacer.style.display = hasReply ? "none" : "block";
+      return;
+    }
+    card.style.display = "flex";
+    spacer.style.display = "block";
+    row.innerHTML = "";
+    var top = apps.slice(0, 4);
+    for (var i = 0; i < top.length; i++) {
+      var app = top[i];
+      var pal = PALETTES[hashIdx(app.id)];
+      var chip = document.createElement("div");
+      chip.className = "r-chip";
+      chip.dataset.quickAppId = app.id;
+      chip.dataset.quickAppTitle = app.title || app.id;
+      chip.innerHTML =
+        '<div class="r-ico" style="background:linear-gradient(145deg,' + pal[0] + ',' + pal[1] + ')">' +
+        iconSvgFor(app, pal[2], 56) +
+        '</div>' +
+        '<div class="r-lbl">' + (app.title || app.id) + '</div>';
+      row.appendChild(chip);
+    }
+  }
+
+  function renderSys() {
+    document.getElementById("tbTime").textContent = sysState.time || "--:--";
+    document.getElementById("heroClock").textContent = sysState.time || "--:--";
+    document.getElementById("heroDate").textContent = (sysState.date || "白泽原生手机") + " · " + (sysState.persona_label || "小白泽");
+
+    var bat = (typeof sysState.battery_pct === "number") ? sysState.battery_pct : null;
+    document.getElementById("tbBat").textContent = bat !== null ? (bat + "%") : "--%";
+    document.getElementById("mBatVal").textContent = bat !== null ? (bat + "%") : "--";
+    document.getElementById("mBatSub").textContent = sysState.charging ? "充电中" : "电池供电";
+    document.getElementById("mBatFill").style.width = (bat !== null ? Math.max(6, Math.min(100, bat)) : 50) + "%";
+
+    var wifiCol = sysState.net ? "#34d399" : "#ef4444";
+    document.getElementById("wifiArc1").setAttribute("stroke", wifiCol);
+    document.getElementById("wifiArc2").setAttribute("stroke", wifiCol);
+    document.getElementById("wifiDot").setAttribute("fill", wifiCol);
+
+    document.getElementById("mModel").textContent = sysState.model_tag || "OPUS";
+    document.getElementById("mMemVal").textContent = (sysState.knowledge_count || 0) + " 条";
+    document.getElementById("mTurns").textContent = "今日对话 " + (sysState.today_turns || 0) + " 轮";
+
+    var ww = sysState.wake_word || sysState.persona_label || "小白泽";
+    var vs = sysState.voice_state || "standby";
+    var pill = document.getElementById("tbPill");
+    var dot = document.getElementById("tbDot");
+    var stTxt = document.getElementById("tbStatus");
+    var vd = document.getElementById("voiceDock");
+    var vdTitle = document.getElementById("vdTitle");
+    var vdSub = document.getElementById("vdSub");
+    var vdBadge = document.getElementById("vdBadge");
+
+    pill.className = "tb-pill";
+    dot.className = "dot";
+    vd.className = "voice-dock";
+
+    if (!sysState.net) {
+      dot.className = "dot off";
+      stTxt.textContent = "离线待机";
+    } else if (sysState.busy) {
+      dot.className = "dot busy";
+      pill.className = "tb-pill active";
+      stTxt.textContent = ww + " · 思考中";
+      vdTitle.textContent = sysState.live_line || "正在思考并生成…";
+      vdSub.textContent = "可继续说话排队下一条指令";
+    } else if (vs === "awake" || vs === "listening" || vs === "ptt") {
+      dot.className = "dot live";
+      pill.className = "tb-pill active";
+      vd.className = "voice-dock live";
+      stTxt.textContent = ww + " · 正在听";
+      vdTitle.textContent = "我在听，请讲…";
+      vdSub.textContent = "说完自动识别执行";
+    } else if (vs === "recognizing") {
+      dot.className = "dot busy";
+      pill.className = "tb-pill active";
+      stTxt.textContent = "语音识别中…";
+      vdTitle.textContent = "正在听懂你的意思…";
+      vdSub.textContent = "请稍候";
+    } else if (vs === "speaking") {
+      dot.className = "dot live";
+      pill.className = "tb-pill active";
+      vd.className = "voice-dock live";
+      stTxt.textContent = ww + " · 播报中";
+      vdTitle.textContent = "正在语音播报";
+      vdSub.textContent = "按住此处可随时打断";
+    } else {
+      stTxt.textContent = ww + " · 随时待命";
+      vdTitle.textContent = "喊「" + ww + "」直接说话";
+      vdSub.textContent = sysState.live_line || "左滑进入应用桌面 · 长按此处也可说话";
+    }
+    vdBadge.textContent = (sysState.voice_mode === "ptt") ? "按住说" : "免手触";
+
+    var replyCard = document.getElementById("replyCard");
+    var metricsBox = document.getElementById("metricsBox");
+    if (sysState.reply_body && sysState.reply_body.trim()) {
+      replyCard.style.display = "flex";
+      metricsBox.style.display = "none";
+      document.getElementById("replyTag").textContent = ww + " · " + (sysState.model_tag || "OPUS");
+      document.getElementById("replyQ").textContent = sysState.prompt_echo ? ("问：" + sysState.prompt_echo) : "";
+      document.getElementById("replyBody").textContent = sysState.reply_body;
+    } else {
+      replyCard.style.display = "none";
+      metricsBox.style.display = "grid";
+    }
+    renderRecentStrip();
+  }
+
+  function renderAppsGrid() {
+    document.getElementById("appCnt").textContent = String(apps.length);
+    var appPageIdx = Math.max(0, curPage - 1);
+    var appPageCount = Math.max(1, Math.ceil((apps.length + 1) / APPS_PER_PAGE));
+    document.getElementById("appsTitle").textContent = appPageCount > 1
+      ? ("我的应用 (" + (appPageIdx + 1) + "/" + appPageCount + ")")
+      : ("我的应用 · " + apps.length);
+    document.getElementById("btnEditDone").style.display = editMode ? "flex" : "none";
+    document.getElementById("appsSub").textContent = editMode
+      ? "轻点红叉或图标删除应用，点右上角「完成」退出"
+      : "轻点打开 · 长按图标删除 · 右滑回主屏";
+
+    var grid = document.getElementById("appGrid");
+    grid.innerHTML = "";
+    var start = appPageIdx * APPS_PER_PAGE;
+    var slice = apps.slice(start, start + APPS_PER_PAGE);
+
+    for (var i = 0; i < slice.length; i++) {
+      var app = slice[i];
+      var pal = PALETTES[hashIdx(app.id)];
+      var tile = document.createElement("div");
+      tile.className = "app-tile" + (editMode ? " editing" : "");
+      tile.dataset.appId = app.id;
+      tile.dataset.appTitle = app.title || app.id;
+
+      var icon = document.createElement("div");
+      icon.className = "app-icon";
+      icon.style.background = "linear-gradient(145deg, " + pal[0] + ", " + pal[1] + ")";
+      icon.innerHTML = iconSvgFor(app, pal[2], 88) + '<div class="del-badge">×</div>';
+
+      var name = document.createElement("div");
+      name.className = "app-name";
+      name.textContent = app.title || app.id;
+
+      var meta = document.createElement("div");
+      meta.className = "app-meta";
+      meta.textContent = app.author ? ("来自 " + app.author) : "自建微应用";
+
+      tile.appendChild(icon);
+      tile.appendChild(name);
+      tile.appendChild(meta);
+      grid.appendChild(tile);
+    }
+
+    if (slice.length < APPS_PER_PAGE) {
+      var addTile = document.createElement("div");
+      addTile.className = "app-tile add-tile";
+      addTile.dataset.addNew = "1";
+      addTile.innerHTML =
+        '<div class="app-icon">' +
+        '<svg width="74" height="74" viewBox="0 0 64 64" fill="none"><path d="M32 16 L32 48 M16 32 L48 32" stroke="#7c8aa5" stroke-width="4" stroke-linecap="round"/></svg>' +
+        '</div>' +
+        '<div class="app-name" style="color:#94a3b8">造新应用</div>' +
+        '<div class="app-meta">说话或扫码</div>';
+      grid.appendChild(addTile);
+    }
+  }
+
+  function renderPages() {
+    document.getElementById("appCnt").textContent = String(apps.length);
+    var p0 = document.getElementById("page0");
+    var pa = document.getElementById("pageApps");
+    p0.className = curPage === 0 ? "page active" : "page";
+    pa.className = curPage >= 1 ? "page active" : "page";
+
+    var tabs = document.querySelectorAll(".nav-tab");
+    if (tabs[0]) tabs[0].className = curPage === 0 ? "nav-tab on" : "nav-tab";
+    if (tabs[1]) tabs[1].className = curPage >= 1 ? "nav-tab on" : "nav-tab";
+
+    if (curPage === 0) renderRecentStrip();
+    else renderAppsGrid();
+
+    var pager = document.getElementById("pager");
+    pager.innerHTML = "";
+    var tp = totalPages();
+    for (var i = 0; i < tp; i++) {
+      var d = document.createElement("div");
+      d.className = i === curPage ? "p-dot on" : "p-dot";
+      d.dataset.page = String(i);
+      pager.appendChild(d);
+    }
+  }
+
+  function openDeleteConfirm(app) {
+    pendingDelete = app;
+    document.getElementById("delTitle").textContent = "删除「" + (app.title || app.id) + "」？";
+    document.getElementById("delDesc").textContent = "将彻底删除 /home/ui/apps/" + app.id + "，随时可语音重新生成或扫码安装。";
+    document.getElementById("delModal").className = "modal-bg open";
+  }
+
+  function closeDeleteConfirm() {
+    pendingDelete = null;
+    document.getElementById("delModal").className = "modal-bg";
+  }
+
+  // Horizontal Swipe + App Tile Tap / Long-Press Gesture Engine
+  var touchStartX = 0, touchStartY = 0, touchMoved = false;
+  var longPressTimer = null, longPressFired = false, activeTileEl = null, activeQuickEl = null;
+
+  function clearPressTimer() {
+    if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
+  }
+
+  function onPointerDown(x, y, target) {
+    touchStartX = x;
+    touchStartY = y;
+    touchMoved = false;
+    longPressFired = false;
+    clearPressTimer();
+
+    activeQuickEl = target && target.closest ? target.closest(".r-chip") : null;
+    var tile = target && target.closest ? target.closest(".app-tile") : null;
+    activeTileEl = tile;
+    if (tile && tile.dataset.appId) {
+      var appId = tile.dataset.appId;
+      var appTitle = tile.dataset.appTitle || appId;
+      longPressTimer = setTimeout(function () {
+        longPressTimer = null;
+        if (!touchMoved) {
+          longPressFired = true;
+          editMode = true;
+          renderAppsGrid();
+          openDeleteConfirm({ id: appId, title: appTitle });
+        }
+      }, 550);
+    }
+  }
+
+  function onPointerMove(x, y) {
+    if (Math.abs(x - touchStartX) > 22 || Math.abs(y - touchStartY) > 22) {
+      touchMoved = true;
+      clearPressTimer();
+    }
+  }
+
+  function onPointerUp(x, y) {
+    clearPressTimer();
+    var dx = x - touchStartX;
+    var dy = y - touchStartY;
+    if (Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+      if (dx < 0) setPage(curPage + 1);
+      else setPage(curPage - 1);
+      activeTileEl = null;
+      activeQuickEl = null;
+      return;
+    }
+    if (!touchMoved && !longPressFired && activeQuickEl) {
+      var qid = activeQuickEl.dataset.quickAppId;
+      var qtitle = activeQuickEl.dataset.quickAppTitle || qid;
+      activeQuickEl = null;
+      if (qid && window.baize && window.baize.openApp) {
+        window.baize.openApp(qid, qtitle);
+      }
+      return;
+    }
+    if (!touchMoved && !longPressFired && activeTileEl) {
+      var tile = activeTileEl;
+      activeTileEl = null;
+      if (tile.dataset.addNew === "1") {
+        if (window.baize && window.baize.toast) {
+          window.baize.toast("喊「" + (sysState.wake_word || "小白泽") + "，做个2048」即可自动生成");
+        }
+        return;
+      }
+      var id = tile.dataset.appId;
+      var title = tile.dataset.appTitle || id;
+      if (!id) return;
+      if (editMode) {
+        openDeleteConfirm({ id: id, title: title });
+      } else if (window.baize && window.baize.openApp) {
+        window.baize.openApp(id, title);
+      }
+    }
+    activeTileEl = null;
+    activeQuickEl = null;
+  }
+
+  var stage = document.getElementById("stage");
+  var seenTouch = false;
+  var seenPointer = false;
+  stage.addEventListener("touchstart", function (e) {
+    seenTouch = true;
+    var t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+    if (t) onPointerDown(t.clientX, t.clientY, e.target);
+  });
+  stage.addEventListener("touchmove", function (e) {
+    if (!seenTouch) return;
+    var t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+    if (t) onPointerMove(t.clientX, t.clientY);
+  });
+  stage.addEventListener("touchend", function (e) {
+    if (!seenTouch) return;
+    var t = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]);
+    if (t) onPointerUp(t.clientX, t.clientY);
+  });
+  stage.addEventListener("pointerdown", function (e) {
+    if (seenTouch) return;
+    seenPointer = true;
+    onPointerDown(e.clientX, e.clientY, e.target);
+  });
+  stage.addEventListener("pointermove", function (e) {
+    if (seenTouch || !seenPointer) return;
+    onPointerMove(e.clientX, e.clientY);
+  });
+  stage.addEventListener("pointerup", function (e) {
+    if (seenTouch || !seenPointer) return;
+    onPointerUp(e.clientX, e.clientY);
+  });
+  stage.addEventListener("mousedown", function (e) {
+    if (seenTouch || seenPointer) return;
+    onPointerDown(e.clientX, e.clientY, e.target);
+  });
+  stage.addEventListener("mousemove", function (e) {
+    if (seenTouch || seenPointer) return;
+    onPointerMove(e.clientX, e.clientY);
+  });
+  stage.addEventListener("mouseup", function (e) {
+    if (seenTouch || seenPointer) return;
+    onPointerUp(e.clientX, e.clientY);
+  });
+
+  // Top tabs & bottom dots click
+  document.getElementById("navTabs").addEventListener("click", function (e) {
+    var t = e.target && e.target.closest ? e.target.closest(".nav-tab") : null;
+    if (t && t.dataset.page !== undefined) setPage(parseInt(t.dataset.page, 10) || 0);
+  });
+  document.getElementById("pager").addEventListener("click", function (e) {
+    var d = e.target && e.target.closest ? e.target.closest(".p-dot") : null;
+    if (d && d.dataset.page !== undefined) setPage(parseInt(d.dataset.page, 10) || 0);
+  });
+
+  // Home quick buttons
+  document.getElementById("btnBrief").addEventListener("click", function () {
+    if (window.baize && window.baize.ask) window.baize.ask("给我一份极简晨报摘要");
+  });
+  document.getElementById("btnStatus").addEventListener("click", function () {
+    if (window.baize && window.baize.ask) window.baize.ask("简短汇报一下当前白泽状态和今天记忆库里最近的要点");
+  });
+  document.getElementById("btnGoApps").addEventListener("click", function () { setPage(1); });
+  document.getElementById("btnRecentMore").addEventListener("click", function () { setPage(1); });
+  document.getElementById("btnCloseReply").addEventListener("click", function () {
+    sysState.reply_body = "";
+    sysState.prompt_echo = "";
+    renderSys();
+    if (window.baize && window.baize.dismissReply) window.baize.dismissReply();
+  });
+
+  // Emergency fallback to Safe Shell via long-press (1.6s) on top status pill
+  var pillTimer = null;
+  var pillEl = document.getElementById("tbPill");
+  function pillDown() {
+    if (pillTimer) clearTimeout(pillTimer);
+    pillTimer = setTimeout(function () {
+      pillTimer = null;
+      if (window.baize && window.baize.openSafeShell) window.baize.openSafeShell();
+    }, 1600);
+  }
+  function pillUp() {
+    if (pillTimer) { clearTimeout(pillTimer); pillTimer = null; }
+  }
+  pillEl.addEventListener("touchstart", pillDown);
+  pillEl.addEventListener("touchend", pillUp);
+  pillEl.addEventListener("pointerdown", function () { if (!seenTouch) pillDown(); });
+  pillEl.addEventListener("pointerup", function () { if (!seenTouch) pillUp(); });
+
+  // Voice dock press-and-hold
+  var vdEl = document.getElementById("voiceDock");
+  var vdHolding = false;
+  function vdDown(e) {
+    e.stopPropagation();
+    if (vdHolding) return;
+    vdHolding = true;
+    if (window.baize && window.baize.voiceHold) window.baize.voiceHold(true);
+  }
+  function vdUp(e) {
+    e.stopPropagation();
+    if (!vdHolding) return;
+    vdHolding = false;
+    if (window.baize && window.baize.voiceHold) window.baize.voiceHold(false);
+  }
+  vdEl.addEventListener("touchstart", vdDown);
+  vdEl.addEventListener("touchend", vdUp);
+  vdEl.addEventListener("pointerdown", function (e) { if (!seenTouch) vdDown(e); });
+  vdEl.addEventListener("pointerup", function (e) { if (!seenTouch) vdUp(e); });
+
+  // App Desktop header actions
+  document.getElementById("btnEditDone").addEventListener("click", function () {
+    editMode = false;
+    renderAppsGrid();
+  });
+  document.getElementById("btnScan").addEventListener("click", function () {
+    if (window.baize && window.baize.scanInstall) {
+      window.baize.scanInstall();
+    } else if (window.baize && window.baize.toast) {
+      window.baize.toast("扫码安装就绪");
+    }
+  });
+
+  // Delete confirmation modal buttons
+  document.getElementById("btnCancelDel").addEventListener("click", closeDeleteConfirm);
+  document.getElementById("btnConfirmDel").addEventListener("click", function () {
+    var target = pendingDelete;
+    closeDeleteConfirm();
+    if (!target) return;
+    if (window.baize && window.baize.deleteApp) {
+      window.baize.deleteApp(target.id).then(function (res) {
+        if (res && Array.isArray(res.apps)) {
+          apps = res.apps;
+        } else {
+          apps = apps.filter(function (a) { return a.id !== target.id; });
+        }
+        if (apps.length === 0) editMode = false;
+        renderPages();
+        if (window.baize.toast) window.baize.toast("已删除「" + (target.title || target.id) + "」");
+      });
+    } else {
+      apps = apps.filter(function (a) { return a.id !== target.id; });
+      renderPages();
+    }
+  });
+
+  // Hydrate live state + subscribe to push events from aginx-term (zero polling!)
+  function refreshFromHost() {
+    if (!window.baize) {
+      apps = [
+        { id: "sudoku", title: "数独" },
+        { id: "racing", title: "极速飞车" },
+        { id: "speedgame", title: "手速挑战" }
+      ];
+      renderSys();
+      renderPages();
+      return;
+    }
+    window.baize.sys().then(function (s) {
+      if (s && typeof s === "object") {
+        for (var k in s) sysState[k] = s[k];
+        renderSys();
+      }
+    }).catch(function () {});
+    window.baize.listApps().then(function (r) {
+      if (r && Array.isArray(r.apps)) {
+        apps = r.apps;
+        renderPages();
+      }
+    }).catch(function () {});
+  }
+
+  if (window.baize && window.baize.onEvent) {
+    window.baize.onEvent(function (type, payload) {
+      if (type === "sys_update" && payload && typeof payload === "object") {
+        for (var k in payload) sysState[k] = payload[k];
+        renderSys();
+      } else if (type === "apps_changed" && payload && Array.isArray(payload.apps)) {
+        apps = payload.apps;
+        renderPages();
+      } else if (type === "goto_page" && payload && typeof payload.page === "number") {
+        setPage(payload.page);
+      }
+    });
+  }
+
+  renderSys();
+  renderPages();
+  refreshFromHost();
+})();
+</script>
+</body>
+</html>

@@ -470,6 +470,34 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
                 }
             }
         }
+    } else if rel == ".open_app" {
+        let v: Value = serde_json::from_str(content)
+            .map_err(|e| anyhow!("invalid JSON for /home/ui/.open_app: {e}"))?;
+        let is_close = v.get("close").and_then(|b| b.as_bool()) == Some(true);
+        let app_id = v.get("app").and_then(|s| s.as_str()).unwrap_or("").trim();
+        if !is_close && (app_id.is_empty() || app_id.contains("..") || app_id.contains('/')) {
+            bail!("invalid .open_app payload: require {{\"close\":true}} or valid {{\"app\":\"<id>\"}}");
+        }
+        if !is_close {
+            let entry = ws.home_dir.join("ui/apps").join(app_id).join("index.html");
+            if !entry.is_file() {
+                bail!("app '{app_id}' not found at {}", entry.display());
+            }
+        }
+        let ui_root = ws.home_dir.join("ui");
+        std::fs::create_dir_all(&ui_root)?;
+        let tmp = ui_root.join(".open_app.tmp");
+        let dst = ui_root.join(".open_app");
+        std::fs::write(&tmp, content)?;
+        std::fs::rename(&tmp, &dst)?;
+        return Ok(ToolOutput {
+            content: if is_close {
+                "signaled Phone Shell to close active app and return Home".into()
+            } else {
+                format!("signaled Phone Shell to open app '{app_id}' on screen")
+            },
+            ui_reload: true,
+        });
     } else if rel.ends_with(".html") {
         if content.trim().is_empty() {
             bail!("invalid HTML for /home/ui/{rel}: content cannot be empty");
@@ -481,11 +509,128 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let prev_backup = std::fs::read(&target).ok();
     std::fs::write(&target, content)?;
+
+    // Self-verification gate (`diting ui-check --sandbox`) for HTML mini-apps / custom homes.
+    // On failure or panic, roll back the broken file and return exact diagnostics so the agent
+    // fixes the bug instead of telling the user a broken page is live on screen.
+    if rel.ends_with(".html") {
+        let app_root = target.parent().unwrap_or(&ui_root);
+        if let Err(reason) = run_diting_ui_check(&target, app_root) {
+            if let Some(old) = prev_backup {
+                let _ = std::fs::write(&target, old);
+            } else {
+                let _ = std::fs::remove_file(&target);
+            }
+            bail!("diting ui-check FAILED for /home/ui/{rel} (rolled back): {reason}");
+        }
+
+        // Auto-launch newly written mini-app `/home/ui/apps/<id>/index.html` onto the phone screen!
+        if let Some(app_id) = parse_mini_app_id(rel) {
+            let title = extract_html_title_str(content).unwrap_or_else(|| app_id.to_string());
+            let sig = json!({ "app": app_id, "title": title }).to_string();
+            let tmp = ui_root.join(".open_app.tmp");
+            let dst = ui_root.join(".open_app");
+            if std::fs::write(&tmp, sig.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&tmp, &dst);
+            }
+            return Ok(ToolOutput {
+                content: format!(
+                    "updated {} (diting ui-check PASS; auto-launched app '{}' on screen)",
+                    target.display(),
+                    app_id
+                ),
+                ui_reload: true,
+            });
+        }
+    }
+
     Ok(ToolOutput {
         content: format!("updated {} (ui_reload signaled)", target.display()),
         ui_reload: true,
     })
+}
+
+fn parse_mini_app_id(rel: &str) -> Option<&str> {
+    let rest = rel.strip_prefix("apps/")?;
+    let id = rest.strip_suffix("/index.html")?;
+    if !id.is_empty() && !id.contains('/') && !id.contains("..") {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn extract_html_title_str(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title>")? + 7;
+    let end = lower[start..].find("</title>")? + start;
+    let raw = html.get(start..end)?.trim();
+    let clean = raw.split(['·', '|', '-', '—']).next().unwrap_or(raw).trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.chars().take(12).collect())
+    }
+}
+
+fn run_diting_ui_check(target: &Path, app_root: &Path) -> Result<()> {
+    let bin = std::env::var("DITING_BIN").unwrap_or_else(|_| "/var/bin/diting".to_string());
+    if !Path::new(&bin).is_file() {
+        return Ok(());
+    }
+    let mut child = std::process::Command::new(&bin)
+        .args([
+            "ui-check",
+            &target.to_string_lossy(),
+            "--width",
+            "1080",
+            "--height",
+            "2252",
+            "--sandbox",
+            "--app-root",
+            &app_root.to_string_lossy(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow!("failed to spawn {bin} ui-check: {e}"))?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("ui-check timed out after 12s");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => bail!("ui-check wait error: {e}"),
+        }
+    }
+    let out = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        let detail = if !stdout.is_empty() {
+            stdout
+        } else if !stderr.is_empty() {
+            stderr
+        } else {
+            format!("exit code {:?}", out.status.code())
+        };
+        bail!("{}", truncate_utf8_head_tail(&detail, 1200));
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(&stdout) {
+        if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+            bail!("{}", truncate_utf8_head_tail(&stdout, 1200));
+        }
+    }
+    Ok(())
 }
 
 async fn execute_bash(ws: &Workspace, command: &str) -> Result<String> {
@@ -592,6 +737,55 @@ mod tests {
         );
         assert!(bad_win.is_err(), "awake_window_secs > 60 must be rejected");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_write_html_auto_launches_on_pass_and_rolls_back_on_uicheck_fail() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("baize-ui-html-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        let ws = Workspace::load(&dir, "system");
+
+        // Stub `diting` script that succeeds unless the HTML contains "BROKEN_TRIGGER"
+        let fake_diting = dir.join("fake-diting.sh");
+        std::fs::write(
+            &fake_diting,
+            "#!/bin/sh\nFILE=\"$2\"\nif grep -q BROKEN_TRIGGER \"$FILE\"; then\n  echo '{\"ok\":false,\"js_errors\":[\"boom\"]}'\n  exit 1\nfi\necho '{\"ok\":true,\"render_ms\":12,\"js_errors\":[]}'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_diting, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: isolated test env var read only by `run_diting_ui_check`.
+        unsafe { std::env::set_var("DITING_BIN", &fake_diting) };
+
+        // Positive: valid mini-app passes ui-check and writes `.open_app` auto-launch signal
+        let ok = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "apps/game2048/index.html",
+                "content": "<!doctype html><html><head><title>2048 · baize</title></head><body>ok</body></html>"
+            }),
+        )
+        .expect("valid mini-app passes ui-check");
+        assert!(ok.content.contains("auto-launched"));
+        let sig = std::fs::read_to_string(dir.join("ui/.open_app")).unwrap();
+        assert!(sig.contains("\"game2048\"") && sig.contains("\"2048\""));
+
+        // Negative: broken HTML fails ui-check and rolls back to previous working file!
+        let bad = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "apps/game2048/index.html",
+                "content": "<html><body>BROKEN_TRIGGER</body></html>"
+            }),
+        );
+        assert!(bad.is_err(), "failing ui-check must return error");
+        let preserved = std::fs::read_to_string(dir.join("ui/apps/game2048/index.html")).unwrap();
+        assert!(preserved.contains("2048 · baize"), "previous good HTML must be rolled back");
+
+        unsafe { std::env::remove_var("DITING_BIN") };
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

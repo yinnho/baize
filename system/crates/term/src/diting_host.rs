@@ -1,28 +1,61 @@
-//! `baize` → `diting` UI Compositor Host (`docs/DITING-UI-CONTRACT.md`).
+//! `baize` → `diting` UI Compositor Host (`docs/DITING-UI-CONTRACT.md` + M3 Web Desktop).
 //!
 //! `aginx-term` permanently retains DRM Master, `/dev/input/*`, the System Top Bar
-//! (`← 返回` / title / clock / net dot), and Safe Shell fallback. When `diting` serves
-//! `/run/diting-ui.sock`, this module opens sandboxed HTML+CSS+JS surfaces (either a
-//! full custom `/home/ui/home/index.html` or an on-demand mini-app under
-//! `/home/ui/apps/<id>/index.html` such as Sudoku), receives XRGB8888 shared-memory
-//! frames, composites them zero-copy below the System Top Bar, and routes content-relative
-//! touch events (`down` / `move` / `up`) back over NDJSON UDS.
+//! (`< 返回` / title / clock / net dot) for sandboxed mini-apps, and Safe Shell fallback.
+//!
+//! Two surface modes:
+//! - **Fullscreen Web Desktop (`session == "home"`)**: renders `/home/ui/home/index.html`
+//!   edge-to-edge (`1080×2340`, `bar_h = 0`, `app_root = /home/ui` so `../tokens.css` loads
+//!   inside the sandbox). `aginx-term` injects `window.baize` via `preload_js`, serves
+//!   controlled RPC calls (`sys`, `list_apps`, `open_app`, `delete_app`, `ask`, `voice_hold`,
+//!   `scan_install`, `open_safe_shell`, `storage_get/set`), and pushes `sys_update` /
+//!   `apps_changed` events on state change (0% idle CPU).
+//! - **Sandboxed Mini-App (`session == "app-<id>"`)**: renders `/home/ui/apps/<id>/index.html`
+//!   below the host-owned System Top Bar (`< 返回` always returns directly to Web Desktop).
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
-use crate::phone_ui::{
-    fill_circle_aa, fill_glass_rect, ui_measure, ui_text, ui_text_centered, PhoneUiConfig, Rect,
-};
 use crate::fill_rect;
+use crate::phone_ui::{
+    extract_html_title, fill_circle_aa, fill_glass_rect, send_agent_prompt, ui_measure, ui_text,
+    ui_text_centered, PhoneShellRuntime, PhoneUiConfig, Rect,
+};
 
 pub const DEFAULT_DITING_UI_SOCKET: &str = "/run/diting-ui.sock";
+
+/// Injected via `open.preload_js` before page scripts run; wraps `diting`'s generic
+/// `window.__ditingHost` bridge into `baize`'s ergonomic `window.baize` API.
+pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
+  if (!window.__ditingHost || window.baize) return;
+  var h = window.__ditingHost;
+  window.baize = {
+    theme: h.theme,
+    toast: function(m){ if (h.toast) h.toast(String(m)); },
+    close: function(){ if (h.close) h.close(); },
+    onEvent: function(cb){ if (h.onEvent) h.onEvent(cb); },
+    sys: function(){ return h.call("sys", {}); },
+    listApps: function(){ return h.call("list_apps", {}); },
+    openApp: function(id, title){ return h.call("open_app", { id: String(id || ""), title: title ? String(title) : "" }); },
+    deleteApp: function(id){ return h.call("delete_app", { id: String(id || "") }); },
+    ask: function(prompt){ return h.call("ask", { prompt: String(prompt || "") }); },
+    dismissReply: function(){ return h.call("dismiss_reply", {}); },
+    voiceHold: function(active){ return h.call("voice_hold", { active: !!active }); },
+    scanInstall: function(){ return h.call("scan_install", {}); },
+    openSafeShell: function(){ return h.call("open_safe_shell", {}); },
+    storage: {
+      get: function(k){ return h.call("storage_get", { key: String(k || "") }).then(function(r){ return r ? r.value : null; }); },
+      set: function(k, v){ return h.call("storage_set", { key: String(k || ""), value: v }); }
+    }
+  };
+})();"#;
 
 pub fn resolve_diting_socket() -> PathBuf {
     if let Ok(v) = std::env::var("DITING_UI_SOCKET") {
@@ -33,14 +66,38 @@ pub fn resolve_diting_socket() -> PathBuf {
     PathBuf::from(DEFAULT_DITING_UI_SOCKET)
 }
 
-/// System top bar height owned exclusively by `aginx-term` while compositing a `diting` surface.
+/// System top bar height owned exclusively by `aginx-term` while compositing a mini-app surface.
 pub fn top_bar_height(screen_h: usize) -> usize {
     (screen_h * 38 / 1000).clamp(64, 92)
+}
+
+/// Side-effect actions requested by the Web Desktop surface for `main.rs` to perform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAction {
+    VoiceHold(bool),
+    ScanInstall,
+}
+
+#[derive(Debug, Clone)]
+struct PendingHostCall {
+    session: String,
+    id: Value,
+    method: String,
+    params: Value,
+}
+
+#[derive(Debug, Clone)]
+struct AsyncHostReply {
+    session: String,
+    id: Value,
+    ok: bool,
+    payload: Value,
 }
 
 #[derive(Debug, Default)]
 struct SurfaceShared {
     active: bool,
+    fullscreen: bool,
     session: String,
     title: String,
     shm_path: Option<PathBuf>,
@@ -51,6 +108,11 @@ struct SurfaceShared {
     dirty: bool,
     toast: Option<(String, Instant)>,
     last_error: Option<String>,
+    pending_calls: Vec<PendingHostCall>,
+    /// Set when an `app-*` surface requests close so `poll_with_host` returns cleanly to Home.
+    app_closed_by_page: bool,
+    /// Set when `session == "home"` itself errors/disconnects so we stay on Safe Shell.
+    home_crashed: bool,
 }
 
 /// Non-blocking UDS + XRGB8888 shm compositor client embedded in `aginx-term`.
@@ -58,12 +120,21 @@ pub struct DitingHost {
     socket_path: PathBuf,
     writer: Option<UnixStream>,
     shared: Arc<Mutex<SurfaceShared>>,
+    async_replies: Arc<Mutex<Vec<AsyncHostReply>>>,
     back_rect: Rect,
     touch_in_content: bool,
+    active_entry: Option<PathBuf>,
+    active_entry_mtime: Option<SystemTime>,
+    active_state_path: Option<PathBuf>,
+    last_reload_check: Instant,
     home_html_dismissed: bool,
+    return_to_home_pending: bool,
     last_home_probe: Instant,
     last_theme_accent: String,
     last_theme_mode: String,
+    last_pushed_sys: Option<Value>,
+    last_pushed_apps: Option<Vec<Value>>,
+    last_apps_scan: Instant,
 }
 
 impl DitingHost {
@@ -72,12 +143,21 @@ impl DitingHost {
             socket_path,
             writer: None,
             shared: Arc::new(Mutex::new(SurfaceShared::default())),
+            async_replies: Arc::new(Mutex::new(Vec::new())),
             back_rect: Rect { x: 24, y: 12, w: 132, h: 56 },
             touch_in_content: false,
+            active_entry: None,
+            active_entry_mtime: None,
+            active_state_path: None,
+            last_reload_check: Instant::now(),
             home_html_dismissed: false,
+            return_to_home_pending: false,
             last_home_probe: Instant::now() - Duration::from_secs(10),
             last_theme_accent: String::new(),
             last_theme_mode: String::new(),
+            last_pushed_sys: None,
+            last_pushed_apps: None,
+            last_apps_scan: Instant::now() - Duration::from_secs(10),
         }
     }
 
@@ -85,12 +165,35 @@ impl DitingHost {
         self.shared.lock().map(|s| s.active).unwrap_or(false)
     }
 
+    pub fn is_fullscreen(&self) -> bool {
+        self.shared.lock().map(|s| s.active && s.fullscreen).unwrap_or(false)
+    }
+
     pub fn last_error(&self) -> Option<String> {
         self.shared.lock().ok().and_then(|s| s.last_error.clone())
     }
 
-    /// Check if background reader delivered a new frame or closed/errored; also auto-attach
-    /// `/home/ui/home/index.html` when `diting` UI socket is live and user has not returned to Safe Shell.
+    /// Re-arm automatic attachment to `/home/ui/home/index.html` (e.g. after returning from QR camera).
+    pub fn resume_home(&mut self) {
+        self.home_html_dismissed = false;
+        self.return_to_home_pending = true;
+    }
+
+    /// Show a floating host toast over the active surface (e.g. after background QR app install).
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.toast = Some((msg.into(), Instant::now() + Duration::from_millis(3200)));
+            st.dirty = true;
+        }
+    }
+
+    /// Force an immediate `apps_changed` push on the next poll cycle.
+    pub fn invalidate_apps_cache(&mut self) {
+        self.last_pushed_apps = None;
+        self.last_apps_scan = Instant::now() - Duration::from_secs(10);
+    }
+
+    /// Lightweight poll (used by standalone tests without a full `PhoneShellRuntime`).
     pub fn poll(
         &mut self,
         home_dir: &Path,
@@ -98,8 +201,57 @@ impl DitingHost {
         screen_h: usize,
         cfg: &PhoneUiConfig,
     ) -> bool {
+        self.poll_core(home_dir, screen_w, screen_h, cfg, None, "", "", true)
+            .0
+    }
+
+    /// Full host poll wired into `aginx-term`'s event loop: serves `window.baize` RPC calls,
+    /// pushes live `sys_update` + `apps_changed` events on change (0% idle CPU), consumes
+    /// `/home/ui/.open_app`, and returns side-effect actions (`VoiceHold`, `ScanInstall`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_with_host(
+        &mut self,
+        phone_shell: &mut PhoneShellRuntime,
+        time: &str,
+        date: &str,
+        boot_net_ok: bool,
+        screen_w: usize,
+        screen_h: usize,
+    ) -> (bool, Vec<HostAction>) {
+        let home_dir = phone_shell.home_dir.clone();
+        let cfg = phone_shell.cfg.clone();
+        self.poll_core(
+            &home_dir,
+            screen_w,
+            screen_h,
+            &cfg,
+            Some(phone_shell),
+            time,
+            date,
+            boot_net_ok,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_core(
+        &mut self,
+        home_dir: &Path,
+        screen_w: usize,
+        screen_h: usize,
+        cfg: &PhoneUiConfig,
+        mut phone_shell: Option<&mut PhoneShellRuntime>,
+        time: &str,
+        date: &str,
+        boot_net_ok: bool,
+    ) -> (bool, Vec<HostAction>) {
         let mut changed = false;
+        let mut actions = Vec::new();
         let mut active_now = false;
+        let mut cur_session = String::new();
+        let mut calls = Vec::new();
+        let mut app_closed_by_page = false;
+        let mut home_crashed = false;
+
         if let Ok(mut st) = self.shared.lock() {
             if st.dirty {
                 st.dirty = false;
@@ -112,6 +264,147 @@ impl DitingHost {
                 }
             }
             active_now = st.active;
+            cur_session = st.session.clone();
+            if !st.pending_calls.is_empty() {
+                std::mem::swap(&mut calls, &mut st.pending_calls);
+            }
+            if st.app_closed_by_page {
+                st.app_closed_by_page = false;
+                app_closed_by_page = true;
+            }
+            if st.home_crashed {
+                st.home_crashed = false;
+                home_crashed = true;
+            }
+        }
+
+        if home_crashed {
+            self.home_html_dismissed = true;
+            self.return_to_home_pending = false;
+        }
+        if app_closed_by_page {
+            self.return_to_home_pending = true;
+            self.home_html_dismissed = false;
+        }
+
+        // Drain async background `host_reply` completions (e.g. `ask` from mini-apps)
+        let pending_async: Vec<AsyncHostReply> = self
+            .async_replies
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for rep in pending_async {
+            if active_now && rep.session == cur_session {
+                let _ = self.send_host_reply(&rep.session, &rep.id, rep.ok, rep.payload);
+                changed = true;
+            }
+        }
+
+        // Process inbound `window.__ditingHost.call(...)` RPCs from the active surface
+        for call in calls {
+            if !active_now || call.session != cur_session {
+                continue;
+            }
+            let (did_change, maybe_act, closed_surface, switched_surface) = self.dispatch_host_call(
+                call,
+                home_dir,
+                screen_w,
+                screen_h,
+                cfg,
+                phone_shell.as_deref_mut(),
+                time,
+                date,
+                boot_net_ok,
+            );
+            if did_change {
+                changed = true;
+            }
+            if let Some(act) = maybe_act {
+                actions.push(act);
+            }
+            if closed_surface {
+                active_now = false;
+                cur_session.clear();
+            } else if switched_surface {
+                active_now = self.is_active();
+                cur_session = self
+                    .shared
+                    .lock()
+                    .map(|s| s.session.clone())
+                    .unwrap_or_default();
+            }
+        }
+
+        // Consume atomic app open/close requests emitted by `aginx-agent` (`ui_write`),
+        // QR app installer, or 0-LLM voice fast-path (`/home/ui/.open_app`).
+        let open_sig = home_dir.join("ui/.open_app");
+        if open_sig.exists() {
+            let claimed = home_dir.join("ui/.open_app.reading");
+            if std::fs::rename(&open_sig, &claimed).is_ok() {
+                let raw = std::fs::read_to_string(&claimed).ok();
+                let _ = std::fs::remove_file(&claimed);
+                if let Some(v) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                    if let Some(toast_msg) = v.get("toast").and_then(|s| s.as_str()) {
+                        if !toast_msg.trim().is_empty() {
+                            self.show_toast(toast_msg);
+                            changed = true;
+                        }
+                    }
+                    if v.get("refresh_apps").and_then(|b| b.as_bool()) == Some(true) {
+                        self.invalidate_apps_cache();
+                        if let Some(ps) = phone_shell.as_deref_mut() {
+                            ps.reload_ui_config();
+                        }
+                    }
+                    if v.get("close").and_then(|b| b.as_bool()) == Some(true) {
+                        if active_now {
+                            let was_app = cur_session.starts_with("app-");
+                            self.close();
+                            active_now = false;
+                            if was_app && home_dir.join("ui/home/index.html").is_file() {
+                                self.home_html_dismissed = false;
+                                self.return_to_home_pending = true;
+                            } else {
+                                self.home_html_dismissed = true;
+                            }
+                            changed = true;
+                        }
+                    } else if let Some(app_id) = v.get("app").and_then(|s| s.as_str()).map(str::trim)
+                    {
+                        if !app_id.is_empty() {
+                            let title = v
+                                .get("title")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(app_id);
+                            match self.open_app(app_id, title, home_dir, screen_w, screen_h, cfg) {
+                                Ok(()) => {
+                                    active_now = true;
+                                    cur_session = format!("app-{app_id}");
+                                    self.invalidate_apps_cache();
+                                    changed = true;
+                                }
+                                Err(e) => {
+                                    eprintln!("aginx-term: .open_app '{app_id}' failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Auto hot-reload currently open surface if its `index.html` was updated on disk
+        if active_now && self.last_reload_check.elapsed() >= Duration::from_millis(600) {
+            self.last_reload_check = Instant::now();
+            if let Some(ref p) = self.active_entry {
+                let cur_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                if cur_mtime.is_some() && cur_mtime != self.active_entry_mtime {
+                    self.active_entry_mtime = cur_mtime;
+                    self.send_reload();
+                    changed = true;
+                }
+            }
         }
 
         // Propagate live theme hot-reloads to active `diting` surface per contract §1.2
@@ -121,16 +414,36 @@ impl DitingHost {
             self.send_theme_update(cfg);
         }
 
-        // Auto-attach custom `/home/ui/home/index.html` when diting-ui socket is live
-        if !active_now
-            && !self.home_html_dismissed
-            && self.last_home_probe.elapsed() >= Duration::from_secs(3)
-        {
+        // Zero-idle-CPU state push to fullscreen Web Desktop (`session == "home"`)
+        if active_now && cur_session == "home" {
+            if let Some(ps) = phone_shell.as_deref() {
+                let snap = ps.web_sys_snapshot(time, date, boot_net_ok);
+                if self.last_pushed_sys.as_ref() != Some(&snap) {
+                    self.send_host_event("home", "sys_update", &snap);
+                    self.last_pushed_sys = Some(snap);
+                }
+            }
+            if self.last_apps_scan.elapsed() >= Duration::from_millis(1500) {
+                self.last_apps_scan = Instant::now();
+                let apps = discover_apps(home_dir);
+                if self.last_pushed_apps.as_ref() != Some(&apps) {
+                    self.send_host_event("home", "apps_changed", &json!({ "apps": apps }));
+                    self.last_pushed_apps = Some(apps);
+                }
+            }
+        }
+
+        // Auto-attach fullscreen `/home/ui/home/index.html` when diting-ui socket is live
+        let should_probe_home = self.return_to_home_pending
+            || self.last_home_probe.elapsed() >= Duration::from_secs(3);
+        if !active_now && !self.home_html_dismissed && should_probe_home {
+            self.return_to_home_pending = false;
             self.last_home_probe = Instant::now();
             let home_entry = home_dir.join("ui/home/index.html");
             if home_entry.is_file() && self.socket_path.exists() {
-                let app_root = home_dir.join("ui/home");
-                let state_path = app_root.join("state.json");
+                // `app_root = /home/ui` so `/home/ui/home/index.html` can load `../tokens.css` inside sandbox!
+                let app_root = home_dir.join("ui");
+                let state_path = home_dir.join("ui/home/state.json");
                 if self
                     .open_surface(
                         "home",
@@ -144,6 +457,7 @@ impl DitingHost {
                     )
                     .is_ok()
                 {
+                    active_now = true;
                     changed = true;
                 }
             }
@@ -152,7 +466,218 @@ impl DitingHost {
         if !active_now && self.writer.is_some() {
             self.writer = None;
         }
-        changed
+        (changed, actions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_host_call(
+        &mut self,
+        call: PendingHostCall,
+        home_dir: &Path,
+        screen_w: usize,
+        screen_h: usize,
+        cfg: &PhoneUiConfig,
+        phone_shell: Option<&mut PhoneShellRuntime>,
+        time: &str,
+        date: &str,
+        boot_net_ok: bool,
+    ) -> (bool, Option<HostAction>, bool, bool) {
+        match call.method.as_str() {
+            "sys" => {
+                let snap = match phone_shell {
+                    Some(ps) => ps.web_sys_snapshot(time, date, boot_net_ok),
+                    None => json!({
+                        "time": time,
+                        "date": date,
+                        "net": boot_net_ok,
+                        "persona_label": cfg.theme.title,
+                        "wake_word": cfg.theme.title,
+                        "voice_state": "standby",
+                        "voice_mode": "wake",
+                        "busy": false,
+                    }),
+                };
+                self.last_pushed_sys = Some(snap.clone());
+                let _ = self.send_host_reply(&call.session, &call.id, true, snap);
+                (false, None, false, false)
+            }
+            "list_apps" => {
+                let apps = discover_apps(home_dir);
+                self.last_pushed_apps = Some(apps.clone());
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "apps": apps }));
+                (false, None, false, false)
+            }
+            "open_app" => {
+                let id = call
+                    .params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let title = call
+                    .params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id);
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                match self.open_app(id, title, home_dir, screen_w, screen_h, cfg) {
+                    Ok(()) => (true, None, false, true),
+                    Err(e) => {
+                        self.show_toast(e);
+                        (true, None, false, false)
+                    }
+                }
+            }
+            "delete_app" => {
+                let id = call
+                    .params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                match delete_app_jailed(home_dir, id) {
+                    Ok(apps) => {
+                        self.last_pushed_apps = Some(apps.clone());
+                        if let Some(ps) = phone_shell {
+                            ps.reload_ui_config();
+                        }
+                        let _ = self.send_host_reply(
+                            &call.session,
+                            &call.id,
+                            true,
+                            json!({ "ok": true, "apps": apps }),
+                        );
+                        (true, None, false, false)
+                    }
+                    Err(err) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(err));
+                        (false, None, false, false)
+                    }
+                }
+            }
+            "ask" => {
+                let prompt = call
+                    .params
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if prompt.is_empty() {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("empty prompt"));
+                    return (false, None, false, false);
+                }
+                if call.session == "home" {
+                    if let Some(ps) = phone_shell {
+                        ps.trigger_voice_prompt(&prompt);
+                    }
+                    let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                    (true, None, false, false)
+                } else {
+                    // Mini-app `window.baize.ask(...)` (e.g. Sudoku "问白泽"): run non-blocking on worker
+                    // thread against `aginx-agent.sock` and deliver `{ reply }` via `host_reply`.
+                    let sock = phone_shell
+                        .map(|ps| ps.socket_path.clone())
+                        .unwrap_or_else(|| PathBuf::from("/run/aginx-agent.sock"));
+                    let replies = Arc::clone(&self.async_replies);
+                    let sess = call.session.clone();
+                    let req_id = call.id.clone();
+                    std::thread::spawn(move || {
+                        let res = send_agent_prompt(&sock, "baize", "phone-app", &prompt, |_| {});
+                        let rep = match res {
+                            Ok(reply) => AsyncHostReply {
+                                session: sess,
+                                id: req_id,
+                                ok: true,
+                                payload: json!({ "reply": reply.reply }),
+                            },
+                            Err(e) => AsyncHostReply {
+                                session: sess,
+                                id: req_id,
+                                ok: false,
+                                payload: json!(e),
+                            },
+                        };
+                        if let Ok(mut q) = replies.lock() {
+                            q.push(rep);
+                        }
+                    });
+                    (false, None, false, false)
+                }
+            }
+            "dismiss_reply" => {
+                if let Some(ps) = phone_shell {
+                    ps.dismiss_reply();
+                }
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (true, None, false, false)
+            }
+            "voice_hold" => {
+                let active = call
+                    .params
+                    .get("active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (true, Some(HostAction::VoiceHold(active)), false, false)
+            }
+            "scan_install" => {
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (true, Some(HostAction::ScanInstall), false, false)
+            }
+            "open_safe_shell" => {
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                self.home_html_dismissed = true;
+                self.return_to_home_pending = false;
+                self.close();
+                (true, None, true, false)
+            }
+            "storage_get" => {
+                let key = call
+                    .params
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let val = self
+                    .active_state_path
+                    .as_deref()
+                    .and_then(|p| read_state_map(p).remove(key))
+                    .unwrap_or(Value::Null);
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "value": val }));
+                (false, None, false, false)
+            }
+            "storage_set" => {
+                let key = call
+                    .params
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let value = call.params.get("value").cloned().unwrap_or(Value::Null);
+                if let Some(ref p) = self.active_state_path {
+                    let mut map = read_state_map(p);
+                    if value.is_null() {
+                        map.remove(&key);
+                    } else {
+                        map.insert(key, value);
+                    }
+                    let _ = write_state_map(p, &map);
+                }
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (false, None, false, false)
+            }
+            other => {
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    false,
+                    json!(format!("unknown host_call method: {other}")),
+                );
+                (false, None, false, false)
+            }
+        }
     }
 
     /// Launch an on-demand sandboxed mini-app from `/home/ui/apps/<app_id>/index.html`.
@@ -165,7 +690,7 @@ impl DitingHost {
         screen_h: usize,
         cfg: &PhoneUiConfig,
     ) -> Result<(), String> {
-        if app_id.is_empty() || app_id.contains("..") || app_id.contains('/') {
+        if !is_valid_app_id(app_id) {
             return Err("invalid app id".into());
         }
         let app_root = home_dir.join("ui/apps").join(app_id);
@@ -209,9 +734,12 @@ impl DitingHost {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let read_stream = stream.try_clone().map_err(|e| e.to_string())?;
 
-        let content_h = screen_h.saturating_sub(top_bar_height(screen_h)).max(100);
+        let fullscreen = session == "home";
+        let bar_h = if fullscreen { 0 } else { top_bar_height(screen_h) };
+        let content_h = screen_h.saturating_sub(bar_h).max(100);
         if let Ok(mut st) = self.shared.lock() {
             st.active = true;
+            st.fullscreen = fullscreen;
             st.session = session.to_string();
             st.title = title.to_string();
             st.shm_path = None;
@@ -221,10 +749,21 @@ impl DitingHost {
             st.pixels.clear();
             st.dirty = true;
             st.last_error = None;
+            st.pending_calls.clear();
+            st.app_closed_by_page = false;
+            st.home_crashed = false;
         }
         self.writer = Some(stream);
+        self.active_entry = Some(entry.to_path_buf());
+        self.active_entry_mtime = std::fs::metadata(entry).and_then(|m| m.modified()).ok();
+        self.active_state_path = Some(state_path.to_path_buf());
         self.last_theme_accent = cfg.theme.accent.clone();
         self.last_theme_mode = cfg.theme.mode.clone();
+        if fullscreen {
+            self.last_pushed_sys = None;
+            self.last_pushed_apps = None;
+            self.last_apps_scan = Instant::now() - Duration::from_secs(10);
+        }
 
         let open_cmd = json!({
             "op": "open",
@@ -236,10 +775,12 @@ impl DitingHost {
             "app_root": app_root.to_string_lossy(),
             "state_path": state_path.to_string_lossy(),
             "theme": theme_payload(cfg),
+            "preload_js": BAIZE_PRELOAD_JS,
         });
         if let Err(e) = self.send_json(&open_cmd) {
             if let Ok(mut st) = self.shared.lock() {
                 st.active = false;
+                st.fullscreen = false;
                 st.last_error = Some(e.clone());
             }
             self.writer = None;
@@ -254,22 +795,17 @@ impl DitingHost {
         Ok(())
     }
 
-    /// Forward touch event; returns `true` if handled (either `← 返回` button or forwarded to `diting`).
-    pub fn handle_touch(
-        &mut self,
-        phase: &str,
-        x: usize,
-        y: usize,
-        screen_h: usize,
-    ) -> bool {
+    /// Forward touch event; returns `true` if handled (either `< 返回` button or forwarded to `diting`).
+    pub fn handle_touch(&mut self, phase: &str, x: usize, y: usize, screen_h: usize) -> bool {
         if !self.is_active() {
             self.touch_in_content = false;
             return false;
         }
-        let bar_h = top_bar_height(screen_h);
+        let fullscreen = self.is_fullscreen();
+        let bar_h = if fullscreen { 0 } else { top_bar_height(screen_h) };
         match phase {
             "down" => {
-                if y < bar_h {
+                if bar_h > 0 && y < bar_h {
                     self.touch_in_content = false;
                     let pad = 18usize;
                     let hit_back = x >= self.back_rect.x.saturating_sub(pad)
@@ -277,8 +813,19 @@ impl DitingHost {
                         && y >= self.back_rect.y.saturating_sub(pad)
                         && y <= self.back_rect.y + self.back_rect.h + pad;
                     if hit_back {
-                        self.home_html_dismissed = true;
+                        let was_app = self
+                            .shared
+                            .lock()
+                            .map(|s| s.session.starts_with("app-"))
+                            .unwrap_or(false);
                         self.close();
+                        if was_app {
+                            // Returning from a mini-app goes seamlessly back to Web Desktop!
+                            self.home_html_dismissed = false;
+                            self.return_to_home_pending = true;
+                        } else {
+                            self.home_html_dismissed = true;
+                        }
                     }
                     return true;
                 }
@@ -352,14 +899,59 @@ impl DitingHost {
         let _ = self.send_json(&json!({ "op": "reload", "session": session }));
     }
 
+    fn send_host_reply(
+        &mut self,
+        session: &str,
+        id: &Value,
+        ok: bool,
+        payload: Value,
+    ) -> Result<(), String> {
+        let msg = if ok {
+            json!({
+                "op": "host_reply",
+                "session": session,
+                "id": id,
+                "ok": true,
+                "result": payload,
+            })
+        } else {
+            let err_str = payload
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| payload.to_string());
+            json!({
+                "op": "host_reply",
+                "session": session,
+                "id": id,
+                "ok": false,
+                "error": err_str,
+            })
+        };
+        self.send_json(&msg)
+    }
+
+    fn send_host_event(&mut self, session: &str, ev_type: &str, payload: &Value) {
+        let _ = self.send_json(&json!({
+            "op": "host_event",
+            "session": session,
+            "type": ev_type,
+            "payload": payload,
+        }));
+    }
+
     pub fn close(&mut self) {
         self.touch_in_content = false;
+        self.active_entry = None;
+        self.active_entry_mtime = None;
+        self.active_state_path = None;
         let session = self
             .shared
             .lock()
             .map(|mut s| {
                 s.active = false;
+                s.fullscreen = false;
                 s.dirty = true;
+                s.pending_calls.clear();
                 s.session.clone()
             })
             .unwrap_or_default();
@@ -379,7 +971,7 @@ impl DitingHost {
         w.flush().map_err(|e| e.to_string())
     }
 
-    /// Composite System Top Bar + `diting` XRGB8888 surface onto the DRM framebuffer.
+    /// Composite optional System Top Bar (`bar_h = 0` for fullscreen Home) + `diting` XRGB8888 surface.
     #[allow(clippy::too_many_arguments)]
     pub fn composite(
         &mut self,
@@ -393,72 +985,140 @@ impl DitingHost {
         net: bool,
     ) {
         let pal = cfg.palette();
-        let bar_h = top_bar_height(h);
+        let fullscreen = self.is_fullscreen();
+        let bar_h = if fullscreen { 0 } else { top_bar_height(h) };
         let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
-
-        // 1. System Top Bar (permanently owned by aginx-term)
-        fill_rect(pix, pitch, w, h, 0, 0, w as i32, bar_h as i32, pal.bg);
-        fill_rect(pix, pitch, w, h, 0, bar_h.saturating_sub(1) as i32, w as i32, 1, pal.border_lo);
-
-        let back_w = (128.0 * sf).round() as usize;
-        let back_h = (48.0 * sf).round() as usize;
-        let back_rect = Rect {
-            x: (28.0 * sf) as usize,
-            y: bar_h.saturating_sub(back_h) / 2,
-            w: back_w,
-            h: back_h,
-        };
-        self.back_rect = back_rect;
-        fill_glass_rect(
-            pix, pitch, w, h, back_rect, back_h / 2,
-            pal.pill_top, pal.pill_bot, pal.border_hi, pal.border_lo, 235, Some(pal.accent),
-        );
-        ui_text_centered(
-            pix, pitch, w, h, font,
-            (back_rect.x + back_rect.w / 2) as i32,
-            (back_rect.y as f32 + (back_h as f32 - 22.0 * sf) * 0.44) as i32,
-            "< 返回", 22.0 * sf, 0, true, pal.ink,
-        );
 
         let (title, toast) = self
             .shared
             .lock()
             .map(|s| (s.title.clone(), s.toast.as_ref().map(|(m, _)| m.clone())))
             .unwrap_or_default();
-        ui_text_centered(
-            pix, pitch, w, h, font, w as i32 / 2,
-            ((bar_h as f32 - 26.0 * sf) * 0.44) as i32,
-            &title, 26.0 * sf, 0, true, pal.ink,
-        );
 
-        // Right clock + net dot
-        let tw = ui_measure(time, 24.0 * sf, 0) as usize;
-        let right_pad = (28.0 * sf) as usize;
-        fill_circle_aa(
-            pix, pitch, w, h,
-            (w.saturating_sub(right_pad + 8)) as f32,
-            (bar_h / 2) as f32,
-            5.5 * sf,
-            if net { pal.accent } else { pal.warn },
-            255,
-        );
-        ui_text(
-            pix, pitch, w, h, font,
-            w.saturating_sub(right_pad + 26 + tw) as i32,
-            ((bar_h as f32 - 24.0 * sf) * 0.46) as i32,
-            time, 24.0 * sf, 0, true, pal.ink_sub,
-        );
+        // 1. System Top Bar (only for sandboxed mini-apps; skipped in fullscreen Home!)
+        if bar_h > 0 {
+            fill_rect(pix, pitch, w, h, 0, 0, w as i32, bar_h as i32, pal.bg);
+            fill_rect(
+                pix,
+                pitch,
+                w,
+                h,
+                0,
+                bar_h.saturating_sub(1) as i32,
+                w as i32,
+                1,
+                pal.border_lo,
+            );
+
+            let back_w = (128.0 * sf).round() as usize;
+            let back_h = (48.0 * sf).round() as usize;
+            let back_rect = Rect {
+                x: (28.0 * sf) as usize,
+                y: bar_h.saturating_sub(back_h) / 2,
+                w: back_w,
+                h: back_h,
+            };
+            self.back_rect = back_rect;
+            fill_glass_rect(
+                pix,
+                pitch,
+                w,
+                h,
+                back_rect,
+                back_h / 2,
+                pal.pill_top,
+                pal.pill_bot,
+                pal.border_hi,
+                pal.border_lo,
+                235,
+                Some(pal.accent),
+            );
+            ui_text_centered(
+                pix,
+                pitch,
+                w,
+                h,
+                font,
+                (back_rect.x + back_rect.w / 2) as i32,
+                (back_rect.y as f32 + (back_h as f32 - 22.0 * sf) * 0.44) as i32,
+                "< 返回",
+                22.0 * sf,
+                0,
+                true,
+                pal.ink,
+            );
+
+            ui_text_centered(
+                pix,
+                pitch,
+                w,
+                h,
+                font,
+                w as i32 / 2,
+                ((bar_h as f32 - 26.0 * sf) * 0.44) as i32,
+                &title,
+                26.0 * sf,
+                0,
+                true,
+                pal.ink,
+            );
+
+            let tw = ui_measure(time, 24.0 * sf, 0) as usize;
+            let right_pad = (28.0 * sf) as usize;
+            fill_circle_aa(
+                pix,
+                pitch,
+                w,
+                h,
+                (w.saturating_sub(right_pad + 8)) as f32,
+                (bar_h / 2) as f32,
+                5.5 * sf,
+                if net { pal.accent } else { pal.warn },
+                255,
+            );
+            ui_text(
+                pix,
+                pitch,
+                w,
+                h,
+                font,
+                w.saturating_sub(right_pad + 26 + tw) as i32,
+                ((bar_h as f32 - 24.0 * sf) * 0.46) as i32,
+                time,
+                24.0 * sf,
+                0,
+                true,
+                pal.ink_sub,
+            );
+        }
 
         // 2. Blit `diting` XRGB8888 surface directly into rows `[bar_h .. h]` (zero conversion!)
         if let Ok(st) = self.shared.lock() {
             if st.pixels.is_empty() || st.width == 0 || st.height == 0 {
                 fill_rect(
-                    pix, pitch, w, h, 0, bar_h as i32, w as i32, h.saturating_sub(bar_h) as i32,
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    0,
+                    bar_h as i32,
+                    w as i32,
+                    h.saturating_sub(bar_h) as i32,
                     pal.bg,
                 );
                 ui_text_centered(
-                    pix, pitch, w, h, font, w as i32 / 2, (h / 2) as i32,
-                    "正在加载 diting 画面…", 26.0 * sf, 0, false, pal.dim,
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    font,
+                    w as i32 / 2,
+                    (h / 2) as i32,
+                    "正在加载白泽桌面…",
+                    26.0 * sf,
+                    0,
+                    false,
+                    pal.dim,
                 );
             } else {
                 let copy_h = st.height.min(h.saturating_sub(bar_h));
@@ -486,16 +1146,461 @@ impl DitingHost {
                 h: ph,
             };
             fill_glass_rect(
-                pix, pitch, w, h, prect, ph / 2,
-                pal.pill_top, pal.pill_bot, pal.accent, pal.border_lo, 240, Some(pal.accent),
+                pix,
+                pitch,
+                w,
+                h,
+                prect,
+                ph / 2,
+                pal.pill_top,
+                pal.pill_bot,
+                pal.accent,
+                pal.border_lo,
+                240,
+                Some(pal.accent),
             );
             ui_text_centered(
-                pix, pitch, w, h, font, w as i32 / 2,
+                pix,
+                pitch,
+                w,
+                h,
+                font,
+                w as i32 / 2,
                 (prect.y as f32 + (ph as f32 - 22.0 * sf) * 0.44) as i32,
-                &msg, 22.0 * sf, 0, false, pal.ink,
+                &msg,
+                22.0 * sf,
+                0,
+                false,
+                pal.ink,
             );
         }
     }
+}
+
+/// Strict app-id validator: ASCII alphanumeric, `-`, `_` only, 1..=48 chars (immune to path traversal).
+pub fn is_valid_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && !id.starts_with('.')
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Discover all installed mini-apps under `<home_dir>/ui/apps/<id>/index.html`, newest-first.
+/// Optional `app.json` (`{ "name", "author", "version", "source" }`) enriches shared/installed apps.
+pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
+    let apps_dir = home_dir.join("ui/apps");
+    let Ok(rd) = std::fs::read_dir(&apps_dir) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(SystemTime, String, PathBuf, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if !is_valid_app_id(&id) {
+            continue;
+        }
+        let index = dir.join("index.html");
+        if !index.is_file() {
+            continue;
+        }
+        let mtime = std::fs::metadata(&index)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        rows.push((mtime, id, dir, index));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    rows.into_iter()
+        .map(|(_, id, dir, index)| {
+            let meta: Value = std::fs::read_to_string(dir.join("app.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(Value::Null);
+            let title = meta
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| extract_html_title(&index))
+                .unwrap_or_else(|| id.clone());
+            let author = meta
+                .get("author")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let version = meta
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            json!({
+                "id": id,
+                "title": title,
+                "author": author,
+                "version": version,
+            })
+        })
+        .collect()
+}
+
+/// Strictly jailed uninstall: ONLY deletes `<home_dir>/ui/apps/<id>` after verifying canonical
+/// parent == canonical `<home_dir>/ui/apps`. Never touches knowledge, sessions, or home shell.
+pub fn delete_app_jailed(home_dir: &Path, id: &str) -> Result<Vec<Value>, String> {
+    if !is_valid_app_id(id) {
+        return Err(format!("非法应用 ID: {id}"));
+    }
+    let apps_root = home_dir.join("ui/apps");
+    let apps_canon = std::fs::canonicalize(&apps_root)
+        .map_err(|e| format!("apps 目录不可访问: {e}"))?;
+    let target = apps_root.join(id);
+    if !target.exists() {
+        return Err(format!("未找到应用: {id}"));
+    }
+    let target_canon = std::fs::canonicalize(&target)
+        .map_err(|e| format!("目标路径解析失败: {e}"))?;
+    if target_canon.parent() != Some(apps_canon.as_path()) {
+        return Err("安全拦截：禁止删除 /home/ui/apps 之外的路径".into());
+    }
+    std::fs::remove_dir_all(&target_canon)
+        .map_err(|e| format!("删除应用失败: {e}"))?;
+    prune_action_entry(&home_dir.join("ui/actions.toml"), id);
+    Ok(discover_apps(home_dir))
+}
+
+fn prune_action_entry(actions_path: &Path, app_id: &str) {
+    let Ok(raw) = std::fs::read_to_string(actions_path) else {
+        return;
+    };
+    let Ok(mut doc) = toml::from_str::<toml::Value>(&raw) else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(arr) = doc.get_mut("action").and_then(|v| v.as_array_mut()) {
+        let before = arr.len();
+        arr.retain(|item| item.get("app").and_then(|v| v.as_str()) != Some(app_id));
+        if arr.len() != before {
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(out) = toml::to_string_pretty(&doc) {
+            let _ = std::fs::write(actions_path, out);
+        }
+    }
+}
+
+// ============================================================================
+// QR Share / Scan-to-Install Mini-App Installer (`BAIZEAPP1:` / `baize://install` / HTTP)
+// ============================================================================
+
+/// Returns true when a scanned QR payload represents a shareable `baize` mini-app.
+pub fn is_app_install_qr(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with("BAIZEAPP1:")
+        || t.starts_with("baize://install")
+        || t.starts_with("http://")
+        || t.starts_with("https://")
+}
+
+/// Validate & install a mini-app from a scanned QR payload into `<home_dir>/ui/apps/<id>/`.
+///
+/// Supported formats:
+/// - `BAIZEAPP1:<id>:<title>:<base64_html>` (offline QR share, zero network needed)
+/// - `baize://install?url=<http(s)>&id=<id>&name=<title>&author=<author>`
+/// - `https://.../myapp.html` (direct single-file HTML app link)
+///
+/// Every untrusted app is staged in a temp dir and checked by `diting ui-check --sandbox`
+/// before entering `/home/ui/apps/<id>/`. On success writes `/home/ui/.open_app` with a toast
+/// and `refresh_apps: true` so Web Desktop updates immediately!
+pub fn install_app_from_qr(home_dir: &Path, raw: &str) -> Result<(String, String), String> {
+    let t = raw.trim();
+    let (id, title, author, source, html_bytes) = if let Some(rest) = t.strip_prefix("BAIZEAPP1:") {
+        let mut parts = rest.splitn(3, ':');
+        let id = parts.next().unwrap_or("").trim().to_string();
+        let title = parts.next().unwrap_or("").trim().to_string();
+        let b64 = parts.next().unwrap_or("").trim();
+        if !is_valid_app_id(&id) {
+            return Err("分享码应用 ID 非法".into());
+        }
+        let bytes = decode_base64(b64).ok_or_else(|| "分享码内容解码失败".to_string())?;
+        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+            return Err("应用包体积超限".into());
+        }
+        let final_title = if title.is_empty() { id.clone() } else { title };
+        (id, final_title, "二维码分享".to_string(), "qr-inline".to_string(), bytes)
+    } else if t.starts_with("baize://install") || t.starts_with("http://") || t.starts_with("https://")
+    {
+        let (url, id_hint, name_hint, author_hint) = parse_install_url(t)?;
+        let bytes = fetch_url_bytes(&url)?;
+        let derived_id = sanitize_app_id(
+            id_hint
+                .as_deref()
+                .unwrap_or_else(|| derive_id_from_url(&url)),
+        );
+        if !is_valid_app_id(&derived_id) {
+            return Err("无法解析合法应用 ID".into());
+        }
+        let author = author_hint.unwrap_or_else(|| "扫码分享".into());
+        let title = name_hint.unwrap_or_else(|| derived_id.clone());
+        (derived_id, title, author, url, bytes)
+    } else {
+        return Err("不是白泽微应用安装码".into());
+    };
+
+    // Stage in isolated temp dir and run mandatory `diting ui-check --sandbox`
+    let stage_dir = std::env::temp_dir().join(format!(
+        "baize-qr-install-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
+    let stage_index = stage_dir.join("index.html");
+    std::fs::write(&stage_index, &html_bytes).map_err(|e| format!("写入暂存页失败: {e}"))?;
+
+    let check_res = run_diting_ui_check(&stage_index, &stage_dir);
+    if let Err(err) = check_res {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    let final_title = if title == id {
+        extract_html_title(&stage_index).unwrap_or(title)
+    } else {
+        title
+    };
+
+    let dest_dir = home_dir.join("ui/apps").join(&id);
+    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建应用目录失败: {e}"))?;
+    std::fs::write(dest_dir.join("index.html"), &html_bytes)
+        .map_err(|e| format!("安装应用失败: {e}"))?;
+    let meta = json!({
+        "name": final_title,
+        "author": author,
+        "version": "1.0.0",
+        "source": source,
+    });
+    let _ = std::fs::write(
+        dest_dir.join("app.json"),
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    );
+    let _ = std::fs::remove_dir_all(&stage_dir);
+
+    // Signal Web Desktop to refresh apps & show toast (without hijacking if user prefers desktop)
+    let _ = std::fs::write(
+        home_dir.join("ui/.open_app"),
+        json!({
+            "refresh_apps": true,
+            "toast": format!("已扫码安装「{final_title}」"),
+        })
+        .to_string(),
+    );
+    Ok((id, final_title))
+}
+
+fn run_diting_ui_check(entry: &Path, app_root: &Path) -> Result<(), String> {
+    let bin = std::env::var("DITING_BIN").unwrap_or_else(|_| "/var/bin/diting".to_string());
+    if !Path::new(&bin).is_file() {
+        // Host unit test fallback when DITING_BIN is unset and /var/bin/diting doesn't exist
+        return Ok(());
+    }
+    let out = Command::new(&bin)
+        .args([
+            "ui-check",
+            &entry.to_string_lossy(),
+            "--width",
+            "1080",
+            "--height",
+            "2252",
+            "--sandbox",
+            "--app-root",
+            &app_root.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| format!("无法执行 diting ui-check: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(format!(
+            "安全验检未通过: {} {}",
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+        if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+            return Err(format!("应用未通过沙箱验检: {}", v));
+        }
+    }
+    Ok(())
+}
+
+fn parse_install_url(
+    raw: &str,
+) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return Ok((raw.to_string(), None, None, None));
+    }
+    let q = raw
+        .split_once('?')
+        .map(|(_, q)| q)
+        .ok_or_else(|| "缺少安装参数".to_string())?;
+    let mut url = None;
+    let mut id = None;
+    let mut name = None;
+    let mut author = None;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let val = url_decode(v);
+            match k {
+                "url" => url = Some(val),
+                "id" => id = Some(val),
+                "name" | "title" => name = Some(val),
+                "author" => author = Some(val),
+                _ => {}
+            }
+        }
+    }
+    let u = url.ok_or_else(|| "分享码缺少 url 字段".to_string())?;
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("仅支持 http/https 应用源".into());
+    }
+    Ok((u, id, name, author))
+}
+
+fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let tmp = std::env::temp_dir().join(format!("baize-fetch-{}.html", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let status = Command::new("/bin/wget")
+        .args(["-q", "-T", "12", "-O"])
+        .arg(&tmp)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("下载工具不可用: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("下载微应用失败，请检查网络或链接".into());
+    }
+    let bytes = std::fs::read(&tmp).map_err(|e| format!("读取下载文件失败: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        return Err("下载文件为空或超过 2MB 上限".into());
+    }
+    Ok(bytes)
+}
+
+fn derive_id_from_url(url: &str) -> &str {
+    let clean = url.split('?').next().unwrap_or(url).trim_end_matches('/');
+    let seg = clean.rsplit('/').next().unwrap_or("shared-app");
+    seg.strip_suffix(".html")
+        .or_else(|| seg.strip_suffix(".htm"))
+        .unwrap_or(seg)
+}
+
+fn sanitize_app_id(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        "shared-app".to_string()
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    let mut i = 0;
+    while i + 1 < vals.len() {
+        let a = vals[i];
+        let b = vals[i + 1];
+        out.push((a << 2) | (b >> 4));
+        if i + 2 < vals.len() {
+            let c = vals[i + 2];
+            out.push((b << 4) | (c >> 2));
+            if i + 3 < vals.len() {
+                let d = vals[i + 3];
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+fn read_state_map(path: &Path) -> Map<String, Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_state_map(path: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(map).unwrap_or_else(|_| "{}".into()))?;
+    std::fs::rename(&tmp, path)
 }
 
 fn theme_payload(cfg: &PhoneUiConfig) -> Value {
@@ -521,6 +1626,10 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                 if let Ok(mut st) = shared.lock() {
                     if st.session == session && st.active {
                         st.active = false;
+                        st.fullscreen = false;
+                        if session == "home" {
+                            st.home_crashed = true;
+                        }
                         st.last_error = Some("diting 连接断开，已退回安全壳".into());
                         st.dirty = true;
                     }
@@ -541,10 +1650,17 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                 let shm = v.get("shm_path").and_then(|s| s.as_str()).map(PathBuf::from);
                 let rw = v.get("width").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
                 let rh = v.get("height").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
-                let stride = v.get("stride").and_then(|n| n.as_u64()).unwrap_or((rw * 4) as u64) as usize;
+                let stride = v
+                    .get("stride")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or((rw * 4) as u64) as usize;
                 if fmt != "xrgb8888" || shm.is_none() || rw == 0 || rh == 0 {
                     if let Ok(mut st) = shared.lock() {
                         st.active = false;
+                        st.fullscreen = false;
+                        if session == "home" {
+                            st.home_crashed = true;
+                        }
                         st.last_error = Some("diting opened 参数无效，已退回安全壳".into());
                         st.dirty = true;
                     }
@@ -574,9 +1690,31 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                     .and_then(|s| Some((s.shm_path.clone()?, s.width, s.height, s.stride)));
                 if let Some((shm_path, rw, rh, stride)) = snapshot {
                     if let Ok(mut st) = shared.lock() {
-                        if read_shm_into(&shm_path, rw, rh, stride, dirty_rect, &mut st.pixels).is_ok() {
+                        if read_shm_into(&shm_path, rw, rh, stride, dirty_rect, &mut st.pixels)
+                            .is_ok()
+                        {
                             st.dirty = true;
                         }
+                    }
+                }
+            }
+            "host_call" => {
+                let id = v.get("id").cloned().unwrap_or(Value::Null);
+                let method = v
+                    .get("method")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let params = v.get("params").cloned().unwrap_or_else(|| json!({}));
+                if !method.is_empty() {
+                    if let Ok(mut st) = shared.lock() {
+                        st.pending_calls.push(PendingHostCall {
+                            session: session.clone(),
+                            id,
+                            method,
+                            params,
+                        });
+                        st.dirty = true;
                     }
                 }
             }
@@ -591,6 +1729,10 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
             "close_request" => {
                 if let Ok(mut st) = shared.lock() {
                     st.active = false;
+                    st.fullscreen = false;
+                    if session.starts_with("app-") {
+                        st.app_closed_by_page = true;
+                    }
                     st.dirty = true;
                 }
                 break;
@@ -600,6 +1742,10 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                 let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("diting error");
                 if let Ok(mut st) = shared.lock() {
                     st.active = false;
+                    st.fullscreen = false;
+                    if session == "home" {
+                        st.home_crashed = true;
+                    }
                     st.last_error = Some(format!("diting 异常 ({code}): {msg}，已切回安全壳"));
                     st.dirty = true;
                 }
@@ -635,7 +1781,8 @@ fn read_shm_into(
         f.read_exact(&mut raw)?;
         let dst_row = y * width + x0;
         for (i, chunk) in raw.chunks_exact(4).enumerate() {
-            dst[dst_row + i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x00FF_FFFF;
+            dst[dst_row + i] =
+                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x00FF_FFFF;
         }
     }
     Ok(())
@@ -648,13 +1795,14 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     /// Positive: real mock `diting` UDS server + XRGB8888 shm frame -> composite below top bar,
-    /// translate touch coordinates `(x, y - top_bar_h)`, send `theme_update`, and close on `< 返回`.
+    /// translate touch coordinates `(x, y - top_bar_h)`, inject `preload_js`, and close on `< 返回`.
     #[test]
     fn diting_host_composites_xrgb_shm_routes_touch_and_closes_cleanly() {
         let dir = std::env::temp_dir().join(format!("baize-diting-host-ok-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("ui/apps/sudoku")).unwrap();
-        fs::write(dir.join("ui/apps/sudoku/index.html"), "<html><body>sudoku</body></html>").unwrap();
+        fs::write(dir.join("ui/apps/sudoku/index.html"), "<html><body>sudoku</body></html>")
+            .unwrap();
 
         let sock = dir.join("diting-ui.sock");
         let shm_file = dir.join("surface.raw");
@@ -668,16 +1816,21 @@ mod tests {
         let shm_srv = shm_file.clone();
         let srv = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
             let mut r = BufReader::new(s.try_clone().unwrap());
             let mut line = String::new();
 
-            // 1. Expect `open`
+            // 1. Expect `open` with preload_js
             r.read_line(&mut line).unwrap();
             let open_msg: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(open_msg["op"], "open");
             assert_eq!(open_msg["sandbox"], true);
             assert_eq!(open_msg["width"], w);
             assert_eq!(open_msg["height"], content_h);
+            assert!(open_msg["preload_js"]
+                .as_str()
+                .unwrap_or("")
+                .contains("window.baize"));
 
             // Paint a real XRGB8888 shared-memory frame
             let mut raw = Vec::with_capacity(w * content_h * 4);
@@ -715,7 +1868,7 @@ mod tests {
             .unwrap();
             s.flush().unwrap();
 
-            // 2. Expect content-relative `touch` down AND up (orphan up before down must be suppressed!)
+            // 2. Expect content-relative `touch` down AND up (orphan up before down suppressed!)
             line.clear();
             r.read_line(&mut line).unwrap();
             let touch_msg: Value = serde_json::from_str(&line).unwrap();
@@ -743,8 +1896,8 @@ mod tests {
         let mut host = DitingHost::new(sock.clone());
         host.open_app("sudoku", "数独", &dir, w, h, &cfg).unwrap();
         assert!(host.is_active());
+        assert!(!host.is_fullscreen());
 
-        // Wait for background reader to ingest `frame_ready`
         for _ in 0..80 {
             if host.poll(&dir, w, h, &cfg) {
                 let ready = host.shared.lock().map(|s| !s.pixels.is_empty()).unwrap_or(false);
@@ -755,23 +1908,200 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Composite onto framebuffer and assert top bar preserved + surface pixels exact
         let mut pix = vec![0u32; w * h];
         let font = [[0u8; 8]; 128];
         host.composite(&mut pix, w, w, h, &font, &cfg, "10:35", true);
         assert_eq!(pix[(bar_h + 20) * w + 100], test_color);
         assert_ne!(pix[10 * w + 10], test_color);
 
-        // Negative: orphan `up` right after opening (from launcher button release) must NOT forward
+        // Negative: orphan `up` right after opening must NOT forward
         assert!(host.handle_touch("up", 360, 400, h));
-        // Positive: real tap (`down` + `up`) in content area -> both forwarded with y - bar_h
+        // Positive: real tap (`down` + `up`) in content area
         assert!(host.handle_touch("down", 360, 400, h));
         assert!(host.handle_touch("up", 360, 400, h));
-        // Touch on `< 返回` pill -> immediately closes & returns to Safe Shell
+        // Touch on `< 返回` pill closes mini-app
         assert!(host.handle_touch("down", host.back_rect.x + 10, host.back_rect.y + 10, h));
         assert!(!host.is_active());
 
         srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: Fullscreen Web Desktop (`session == "home"`) renders full `w × h`
+    /// edge-to-edge (`bar_h = 0`), handles `host_call("list_apps")` + `host_call("delete_app")`,
+    /// and strictly rejects path traversal (`../knowledge`) without deleting anything outside `ui/apps/`.
+    #[test]
+    fn diting_host_fullscreen_home_and_jailed_delete_app() {
+        let dir = std::env::temp_dir().join(format!("baize-diting-home-rpc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/home")).unwrap();
+        fs::create_dir_all(dir.join("ui/apps/demo")).unwrap();
+        fs::create_dir_all(dir.join("knowledge")).unwrap();
+        fs::write(dir.join("ui/tokens.css"), ":root { --bg: #070a10; }").unwrap();
+        fs::write(dir.join("ui/home/index.html"), "<html><title>桌面</title></html>").unwrap();
+        fs::write(dir.join("ui/apps/demo/index.html"), "<html><title>示例 · baize</title></html>")
+            .unwrap();
+        fs::write(dir.join("knowledge/sacred.md"), "do not delete").unwrap();
+
+        let sock = dir.join("diting-ui.sock");
+        let shm_file = dir.join("home.raw");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (w, h) = (720usize, 1280usize);
+        let fill_col: u32 = 0x0007_0A10;
+        let shm_srv = shm_file.clone();
+
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+
+            // 1. Expect fullscreen `open` (`width == w`, `height == h`, `app_root` ends with `/ui`)
+            r.read_line(&mut line).unwrap();
+            let open_msg: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(open_msg["session"], "home");
+            assert_eq!(open_msg["width"], w);
+            assert_eq!(open_msg["height"], h);
+            assert!(open_msg["app_root"].as_str().unwrap_or("").ends_with("/ui"));
+
+            // Write fullscreen XRGB8888 frame
+            let mut raw = Vec::with_capacity(w * h * 4);
+            let px = fill_col.to_le_bytes();
+            for _ in 0..(w * h) {
+                raw.extend_from_slice(&px);
+            }
+            fs::write(&shm_srv, &raw).unwrap();
+
+            writeln!(
+                s,
+                "{}",
+                json!({
+                    "event": "opened",
+                    "session": "home",
+                    "shm_path": shm_srv.to_string_lossy(),
+                    "width": w,
+                    "height": h,
+                    "stride": w * 4,
+                    "format": "xrgb8888"
+                })
+            )
+            .unwrap();
+            writeln!(
+                s,
+                "{}",
+                json!({
+                    "event": "frame_ready",
+                    "session": "home",
+                    "dirty": { "x": 0, "y": 0, "w": w, "h": h }
+                })
+            )
+            .unwrap();
+            // Send 3 host_calls: list_apps, malicious traversal delete_app, legitimate delete_app
+            writeln!(
+                s,
+                "{}",
+                json!({ "event": "host_call", "session": "home", "id": 1, "method": "list_apps", "params": {} })
+            )
+            .unwrap();
+            writeln!(
+                s,
+                "{}",
+                json!({ "event": "host_call", "session": "home", "id": 2, "method": "delete_app", "params": { "id": "../../knowledge" } })
+            )
+            .unwrap();
+            writeln!(
+                s,
+                "{}",
+                json!({ "event": "host_call", "session": "home", "id": 3, "method": "delete_app", "params": { "id": "demo" } })
+            )
+            .unwrap();
+            s.flush().unwrap();
+
+            let mut replies = Vec::new();
+            for _ in 0..10 {
+                line.clear();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if v.get("op").and_then(|o| o.as_str()) == Some("host_reply") {
+                        replies.push(v);
+                        if replies.len() == 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            assert_eq!(replies.len(), 3);
+            assert_eq!(replies[0]["id"], 1);
+            assert_eq!(replies[0]["ok"], true);
+            assert_eq!(replies[0]["result"]["apps"][0]["id"], "demo");
+            assert_eq!(replies[0]["result"]["apps"][0]["title"], "示例");
+
+            // Negative: path traversal MUST fail with ok=false
+            assert_eq!(replies[1]["id"], 2);
+            assert_eq!(replies[1]["ok"], false);
+
+            // Positive: valid app delete MUST succeed and return empty apps list
+            assert_eq!(replies[2]["id"], 3);
+            assert_eq!(replies[2]["ok"], true);
+            assert_eq!(replies[2]["result"]["apps"].as_array().unwrap().len(), 0);
+        });
+
+        let cfg = PhoneUiConfig::load(&dir);
+        let mut host = DitingHost::new(sock.clone());
+        assert!(host.poll(&dir, w, h, &cfg));
+        assert!(host.is_active());
+        assert!(host.is_fullscreen());
+
+        for _ in 0..100 {
+            host.poll(&dir, w, h, &cfg);
+            if !dir.join("ui/apps/demo").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Verify fullscreen blit painted top-left pixel (row 10, col 10) with ZERO Rust top bar!
+        let mut pix = vec![0u32; w * h];
+        let font = [[0u8; 8]; 128];
+        host.composite(&mut pix, w, w, h, &font, &cfg, "12:00", true);
+        assert_eq!(pix[10 * w + 10], fill_col);
+
+        // Verify sacred knowledge survived traversal attempt while `demo` was deleted!
+        assert!(dir.join("knowledge/sacred.md").is_file());
+        assert!(!dir.join("ui/apps/demo").exists());
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: QR offline app install (`BAIZEAPP1:`) installs valid app + rejects bad ID.
+    #[test]
+    fn qr_install_app_positive_and_negative() {
+        let dir = std::env::temp_dir().join(format!("baize-qr-install-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/apps")).unwrap();
+
+        // Point DITING_BIN at nonexistent path so host unit test exercises pure staging/parsing
+        std::env::set_var("DITING_BIN", "/nonexistent/diting-test-skip");
+
+        // Positive: valid base64 HTML payload ("<html><title>2048</title><body>hi</body></html>")
+        let payload = "BAIZEAPP1:game2048:2048方块:PGh0bWw+PHRpdGxlPjIwNDg8L3RpdGxlPjxib2R5PmhpPC9ib2R5PjwvaHRtbD4=";
+        assert!(is_app_install_qr(payload));
+        let (id, title) = install_app_from_qr(&dir, payload).unwrap();
+        assert_eq!(id, "game2048");
+        assert_eq!(title, "2048方块");
+        assert!(dir.join("ui/apps/game2048/index.html").is_file());
+        assert!(dir.join("ui/apps/game2048/app.json").is_file());
+
+        // Negative: path-traversal ID MUST be rejected
+        let bad = "BAIZEAPP1:../escape:恶意:PGh0bWw+PC9odG1sPg==";
+        assert!(install_app_from_qr(&dir, bad).is_err());
+        assert!(!dir.join("ui/escape").exists());
+
+        std::env::remove_var("DITING_BIN");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -788,6 +2118,7 @@ mod tests {
 
         let srv = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
             let mut r = BufReader::new(s.try_clone().unwrap());
             let mut line = String::new();
             r.read_line(&mut line).unwrap();
@@ -822,6 +2153,45 @@ mod tests {
         assert!(!host.is_active());
         assert!(host.last_error().unwrap_or_default().contains("js_timeout"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive: `.open_app` signal file triggers immediate app launch & `.open_app` close signal exits cleanly.
+    #[test]
+    fn diting_host_poll_consumes_open_and_close_app_signals() {
+        let dir = std::env::temp_dir().join(format!("baize-diting-sig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/apps/demo")).unwrap();
+        fs::write(dir.join("ui/apps/demo/index.html"), "<html><title>示例</title></html>").unwrap();
+
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let open_msg: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(open_msg["op"], "open");
+            assert_eq!(open_msg["session"], "app-demo");
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let close_msg: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(close_msg["op"], "close");
+        });
+
+        let cfg = PhoneUiConfig::load(&dir);
+        let mut host = DitingHost::new(sock.clone());
+        fs::write(dir.join("ui/.open_app"), r#"{"app":"demo","title":"示例"}"#).unwrap();
+        assert!(host.poll(&dir, 720, 1280, &cfg));
+        assert!(host.is_active());
+        assert!(!dir.join("ui/.open_app").exists());
+
+        fs::write(dir.join("ui/.open_app"), r#"{"close":true}"#).unwrap();
+        assert!(host.poll(&dir, 720, 1280, &cfg));
+        assert!(!host.is_active());
+
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

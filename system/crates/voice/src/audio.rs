@@ -966,10 +966,26 @@ fn tidy_asr_text_with_file(raw: &str, hotwords_path: Option<&std::path::Path>) -
         ("禅艺大时钟", "禅意大时钟"),
         ("速读游戏", "数独游戏"),
         ("速读小游戏", "数独小游戏"),
+        ("速度游戏", "数独游戏"),
         ("速度小游戏", "数独小游戏"),
         ("数读游戏", "数独游戏"),
+        ("数读小游戏", "数独小游戏"),
         ("数读有戏", "数独游戏"),
         ("数独有戏", "数独游戏"),
+        ("数读", "数独"),
+        ("玩速读", "玩数独"),
+        ("打开速读", "打开数独"),
+        ("开速读", "开数独"),
+        ("做速读", "做数独"),
+        ("做个速读", "做个数独"),
+        ("做一个速读", "做一个数独"),
+        ("来局速读", "来局数独"),
+        ("那个速读", "那个数独"),
+        ("玩速度", "玩数独"),
+        ("打开速度", "打开数独"),
+        ("开速度", "开数独"),
+        ("做个速度", "做个数独"),
+        ("做一个速度", "做一个数独"),
         ("已军训", "已就绪"),
         ("赛博监控仓", "赛博监控舱"),
         ("极光生命和", "极光生命核"),
@@ -978,6 +994,15 @@ fn tidy_asr_text_with_file(raw: &str, hotwords_path: Option<&std::path::Path>) -
         if text.contains(wrong) {
             text = text.replace(wrong, right);
         }
+    }
+    // 4b. 句内含「九宫格」且误识为「速读」/「速度」，或整句仅喊「速读」→「数独」
+    if text.contains("九宫格") && (text.contains("速读") || text.contains("速度")) {
+        text = text.replace("速读", "数独").replace("速度", "数独");
+    }
+    let bare = text.trim_end_matches(['。', '？', '！', '，', ',', '.', '!', '?', ' ']);
+    if matches!(bare, "速读" | "数读" | "素读") {
+        let suffix = &text[bare.len()..];
+        text = format!("数独{suffix}");
     }
 
     // 5. 热词与用户自定义映射（/home/ui/voice-hotwords.txt：每行 `错词=正词` 或单个热词）
@@ -1780,6 +1805,26 @@ mod tests {
         assert_eq!(
             tidy_asr_text_with_file("那个，做一个速读游戏。", Some(&hw)),
             "做一个数独游戏。"
+        );
+        // Real Pixel 5 SenseVoice slips from 2026-12-26 20:40 logs ("数独" -> 速度游戏 / 速读 / 数读 / 九宫格...速读)
+        assert_eq!(
+            tidy_asr_text_with_file("做一个速度游戏。", Some(&hw)),
+            "做一个数独游戏。"
+        );
+        assert_eq!(tidy_asr_text_with_file("速读。", Some(&hw)), "数独。");
+        assert_eq!(tidy_asr_text_with_file("数读。", Some(&hw)), "数独。");
+        assert_eq!(
+            tidy_asr_text_with_file("读就是九宫格小游戏的那个速读。", Some(&hw)),
+            "读就是九宫格小游戏的那个数独。"
+        );
+        assert_eq!(
+            tidy_asr_text_with_file("打开速读", Some(&hw)),
+            "打开数独"
+        );
+        // Negative: speed-reading phrase in non-sudoku context must NOT be clobbered
+        assert_eq!(
+            tidy_asr_text_with_file("切换到速读训练模式", Some(&hw)),
+            "切换到速读训练模式"
         );
         assert_eq!(
             tidy_asr_text_with_file("把姿势放大一点点。", Some(&hw)),

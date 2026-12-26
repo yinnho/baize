@@ -2959,6 +2959,7 @@ fn main() {
     let mut boot_logo_until = None;
     let sg = launch::Geom::new(w, h, kg.extra_y, home::SETTINGS.len());
     let mut eye_from_settings = false;
+    let mut eye_for_app_install = false;
     // 面法: the eye flag drives Mode::Eye transitions in the loop — this
     // mirrors the loop's edge detector (voice.poll() already ran above).
     let mut eye_on_prev = voice.alive && voice.doc.eye;
@@ -3748,6 +3749,10 @@ fn main() {
                                 // C6 自持取景的点按退出（voice 的眼由音量键
                                 // 管，term 的眼触屏全权）
                                 term_eye_stop(&mut term_eye);
+                                if eye_for_app_install {
+                                    eye_for_app_install = false;
+                                    diting.resume_home();
+                                }
                                 mode = if eye_from_settings {
                                     eye_from_settings = false;
                                     Mode::Settings
@@ -4329,43 +4334,84 @@ fn main() {
             }
         }
         if let Some(exit) = te_exit {
-            // paint-first：收相机（TERM→2s→KILL）可能阻塞，先把将要显示的
-            // 那一帧放上面——命中即「配网中…」，放弃即失败行。
-            let hit_payload = match &exit {
-                TermEyeExit::Hit(payloads) => pick_pair_payload(payloads),
-                TermEyeExit::GiveUp(msg) => {
-                    pair_line = Some(msg.to_string());
-                    None
+            let was_app_scan = eye_for_app_install;
+            eye_for_app_install = false;
+            let app_qr = if was_app_scan {
+                match &exit {
+                    TermEyeExit::Hit(payloads) => payloads
+                        .iter()
+                        .find(|p| diting_host::is_app_install_qr(p))
+                        .cloned(),
+                    TermEyeExit::GiveUp(_) => None,
                 }
+            } else {
+                None
             };
-            if hit_payload.is_some() {
-                pair_line = Some("配网中…".into());
-                if let Some(d) = d.as_mut() {
-                    let r = Render { font: &font, w, h, pitch };
-                    render_prompt(&r, &mut canvas[..], &voice, 16, &warns, Some("配网中…"));
-                    d.back_buf().copy_from_slice(&canvas);
-                    d.present();
+            if let Some(qr_payload) = app_qr {
+                term_eye_stop(&mut term_eye);
+                if matches!(mode, Mode::Eye) {
+                    mode = Mode::Talk;
                 }
-            }
-            term_eye_stop(&mut term_eye);
-            if matches!(mode, Mode::Eye) {
-                mode = if eye_from_settings {
-                    eye_from_settings = false;
-                    Mode::Settings
-                } else {
-                    Mode::Talk
+                diting.resume_home();
+                diting.show_toast("正在安全验检并安装微应用…");
+                let home_clone = phone_shell.home_dir.clone();
+                std::thread::spawn(move || {
+                    if let Err(err) = diting_host::install_app_from_qr(&home_clone, &qr_payload) {
+                        eprintln!("aginx-term: qr app install failed: {err}");
+                        let _ = std::fs::write(
+                            home_clone.join("ui/.open_app"),
+                            serde_json::json!({ "toast": format!("扫码安装失败: {err}") })
+                                .to_string(),
+                        );
+                    }
+                });
+                redraw = true;
+            } else {
+                // paint-first：收相机（TERM→2s→KILL）可能阻塞，先把将要显示的
+                // 那一帧放上面——命中即「配网中…」，放弃即失败行。
+                let hit_payload = match &exit {
+                    TermEyeExit::Hit(payloads) => pick_pair_payload(payloads),
+                    TermEyeExit::GiveUp(msg) => {
+                        pair_line = Some(msg.to_string());
+                        None
+                    }
                 };
-            }
-            if let Some(payload) = hit_payload {
-                match spawn_pair_apply(&payload) {
-                    Some(job) => pair_job = Some(job),
-                    None => pair_line = Some("配网没成，再试一次。".into()),
+                if hit_payload.is_some() {
+                    pair_line = Some("配网中…".into());
+                    if let Some(d) = d.as_mut() {
+                        let r = Render { font: &font, w, h, pitch };
+                        render_prompt(&r, &mut canvas[..], &voice, 16, &warns, Some("配网中…"));
+                        d.back_buf().copy_from_slice(&canvas);
+                        d.present();
+                    }
                 }
-            } else if let TermEyeExit::Hit(_) = &exit {
-                // 命中了但不是配对码/连网码——文本码 C6 不消费
-                pair_line = Some("不是配对码，取景已关。".into());
+                term_eye_stop(&mut term_eye);
+                if matches!(mode, Mode::Eye) {
+                    mode = if eye_from_settings {
+                        eye_from_settings = false;
+                        Mode::Settings
+                    } else {
+                        Mode::Talk
+                    };
+                }
+                if was_app_scan {
+                    diting.resume_home();
+                }
+                if let Some(payload) = hit_payload {
+                    match spawn_pair_apply(&payload) {
+                        Some(job) => pair_job = Some(job),
+                        None => pair_line = Some("配网没成，再试一次。".into()),
+                    }
+                } else if let TermEyeExit::Hit(_) = &exit {
+                    // 命中了但不是配对码/连网码/应用码
+                    if was_app_scan {
+                        diting.show_toast("未识别为白泽微应用或配网二维码");
+                    } else {
+                        pair_line = Some("不是配对码，取景已关。".into());
+                    }
+                }
+                redraw = true;
             }
-            redraw = true;
         }
         // ---- C6 配网 job 收割：每拍 try_wait（绝不阻塞等）；预算尽才 kill。
         // 汇总行 = stdout 首行（apply 只在成功时出一行，无字段值）----
@@ -4617,11 +4663,62 @@ fn main() {
             }
             redraw = true;
         }
-        if matches!(mode, Mode::Home | Mode::Talk)
-            && phone_shell.is_active()
-            && diting.poll(&phone_shell.home_dir, w, h, &phone_shell.cfg)
-        {
-            redraw = true;
+        if matches!(mode, Mode::Home | Mode::Talk) && phone_shell.is_active() {
+            let (d_changed, host_actions) = diting.poll_with_host(
+                &mut phone_shell,
+                &clock.time,
+                &clock.date,
+                boot_state_has_internet(),
+                w,
+                h,
+            );
+            if d_changed {
+                redraw = true;
+            }
+            for act in host_actions {
+                match act {
+                    diting_host::HostAction::VoiceHold(active) => {
+                        if active {
+                            talk_holding = true;
+                            voice_bar_hold = true;
+                            talk_hold_set("");
+                            phone_shell.on_voice_hold_start();
+                        } else if talk_holding {
+                            talk_holding = false;
+                            voice_bar_hold = false;
+                            talk_hold_clear();
+                            phone_shell.on_voice_released();
+                        }
+                        redraw = true;
+                    }
+                    diting_host::HostAction::ScanInstall => {
+                        if term_eye.is_none() {
+                            diting.close();
+                            if let Some(d) = d.as_mut() {
+                                let r = Render { font: &font, w, h, pitch };
+                                r.eye(&mut canvas[..], &voice, &lg);
+                                d.back_buf().copy_from_slice(&canvas);
+                                d.present();
+                            }
+                            match term_eye_spawn() {
+                                Ok(te) => {
+                                    term_eye = Some(te);
+                                    eye_from_settings = false;
+                                    eye_for_app_install = true;
+                                    mode = Mode::Eye;
+                                    redraw = true;
+                                }
+                                Err(e) => {
+                                    eprintln!("aginx-term: scan_install eye spawn {e}");
+                                    diting.resume_home();
+                                    diting.show_toast("相机未能启动，请重试");
+                                    redraw = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // while blanked the framebuffer is not scanned out — skip render
         // and present entirely (pty keeps draining above, output renders

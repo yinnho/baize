@@ -445,6 +445,49 @@ impl PhoneUiConfig {
             }
         }
 
+        // Auto-discover generated mini-apps under `/home/ui/apps/<id>/index.html`
+        // (newest first) so newly created games/tools are ALWAYS visible on screen
+        // even if `actions.toml` was not manually updated.
+        let apps_dir = ui_dir.join("apps");
+        if apps_dir.is_dir() {
+            if let Ok(rd) = fs::read_dir(&apps_dir) {
+                let mut found: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let Some(id) = p.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+                        continue;
+                    };
+                    if id.is_empty() || id.starts_with('.') || id.contains("..") {
+                        continue;
+                    }
+                    let index = p.join("index.html");
+                    if !index.is_file() {
+                        continue;
+                    }
+                    let mtime = fs::metadata(&index)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    found.push((mtime, id, index));
+                }
+                found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, id, index) in found {
+                    if cfg.actions.iter().any(|a| a.app == id) {
+                        continue;
+                    }
+                    let label = extract_html_title(&index).unwrap_or_else(|| id.clone());
+                    cfg.actions.push(QuickAction {
+                        key: format!("app-{id}"),
+                        label,
+                        prompt: String::new(),
+                        app: id,
+                    });
+                }
+            }
+        }
+
         let widgets_dir = ui_dir.join("widgets");
         if widgets_dir.is_dir() {
             if let Ok(rd) = fs::read_dir(&widgets_dir) {
@@ -807,7 +850,7 @@ impl PhoneLayout {
                 "quote" => ((h * 84 / 1000).clamp(104, 198), b.flex.unwrap_or(0)),
                 "action_grid" => {
                     let cols = b.cols.unwrap_or(3).clamp(1, 3);
-                    let count = cfg.actions.len().min(6);
+                    let count = cfg.actions.len().min(9);
                     let rows = if count == 0 { 0 } else { (count + cols - 1) / cols };
                     let row_h = match b.size.as_str() {
                         "large" => (h * 82 / 1000).clamp(110, 194),
@@ -935,7 +978,7 @@ impl PhoneLayout {
                 }
                 "action_grid" => {
                     let cols = b.cols.unwrap_or(3).clamp(1, 3);
-                    let count = cfg.actions.len().min(6);
+                    let count = cfg.actions.len().min(9);
                     let rows = if count == 0 { 0 } else { (count + cols - 1) / cols };
                     if rows > 0 {
                         let each_h = bh.saturating_sub(gap * (rows - 1)) / rows;
@@ -1765,7 +1808,7 @@ pub fn render_phone_shell(
                 render_quote_block(pix, pitch, w, h, font, &pal, rect, block, card_r, text_sf);
             }
             "action_grid" => {
-                let count = cfg.actions.len().min(6);
+                let count = cfg.actions.len().min(9);
                 let pill_r = if pal.style == VisualStyle::Cyber {
                     (14.0 * sf).round() as usize
                 } else {
@@ -2823,6 +2866,74 @@ impl PhoneShellRuntime {
         self.voice_notice_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
+    /// Force reload `/home/ui/` configuration (e.g. after Web Desktop deletes or installs an app).
+    pub fn reload_ui_config(&mut self) {
+        self.cfg = PhoneUiConfig::load(&self.home_dir);
+        self.telemetry = DeviceTelemetry::sample(&self.home_dir);
+    }
+
+    /// Dismiss any active reply overlay state (called from Web Desktop `window.baize.dismissReply()`).
+    pub fn dismiss_reply(&mut self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.reply_body = None;
+            st.prompt_echo = None;
+            st.live_line = None;
+            st.dirty = true;
+        }
+    }
+
+    /// Live JSON telemetry + voice + reply snapshot pushed to fullscreen Web Desktop (`window.baize.sys()`).
+    pub fn web_sys_snapshot(&self, time: &str, date: &str, boot_net_ok: bool) -> serde_json::Value {
+        let net = live_net_ok(boot_net_ok, &self.net_warn_path);
+        let (busy, prompt_echo, reply_body, live_line) = self
+            .shared
+            .lock()
+            .map(|st| {
+                (
+                    st.busy,
+                    st.prompt_echo.clone().unwrap_or_default(),
+                    st.reply_body.clone().unwrap_or_default(),
+                    st.live_line.clone().unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        let persona_label = self
+            .voice_status
+            .as_ref()
+            .map(|v| v.wake_word.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.cfg.theme.title.clone());
+        let wake_word = persona_label.clone();
+        let voice_state = self
+            .voice_status
+            .as_ref()
+            .map(|v| v.state.as_str())
+            .unwrap_or("standby");
+        let voice_mode = self
+            .voice_status
+            .as_ref()
+            .map(|v| v.mode.as_str())
+            .unwrap_or("wake");
+        serde_json::json!({
+            "time": time,
+            "date": date,
+            "battery_pct": self.telemetry.battery_pct,
+            "charging": self.telemetry.charging,
+            "net": net,
+            "knowledge_count": self.telemetry.knowledge_count,
+            "today_turns": self.telemetry.today_turns,
+            "model_tag": self.telemetry.model_tag,
+            "persona_label": persona_label,
+            "wake_word": wake_word,
+            "voice_state": voice_state,
+            "voice_mode": voice_mode,
+            "busy": busy,
+            "prompt_echo": prompt_echo,
+            "reply_body": reply_body,
+            "live_line": live_line,
+        })
+    }
+
     fn poll_voice_state(&mut self) -> bool {
         let due = self
             .last_voice_state_check
@@ -3151,13 +3262,15 @@ impl PhoneShellRuntime {
             return;
         }
         // 0-LLM 极速本地快车道（借鉴 dsh-skydive-win/instant.mjs）：纯本机可立即完成的
-        // 独立短指令（字号/风格/明暗/时间/电量/朗读开关）<20ms 直接生效，不走大模型。
-        if let Some((reply, should_speak)) = self.try_instant_local_command(trimmed) {
+        // 独立短指令（字号/风格/明暗/时间/电量/朗读开关/打开或退出已有微应用）<20ms 直接生效，不走大模型。
+        if let Some((reply, should_speak, show_sheet)) = self.try_instant_local_command_ex(trimmed) {
             if let Ok(mut st) = self.shared.lock() {
                 st.prompt_echo = Some(trimmed.to_string());
                 st.live_line = Some(reply.clone());
-                if !self.cfg.layout.has_chat_feed() {
+                if show_sheet && !self.cfg.layout.has_chat_feed() {
                     st.reply_body = Some(reply.clone());
+                } else {
+                    st.reply_body = None;
                 }
                 st.dirty = true;
             }
@@ -3188,6 +3301,78 @@ impl PhoneShellRuntime {
             format!("「{short}」")
         };
         self.trigger_prompt_inner(None, &label, trimmed, true);
+    }
+
+    /// 0-LLM 本地快车道：返回 `(reply, should_speak, show_reply_sheet)`。
+    pub fn try_instant_local_command_ex(&mut self, raw: &str) -> Option<(String, bool, bool)> {
+        let clean: String = raw
+            .chars()
+            .filter(|c| {
+                !c.is_whitespace()
+                    && !matches!(c, '，' | ',' | '。' | '.' | '！' | '!' | '？' | '?' | '、')
+            })
+            .collect();
+        if clean.is_empty() || clean.chars().count() > 14 {
+            return None;
+        }
+
+        // 0a. 极速退出当前微应用 / 恢复主屏（写 /home/ui/.open_app -> DitingHost::poll 毫秒级关闭）
+        if matches!(
+            clean.as_str(),
+            "恢复主屏" | "回到主屏" | "回主屏" | "返回主屏" | "退出游戏" | "关闭游戏" | "退出微应用" | "退出应用"
+        ) {
+            self.write_open_app_signal(&json!({ "close": true }));
+            return Some(("已回到主屏。".into(), true, false));
+        }
+
+        // 0b. 极速打开已安装微应用（如「打开数独」「玩数独」「打开极速飞车」「数独」；
+        //     仅当明确是打开/玩/直接叫名且不含「做/写/改/加/删」创作动词时走 0-LLM 秒开）
+        let is_create_or_edit = ["做", "写", "改", "换", "删", "去", "加", "造", "新"]
+            .iter()
+            .any(|k| clean.contains(k));
+        if !is_create_or_edit {
+            let target_name = clean
+                .strip_prefix("打开")
+                .or_else(|| clean.strip_prefix("玩一下"))
+                .or_else(|| clean.strip_prefix("玩个"))
+                .or_else(|| clean.strip_prefix("玩"))
+                .or_else(|| clean.strip_prefix("启动"))
+                .or_else(|| clean.strip_prefix("进入"))
+                .unwrap_or(clean.as_str())
+                .trim_end_matches("小游戏")
+                .trim_end_matches("游戏");
+            if !target_name.is_empty() && target_name.chars().count() >= 2 {
+                let fresh = PhoneUiConfig::load(&self.home_dir);
+                if let Some(act) = fresh.actions.iter().find(|a| {
+                    !a.app.is_empty()
+                        && (a.label == target_name
+                            || a.app.eq_ignore_ascii_case(target_name)
+                            || a.label.contains(target_name)
+                            || target_name.contains(&a.label))
+                }) {
+                    let app_id = act.app.clone();
+                    let label = act.label.clone();
+                    self.cfg = fresh;
+                    self.write_open_app_signal(&json!({ "app": app_id, "title": label }));
+                    return Some((format!("正在打开{label}。"), true, false));
+                }
+            }
+        }
+
+        self.try_instant_local_command(raw)
+            .map(|(msg, speak)| (msg, speak, true))
+    }
+
+    fn write_open_app_signal(&self, payload: &Value) {
+        let ui_dir = self.home_dir.join("ui");
+        let _ = fs::create_dir_all(&ui_dir);
+        let tmp = ui_dir.join(".open_app.tmp");
+        let dst = ui_dir.join(".open_app");
+        if let Ok(s) = serde_json::to_string(payload) {
+            if fs::write(&tmp, s.as_bytes()).is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        }
     }
 
     /// 0-LLM 本地快车道：仅匹配独立短指令（≤14 字且不含多步连接词），直接修改
@@ -4193,5 +4378,81 @@ prompt = "游戏"
         assert!(!rt.is_reply_overlay_open(), "dismiss pill always closes modal");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phone_ui_auto_discovers_apps_and_voice_launches_without_llm() {
+        let dir = std::env::temp_dir().join(format!("baize-app-disc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let voice_dir = dir.join("voice");
+        fs::create_dir_all(dir.join("ui/apps/racing")).unwrap();
+        fs::create_dir_all(dir.join("ui/apps/sudoku")).unwrap();
+        fs::create_dir_all(&voice_dir).unwrap();
+        fs::write(
+            dir.join("ui/actions.toml"),
+            "[[action]]\nkey = \"brief\"\nlabel = \"读晨报\"\nprompt = \"读晨报\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ui/apps/racing/index.html"),
+            "<!doctype html><html><head><title>极速飞车 · baize</title></head><body>ok</body></html>",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ui/apps/sudoku/index.html"),
+            "<!doctype html><html><head><title>数独 · baize</title></head><body>ok</body></html>",
+        )
+        .unwrap();
+
+        // Positive 1: PhoneUiConfig::load auto-discovers apps not manually listed in actions.toml
+        let cfg = PhoneUiConfig::load(&dir);
+        assert!(cfg.actions.iter().any(|a| a.app == "racing" && a.label == "极速飞车"));
+        assert!(cfg.actions.iter().any(|a| a.app == "sudoku" && a.label == "数独"));
+
+        // Positive 2: instant voice command "打开极速飞车" writes .open_app without LLM
+        let mut rt = PhoneShellRuntime::with_paths(
+            dir.clone(),
+            dir.join("missing.sock"),
+            dir.join("net-warn"),
+            voice_dir.clone(),
+        );
+        let (msg, speak, show_sheet) = rt
+            .try_instant_local_command_ex("打开极速飞车")
+            .expect("instant app launch");
+        assert!(speak && !show_sheet && msg.contains("极速飞车"));
+        let sig = fs::read_to_string(dir.join("ui/.open_app")).unwrap();
+        assert!(sig.contains("\"racing\""));
+
+        // Positive 3: "恢复主屏" emits close signal
+        let (msg, _, _) = rt
+            .try_instant_local_command_ex("恢复主屏")
+            .expect("instant close");
+        assert!(msg.contains("主屏"));
+        let sig2 = fs::read_to_string(dir.join("ui/.open_app")).unwrap();
+        assert!(sig2.contains("\"close\":true"));
+
+        // Negative: creation request "做一个极速飞车游戏" MUST NOT hijack to instant launch (must go to LLM)
+        assert!(rt.try_instant_local_command_ex("做一个极速飞车游戏").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Extract clean short title from an app's `index.html` (`<title>极速飞车 · baize</title>` -> `"极速飞车"`).
+pub(crate) fn extract_html_title(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let lower = raw.to_ascii_lowercase();
+    let start = lower.find("<title>")? + 7;
+    let end = lower[start..].find("</title>")? + start;
+    let title = raw.get(start..end)?.trim();
+    let clean = title
+        .split(['·', '|', '-', '—'])
+        .next()
+        .unwrap_or(title)
+        .trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.chars().take(8).collect())
     }
 }

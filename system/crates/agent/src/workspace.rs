@@ -327,7 +327,11 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
   - `wake_aliases = [\"百择\", \"白则\", ...]`（改名时请顺手填入 3~6 个常见中文同音近音字，大幅提升离线语音唤醒率！）\n\
   - `awake_window_secs = 10`（单喊唤醒词后的免唤醒聆听秒数，3..60）、`followup_window_secs = 0`（回复播报完后是否自动延续聆听秒数）、`auto_speak = true|false`\n\
   - 当主人说「以后叫你 XX」「把唤醒词改成 XX」「给你改名叫 XX」时，请同时用 `ui_write` 更新 `voice.toml`（写入新 `wake_words` 与同音 `wake_aliases`）和 `theme.toml` 的 `persona_label` / `title`（保留原有 `style`/`accent`/`font_scale`）。\n\
-- `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎的离线 HTML+CSS+JS 自由整屏或微应用（如数独）。注意：**严禁**通过 `bash` 调用旧版 `http://127.0.0.1:8089/open` 或写入 `/run/diting/show.html`，旧面板会抢占 Phone Shell 屏幕导致黑屏；一切主屏改造只写 `/home/ui/*.toml`。\n\n\
+- `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎（`/run/diting-ui.sock` 已就绪）的离线 HTML+CSS+JS 自由整屏或交互微应用（如数独、2048、游戏厅）：\n\
+  - 调用 `ui_write` 写入 `apps/<id>/index.html` 时，系统会自动跑 `diting ui-check --sandbox` 机检，通过后**自动弹出上屏**并自动收入主屏按钮区（无需手动改 `actions.toml`）；若 `ui-check` 报错会自动回滚并返回错误细节，请立刻修复后再写！\n\
+  - 要打开已有微应用或从微应用退回主屏，直接 `ui_write` 写入 `.open_app`：`{\"app\":\"sudoku\"}` 或 `{\"close\":true}`，无需重写 HTML。\n\
+  - **真机渲染注意**：精简 Linux 手机缺系统 Emoji 字库，界面图标请使用**内联 `<svg>`** 或纯中文/ASCII，**不要依赖 Emoji**；Canvas 尺寸直接用固定 `width`/`height` 属性或 `window.innerWidth`，避免在首屏内联脚本里反复读容器 `clientWidth`/`getBoundingClientRect` 与 `getContext('2d')` 交错。\n\
+  - **严禁**通过 `bash` 调用旧版 `http://127.0.0.1:8089/open` 或写入 `/run/diting/show.html`，旧面板会抢占 Phone Shell 屏幕导致黑屏。\n\n\
 ## LOCAL RUNTIME & VOICE STYLE\n\n\
 - 本机为精简嵌入式 Linux（无 `curl`，busybox `awk`/`wget` 不可靠）；凡需 HTTP/天气/网页抓取或 JSON 处理，请直接调用 `/var/bin/python3`（标准库 `urllib.request` / `json`），一次直出不试错。\n\
 - 手机语音来自离线中文 ASR（SenseVoice），偶尔有同音近音偏差（常见映射：白泽←百择/白则、界面←基面/镜面、字号←姿势/字耗、数独←速读/速度、禅意大时钟←禅艺大师中/禅一档时钟、晨报←城堡）。请按拼音与手机上下文自动纠偏理解（例如用户说「做一个速读/速度小游戏」大概率是要「数独游戏」），不死抠字面。\n\

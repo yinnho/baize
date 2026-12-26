@@ -1,0 +1,22 @@
+/* baize Web Desktop Design Tokens — 0-LLM hot-swappable skin layer */
+:root {
+  --bg: #070a10;
+  --bg-glow-1: rgba(34, 211, 238, 0.22);
+  --bg-glow-2: rgba(168, 85, 247, 0.18);
+  --surface: rgba(17, 24, 39, 0.78);
+  --surface-strong: rgba(20, 28, 44, 0.94);
+  --border: rgba(255, 255, 255, 0.12);
+  --border-accent: rgba(34, 211, 238, 0.42);
+  --ink: #f8fafc;
+  --ink-sub: #cbd5e1;
+  --dim: #7c8aa5;
+  --accent: #22d3ee;
+  --accent2: #818cf8;
+  --ok: #34d399;
+  --warn: #f59e0b;
+  --danger: #ef4444;
+  --radius-lg: 34px;
+  --radius-md: 24px;
+  --radius-squircle: 44px;
+  --font-scale: 1;
+}
