@@ -3,7 +3,6 @@
 //! Stateless async functions wrapping all iLink endpoints at `ilinkai.weixin.qq.com`.
 
 use base64::Engine;
-use rand::Rng;
 use reqwest::{header::HeaderMap, Client};
 use std::time::Duration;
 use crate::vocab::{CarrierError, CarrierResult};
@@ -22,7 +21,7 @@ fn ilink_headers(bot_token: Option<&str>) -> HeaderMap {
     h.insert("iLink-App-ClientVersion", client_ver.parse().unwrap());
 
     // X-WECHAT-UIN: random uint32 -> decimal string -> base64
-    let uin = rand::thread_rng().gen::<u32>();
+    let uin = rand::random::<u32>();
     let encoded = base64::engine::general_purpose::STANDARD.encode(uin.to_string());
     h.insert("X-WECHAT-UIN", encoded.parse().unwrap());
 

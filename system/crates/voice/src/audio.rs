@@ -79,6 +79,7 @@ pub fn vol() -> u8 {
 }
 
 /// ±delta 钳 20-100，写 VOL_FILE 持久，返回新值。
+#[allow(dead_code)]
 pub fn adjust_vol(delta: i32) -> u8 {
     let v = clamp_vol(vol() as i32 + delta);
     VOL.store(v, Ordering::Relaxed);
@@ -2048,13 +2049,15 @@ mod tests {
         // D14：地板值来自 device.toml——host 读真档案（本 crate 唯一进 hwd
         // 的测试，env 无竞态）。红皮档案 volume_min=20：键调/文件都不能把
         // 纯语音产品调成哑巴（2026-09-03 收据）
-        std::env::set_var(
-            "AGINX_DEVICE_TOML",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../devices/redfin/device.toml" // D14-exempt: reads the real profile
-            ),
-        );
+        unsafe {
+            std::env::set_var(
+                "AGINX_DEVICE_TOML",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../devices/redfin/device.toml" // D14-exempt: reads the real profile
+                ),
+            );
+        }
         assert_eq!(clamp_vol(0), 20);
         assert_eq!(clamp_vol(-30), 20);
         assert_eq!(clamp_vol(19), 20);

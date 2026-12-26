@@ -656,7 +656,7 @@ mod tests {
     #[test]
     fn join_failure_writes_nothing() {
         let root = tmp("aginx-pair-apply-fail");
-        let mut p = paths(&root);
+        let p = paths(&root);
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&p.net_join, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(&p.net_join, "#!/bin/sh\nexit 1\n").unwrap();
@@ -691,7 +691,7 @@ mod tests {
         // 2026-09-09 蛋首配回归：net-join 装完钥匙但 iface 无地址时，必须
         // 走 udhcpc 租约腿；租约不来仍不落 wifi.conf。
         let root = tmp("aginx-pair-apply-dhcp");
-        let mut p = paths(&root);
+        let p = paths(&root);
         // ip 永不报地址 → 租约腿必走；udhcpc 打标证自己被叫过
         fs::write(&p.ip, "#!/bin/sh\nexit 0\n").unwrap();
         fs::write(&p.udhcpc, format!("#!/bin/sh\ntouch {}\nexit 0\n", root.join("udhcpc.ran").display())).unwrap();

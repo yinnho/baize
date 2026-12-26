@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn mode_gate_errors_match_upstream_copy() {
-        let db = tempfile::tempdir().unwrap().into_path().join("gate.db");
+        let db = tempfile::tempdir().unwrap().keep().join("gate.db");
         let ctx = crate::default_identity();
         let r = memory_tree(&serde_json::json!({}), &ctx, Some(&db));
         let msg = match r {

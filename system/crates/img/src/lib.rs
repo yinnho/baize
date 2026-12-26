@@ -17,7 +17,7 @@
 use std::io::Cursor;
 use std::os::raw::{c_uchar, c_uint, c_ulong, c_void};
 
-extern "C" {
+unsafe extern "C" {
     fn aginx_img_decode(
         data: *const c_uchar,
         len: c_ulong,

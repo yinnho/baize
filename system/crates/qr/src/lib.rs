@@ -482,7 +482,7 @@ mod tests {
         let blacks: usize = qr_luma
             .iter()
             .zip(&bin)
-            .filter(|(&src, &b)| src == 0 && b == 0)
+            .filter(|(src, b)| **src == 0 && **b == 0)
             .count();
         let total_black: usize = qr_luma.iter().filter(|&&v| v == 0).count();
         assert!(

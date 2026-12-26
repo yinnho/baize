@@ -405,20 +405,24 @@ mod tests {
         let _g = testkit::env_lock();
         let saved_home = std::env::var_os("AGINX_HOME");
         let saved_carrier = std::env::var_os("AGINX_CARRIER_HOME");
-        std::env::set_var("AGINX_HOME", "/tmp/a");
-        std::env::set_var("AGINX_CARRIER_HOME", "/tmp/b");
-        assert_eq!(home_dir(), PathBuf::from("/tmp/a"));
-        std::env::remove_var("AGINX_HOME");
-        assert_eq!(home_dir(), PathBuf::from("/tmp/b"));
-        std::env::remove_var("AGINX_CARRIER_HOME");
-        assert_eq!(home_dir(), PathBuf::from("/home"));
-        match saved_home {
-            Some(v) => std::env::set_var("AGINX_HOME", v),
-            None => std::env::remove_var("AGINX_HOME"),
+        unsafe {
+            std::env::set_var("AGINX_HOME", "/tmp/a");
+            std::env::set_var("AGINX_CARRIER_HOME", "/tmp/b");
         }
-        match saved_carrier {
-            Some(v) => std::env::set_var("AGINX_CARRIER_HOME", v),
-            None => std::env::remove_var("AGINX_CARRIER_HOME"),
+        assert_eq!(home_dir(), PathBuf::from("/tmp/a"));
+        unsafe { std::env::remove_var("AGINX_HOME") };
+        assert_eq!(home_dir(), PathBuf::from("/tmp/b"));
+        unsafe { std::env::remove_var("AGINX_CARRIER_HOME") };
+        assert_eq!(home_dir(), PathBuf::from("/home"));
+        unsafe {
+            match saved_home {
+                Some(v) => std::env::set_var("AGINX_HOME", v),
+                None => std::env::remove_var("AGINX_HOME"),
+            }
+            match saved_carrier {
+                Some(v) => std::env::set_var("AGINX_CARRIER_HOME", v),
+                None => std::env::remove_var("AGINX_CARRIER_HOME"),
+            }
         }
     }
 }

@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn live_child_killed_after_grace_and_fully_reaped() {
-        let mut c = Command::new("sleep").arg("30").spawn().unwrap();
+        let c = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = c.id();
         let t0 = Instant::now();
         reap_detached_child(c, Duration::from_millis(150));

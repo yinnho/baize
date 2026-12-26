@@ -2,4 +2,5 @@
 home/traces/
 home/sessions/
 system/target/
+system/crates/bare/target/
 system/out/

@@ -38,7 +38,7 @@ fn scan() -> Vec<Ap> {
         .arg("wlan0")
         .output()
         .expect("run nlscan");
-    let mut aps: Vec<Ap> = String::from_utf8_lossy(&out.stdout)
+    let aps: Vec<Ap> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {
             let (mac, ch, dbm_s, ssid) = fields(l)?;

@@ -2,6 +2,7 @@
 name = "aginx-agent"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "aginx-agent — L1 系统原生 Agent 内核（NATIVE-AGENT.md / SHELL.md 统一后端）"

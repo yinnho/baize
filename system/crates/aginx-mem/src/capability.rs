@@ -1039,15 +1039,17 @@ struct TempEnvVar {
 impl TempEnvVar {
     fn set(key: &'static str, val: &str) -> Self {
         let old = std::env::var_os(key);
-        std::env::set_var(key, val);
+        unsafe { std::env::set_var(key, val) };
         Self { key, old }
     }
 }
 impl Drop for TempEnvVar {
     fn drop(&mut self) {
-        match &self.old {
-            Some(v) => std::env::set_var(self.key, v),
-            None => std::env::remove_var(self.key),
+        unsafe {
+            match &self.old {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
         }
     }
 }
@@ -1508,7 +1510,7 @@ mod tests {
         let home = tmp.path();
         write_gate(home, false);
         // clear env override
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         let err = capability_propose(
             &json!({
                 "name": "demo",
@@ -1531,7 +1533,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let home = tmp.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
 
         let out = capability_propose(
             &json!({
@@ -1573,7 +1575,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let home = tmp.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         let face = home.join("workflows").join("weather");
         std::fs::create_dir_all(face.join("flows")).unwrap();
         std::fs::write(face.join("AGENTS.md"), "# weather\n").unwrap();
@@ -1615,7 +1617,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let home = tmp.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         let err = capability_propose(
             &json!({"name": "x", "tier": "L3", "trigger": "T3", "body": "nope", "evidence": "e"}),
             Some(home),
@@ -1642,7 +1644,7 @@ mod tests {
     #[test]
     fn missing_gate_file_defaults_off() {
         let tmp = tempdir().unwrap();
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         assert!(!gate_enabled(tmp.path()));
     }
 
@@ -1651,7 +1653,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let home = tmp.path();
         write_gate(home, false); // 闸关仍可 review
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         std::fs::write(
             home.join("workflows.md"),
             "# workflows\n\n- `weather`: 天气 —— 查上海天气与出行\n",
@@ -1682,7 +1684,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let home = tmp.path();
         write_gate(home, false);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         std::fs::write(home.join("workflows.md"), "# workflows\n\n").unwrap();
 
         let out = capability_t1_review(
@@ -1704,7 +1706,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let home = tmp.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         std::fs::write(
             home.join("workflows.md"),
             "- `weather`: 天气 —— 查天气\n",
@@ -1866,7 +1868,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let home = dir.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         // pre-seed roster — must stay byte-identical
         let roster_body = "# workflows\n\n- `weather`: 天气 —— 查天气\n";
         std::fs::write(home.join("workflows.md"), roster_body).unwrap();
@@ -1917,7 +1919,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let home = dir.path();
         write_gate(home, false);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         let err = capability_materialize_l2(
             &json!({"name": "x", "steps": ["a", "b"], "body": "b"}),
             Some(home),
@@ -1942,7 +1944,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let home = dir.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         let err = capability_propose(
             &json!({"name": "empty", "tier": "L2", "trigger": "T3", "evidence": "e"}),
             Some(home),
@@ -1958,7 +1960,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let home = dir.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         // L2 face
         materialize_l2(
             home,
@@ -1995,10 +1997,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let home = dir.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         let data = home.join("gw-data");
         std::fs::create_dir_all(&data).unwrap();
-        std::env::set_var("AGINX_DATA_DIR", &data);
+        unsafe { std::env::set_var("AGINX_DATA_DIR", &data) };
 
         materialize_l2(
             home,
@@ -2048,7 +2050,7 @@ mod tests {
         assert!(home.join("workflows/ore-lookup/AGENTS.md").is_file());
         assert!(!toml.is_file());
 
-        std::env::remove_var("AGINX_DATA_DIR");
+        unsafe { std::env::remove_var("AGINX_DATA_DIR") };
     }
 
     #[tokio::test]
@@ -2057,10 +2059,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let home = dir.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         let data = home.join("gw-data");
         std::fs::create_dir_all(&data).unwrap();
-        std::env::set_var("AGINX_DATA_DIR", &data);
+        unsafe { std::env::set_var("AGINX_DATA_DIR", &data) };
         materialize_l2(
             home,
             "demo-face",
@@ -2092,7 +2094,7 @@ mod tests {
         .await
         .unwrap();
         assert!(out.contains("L3 registered"), "{out}");
-        std::env::remove_var("AGINX_DATA_DIR");
+        unsafe { std::env::remove_var("AGINX_DATA_DIR") };
     }
 
     #[tokio::test]
@@ -2101,7 +2103,7 @@ mod tests {
         let home = dir.path();
         // home gate OFF
         write_gate(home, false);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         // face with self_growth on — must not open persist
         let face = home.join("workflows/demo");
         std::fs::create_dir_all(&face).unwrap();
@@ -2127,7 +2129,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let home = dir.path();
         write_gate(home, true);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         let face = home.join("workflows/demo");
         std::fs::create_dir_all(&face).unwrap();
         std::fs::write(face.join("capability-persist.toml"), "enabled = false\n").unwrap();
@@ -2141,7 +2143,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let home = dir.path();
         write_gate(home, false);
-        std::env::remove_var("CAPABILITY_PERSIST_ENABLED");
+        unsafe { std::env::remove_var("CAPABILITY_PERSIST_ENABLED") };
         let face = home.join("workflows/demo");
         std::fs::create_dir_all(&face).unwrap();
         std::fs::write(

@@ -2,6 +2,7 @@
 name = "aginx-file"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "aginx-file - 文件工具 CLI（D3 批2 文件工具外置成包；2026-09-26 D13 改名，原 agf）"

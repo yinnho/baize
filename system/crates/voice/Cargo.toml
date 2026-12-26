@@ -2,6 +2,7 @@
 name = "aginx-voice"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 # M42a→N4②b：语音对话守护（D13 改姓 aginx-voice）。

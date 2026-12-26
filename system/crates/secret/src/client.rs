@@ -67,9 +67,9 @@ mod tests {
         // AGINX_SECRET_SOCKET wins when set; the default is the boot socket.
         let d = testkit::tmp("aginx-secret-client-sock");
         let s = d.join("s.sock");
-        std::env::set_var("AGINX_SECRET_SOCKET", &s);
+        unsafe { std::env::set_var("AGINX_SECRET_SOCKET", &s) };
         assert_eq!(default_socket(), s);
-        std::env::remove_var("AGINX_SECRET_SOCKET");
+        unsafe { std::env::remove_var("AGINX_SECRET_SOCKET") };
         assert_eq!(default_socket(), PathBuf::from("/run/aginx/secret.sock"));
     }
 }

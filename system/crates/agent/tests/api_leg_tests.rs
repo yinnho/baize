@@ -104,8 +104,10 @@ async fn d17_execute_spawns_isolated_aginx_api_bridge() {
     perms.set_mode(0o755);
     fs::set_permissions(&mock_bin, perms).unwrap();
 
-    std::env::set_var("AGINX_API_BIN", &mock_bin);
-    std::env::set_var("AGINXBRAIN_API_KEY", "sk-must-not-leak-to-api-leg");
+    unsafe {
+        std::env::set_var("AGINX_API_BIN", &mock_bin);
+        std::env::set_var("AGINXBRAIN_API_KEY", "sk-must-not-leak-to-api-leg");
+    }
 
     let ws = Workspace::load(tmp.path(), "system");
     let out = execute_tool(
@@ -116,7 +118,7 @@ async fn d17_execute_spawns_isolated_aginx_api_bridge() {
     .await
     .unwrap();
 
-    std::env::remove_var("AGINX_API_BIN");
+    unsafe { std::env::remove_var("AGINX_API_BIN") };
 
     assert!(out.content.contains("run weixin_mp_draft_add"));
     assert!(out.content.contains("--channel weixin-oa"));

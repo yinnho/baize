@@ -87,11 +87,11 @@ mod tests {
     fn roundtrip_cache() {
         let _g = testkit::env_lock();
         let d = tempfile::tempdir().unwrap();
-        std::env::set_var("AGINX_API_TOKEN_CACHE", d.path());
+        unsafe { std::env::set_var("AGINX_API_TOKEN_CACHE", d.path()) };
         put_cached("weixin-oa:test", "tok-abc", 7200, 200);
         assert_eq!(get_cached("weixin-oa:test").as_deref(), Some("tok-abc"));
         invalidate("weixin-oa:test");
         assert!(get_cached("weixin-oa:test").is_none());
-        std::env::remove_var("AGINX_API_TOKEN_CACHE");
+        unsafe { std::env::remove_var("AGINX_API_TOKEN_CACHE") };
     }
 }

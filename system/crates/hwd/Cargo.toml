@@ -2,6 +2,7 @@
 name = "hwd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "device profile reader — the single legal source of machine facts (D14)"
 

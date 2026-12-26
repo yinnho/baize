@@ -2,6 +2,7 @@
 name = "aginx-qr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "QR decode from a camera JPEG (M42b) — pure-Rust quircs + aginx-img"
 
@@ -29,12 +30,11 @@ jpeg = ["decode", "dep:aginx-img"]
 # quircs：纯 Rust quirc 移植（自带 num-traits/num-derive/thiserror，均纯 Rust）
 quircs = { version = "0.10", optional = true }
 aginx-img = { path = "../img", optional = true }
-# D14: decode 档的自钉核列表（[affinity] ui_cores）——lib 档零依赖不受累
-hwd = { path = "../hwd", optional = true }
 
-# M47⑤t: A55 自钉（sched_setaffinity）——设备面专用，host 测试面不拉
+# M47⑤t: A55 自钉（sched_setaffinity + hwd [affinity] ui_cores）——设备面专用，host 测试面不拉
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
+hwd = { path = "../hwd", optional = true }
 
 [dev-dependencies]
 qrcodegen = "1"

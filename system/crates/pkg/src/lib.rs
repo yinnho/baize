@@ -2247,9 +2247,9 @@ mod tests {
         install_file(&p, "dup", &tar_neu, &sha_neu).unwrap();
         assert_eq!(read_version(&p, "dup").as_deref(), Some("0.2.7"));
         // positive bypass: explicit downgrade
-        std::env::set_var("AGINX_PKG_ALLOW_DOWNGRADE", "1");
+        unsafe { std::env::set_var("AGINX_PKG_ALLOW_DOWNGRADE", "1") };
         install_file(&p, "dup", &tar_old, &sha_old).unwrap();
-        std::env::remove_var("AGINX_PKG_ALLOW_DOWNGRADE");
+        unsafe { std::env::remove_var("AGINX_PKG_ALLOW_DOWNGRADE") };
         assert_eq!(read_version(&p, "dup").as_deref(), Some("0.2.3"));
     }
 
@@ -2428,7 +2428,7 @@ mod tests {
         let sha = sha256_hex(b"NEWBIN");
         let m = root.join("m");
         fs::write(&m, format!("tool http://x/{sha} {sha} opt 1.0\n")).unwrap();
-        std::env::set_var("DLPAY", payload.display().to_string());
+        unsafe { std::env::set_var("DLPAY", payload.display().to_string()) };
         fs::create_dir_all(&p.dldir).unwrap();
         fetch_install(&p, &parse_manifest(&fs::read_to_string(&m).unwrap()).unwrap()[0].clone()).unwrap();
         assert!(p.bindir.join("tool").is_file());
@@ -2446,7 +2446,7 @@ mod tests {
         let m2 = root.join("m2");
         fs::write(&m2, format!("other http://x/{sha} {sha} opt 1.0\n")).unwrap();
         let out = cmd_repair(&p, Some(&m2), "irrelevant", true).unwrap();
-        std::env::remove_var("DLPAY");
+        unsafe { std::env::remove_var("DLPAY") };
         assert_eq!(out.pending.len(), 1);
         assert!(out.pending[0].contains("not in manifest"));
     }

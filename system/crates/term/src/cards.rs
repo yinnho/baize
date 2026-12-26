@@ -22,6 +22,7 @@ pub struct Card {
     pub source: String,
     /// 刀4 页=会话：页上按住续话的路由靶（化身名；空=cron 产物，续话落
     /// 母体）。voice 出页时写；老卡/第三方卡没有此字段=空。
+    #[allow(dead_code)]
     pub session: String,
 }
 

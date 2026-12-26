@@ -120,7 +120,7 @@ mod tests {
     fn tmp(tag: &str) -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
         let g = testkit::env_lock();
         let d = testkit::tmp(&format!("aginx-done-{tag}"));
-        std::env::set_var("AGINX_DONE_DIR", &d);
+        unsafe { std::env::set_var("AGINX_DONE_DIR", &d) };
         (g, d)
     }
 

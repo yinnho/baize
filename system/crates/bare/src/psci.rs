@@ -40,20 +40,16 @@ pub fn cpu_on(target: u64, entry: u64, ctx: u64) -> i64 {
 pub fn smc_ret2(fnid: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> (i64, u64) {
     let mut x0: i64 = fnid as i64;
     let mut x1 = a1;
-    let mut x2 = a2;
-    let mut x3 = a3;
-    let mut x4 = a4;
-    let mut x5 = a5;
     loop {
         unsafe {
             core::arch::asm!(
                 "smc #0",
                 inout("x0") x0,
                 inout("x1") x1,
-                inout("x2") x2,
-                inout("x3") x3,
-                inout("x4") x4,
-                inout("x5") x5,
+                inout("x2") a2 => _,
+                inout("x3") a3 => _,
+                inout("x4") a4 => _,
+                inout("x5") a5 => _,
                 lateout("x6") _,
                 lateout("x7") _,
                 options(nostack),
@@ -64,10 +60,6 @@ pub fn smc_ret2(fnid: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> (i64,
         }
         x0 = fnid as i64;
         x1 = a1;
-        x2 = a2;
-        x3 = a3;
-        x4 = a4;
-        x5 = a5;
     }
     (x0, x1)
 }

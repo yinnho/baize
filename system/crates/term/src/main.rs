@@ -861,6 +861,7 @@ impl VoiceView {
     /// Same RGW1 frame, aspect-fit letterbox (the still JPEG path). The
     /// fullscreen 565 blit stretches 4:3 onto 19:9 and the viewfinder
     /// looked warped while the captured photo did not.
+    #[allow(dead_code)]
     fn blit_eye_letterbox(&self, pix: &mut [u32], pitch: usize, dw: usize, dh: usize) -> bool {
         let bytes = &self.raw_buf;
         if bytes.len() < 12 {
@@ -982,6 +983,7 @@ fn blit_565_cover(
     }
 }
 
+#[allow(dead_code)]
 fn fit_rect(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usize, usize, usize) {
     let (fw, fh) = if sw * dh < sh * dw {
         (sw * dh / sh, dh)
@@ -2141,6 +2143,7 @@ struct CamSession {
     child: std::process::Child,
     snap_at: Option<std::time::SystemTime>,
     af_box: Option<(i32, i32, Instant)>,
+    #[allow(dead_code)]
     since: Instant,
 }
 
@@ -2576,13 +2579,15 @@ fn host_panel() -> (usize, usize) {
     if std::env::var_os(hwd::DEVICE_TOML_ENV).is_none()
         && !std::path::Path::new(hwd::DEVICE_TOML_PATH).exists()
     {
-        std::env::set_var(
-            hwd::DEVICE_TOML_ENV,
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../devices/redfin/device.toml" // D14-exempt: committed real profile
-            ),
-        );
+        unsafe {
+            std::env::set_var(
+                hwd::DEVICE_TOML_ENV,
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../devices/redfin/device.toml" // D14-exempt: committed real profile
+                ),
+            );
+        }
     }
     let p = &hwd::load_or_exit().panel;
     (p.width as usize, p.height as usize)

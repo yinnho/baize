@@ -255,7 +255,7 @@ async fn bash_strips_sensitive_env_vars() {
     let tmp = TempDir::new().unwrap();
     let ws = Workspace::load(tmp.path(), "system");
 
-    std::env::set_var("AGINXBRAIN_API_KEY", "sk-super-secret-unit-test");
+    unsafe { std::env::set_var("AGINXBRAIN_API_KEY", "sk-super-secret-unit-test") };
     let out = execute_tool(&ws, "bash", &json!({ "command": "env" }))
         .await
         .unwrap();

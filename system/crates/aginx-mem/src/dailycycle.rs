@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn day_materializes_and_flags_empty_activity() {
         let t = tree();
-        std::env::set_var("AGINX_MEM_DAY_ROOT", t.path());
+        unsafe { std::env::set_var("AGINX_MEM_DAY_ROOT", t.path()) };
         let roots = Roots::from_env();
         // 造一个 codex 会话：/root 世界当天一回合。
         let sess = roots.p("/root/.codex/sessions/2026/10/10");
@@ -457,7 +457,7 @@ mod tests {
         // 空跑日：无会话无晨报无研究轮。
         let m2 = futures_block_on(gather_materials(&roots, &ws, "2026-10-09"));
         assert!(!m2.unwrap()["activity"].as_bool().unwrap());
-        std::env::remove_var("AGINX_MEM_DAY_ROOT");
+        unsafe { std::env::remove_var("AGINX_MEM_DAY_ROOT") };
     }
 
     #[test]

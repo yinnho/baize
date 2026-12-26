@@ -26,6 +26,7 @@ const FONT_PATH: &str = "/usr/share/fonts/agterm-cjk.otf";
 // land under /var/lib/aginx/pkgfiles/<name>/.
 const PKGFILES_FONT_PATH: &str =
     "/var/lib/aginx/pkgfiles/aginx-term/share/fonts/agterm-cjk.otf";
+#[allow(dead_code)]
 const HOST_DEV_FONT_PATH: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../rootfs/usr/share/fonts/agterm-cjk.otf");
 const CACHE_CAP: usize = 2048;

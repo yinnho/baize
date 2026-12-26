@@ -36,7 +36,6 @@ mod screen;
 mod wake;
 
 use protocol::{Act, CallEnd, Ev, NetState, Out, PowerAction, Vm};
-use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};

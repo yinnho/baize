@@ -2,6 +2,7 @@
 name = "aginx-net-wizard"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "AginxOS first-boot Wi-Fi setup wizard — scan, pick AP, enter password"
 publish = false

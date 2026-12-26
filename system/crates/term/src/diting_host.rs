@@ -2457,7 +2457,7 @@ mod tests {
         fs::create_dir_all(dir.join("ui/apps")).unwrap();
 
         // Point DITING_BIN at nonexistent path so host unit test exercises pure staging/parsing
-        std::env::set_var("DITING_BIN", "/nonexistent/diting-test-skip");
+        unsafe { std::env::set_var("DITING_BIN", "/nonexistent/diting-test-skip") };
 
         // Positive: valid base64 HTML payload ("<html><title>2048</title><body>hi</body></html>")
         let payload = "BAIZEAPP1:game2048:2048方块:PGh0bWw+PHRpdGxlPjIwNDg8L3RpdGxlPjxib2R5PmhpPC9ib2R5PjwvaHRtbD4=";
@@ -2473,7 +2473,7 @@ mod tests {
         assert!(install_app_from_qr(&dir, bad).is_err());
         assert!(!dir.join("ui/escape").exists());
 
-        std::env::remove_var("DITING_BIN");
+        unsafe { std::env::remove_var("DITING_BIN") };
         let _ = fs::remove_dir_all(&dir);
     }
 

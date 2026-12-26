@@ -228,11 +228,13 @@ impl<R: BlockDev> Fs<R> {
             return Err(Bad::BadExtent);
         }
         // 整块拷到独立缓冲再递归，子级 rd_block 会重用 tree_scratch。
-        let n = tree_scratch.len().min(unsafe { EXT_NODE.len() });
-        unsafe {
-            EXT_NODE[..n].copy_from_slice(&tree_scratch[..n]);
-        }
-        self.walk(unsafe { &EXT_NODE[..n] }, tree_scratch, lb, budget - 1, _level + 1)
+        let n = tree_scratch.len().min(4096);
+        let ext_slice: &[u8] = unsafe {
+            let dst = &mut *core::ptr::addr_of_mut!(EXT_NODE);
+            dst[..n].copy_from_slice(&tree_scratch[..n]);
+            &dst[..n]
+        };
+        self.walk(ext_slice, tree_scratch, lb, budget - 1, _level + 1)
     }
 
     /// 目录查找：线性扫全部数据块（HTREE 目录也覆盖——只读无需 hash）。
