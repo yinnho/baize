@@ -297,11 +297,12 @@ fn main() {
     }
 }
 
-/// 眼取景一轮的退出决定（M47⑤）：命中 or 闭眼（带给人一句话）。
+/// 眼取景一轮的退出决定（M47⑤）：命中 or 闭眼（带给人一句话）or 轻触静默关闭。
 enum EyeExit {
     Hit(Vec<String>),
     OcrHit(Vec<String>),
     GiveUp(&'static str),
+    Dismissed,
 }
 
 /// 杀掉旧子进程并在原 EyeView 里重生（retries+1、mtime 清零）。返回 Err
@@ -559,7 +560,11 @@ fn daemon() {
         }
 
         // ---- PTT ----
-        let wait_ms = if wake_cap.is_some() || screen_hold || screen_dictate { 50 } else { 200 };
+        let wait_ms = if wake_cap.is_some() || screen_hold || screen_dictate || eye.is_some() {
+            50
+        } else {
+            200
+        };
         if let Some(p) = ptt.as_mut() {
             for ev in p.wait(wait_ms) {
                 match ev {
@@ -958,7 +963,10 @@ fn daemon() {
         // ---- 眼取景（M47⑤：常驻子进程 + 命中轮询）----
         let mut eye_exit: Option<EyeExit> = None;
         if let Some(ev) = eye.as_mut() {
-            if capturing.is_some() {
+            if std::path::Path::new(face::EYE_CLOSE_FILE).exists() {
+                let _ = std::fs::remove_file(face::EYE_CLOSE_FILE);
+                eye_exit = Some(EyeExit::Dismissed);
+            } else if capturing.is_some() {
                 // 罕见赛跑：PTT 采集优先，帧轮询这轮让路（子进程继续跑）
             } else if ev.since.elapsed() >= Duration::from_secs(EYE_VIEW_SECS) {
                 eye_exit = Some(EyeExit::GiveUp("没拍到码或文字，再按音量上重试。"));
@@ -1057,6 +1065,7 @@ fn daemon() {
                 EyeExit::GiveUp(msg) => {
                     let _ = vm.inject_say(msg);
                 }
+                EyeExit::Dismissed => {}
             }
         }
 
@@ -1389,9 +1398,9 @@ fn eye_start(vm: &mut Vm, eye: &mut Option<EyeView>) {
         let _ = vm.inject_say("取景开着，对准码或文字。");
         return;
     }
-    // 上一会话的 AF 状态是残影（focus 撑着 OCR 闸）——新会话从 cam-shot
-    // 落笔重读。子进程起播前必写（scan/none），帧到了闸必已就位。
+    // 上一会话的 AF 状态与关闭请求是残影——新会话先清。
     let _ = std::fs::remove_file(face::AF_STATE);
+    let _ = std::fs::remove_file(face::EYE_CLOSE_FILE);
     match eye_spawn() {
         Ok(child) => {
             *eye = Some(EyeView {

@@ -374,6 +374,7 @@ const IDLE_BLANK: Duration = Duration::from_secs(60);
 const VOICE_FACE: &str = "/run/aginx-voice/face";
 const VOICE_EYE: &str = "/run/aginx-voice/eye.jpg";
 const VOICE_EYE_RAW: &str = "/run/aginx-voice/eye.raw";
+const VOICE_EYE_CLOSE: &str = "/run/aginx-voice/eye_close";
 const VOICE_HOLD: &str = "/run/aginx-voice/hold";
 const BOOT_STATE_PATH: &str = "/run/boot.state";
 const SLIDE_CANCEL_PX: isize = 24;
@@ -1998,6 +1999,7 @@ fn main() {
 
     let mut talk_holding = false;
     let mut voice_bar_hold = false;
+    let mut eye_dismiss_swallow = false;
     let mut slide_dx: isize = 0;
     let mut slide_dy: isize = 0;
 
@@ -2192,6 +2194,7 @@ fn main() {
                                 slide_dy = 0;
                                 tui_scroll_accum = 0;
                                 voice_bar_hold = false;
+                                eye_dismiss_swallow = false;
                                 match &mut mode {
                                     Mode::Desktop => {
                                         if diting.is_active() {
@@ -2470,20 +2473,36 @@ fn main() {
                                         }
                                     }
                                     Mode::Eye => {
+                                        eye_dismiss_swallow = true;
                                         if term_eye.is_some() {
                                             term_eye_stop(&mut term_eye);
                                             if eye_for_app_install {
                                                 eye_for_app_install = false;
                                                 diting.resume_home();
                                             }
-                                            mode = Mode::Desktop;
+                                            mode = mode_before_eye
+                                                .take()
+                                                .map(|m| *m)
+                                                .unwrap_or(Mode::Desktop);
+                                            fill_rect(&mut canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
+                                            kb_dirty = true;
+                                            term.mark_all();
                                             redraw = true;
+                                        } else {
+                                            // Voice-owned camera (e.g. accidental Volume+ press):
+                                            // request immediate close so aginx-voice kills cam-shot
+                                            // and flips face.eye=false cleanly (~50ms).
+                                            let _ = std::fs::create_dir_all("/run/aginx-voice");
+                                            let _ = std::fs::write(VOICE_EYE_CLOSE, "");
                                         }
                                     }
                                 }
                             }
                             Touch::Tap(x, y) => {
                                 held = None;
+                                if eye_dismiss_swallow {
+                                    eye_dismiss_swallow = false;
+                                } else {
                                 match &mut mode {
                                     Mode::Desktop => {
                                         if diting.is_active() {
@@ -2558,11 +2577,35 @@ fn main() {
                                             redraw = true;
                                         }
                                     }
-                                    Mode::Eye => {}
+                                    Mode::Eye => {
+                                        // Fast tap coalesced during camera frame blit
+                                        if term_eye.is_some() {
+                                            term_eye_stop(&mut term_eye);
+                                            if eye_for_app_install {
+                                                eye_for_app_install = false;
+                                                diting.resume_home();
+                                            }
+                                            mode = mode_before_eye
+                                                .take()
+                                                .map(|m| *m)
+                                                .unwrap_or(Mode::Desktop);
+                                            fill_rect(&mut canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
+                                            kb_dirty = true;
+                                            term.mark_all();
+                                            redraw = true;
+                                        } else {
+                                            let _ = std::fs::create_dir_all("/run/aginx-voice");
+                                            let _ = std::fs::write(VOICE_EYE_CLOSE, "");
+                                        }
+                                    }
+                                }
                                 }
                             }
                             Touch::Up => {
                                 held = None;
+                                if eye_dismiss_swallow {
+                                    eye_dismiss_swallow = false;
+                                } else {
                                 match &mut mode {
                                     Mode::Desktop => {
                                         if diting.is_active() {
@@ -2597,6 +2640,7 @@ fn main() {
                                         }
                                     }
                                     Mode::Eye => {}
+                                }
                                 }
                             }
                             Touch::Drag(dy, dx) => {
@@ -2789,7 +2833,13 @@ fn main() {
         if voice.alive && term_eye.is_some() && !eye_for_app_install {
             term_eye_stop(&mut term_eye);
             if matches!(mode, Mode::Eye) {
-                mode = Mode::Desktop;
+                mode = mode_before_eye
+                    .take()
+                    .map(|m| *m)
+                    .unwrap_or(Mode::Desktop);
+                fill_rect(&mut canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
+                kb_dirty = true;
+                term.mark_all();
             }
             redraw = true;
         }
@@ -2799,7 +2849,15 @@ fn main() {
             if eye_on {
                 mode_before_eye = Some(Box::new(std::mem::replace(&mut mode, Mode::Eye)));
             } else {
-                mode = mode_before_eye.take().map(|m| *m).unwrap_or(Mode::Desktop);
+                mode = mode_before_eye
+                    .take()
+                    .map(|m| *m)
+                    .unwrap_or(Mode::Desktop);
+                // Mode::Eye draws viewfinder frames and the bottom badge directly onto `canvas`,
+                // clobbering the TUI top toolbar and bottom rows. Force a complete repaint.
+                fill_rect(&mut canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
+                kb_dirty = true;
+                term.mark_all();
             }
             redraw = true;
         }
@@ -2895,7 +2953,13 @@ fn main() {
             eye_for_app_install = false;
             term_eye_stop(&mut term_eye);
             if matches!(mode, Mode::Eye) {
-                mode = Mode::Desktop;
+                mode = mode_before_eye
+                    .take()
+                    .map(|m| *m)
+                    .unwrap_or(Mode::Desktop);
+                fill_rect(&mut canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
+                kb_dirty = true;
+                term.mark_all();
             }
             if was_app_scan {
                 diting.resume_home();
@@ -3200,7 +3264,7 @@ fn main() {
                     let label = if term_eye.is_some() {
                         "对准二维码 · 轻触退出"
                     } else {
-                        "镜头开着"
+                        "镜头开着 · 轻触关闭"
                     };
                     if direct {
                         r.eye_badge(d.back_buf(), &phone_shell.cfg, label);
@@ -3212,7 +3276,7 @@ fn main() {
                     let cg = term_cell_geom(w, scale);
                     let outer_bg = term.canvas_bg();
                     if kb_dirty {
-                        let term_bot = area_bottom(kb_visible);
+                        let clear_bot = if kb_visible { area_bottom(true) } else { h };
                         fill_rect(
                             buf,
                             pitch,
@@ -3221,7 +3285,7 @@ fn main() {
                             0,
                             tui_bar_h as i32,
                             w as i32,
-                            term_bot.saturating_sub(tui_bar_h) as i32,
+                            clear_bot.saturating_sub(tui_bar_h) as i32,
                             outer_bg,
                         );
                         term.mark_all();
