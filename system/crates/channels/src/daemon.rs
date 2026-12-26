@@ -214,11 +214,29 @@ fn bridge_one(
     let home = home_dir();
     let thread_id = format!("weixin:{}", msg.sender_id);
     let peer_uri = format!("weixin://{}", msg.sender_id);
-    let sender_label = if msg.sender_name.trim().is_empty() {
-        "我 (微信)".to_string()
-    } else {
-        msg.sender_name.clone()
-    };
+    let jm_settings = baize_common::jianmu::read_settings(&home);
+
+    // Determine account index among bound senders so the primary owner account vs additional
+    // scanned friends resolve cleanly (`assistant` vs `direct` default) with real remark names.
+    let mut sender_ids: Vec<String> = std::fs::read_dir(root.join("senders"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("session.json").is_file())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    sender_ids.sort();
+    let acc_idx = sender_ids
+        .iter()
+        .position(|s| s == &msg.sender_id)
+        .unwrap_or(0);
+    let is_primary = acc_idx == 0;
+    let wx_mode =
+        baize_common::jianmu::effective_weixin_mode(&jm_settings, &msg.sender_id, is_primary)
+            .to_string();
+    let sender_label =
+        baize_common::jianmu::effective_weixin_alias(&jm_settings, &msg.sender_id, acc_idx);
 
     let (text, inbound_kind, saved_path, filename, size) = match &msg.content {
         PluginContent::Text(t) => (t.clone(), "text", None, None, None),
@@ -330,7 +348,7 @@ fn bridge_one(
             transport: baize_common::jianmu::TRANSPORT_WEIXIN_ILINK.into(),
             peer_uri: peer_uri.clone(),
             direction: "in".into(),
-            sender: sender_label,
+            sender: sender_label.clone(),
             ts: baize_common::jianmu::now_unix_secs(),
             kind: inbound_kind.into(),
             text: display_text,
@@ -340,12 +358,26 @@ fn bridge_one(
         },
     );
 
-    // 建木「纯传输助手模式」：自动归档到 /home/photos 或 /home/files + 留痕后即止，不自动调用 LLM 回复。
-    let jm_settings = baize_common::jianmu::read_settings(&home);
-    if !jm_settings.weixin_auto_reply {
-        info!(sender = %msg.sender_id, kind = inbound_kind, "weixin_auto_reply=false — archived to jianmu without LLM turn");
+    // 按联系人独立模式决策：
+    // - direct（真人直聊 / 纯传输）：已自动归档图片/文件并落建木账本，绝不擅自调 LLM 自动回复。
+    // - proxy（白泽代聊）：礼貌代主人回应好友并承诺转告，不泄露本机隐私。
+    // - assistant（个人助手）：主人主力机微信，全能力调原生 aginx-agent 响应。
+    if wx_mode == baize_common::jianmu::WX_MODE_DIRECT {
+        info!(
+            sender = %msg.sender_id,
+            alias = %sender_label,
+            kind = inbound_kind,
+            "weixin contact mode=direct — archived to jianmu without auto-reply"
+        );
         return Ok(());
     }
+    let prompt_for_agent = if wx_mode == baize_common::jianmu::WX_MODE_PROXY {
+        format!(
+            "[建木·白泽代聊模式] 发信人是主人的微信好友「{sender_label}」。主人当前不方便亲自回复，请以白泽身份用自然、礼貌、简短的一两句话代为回应并告知会转达给主人，不要暴露主人隐私或执行本机工具。\n好友消息：{text}"
+        )
+    } else {
+        text.clone()
+    };
 
     // 路由：账号 bind_agent 字段 → channel.toml default_agent。
     let account_bind = crate::weixin::token::WEIXIN_STATE
@@ -374,7 +406,7 @@ fn bridge_one(
             &agent_sock,
             &agent,
             &msg.sender_id,
-            &text,
+            &prompt_for_agent,
             std::time::Duration::from_secs(180),
             |_| {},
         ) {
@@ -386,7 +418,7 @@ fn bridge_one(
             }
             Err(e) => {
                 warn!(sender = %msg.sender_id, error = %e, "native aginx-agent failed, falling back to ACP");
-                match acp.prompt(&agent, &text, Some(msg.sender_id.as_str())) {
+                match acp.prompt(&agent, &prompt_for_agent, Some(msg.sender_id.as_str())) {
                     Ok(r) => {
                         gw.agent = agent;
                         gw.session_id = r.session_id;
@@ -401,7 +433,7 @@ fn bridge_one(
             }
         }
     } else {
-        match acp.prompt(&agent, &text, Some(msg.sender_id.as_str())) {
+        match acp.prompt(&agent, &prompt_for_agent, Some(msg.sender_id.as_str())) {
             Ok(r) => {
                 gw.agent = agent;
                 gw.session_id = r.session_id;

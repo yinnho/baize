@@ -17,26 +17,31 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use baize_common::jianmu::{
-    self, JianmuMessage, JianmuSettings, THREAD_SELF_BAIZE, TRANSPORT_AGENT_URI,
-    TRANSPORT_LOCAL_AGENT, TRANSPORT_WEIXIN_ILINK,
+    self, JianmuMessage, THREAD_SELF_BAIZE, TRANSPORT_AGENT_URI, TRANSPORT_LOCAL_AGENT,
+    TRANSPORT_WEIXIN_ILINK,
 };
 use baize_common::send_agent_prompt;
 use serde_json::{json, Value};
 
 pub const JIANMU_QR_STATE_PATH: &str = "/run/aginx-channels/login.json";
+pub const CAMERA_PREVIEW_JPG: &str = "/run/aginx-camera/preview.jpg";
 const MAX_MEDIA_READ_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 
 static LOGIN_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+static CAMERA_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
 /// Only built-in OS shell & core apps may access local media, files, and channels.
 pub fn is_system_session(session: &str) -> bool {
-    matches!(session, "home" | "app-jianmu" | "app-photos" | "app-files")
+    matches!(
+        session,
+        "home" | "app-jianmu" | "app-camera" | "app-photos" | "app-files"
+    )
 }
 
 /// Core system app IDs protected from accidental long-press uninstall.
 pub fn is_protected_core_app(id: &str) -> bool {
-    matches!(id, "jianmu" | "photos" | "files")
+    matches!(id, "jianmu" | "camera" | "photos" | "files")
 }
 
 /// Canonicalize `raw_path` and verify it lives strictly inside allowed user media/file roots.
@@ -168,7 +173,14 @@ fn read_login_state() -> Value {
 }
 
 /// Fingerprint mtime changes for live push to `app-jianmu` (zero-CPU `stat` check).
-pub fn jianmu_watch_stamp(home: &Path) -> (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>) {
+pub fn jianmu_watch_stamp(
+    home: &Path,
+) -> (
+    Option<SystemTime>,
+    Option<SystemTime>,
+    Option<SystemTime>,
+    Option<SystemTime>,
+) {
     let msg_mt = fs::metadata(jianmu::messages_path(home))
         .and_then(|m| m.modified())
         .ok();
@@ -178,13 +190,58 @@ pub fn jianmu_watch_stamp(home: &Path) -> (Option<SystemTime>, Option<SystemTime
     let wx_mt = fs::metadata(home.join("channels/weixin/senders"))
         .and_then(|m| m.modified())
         .ok();
-    (msg_mt, qr_mt, wx_mt)
+    let set_mt = fs::metadata(jianmu::settings_path(home))
+        .and_then(|m| m.modified())
+        .ok();
+    (msg_mt, qr_mt, wx_mt, set_mt)
 }
 
-/// Build the unified Jianmu overview: pinned `白泽`, `微信 · iLink`, and `/home/peers/` (`agent://`).
-pub fn jianmu_overview(home: &Path) -> Value {
+/// Resolve this device's canonical `agent://` relay URI from gateway/relay config or hostname.
+pub fn resolve_my_agent_base_uri(home: &Path) -> String {
+    for cand in [
+        home.join("aginx/relay.toml"),
+        PathBuf::from("/etc/aginx/relay.toml"),
+        home.join("relay/relay.toml"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(&cand) {
+            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+                for key in ["agent_uri", "uri", "public_uri"] {
+                    if let Some(u) = val.get(key).and_then(|v| v.as_str()) {
+                        let t = u.trim();
+                        if t.starts_with("agent://") {
+                            return t.to_string();
+                        }
+                    }
+                }
+                if let Some(sub) = val
+                    .get("subdomain")
+                    .or_else(|| val.get("name"))
+                    .or_else(|| val.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    let s = sub.trim();
+                    if !s.is_empty() && !s.contains('/') {
+                        return format!("agent://{s}.relay.aginx.net/system");
+                    }
+                }
+            }
+        }
+    }
+    let host = fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "localhost")
+        .unwrap_or_else(|| "baize".to_string());
+    format!("agent://{host}.relay.aginx.net/system")
+}
+
+/// Build the unified Jianmu overview: pinned `白泽`, multi-iLink WeChat contacts (sorted by recency),
+/// `/home/peers/` (`agent://`), persistent unread counts, and this device's `agent://` QR card.
+pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
     let settings = jianmu::read_settings(home);
-    let messages = jianmu::read_messages(home, None, 400);
+    let messages = jianmu::read_messages(home, None, 500);
+    let (unread_map, unread_total) = jianmu::compute_unread_counts(&messages, &settings);
+
     let mut last_by_thread: HashMap<String, &JianmuMessage> = HashMap::new();
     let mut count_by_thread: HashMap<String, usize> = HashMap::new();
     for m in &messages {
@@ -215,7 +272,7 @@ pub fn jianmu_overview(home: &Path) -> Value {
 
     let mut threads: Vec<Value> = Vec::new();
 
-    // 1. Pinned local Baize thread (replaces home-screen chat box)
+    // 1. Pinned local Baize thread (always #1)
     let (self_prev, self_ts, self_cnt) =
         preview_of(THREAD_SELF_BAIZE, "直接打字或语音，也能发图/文件给白泽处理");
     threads.push(json!({
@@ -229,111 +286,253 @@ pub fn jianmu_overview(home: &Path) -> Value {
         "preview": self_prev,
         "last_ts": self_ts,
         "count": self_cnt,
+        "unread": unread_map.get(THREAD_SELF_BAIZE).copied().unwrap_or(0),
     }));
 
-    // 2. WeChat iLink channel threads
+    // Collect non-pinned threads to sort by most recent activity (WeChat style)
+    let mut dynamic_threads: Vec<(u64, Value)> = Vec::new();
+
+    // 2. Multi-iLink WeChat contacts (owner's own WeChat + any scanned friends)
     let wx_accounts = read_weixin_accounts(home);
+    let mut enriched_wx: Vec<Value> = Vec::new();
     if wx_accounts.is_empty() {
-        threads.push(json!({
-            "id": "weixin:unbound",
-            "title": "微信 · iLink",
-            "subtitle": "未绑定 · 点此扫码接入主力机微信",
-            "transport": TRANSPORT_WEIXIN_ILINK,
-            "peer_uri": "weixin://unbound",
-            "pinned": false,
-            "connected": false,
-            "uid": "",
-            "auto_reply": settings.weixin_auto_reply,
-            "preview": "扫码后即可从微信直接传文字、图片与文件到本机",
-            "last_ts": 0,
-            "count": 0,
-        }));
+        dynamic_threads.push((
+            0,
+            json!({
+                "id": "weixin:unbound",
+                "title": "微信 · 扫码接入",
+                "subtitle": "未绑定 · 扫一扫接入自己或好友的微信",
+                "transport": TRANSPORT_WEIXIN_ILINK,
+                "peer_uri": "weixin://unbound",
+                "pinned": false,
+                "connected": false,
+                "uid": "",
+                "mode": jianmu::WX_MODE_ASSISTANT,
+                "auto_reply": settings.weixin_auto_reply,
+                "preview": "扫码后即可直接微信聊天、传图自动存相册、传文件进文件库",
+                "last_ts": 0,
+                "count": 0,
+                "unread": 0,
+            }),
+        ));
     } else {
         for (i, acc) in wx_accounts.iter().enumerate() {
             let uid = acc["uid"].as_str().unwrap_or("");
             let expired = acc["expired"].as_bool().unwrap_or(false);
             let tid = format!("weixin:{uid}");
-            let title = if wx_accounts.len() == 1 {
-                "微信 · iLink".to_string()
-            } else {
-                format!("微信 · iLink #{}", i + 1)
+            let alias = jianmu::effective_weixin_alias(&settings, uid, i);
+            let mode = jianmu::effective_weixin_mode(&settings, uid, i == 0).to_string();
+            let note = settings
+                .contacts
+                .get(uid)
+                .map(|c| c.note.clone())
+                .unwrap_or_default();
+            let has_custom = settings.contacts.contains_key(uid);
+            let mode_sub = match mode.as_str() {
+                jianmu::WX_MODE_ASSISTANT => "微信专线 · 个人助手（自动应答）",
+                jianmu::WX_MODE_PROXY => "微信专线 · 白泽代聊",
+                _ => "微信专线 · 真人直聊",
             };
             let (prev, ts, cnt) = preview_of(
                 &tid,
                 if expired {
-                    "微信会话已过期 · 点击右上角「扫码重连」恢复传输"
-                } else if settings.weixin_auto_reply {
-                    "已连接 · 图片自动存相册，文件自动存文件库"
+                    "会话已过期 · 点右上角「···」重扫续期"
+                } else if mode == jianmu::WX_MODE_DIRECT {
+                    "已连接 · 真人直聊（图存相册、文件进文件库）"
+                } else if mode == jianmu::WX_MODE_PROXY {
+                    "已连接 · 白泽代聊模式"
                 } else {
-                    "已连接 · 纯传输模式（仅归档不自动回复）"
+                    "已连接 · 个人助手模式（白泽自动应答）"
                 },
             );
-            threads.push(json!({
-                "id": tid,
-                "title": title,
-                "subtitle": if expired {
-                    "微信通道 · 会话已过期（需重扫）"
-                } else if settings.weixin_auto_reply {
-                    "微信通道 · 白泽自动应答"
-                } else {
-                    "微信通道 · 纯传输助手"
-                },
-                "transport": TRANSPORT_WEIXIN_ILINK,
-                "peer_uri": format!("weixin://{uid}"),
-                "pinned": false,
-                "connected": !expired,
-                "expired": expired,
-                "uid": uid,
-                "auto_reply": settings.weixin_auto_reply,
-                "preview": prev,
-                "last_ts": ts,
-                "count": cnt,
-            }));
+            let mut acc_obj = acc.clone();
+            if let Some(m) = acc_obj.as_object_mut() {
+                m.insert("alias".into(), json!(alias));
+                m.insert("mode".into(), json!(mode));
+                m.insert("note".into(), json!(note));
+                m.insert("has_custom".into(), json!(has_custom));
+            }
+            enriched_wx.push(acc_obj);
+
+            dynamic_threads.push((
+                ts,
+                json!({
+                    "id": tid,
+                    "title": alias,
+                    "subtitle": if expired { "微信专线 · 会话已过期（需重扫）" } else { mode_sub },
+                    "transport": TRANSPORT_WEIXIN_ILINK,
+                    "peer_uri": format!("weixin://{uid}"),
+                    "pinned": false,
+                    "connected": !expired,
+                    "expired": expired,
+                    "uid": uid,
+                    "mode": mode,
+                    "note": note,
+                    "has_custom": has_custom,
+                    "auto_reply": mode != jianmu::WX_MODE_DIRECT,
+                    "preview": prev,
+                    "last_ts": ts,
+                    "count": cnt,
+                    "unread": unread_map.get(&tid).copied().unwrap_or(0),
+                }),
+            ));
         }
     }
 
-    // 3. External `agent://` peers (`/home/peers/*/peer.toml`) for user-to-user / baize-to-baize
+    // 3. External `agent://` peers (`/home/peers/*/peer.toml`)
     let peers = jianmu::list_peers(home);
     for p in &peers {
         let tid = format!("agent:{}", p.id);
         let (prev, ts, cnt) = preview_of(&tid, &p.uri);
-        threads.push(json!({
-            "id": tid,
-            "peer_id": p.id,
-            "title": p.name,
-            "subtitle": if p.mode == "agent_proxy" { "agent:// · 白泽代聊" } else { "agent:// · 端到端直聊" },
-            "transport": TRANSPORT_AGENT_URI,
-            "peer_uri": p.uri,
-            "mode": p.mode,
-            "note": p.note,
-            "pinned": false,
-            "connected": true,
-            "preview": prev,
-            "last_ts": ts,
-            "count": cnt,
-        }));
+        dynamic_threads.push((
+            ts,
+            json!({
+                "id": tid,
+                "peer_id": p.id,
+                "title": p.name,
+                "subtitle": if p.mode == "agent_proxy" { "agent:// · 白泽代聊" } else { "agent:// · 端到端直聊" },
+                "transport": TRANSPORT_AGENT_URI,
+                "peer_uri": p.uri,
+                "mode": p.mode,
+                "note": p.note,
+                "pinned": false,
+                "connected": true,
+                "preview": prev,
+                "last_ts": ts,
+                "count": cnt,
+                "unread": unread_map.get(&tid).copied().unwrap_or(0),
+            }),
+        ));
+    }
+
+    dynamic_threads.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, tv) in dynamic_threads {
+        threads.push(tv);
     }
 
     let photos_count = list_photos(home).len();
     let files_count = list_files(home).len();
-
     let weixin_active = wx_accounts
         .iter()
         .any(|a| a["connected"].as_bool().unwrap_or(false));
 
+    let nick = if !settings.my_nickname.trim().is_empty() {
+        settings.my_nickname.trim().to_string()
+    } else if !default_nickname.trim().is_empty() {
+        default_nickname.trim().to_string()
+    } else {
+        "小白泽".to_string()
+    };
+    let my_base_uri = resolve_my_agent_base_uri(home);
+    let my_card_uri = jianmu::build_my_agent_card_uri(&my_base_uri, &nick);
+    let my_card_svg = jianmu::render_qr_svg(&my_card_uri, 480);
+
     json!({
         "threads": threads,
         "weixin_bound": weixin_active,
-        "weixin_accounts": wx_accounts,
+        "weixin_accounts": enriched_wx,
         "auto_reply": settings.weixin_auto_reply,
+        "notify_sound": settings.notify_sound,
+        "unread_total": unread_total,
         "login_state": read_login_state(),
         "peers_count": peers.len(),
+        "my_card": {
+            "nickname": nick,
+            "uri": my_base_uri,
+            "card_uri": my_card_uri,
+            "svg": my_card_svg,
+        },
         "counts": {
             "photos": photos_count,
             "files": files_count,
             "messages": messages.len(),
         }
     })
+}
+
+/// Fast unread count & latest external inbound message check for Home badge + wake/chime.
+pub fn unread_and_latest_external(home: &Path) -> (usize, Option<JianmuMessage>) {
+    let settings = jianmu::read_settings(home);
+    let messages = jianmu::read_messages(home, None, 200);
+    let (_, total) = jianmu::compute_unread_counts(&messages, &settings);
+    let latest_ext = messages
+        .into_iter()
+        .rev()
+        .find(|m| m.direction == "in" && m.thread_id != THREAD_SELF_BAIZE);
+    (total, latest_ext)
+}
+
+/// Check if a decoded QR payload is an `agent://` friend card.
+pub fn is_agent_peer_qr(raw: &str) -> bool {
+    jianmu::parse_agent_peer_qr(raw).is_some()
+}
+
+/// Add an `agent://` friend directly from a scanned QR payload (zero typing).
+pub fn add_peer_from_qr(home: &Path, raw: &str) -> Result<jianmu::PeerEntry, String> {
+    let (uri, name, mode) = jianmu::parse_agent_peer_qr(raw)
+        .ok_or_else(|| "二维码不是有效的 agent:// 白泽名片".to_string())?;
+    jianmu::add_peer(home, &name, &uri, &mode, "扫码添加")
+}
+
+/// Play a soft, pleasant two-tone jade notification chime (880Hz -> 1175Hz, ~180ms) via `/bin/snd-play`.
+/// Non-blocking fire-and-forget on a background thread; silently no-ops if audio hardware is absent.
+pub fn play_notify_chime() {
+    if !Path::new("/bin/snd-play").is_file() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let Ok(dev) = hwd::from_path(&hwd::default_path()) else {
+            return;
+        };
+        let rate = dev.audio.rate.max(16_000) as usize;
+        let chans = dev.audio.playback_channels.max(1) as usize;
+        let dup_mono = dev.quirks.playback_dup_mono;
+        let dur_ms = 180usize;
+        let total_frames = rate * dur_ms / 1000;
+        let mut pcm = Vec::with_capacity(total_frames * chans * 2);
+        let split = total_frames * 45 / 100;
+        for i in 0..total_frames {
+            let t = i as f32 / rate as f32;
+            let (freq, local_pos, local_len) = if i < split {
+                (880.0f32, i as f32, split as f32)
+            } else {
+                (1174.66f32, (i - split) as f32, (total_frames - split) as f32)
+            };
+            // Smooth raised-cosine attack + exponential decay for gentle glass-chime timbre
+            let env = (local_pos / (rate as f32 * 0.008)).min(1.0)
+                * (-3.8f32 * (local_pos / local_len.max(1.0))).exp();
+            let s = (2.0 * std::f32::consts::PI * freq * t).sin() * env * 9000.0;
+            let sample = (s.clamp(-32767.0, 32767.0)) as i16;
+            let bytes = sample.to_le_bytes();
+            if dup_mono || chans == 1 {
+                for _ in 0..chans {
+                    pcm.extend_from_slice(&bytes);
+                }
+            } else {
+                pcm.extend_from_slice(&bytes);
+                for _ in 1..chans {
+                    pcm.extend_from_slice(&bytes);
+                }
+            }
+        }
+        let raw_path = "/tmp/aginx-jianmu-chime.raw";
+        if fs::write(raw_path, &pcm).is_err() {
+            return;
+        }
+        let vol = dev.audio.volume_min.max(55).min(80).to_string();
+        let _ = Command::new("/bin/snd-play")
+            .args([
+                dev.audio.playback_pcm.as_str(),
+                raw_path,
+                &rate.to_string(),
+                &chans.to_string(),
+                &vol,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
 }
 
 pub fn jianmu_messages_json(home: &Path, thread_id: &str, limit: usize) -> Value {
@@ -673,11 +872,101 @@ pub fn jianmu_send_blocking(
 }
 
 pub fn set_auto_reply(home: &Path, enabled: bool) -> Result<Value, String> {
-    let settings = JianmuSettings {
-        weixin_auto_reply: enabled,
-    };
+    let mut settings = jianmu::read_settings(home);
+    settings.weixin_auto_reply = enabled;
     jianmu::write_settings(home, &settings)?;
     Ok(json!({ "ok": true, "weixin_auto_reply": enabled }))
+}
+
+pub fn set_weixin_contact_rpc(
+    home: &Path,
+    uid: &str,
+    alias: &str,
+    mode: &str,
+    note: &str,
+) -> Result<Value, String> {
+    let settings = jianmu::set_weixin_contact(home, uid, alias, mode, note)?;
+    let contact = settings.contacts.get(uid.trim()).cloned();
+    Ok(json!({ "ok": true, "uid": uid.trim(), "contact": contact }))
+}
+
+pub fn remove_weixin_contact_rpc(home: &Path, uid: &str) -> Result<Value, String> {
+    let uid = uid.trim();
+    if uid.is_empty() || uid == "." || uid == ".." || uid.contains('/') || uid.contains('\\') {
+        return Err("无效微信联系人标识".into());
+    }
+    let session_file = home.join("channels/weixin/senders").join(uid).join("session.json");
+    if session_file.is_file() {
+        let _ = fs::remove_file(&session_file);
+    }
+    jianmu::remove_weixin_contact(home, uid)?;
+    Ok(json!({ "ok": true, "removed": uid }))
+}
+
+pub fn mark_read_rpc(home: &Path, thread_id: &str) -> Result<Value, String> {
+    jianmu::mark_thread_read(home, thread_id, jianmu::now_unix_secs())?;
+    Ok(json!({ "ok": true, "thread_id": thread_id }))
+}
+
+pub fn set_profile_rpc(
+    home: &Path,
+    nickname: Option<&str>,
+    notify_sound: Option<bool>,
+) -> Result<Value, String> {
+    let mut settings = jianmu::read_settings(home);
+    if let Some(n) = nickname {
+        settings.my_nickname = n.trim().chars().take(24).collect();
+    }
+    if let Some(snd) = notify_sound {
+        settings.notify_sound = snd;
+    }
+    jianmu::write_settings(home, &settings)?;
+    Ok(json!({
+        "ok": true,
+        "my_nickname": settings.my_nickname,
+        "notify_sound": settings.notify_sound,
+    }))
+}
+
+/// Ask local `aginx-agent` to draft ONE concise, natural reply based on recent chat messages
+/// for the human to review/edit in the composer (never auto-sent).
+pub fn draft_reply_blocking(
+    home: &Path,
+    agent_sock: &Path,
+    thread_id: &str,
+) -> Result<Value, String> {
+    let recent = jianmu::read_messages(home, Some(thread_id), 8);
+    if recent.is_empty() {
+        return Err("当前会话暂无聊天记录，无法拟稿".into());
+    }
+    let mut transcript = String::new();
+    for m in &recent {
+        let who = if m.direction == "out" {
+            "我"
+        } else {
+            m.sender.as_str()
+        };
+        let body = if !m.text.trim().is_empty() {
+            m.text.trim().to_string()
+        } else if let Some(ref f) = m.filename {
+            format!("[{} {}]", m.kind, f)
+        } else {
+            format!("[{}]", m.kind)
+        };
+        transcript.push_str(&format!("{who}: {body}\n"));
+    }
+    let prompt = format!(
+        "以下是用户和微信/建木好友最近的对话，请帮用户拟一条简短、自然、得体的回复草稿。要求：只输出回复正文，不要解释、不要引号、不要前缀。\n\n{transcript}"
+    );
+    let done = send_agent_prompt(
+        agent_sock,
+        "system",
+        "jianmu-draft",
+        &prompt,
+        Duration::from_secs(60),
+        |_| {},
+    )?;
+    Ok(json!({ "ok": true, "draft": done.reply.trim() }))
 }
 
 pub fn list_photos(home: &Path) -> Vec<Value> {
@@ -833,6 +1122,109 @@ pub fn delete_jailed_file(home: &Path, raw_path: &str) -> Result<Value, String> 
     Ok(json!({ "ok": true, "deleted": target.to_string_lossy() }))
 }
 
+/// Stop any active in-app camera stream cleanly (`SIGTERM` + grace) so camera hardware
+/// is unconditionally released when leaving `app-camera`.
+pub fn camera_stop() {
+    if let Ok(mut guard) = CAMERA_CHILD.lock() {
+        if let Some(mut child) = guard.take() {
+            let pid = child.id() as i32;
+            if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+                let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+                while std::time::Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(60)),
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    let _ = fs::remove_file(CAMERA_PREVIEW_JPG);
+}
+
+/// Start live camera preview stream (`lens`: `"rear"` or `"uw"`) via `/usr/bin/aginx-cam-shot`.
+pub fn camera_start(lens: &str) -> Result<Value, String> {
+    camera_stop();
+    let lens_flag = match lens.trim() {
+        "uw" => "--uw",
+        _ => "--rear",
+    };
+    let preview_p = Path::new(CAMERA_PREVIEW_JPG);
+    if let Some(parent) = preview_p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let extra_args: Vec<String> = hwd::from_path(&hwd::default_path())
+        .map(|d| d.quirks.eye_stream_args)
+        .unwrap_or_default();
+    let mut cmd = Command::new("/usr/bin/aginx-cam-shot");
+    cmd.args([
+        "--stream",
+        lens_flag,
+        "--forever",
+        "--aec",
+        "--jpeg",
+        "--jpeg-every-ms",
+        "280",
+    ])
+    .args(&extra_args)
+    .args(["--aspect", "1080:1440", "--jpeg-out", CAMERA_PREVIEW_JPG])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let child = cmd.spawn().map_err(|e| format!("启动相机失败：{e}"))?;
+    if let Ok(mut guard) = CAMERA_CHILD.lock() {
+        *guard = Some(child);
+    }
+    Ok(json!({ "ok": true, "lens": if lens_flag == "--uw" { "uw" } else { "rear" } }))
+}
+
+/// Read the latest preview JPEG frame if newer than `since_ms`.
+pub fn camera_frame(since_ms: u64) -> Value {
+    let p = Path::new(CAMERA_PREVIEW_JPG);
+    let mtime_ms = fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if mtime_ms == 0 || mtime_ms <= since_ms {
+        return json!({ "changed": false, "ts_ms": mtime_ms });
+    }
+    let Ok(bytes) = fs::read(p) else {
+        return json!({ "changed": false, "ts_ms": since_ms });
+    };
+    if bytes.len() < 1024 || !bytes.starts_with(&[0xFF, 0xD8]) {
+        return json!({ "changed": false, "ts_ms": since_ms });
+    }
+    let b64 = jianmu::base64_encode(&bytes);
+    json!({
+        "changed": true,
+        "ts_ms": mtime_ms,
+        "data_url": format!("data:image/jpeg;base64,{b64}"),
+    })
+}
+
+/// Capture the current live preview frame into `/home/photos/cam_<ts>_<seq>.jpg`.
+pub fn camera_capture(home: &Path) -> Result<Value, String> {
+    let p = Path::new(CAMERA_PREVIEW_JPG);
+    let bytes = fs::read(p).map_err(|_| "相机尚未出图，请稍候一秒再拍".to_string())?;
+    if bytes.len() < 1024 || !bytes.starts_with(&[0xFF, 0xD8]) {
+        return Err("当前帧尚未就绪，请重试".into());
+    }
+    let (saved_path, filename) = jianmu::save_inbound_image(home, "cam", &bytes)?;
+    let b64 = jianmu::base64_encode(&bytes);
+    Ok(json!({
+        "ok": true,
+        "name": filename,
+        "path": saved_path.to_string_lossy(),
+        "size": bytes.len(),
+        "data_url": format!("data:image/jpeg;base64,{b64}"),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,13 +1291,16 @@ mod tests {
         let h = tmp_home("overview");
         jianmu::add_peer(&h, "张三的白泽", "agent://zhang.relay.aginx.net/system", "direct", "")
             .unwrap();
-        let ov = jianmu_overview(&h);
+        let ov = jianmu_overview(&h, "小白泽");
         let threads = ov["threads"].as_array().unwrap();
         assert_eq!(threads.len(), 3);
         assert_eq!(threads[0]["id"], THREAD_SELF_BAIZE);
-        assert_eq!(threads[1]["transport"], TRANSPORT_WEIXIN_ILINK);
-        assert_eq!(threads[2]["transport"], TRANSPORT_AGENT_URI);
-        assert_eq!(threads[2]["title"], "张三的白泽");
+        assert_eq!(ov["my_card"]["nickname"], "小白泽");
+        assert!(ov["my_card"]["svg"].as_str().unwrap().starts_with("<svg "));
+        assert!(is_agent_peer_qr(ov["my_card"]["card_uri"].as_str().unwrap()));
+        let added = add_peer_from_qr(&h, "agent://lisi.relay.aginx.net/system?name=%E6%9D%8E%E5%9B%9B").unwrap();
+        assert_eq!(added.name, "李四");
+        assert_eq!(added.uri, "agent://lisi.relay.aginx.net/system");
         let _ = fs::remove_dir_all(&h);
     }
 }

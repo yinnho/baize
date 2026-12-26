@@ -106,7 +106,7 @@ fn cmd_login(args: &[String]) -> Result<()> {
     let qr_state_cb = qr_state.clone();
     let on_qr = move |url: &str| {
         if let Some(ref sp) = qr_state_cb {
-            let svg = render_qr_svg(url);
+            let svg = baize_common::jianmu::render_qr_svg(url, 520);
             write_qr_state(
                 sp,
                 serde_json::json!({
@@ -122,19 +122,20 @@ fn cmd_login(args: &[String]) -> Result<()> {
         print_terminal_qr(url);
     };
     // qr_login 的返回已是完整成功语——原样打，别再拼一遍。
-    let res = rt.block_on(weixin::auth::qr_login(
+    let res = rt.block_on(weixin::auth::qr_login_with_uid(
         &http,
         "",
         bind.as_deref(),
         Some(&on_qr),
     ));
     match res {
-        Ok(tenant) => {
+        Ok((tenant, uid)) => {
             if let Some(ref sp) = qr_state {
                 write_qr_state(
                     sp,
                     serde_json::json!({
                         "status": "ok",
+                        "uid": uid,
                         "message": tenant,
                         "ts": baize_common::jianmu::now_unix_secs(),
                     }),
@@ -174,43 +175,6 @@ fn write_qr_state(path: &str, val: serde_json::Value) {
             let _ = std::fs::rename(&tmp, p);
         }
     }
-}
-
-/// 生成纯净矢量 SVG 二维码（run-length 合并 `<rect>`，兼容所有 SVG 渲染器与 diting，零外部图片依赖）。
-fn render_qr_svg(text: &str) -> String {
-    use qrcodegen::{QrCode, QrCodeEcc};
-    use std::fmt::Write as _;
-    let Ok(qr) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
-        return String::new();
-    };
-    let size = qr.size();
-    let border = 3;
-    let total = size + border * 2;
-    let mut rects = String::with_capacity((size * size) as usize * 12);
-    for y in 0..size {
-        let mut x = 0;
-        while x < size {
-            if qr.get_module(x, y) {
-                let start = x;
-                while x < size && qr.get_module(x, y) {
-                    x += 1;
-                }
-                let w = x - start;
-                let _ = write!(
-                    rects,
-                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"1\" fill=\"#111111\"/>",
-                    start + border,
-                    y + border,
-                    w
-                );
-            } else {
-                x += 1;
-            }
-        }
-    }
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"520\" height=\"520\" viewBox=\"0 0 {total} {total}\" shape-rendering=\"crispEdges\"><rect x=\"0\" y=\"0\" width=\"{total}\" height=\"{total}\" fill=\"#ffffff\"/>{rects}</svg>"
-    )
 }
 
 /// 终端二维码（qrcodegen EcLevel M，两模块一格半块字符；暗底终端

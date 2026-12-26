@@ -19,16 +19,14 @@ const QR_TOTAL_TIMEOUT_SECS: u64 = 480;
 /// Poll interval for QR status (seconds).
 const QR_POLL_INTERVAL_SECS: u64 = 1;
 
-/// Perform QR code login and return the new tenant name.
-///
-/// Returns `(bot_id, qr_url)` on first call, then blocks until scanned.
-/// This is a blocking function meant to be called from a tool or API handler.
-pub async fn qr_login(
+/// Perform QR code login and return `(summary, user_id)` so UI callers (e.g. Jianmu)
+/// know which exact WeChat `uid` was just bound or renewed.
+pub async fn qr_login_with_uid(
     http: &Client,
     bot_id: &str,
     bind_agent: Option<&str>,
     on_qr: Option<&dyn Fn(&str)>,
-) -> CarrierResult<String> {
+) -> CarrierResult<(String, String)> {
     let mut base_url = ILINK_API_BASE.to_string();
     let mut refresh_count = 0;
     let start = std::time::Instant::now();
@@ -88,10 +86,11 @@ pub async fn qr_login(
                             bind_agent,
                         );
 
-                        info!(tenant = bot_id, "QR login successful");
-                        return Ok(format!(
-                            "WeChat account linked: {} (bot_id: {})",
-                            bot_id, ilink_bot_id
+                        info!(tenant = bot_id, uid = ?user_id, "QR login successful");
+                        let uid_out = user_id.unwrap_or_else(|| bot_id.to_string());
+                        return Ok((
+                            format!("WeChat account linked: {} (bot_id: {})", bot_id, ilink_bot_id),
+                            uid_out,
                         ));
                     }
                     "expired" => {

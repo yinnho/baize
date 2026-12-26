@@ -61,8 +61,18 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     jianmuSend: function(threadId, text, mediaPath, kind){ return h.call("jianmu_send", { thread_id: String(threadId || ""), text: String(text || ""), media_path: mediaPath ? String(mediaPath) : "", kind: kind ? String(kind) : "" }); },
     jianmuWeixinLogin: function(){ return h.call("jianmu_weixin_login", {}); },
     jianmuSetAutoReply: function(enabled){ return h.call("jianmu_set_auto_reply", { enabled: !!enabled }); },
+    jianmuSetContact: function(uid, alias, mode, note){ return h.call("jianmu_set_contact", { uid: String(uid || ""), alias: String(alias || ""), mode: String(mode || "direct"), note: String(note || "") }); },
+    jianmuRemoveContact: function(uid){ return h.call("jianmu_remove_contact", { uid: String(uid || "") }); },
+    jianmuMarkRead: function(threadId){ return h.call("jianmu_mark_read", { thread_id: String(threadId || "") }); },
+    jianmuSetProfile: function(nickname, notifySound){ return h.call("jianmu_set_profile", { nickname: nickname === undefined ? null : String(nickname), notify_sound: notifySound === undefined ? null : !!notifySound }); },
+    jianmuDraftReply: function(threadId){ return h.call("jianmu_draft_reply", { thread_id: String(threadId || "") }); },
     jianmuAddPeer: function(name, uri, mode, note){ return h.call("jianmu_add_peer", { name: String(name || ""), uri: String(uri || ""), mode: String(mode || "direct"), note: String(note || "") }); },
     jianmuDeletePeer: function(id){ return h.call("jianmu_delete_peer", { id: String(id || "") }); },
+    scanQr: function(){ return h.call("scan_install", {}); },
+    cameraStart: function(lens){ return h.call("camera_start", { lens: String(lens || "rear") }); },
+    cameraFrame: function(sinceMs){ return h.call("camera_frame", { since_ms: Number(sinceMs || 0) }); },
+    cameraCapture: function(){ return h.call("camera_capture", {}); },
+    cameraStop: function(){ return h.call("camera_stop", {}); },
     photosList: function(){ return h.call("photos_list", {}); },
     filesList: function(){ return h.call("files_list", {}); },
     mediaRead: function(path){ return h.call("media_read", { path: String(path || "") }); },
@@ -91,7 +101,9 @@ pub fn top_bar_height(screen_h: usize) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
     VoiceHold(bool),
-    ScanInstall,
+    ScanInstall {
+        return_app: Option<(String, String)>,
+    },
     OpenTuiApp {
         id: String,
         title: String,
@@ -99,6 +111,15 @@ pub enum HostAction {
         cwd: String,
         env: Vec<(String, String)>,
     },
+}
+
+/// Incoming external message alert surfaced to `main.rs` for OLED wake + gentle chime + toast.
+#[derive(Debug, Clone)]
+pub struct InboundAlert {
+    pub sender: String,
+    pub preview: String,
+    pub play_sound: bool,
+    pub show_toast: bool,
 }
 
 /// Parsed manifest for an installed native CLI/TUI application (`/home/ui/apps/<id>/app.json`).
@@ -174,7 +195,17 @@ pub struct DitingHost {
     last_pushed_apps: Option<Vec<Value>>,
     last_apps_scan: Instant,
     last_jianmu_watch: Instant,
-    last_jianmu_stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
+    last_jianmu_stamp: (
+        Option<SystemTime>,
+        Option<SystemTime>,
+        Option<SystemTime>,
+        Option<SystemTime>,
+    ),
+    last_unread_check: Instant,
+    last_unread_stamp: (Option<SystemTime>, Option<SystemTime>),
+    cached_unread: usize,
+    last_alerted_msg_id: Option<String>,
+    pending_alert: Option<InboundAlert>,
 }
 
 impl DitingHost {
@@ -199,8 +230,17 @@ impl DitingHost {
             last_pushed_apps: None,
             last_apps_scan: Instant::now() - Duration::from_secs(10),
             last_jianmu_watch: Instant::now() - Duration::from_secs(10),
-            last_jianmu_stamp: (None, None, None),
+            last_jianmu_stamp: (None, None, None, None),
+            last_unread_check: Instant::now() - Duration::from_secs(10),
+            last_unread_stamp: (None, None),
+            cached_unread: 0,
+            last_alerted_msg_id: None,
+            pending_alert: None,
         }
+    }
+
+    pub fn take_inbound_alert(&mut self) -> Option<InboundAlert> {
+        self.pending_alert.take()
     }
 
     pub fn is_active(&self) -> bool {
@@ -541,10 +581,51 @@ impl DitingHost {
             self.send_theme_update(cfg);
         }
 
+        // Zero-idle-CPU unread & external message watcher (stat-only every 450ms)
+        if self.last_unread_check.elapsed() >= Duration::from_millis(450) {
+            self.last_unread_check = Instant::now();
+            let msg_mt = std::fs::metadata(baize_common::jianmu::messages_path(home_dir))
+                .and_then(|m| m.modified())
+                .ok();
+            let set_mt = std::fs::metadata(baize_common::jianmu::settings_path(home_dir))
+                .and_then(|m| m.modified())
+                .ok();
+            let cur_stamp = (msg_mt, set_mt);
+            if cur_stamp != self.last_unread_stamp {
+                let first_init = self.last_unread_stamp == (None, None) && self.last_alerted_msg_id.is_none();
+                self.last_unread_stamp = cur_stamp;
+                let (unread, latest_ext) = crate::jianmu_host::unread_and_latest_external(home_dir);
+                self.cached_unread = unread;
+                if let Some(m) = latest_ext {
+                    if first_init {
+                        // Seed baseline on boot without chiming for historical messages
+                        self.last_alerted_msg_id = Some(m.id);
+                    } else if self.last_alerted_msg_id.as_deref() != Some(m.id.as_str()) {
+                        self.last_alerted_msg_id = Some(m.id.clone());
+                        let st = baize_common::jianmu::read_settings(home_dir);
+                        let preview = match m.kind.as_str() {
+                            "image" => "[图片]".to_string(),
+                            "file" => format!("[文件] {}", m.filename.as_deref().unwrap_or("")),
+                            _ => m.text.chars().take(28).collect(),
+                        };
+                        self.pending_alert = Some(InboundAlert {
+                            sender: m.sender,
+                            preview,
+                            play_sound: st.notify_sound,
+                            show_toast: cur_session != "app-jianmu",
+                        });
+                    }
+                }
+            }
+        }
+
         // Zero-idle-CPU state push to fullscreen Web Desktop (`session == "home"`)
         if active_now && cur_session == "home" {
             if let Some(ps) = phone_shell.as_deref() {
-                let snap = ps.web_sys_snapshot(time, date, boot_net_ok);
+                let mut snap = ps.web_sys_snapshot(time, date, boot_net_ok);
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("jianmu_unread".into(), json!(self.cached_unread));
+                }
                 if self.last_pushed_sys.as_ref() != Some(&snap) {
                     self.send_host_event("home", "sys_update", &snap);
                     self.last_pushed_sys = Some(snap);
@@ -629,7 +710,7 @@ impl DitingHost {
     ) -> (bool, Option<HostAction>, bool, bool) {
         match call.method.as_str() {
             "sys" => {
-                let snap = match phone_shell {
+                let mut snap = match phone_shell {
                     Some(ps) => ps.web_sys_snapshot(time, date, boot_net_ok),
                     None => json!({
                         "time": time,
@@ -642,6 +723,9 @@ impl DitingHost {
                         "busy": false,
                     }),
                 };
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("jianmu_unread".into(), json!(self.cached_unread));
+                }
                 self.last_pushed_sys = Some(snap.clone());
                 let _ = self.send_host_reply(&call.session, &call.id, true, snap);
                 (false, None, false, false)
@@ -790,8 +874,15 @@ impl DitingHost {
                 (true, Some(HostAction::VoiceHold(active)), false, false)
             }
             "scan_install" => {
+                let return_app = if call.session == "app-jianmu" {
+                    Some(("jianmu".to_string(), "建木".to_string()))
+                } else if call.session == "app-camera" {
+                    Some(("camera".to_string(), "相机".to_string()))
+                } else {
+                    None
+                };
                 let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                (true, Some(HostAction::ScanInstall), false, false)
+                (true, Some(HostAction::ScanInstall { return_app }), false, false)
             }
             "open_safe_shell" => {
                 let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
@@ -839,8 +930,17 @@ impl DitingHost {
             | "jianmu_send"
             | "jianmu_weixin_login"
             | "jianmu_set_auto_reply"
+            | "jianmu_set_contact"
+            | "jianmu_remove_contact"
+            | "jianmu_mark_read"
+            | "jianmu_set_profile"
+            | "jianmu_draft_reply"
             | "jianmu_add_peer"
             | "jianmu_delete_peer"
+            | "camera_start"
+            | "camera_frame"
+            | "camera_capture"
+            | "camera_stop"
             | "photos_list"
             | "files_list"
             | "media_read"
@@ -857,7 +957,12 @@ impl DitingHost {
                 }
                 match call.method.as_str() {
                     "jianmu_overview" => {
-                        let ov = crate::jianmu_host::jianmu_overview(home_dir);
+                        let def_nick = phone_shell
+                            .as_deref()
+                            .and_then(|ps| ps.voice_status.as_ref().map(|v| v.wake_word.as_str()))
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&cfg.theme.title);
+                        let ov = crate::jianmu_host::jianmu_overview(home_dir, def_nick);
                         let _ = self.send_host_reply(&call.session, &call.id, true, ov);
                     }
                     "jianmu_messages" => {
@@ -959,6 +1064,90 @@ impl DitingHost {
                             }
                         }
                     }
+                    "jianmu_set_contact" => {
+                        let uid = call.params.get("uid").and_then(|v| v.as_str()).unwrap_or("");
+                        let alias = call.params.get("alias").and_then(|v| v.as_str()).unwrap_or("");
+                        let mode = call.params.get("mode").and_then(|v| v.as_str()).unwrap_or("direct");
+                        let note = call.params.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                        match crate::jianmu_host::set_weixin_contact_rpc(home_dir, uid, alias, mode, note) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_remove_contact" => {
+                        let uid = call.params.get("uid").and_then(|v| v.as_str()).unwrap_or("");
+                        match crate::jianmu_host::remove_weixin_contact_rpc(home_dir, uid) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_mark_read" => {
+                        let tid = call.params.get("thread_id").and_then(|v| v.as_str()).unwrap_or("");
+                        match crate::jianmu_host::mark_read_rpc(home_dir, tid) {
+                            Ok(v) => {
+                                self.last_unread_stamp = (None, None);
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_set_profile" => {
+                        let nick = call.params.get("nickname").and_then(|v| v.as_str());
+                        let snd = call.params.get("notify_sound").and_then(|v| v.as_bool());
+                        match crate::jianmu_host::set_profile_rpc(home_dir, nick, snd) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_draft_reply" => {
+                        let tid = call
+                            .params
+                            .get("thread_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let sock = phone_shell
+                            .map(|ps| ps.socket_path.clone())
+                            .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
+                        let home_owned = home_dir.to_path_buf();
+                        let replies = Arc::clone(&self.async_replies);
+                        let sess = call.session.clone();
+                        let req_id = call.id.clone();
+                        std::thread::spawn(move || {
+                            let res = crate::jianmu_host::draft_reply_blocking(&home_owned, &sock, &tid);
+                            let rep = match res {
+                                Ok(v) => AsyncHostReply {
+                                    session: sess,
+                                    id: req_id,
+                                    ok: true,
+                                    payload: v,
+                                },
+                                Err(e) => AsyncHostReply {
+                                    session: sess,
+                                    id: req_id,
+                                    ok: false,
+                                    payload: json!(e),
+                                },
+                            };
+                            if let Ok(mut q) = replies.lock() {
+                                q.push(rep);
+                            }
+                        });
+                    }
                     "jianmu_add_peer" => {
                         let name = call.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                         let uri = call.params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
@@ -993,6 +1182,36 @@ impl DitingHost {
                                 let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
                             }
                         }
+                    }
+                    "camera_start" => {
+                        let lens = call.params.get("lens").and_then(|v| v.as_str()).unwrap_or("rear");
+                        match crate::jianmu_host::camera_start(lens) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "camera_frame" => {
+                        let since = call.params.get("since_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let v = crate::jianmu_host::camera_frame(since);
+                        let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                    }
+                    "camera_capture" => {
+                        match crate::jianmu_host::camera_capture(home_dir) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "camera_stop" => {
+                        crate::jianmu_host::camera_stop();
+                        let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
                     }
                     "photos_list" => {
                         let photos = crate::jianmu_host::list_photos(home_dir);
@@ -1340,6 +1559,9 @@ impl DitingHost {
                 s.session.clone()
             })
             .unwrap_or_default();
+        if session == "app-camera" {
+            crate::jianmu_host::camera_stop();
+        }
         if self.writer.is_some() && !session.is_empty() {
             let _ = self.send_json(&json!({ "op": "close", "session": session }));
         }
@@ -1796,12 +2018,13 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
     let core_rank = |id: &str| -> u8 {
         match id {
             "jianmu" => 0,
-            "photos" => 1,
-            "files" => 2,
-            "grok" => 3,
-            "claude" => 4,
-            "codex" => 5,
-            "terminal" => 6,
+            "camera" => 1,
+            "photos" => 2,
+            "files" => 3,
+            "grok" => 4,
+            "claude" => 5,
+            "codex" => 6,
+            "terminal" => 7,
             _ => 9,
         }
     };

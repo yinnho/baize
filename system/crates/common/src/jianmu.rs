@@ -4,6 +4,7 @@
 //! so inbound/outbound messages, auto-archived `/home/photos/` & `/home/files/` paths, settings,
 //! and `/home/peers/<id>/peer.toml` (`agent://` contacts) obey one exact schema with zero drift.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,10 @@ pub const THREAD_SELF_BAIZE: &str = "self:baize";
 pub const TRANSPORT_LOCAL_AGENT: &str = "local_agent";
 pub const TRANSPORT_WEIXIN_ILINK: &str = "weixin_ilink";
 pub const TRANSPORT_AGENT_URI: &str = "agent_uri";
+
+pub const WX_MODE_ASSISTANT: &str = "assistant";
+pub const WX_MODE_DIRECT: &str = "direct";
+pub const WX_MODE_PROXY: &str = "proxy";
 
 static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -41,13 +46,45 @@ pub struct JianmuMessage {
     pub size: Option<u64>,
 }
 
+/// Per-contact configuration for a scanned WeChat iLink account (`weixin:<uid>`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WeixinContact {
+    /// Human remark / alias shown in Jianmu list & chat bubbles (e.g. "我的微信", "老王").
+    #[serde(default)]
+    pub alias: String,
+    /// `"assistant"` (owner's personal Baize assistant, auto-replies with full tools),
+    /// `"direct"` (human-to-human WeChat chat: archive & notify, NO auto-reply),
+    /// `"proxy"` (Baize politely replies on owner's behalf while busy).
+    #[serde(default = "default_wx_direct")]
+    pub mode: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+fn default_wx_direct() -> String {
+    WX_MODE_DIRECT.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JianmuSettings {
-    /// When `true` (default), inbound WeChat iLink messages are forwarded to the agent for auto-reply.
-    /// When `false` ("纯传输助手模式"), messages/images/files are still archived to `/home/photos/`
-    /// and `/home/files/` + Jianmu ledger without invoking the LLM.
+    /// Legacy global auto-reply toggle (still honored as fallback for the primary WeChat account
+    /// when it has no explicit per-contact entry yet).
     #[serde(default = "default_true")]
     pub weixin_auto_reply: bool,
+    /// Customizable nickname embedded in this device's own `agent://` QR card.
+    #[serde(default)]
+    pub my_nickname: String,
+    /// Play a gentle chime when a new inbound friend/channel message arrives.
+    #[serde(default = "default_true")]
+    pub notify_sound: bool,
+    /// Per-WeChat-account (`uid`) remark & reply mode overrides for multi-iLink friend chat.
+    #[serde(default)]
+    pub contacts: HashMap<String, WeixinContact>,
+    /// Per-thread (`thread_id`) last-read Unix timestamp (secs) driving persistent unread badges.
+    #[serde(default)]
+    pub last_read: HashMap<String, u64>,
 }
 
 fn default_true() -> bool {
@@ -58,8 +95,262 @@ impl Default for JianmuSettings {
     fn default() -> Self {
         Self {
             weixin_auto_reply: true,
+            my_nickname: String::new(),
+            notify_sound: true,
+            contacts: HashMap::new(),
+            last_read: HashMap::new(),
         }
     }
+}
+
+pub fn normalize_wx_mode(mode: &str) -> &'static str {
+    match mode.trim() {
+        WX_MODE_ASSISTANT => WX_MODE_ASSISTANT,
+        WX_MODE_PROXY => WX_MODE_PROXY,
+        _ => WX_MODE_DIRECT,
+    }
+}
+
+/// Resolve the active reply mode (`assistant` | `direct` | `proxy`) for a WeChat `uid`.
+/// - Explicit per-contact setting always wins.
+/// - Otherwise, the first/only account falls back to `weixin_auto_reply` (`assistant`/`direct`);
+///   any newly scanned 2nd+ friend account safely defaults to `direct` (human-to-human chat).
+pub fn effective_weixin_mode<'a>(
+    settings: &'a JianmuSettings,
+    uid: &str,
+    is_primary_account: bool,
+) -> &'a str {
+    if let Some(c) = settings.contacts.get(uid) {
+        return normalize_wx_mode(&c.mode);
+    }
+    if is_primary_account && settings.weixin_auto_reply {
+        WX_MODE_ASSISTANT
+    } else {
+        WX_MODE_DIRECT
+    }
+}
+
+/// Resolve the display remark for a WeChat `uid`.
+pub fn effective_weixin_alias(
+    settings: &JianmuSettings,
+    uid: &str,
+    index: usize,
+) -> String {
+    if let Some(c) = settings.contacts.get(uid) {
+        let a = c.alias.trim();
+        if !a.is_empty() {
+            return a.to_string();
+        }
+    }
+    if index == 0 {
+        "我的微信".to_string()
+    } else {
+        format!("微信好友 #{}", index + 1)
+    }
+}
+
+pub fn set_weixin_contact(
+    home: &Path,
+    uid: &str,
+    alias: &str,
+    mode: &str,
+    note: &str,
+) -> Result<JianmuSettings, String> {
+    let uid = uid.trim();
+    if uid.is_empty() || uid.contains('/') || uid.contains('\0') {
+        return Err("无效微信联系人标识".into());
+    }
+    let mut settings = read_settings(home);
+    let norm_mode = normalize_wx_mode(mode).to_string();
+    let prev_created = settings
+        .contacts
+        .get(uid)
+        .map(|c| c.created_at)
+        .filter(|&t| t > 0)
+        .unwrap_or_else(now_unix_secs);
+    settings.contacts.insert(
+        uid.to_string(),
+        WeixinContact {
+            alias: alias.trim().chars().take(32).collect(),
+            mode: norm_mode,
+            note: note.trim().chars().take(120).collect(),
+            created_at: prev_created,
+        },
+    );
+    write_settings(home, &settings)?;
+    Ok(settings)
+}
+
+pub fn remove_weixin_contact(home: &Path, uid: &str) -> Result<JianmuSettings, String> {
+    let uid = uid.trim();
+    let mut settings = read_settings(home);
+    settings.contacts.remove(uid);
+    settings.last_read.remove(&format!("weixin:{uid}"));
+    write_settings(home, &settings)?;
+    Ok(settings)
+}
+
+pub fn mark_thread_read(home: &Path, thread_id: &str, ts: u64) -> Result<JianmuSettings, String> {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return Err("无效会话 ID".into());
+    }
+    let mut settings = read_settings(home);
+    let mark = ts.max(now_unix_secs());
+    let prev = settings.last_read.get(tid).copied().unwrap_or(0);
+    if mark > prev {
+        settings.last_read.insert(tid.to_string(), mark);
+        write_settings(home, &settings)?;
+    }
+    Ok(settings)
+}
+
+/// Compute per-thread unread counts and total unread count from recent messages + `last_read`.
+pub fn compute_unread_counts(
+    messages: &[JianmuMessage],
+    settings: &JianmuSettings,
+) -> (HashMap<String, usize>, usize) {
+    let mut per_thread: HashMap<String, usize> = HashMap::new();
+    let mut total = 0usize;
+    for m in messages {
+        if m.direction != "in" {
+            continue;
+        }
+        let read_ts = settings.last_read.get(&m.thread_id).copied().unwrap_or(0);
+        if m.ts > read_ts {
+            *per_thread.entry(m.thread_id.clone()).or_insert(0) += 1;
+            total += 1;
+        }
+    }
+    (per_thread, total)
+}
+
+/// Generate a pure vector SVG QR code with run-length merged `<rect>` modules
+/// (100% compatible with `diting` and every SVG renderer, zero external assets).
+pub fn render_qr_svg(text: &str, px: u32) -> String {
+    use qrcodegen::{QrCode, QrCodeEcc};
+    use std::fmt::Write as _;
+    let Ok(qr) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
+        return String::new();
+    };
+    let size = qr.size();
+    let border = 3;
+    let total = size + border * 2;
+    let mut rects = String::with_capacity((size * size) as usize * 12);
+    for y in 0..size {
+        let mut x = 0;
+        while x < size {
+            if qr.get_module(x, y) {
+                let start = x;
+                while x < size && qr.get_module(x, y) {
+                    x += 1;
+                }
+                let w = x - start;
+                let _ = write!(
+                    rects,
+                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"1\" fill=\"#111111\"/>",
+                    start + border,
+                    y + border,
+                    w
+                );
+            } else {
+                x += 1;
+            }
+        }
+    }
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{px}\" height=\"{px}\" viewBox=\"0 0 {total} {total}\" shape-rendering=\"crispEdges\"><rect x=\"0\" y=\"0\" width=\"{total}\" height=\"{total}\" fill=\"#ffffff\"/>{rects}</svg>"
+    )
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn percent_decode_query(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Build this device's shareable `agent://` business card QR payload.
+pub fn build_my_agent_card_uri(base_uri: &str, nickname: &str) -> String {
+    let base = base_uri.trim().split('?').next().unwrap_or("").trim();
+    let nick = nickname.trim();
+    if nick.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?name={}", percent_encode_query(nick))
+    }
+}
+
+/// Parse an `agent://` friend QR payload into `(clean_uri, display_name, mode)`.
+/// Accepts e.g. `agent://zhang.relay.aginx.net/system?name=%E5%BC%A0%E4%B8%89&mode=direct`.
+pub fn parse_agent_peer_qr(raw: &str) -> Option<(String, String, String)> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("agent://") || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (base, query) = match trimmed.split_once('?') {
+        Some((b, q)) => (b.trim(), Some(q)),
+        None => (trimmed, None),
+    };
+    let rest = base.strip_prefix("agent://")?;
+    if rest.is_empty() || !rest.contains('.') && !rest.contains('/') {
+        return None;
+    }
+    let mut name = String::new();
+    let mut mode = "direct".to_string();
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let dec = percent_decode_query(v);
+                match k {
+                    "name" | "nick" | "title" => name = dec.trim().to_string(),
+                    "mode" if dec.trim() == "agent_proxy" => mode = "agent_proxy".to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if name.is_empty() {
+        // Fallback name derived from relay subdomain (e.g. "zhang" from "zhang.relay.aginx.net/system")
+        let host = rest.split('/').next().unwrap_or(rest);
+        let first = host.split('.').next().unwrap_or(host).trim();
+        name = if first.is_empty() {
+            "白泽好友".to_string()
+        } else {
+            format!("{first} 的白泽")
+        };
+    }
+    Some((base.to_string(), name, mode))
 }
 
 /// External `agent://` peer contact stored at `/home/peers/<id>/peer.toml` (`DESIGN.md`).
@@ -476,8 +767,23 @@ mod tests {
     fn ledger_append_filter_and_settings_roundtrip() {
         let h = tmp_home("ledger");
         assert!(read_settings(&h).weixin_auto_reply);
-        write_settings(&h, &JianmuSettings { weixin_auto_reply: false }).unwrap();
-        assert!(!read_settings(&h).weixin_auto_reply);
+        let mut st = read_settings(&h);
+        st.weixin_auto_reply = false;
+        st.my_nickname = "阿明".into();
+        write_settings(&h, &st).unwrap();
+        let reloaded = read_settings(&h);
+        assert!(!reloaded.weixin_auto_reply);
+        assert_eq!(reloaded.my_nickname, "阿明");
+
+        // Per-contact multi-iLink mode & alias
+        set_weixin_contact(&h, "u1", "我的微信", WX_MODE_ASSISTANT, "").unwrap();
+        set_weixin_contact(&h, "u2", "老王", WX_MODE_DIRECT, "朋友").unwrap();
+        let st2 = read_settings(&h);
+        assert_eq!(effective_weixin_mode(&st2, "u1", true), WX_MODE_ASSISTANT);
+        assert_eq!(effective_weixin_mode(&st2, "u2", false), WX_MODE_DIRECT);
+        // Unconfigured 2nd+ account safely defaults to direct (never lets AI butt in)
+        assert_eq!(effective_weixin_mode(&st2, "u3", false), WX_MODE_DIRECT);
+        assert_eq!(effective_weixin_alias(&st2, "u2", 1), "老王");
 
         let m1 = JianmuMessage {
             id: new_msg_id(),
@@ -499,7 +805,7 @@ mod tests {
             transport: TRANSPORT_WEIXIN_ILINK.into(),
             peer_uri: "weixin://u1".into(),
             direction: "in".into(),
-            sender: "我 (微信)".into(),
+            sender: "我的微信".into(),
             ts: 1001,
             kind: "file".into(),
             text: String::new(),
@@ -510,11 +816,37 @@ mod tests {
         append_message(&h, &m1).unwrap();
         append_message(&h, &m2).unwrap();
 
-        assert_eq!(read_messages(&h, None, 10).len(), 2);
+        let all = read_messages(&h, None, 10);
+        assert_eq!(all.len(), 2);
+        let (per, total) = compute_unread_counts(&all, &st2);
+        assert_eq!(total, 1);
+        assert_eq!(per.get("weixin:u1"), Some(&1));
+
+        let st3 = mark_thread_read(&h, "weixin:u1", 2000).unwrap();
+        let (_, total_after) = compute_unread_counts(&all, &st3);
+        assert_eq!(total_after, 0);
+
         let wx = read_messages(&h, Some("weixin:u1"), 10);
         assert_eq!(wx.len(), 1);
         assert_eq!(wx[0].filename.as_deref(), Some("auth.json"));
         let _ = fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn qr_card_and_agent_peer_qr_roundtrip() {
+        let card = build_my_agent_card_uri("agent://redfin.relay.aginx.net/system", "小白泽");
+        let (uri, name, mode) = parse_agent_peer_qr(&card).unwrap();
+        assert_eq!(uri, "agent://redfin.relay.aginx.net/system");
+        assert_eq!(name, "小白泽");
+        assert_eq!(mode, "direct");
+
+        // Negative: non-agent URLs must be rejected
+        assert!(parse_agent_peer_qr("https://example.com").is_none());
+        assert!(parse_agent_peer_qr("agent://").is_none());
+
+        let svg = render_qr_svg(&card, 480);
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("<rect "));
     }
 
     #[test]

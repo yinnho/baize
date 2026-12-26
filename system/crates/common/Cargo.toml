@@ -9,6 +9,7 @@ authors.workspace = true
 description = "Shared lightweight OS contracts for baize (paths, proxy probe, UI schema, ui-check, agent UDS RPC)"
 
 [dependencies]
+qrcodegen = "1.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

@@ -1993,6 +1993,7 @@ fn main() {
 
     let mut eye_on_prev = voice.alive && voice.doc.eye;
     let mut eye_for_app_install = false;
+    let mut eye_scan_return: Option<(String, String)> = None;
     let mut term_eye: Option<TermEye> = None;
     let mut pair_job: Option<PairJob> = None;
     let mut mode_before_eye: Option<Box<Mode>> = None;
@@ -2479,7 +2480,18 @@ fn main() {
                                             term_eye_stop(&mut term_eye);
                                             if eye_for_app_install {
                                                 eye_for_app_install = false;
-                                                diting.resume_home();
+                                                if let Some((aid, atitle)) = eye_scan_return.take() {
+                                                    let _ = diting.open_app(
+                                                        &aid,
+                                                        &atitle,
+                                                        &phone_shell.home_dir,
+                                                        w,
+                                                        h,
+                                                        &phone_shell.cfg,
+                                                    );
+                                                } else {
+                                                    diting.resume_home();
+                                                }
                                             }
                                             mode = mode_before_eye
                                                 .take()
@@ -2584,7 +2596,18 @@ fn main() {
                                             term_eye_stop(&mut term_eye);
                                             if eye_for_app_install {
                                                 eye_for_app_install = false;
-                                                diting.resume_home();
+                                                if let Some((aid, atitle)) = eye_scan_return.take() {
+                                                    let _ = diting.open_app(
+                                                        &aid,
+                                                        &atitle,
+                                                        &phone_shell.home_dir,
+                                                        w,
+                                                        h,
+                                                        &phone_shell.cfg,
+                                                    );
+                                                } else {
+                                                    diting.resume_home();
+                                                }
                                             }
                                             mode = mode_before_eye
                                                 .take()
@@ -2951,6 +2974,7 @@ fn main() {
         }
         if let Some(exit) = te_exit {
             let was_app_scan = eye_for_app_install;
+            let ret_app = eye_scan_return.take();
             eye_for_app_install = false;
             term_eye_stop(&mut term_eye);
             if matches!(mode, Mode::Eye) {
@@ -2962,12 +2986,32 @@ fn main() {
                 kb_dirty = true;
                 term.mark_all();
             }
-            if was_app_scan {
-                diting.resume_home();
-            }
+            let mut opened_override = false;
             match exit {
                 TermEyeExit::Hit(payloads) => {
-                    if let Some(qr_payload) = payloads
+                    if let Some(agent_qr) = payloads
+                        .iter()
+                        .find(|p| jianmu_host::is_agent_peer_qr(p))
+                        .cloned()
+                    {
+                        match jianmu_host::add_peer_from_qr(&phone_shell.home_dir, &agent_qr) {
+                            Ok(peer) => {
+                                let _ = diting.open_app(
+                                    "jianmu",
+                                    "建木",
+                                    &phone_shell.home_dir,
+                                    w,
+                                    h,
+                                    &phone_shell.cfg,
+                                );
+                                diting.show_toast(format!("已扫码添加好友「{}」", peer.name));
+                                opened_override = true;
+                            }
+                            Err(e) => {
+                                diting.show_toast(format!("添加好友失败: {e}"));
+                            }
+                        }
+                    } else if let Some(qr_payload) = payloads
                         .iter()
                         .find(|p| diting_host::is_app_install_qr(p))
                         .cloned()
@@ -2990,11 +3034,25 @@ fn main() {
                         diting.show_toast("正在配网…");
                         pair_job = spawn_pair_apply(&pair_payload);
                     } else {
-                        diting.show_toast("未识别为白泽微应用或配网二维码");
+                        diting.show_toast("未识别为白泽好友、微应用或配网二维码");
                     }
                 }
                 TermEyeExit::GiveUp(msg) => {
                     diting.show_toast(msg);
+                }
+            }
+            if was_app_scan && !opened_override {
+                if let Some((aid, atitle)) = ret_app {
+                    let _ = diting.open_app(
+                        &aid,
+                        &atitle,
+                        &phone_shell.home_dir,
+                        w,
+                        h,
+                        &phone_shell.cfg,
+                    );
+                } else {
+                    diting.resume_home();
                 }
             }
             redraw = true;
@@ -3150,7 +3208,7 @@ fn main() {
                             }
                         }
                     }
-                    diting_host::HostAction::ScanInstall => {
+                    diting_host::HostAction::ScanInstall { return_app } => {
                         if term_eye.is_none() {
                             diting.close();
                             let r = Render { font: &font, w, h, pitch };
@@ -3161,12 +3219,24 @@ fn main() {
                                 Ok(te) => {
                                     term_eye = Some(te);
                                     eye_for_app_install = true;
+                                    eye_scan_return = return_app;
                                     mode = Mode::Eye;
                                     redraw = true;
                                 }
                                 Err(e) => {
                                     eprintln!("aginx-term: scan_install eye spawn {e}");
-                                    diting.resume_home();
+                                    if let Some((aid, atitle)) = return_app {
+                                        let _ = diting.open_app(
+                                            &aid,
+                                            &atitle,
+                                            &phone_shell.home_dir,
+                                            w,
+                                            h,
+                                            &phone_shell.cfg,
+                                        );
+                                    } else {
+                                        diting.resume_home();
+                                    }
                                     diting.show_toast("相机未能启动，请重试");
                                     redraw = true;
                                 }
@@ -3174,6 +3244,20 @@ fn main() {
                         }
                     }
                 }
+            }
+            if let Some(alert) = diting.take_inbound_alert() {
+                if blanked {
+                    blanked = false;
+                    d.dpms(true);
+                    last_input = Instant::now();
+                }
+                if alert.play_sound {
+                    jianmu_host::play_notify_chime();
+                }
+                if alert.show_toast {
+                    diting.show_toast(format!("建木 · {}：{}", alert.sender, alert.preview));
+                }
+                redraw = true;
             }
         }
 
