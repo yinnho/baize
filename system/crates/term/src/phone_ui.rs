@@ -62,7 +62,7 @@ pub fn live_net_ok(boot_state_ok: bool, warn_net_path: &Path) -> bool {
 // Declarative `/home/ui/` Config Schema (theme + actions + widgets + layout)
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ThemeConfig {
     #[serde(default = "default_mode")]
     pub mode: String,
@@ -78,6 +78,9 @@ pub struct ThemeConfig {
     pub greeting: String,
     #[serde(default = "default_persona")]
     pub persona_label: String,
+    /// Optional global typography multiplier (`0.8..=1.65`, default `1.0`).
+    #[serde(default)]
+    pub font_scale: Option<f32>,
 }
 
 fn default_mode() -> String {
@@ -109,6 +112,7 @@ impl Default for ThemeConfig {
             title: default_title(),
             greeting: default_greeting(),
             persona_label: default_persona(),
+            font_scale: None,
         }
     }
 }
@@ -219,11 +223,14 @@ pub const VALID_BLOCK_TYPES: &[&str] = &[
     "spacer",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LayoutConfig {
     /// Optional visual style override: "aurora" | "cyber" | "zen"
     #[serde(default)]
     pub style: String,
+    /// Optional global typography scale override (`0.8..=1.65`, overrides `theme.font_scale`).
+    #[serde(default)]
+    pub font_scale: Option<f32>,
     #[serde(default, rename = "block")]
     pub blocks: Vec<LayoutBlock>,
 }
@@ -273,6 +280,7 @@ impl Default for LayoutConfig {
 
         Self {
             style: String::new(),
+            font_scale: None,
             blocks: vec![status, beast, metrics, widgets, actions, voice],
         }
     }
@@ -479,6 +487,15 @@ impl PhoneUiConfig {
         } else {
             VisualStyle::parse(&self.theme.style)
         }
+    }
+
+    pub fn effective_font_scale(&self) -> f32 {
+        self.layout
+            .font_scale
+            .or(self.theme.font_scale)
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.8, 1.65)
     }
 
     pub fn palette(&self) -> Palette {
@@ -1615,6 +1632,10 @@ pub fn render_phone_shell(
     let pad = layout.pad;
     let cx = w as i32 / 2;
     let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let font_scale = cfg.effective_font_scale();
+    let text_sf = sf * font_scale;
+    let status_sf = sf * font_scale.min(1.22);
+    let metric_sf = sf * font_scale.min(1.30);
     let card_r = ((pal.card_radius_px as f32) * sf).round() as usize;
 
     let primary_glow = if meta.holding {
@@ -1666,24 +1687,24 @@ pub fn render_phone_shell(
 
         match block.kind.as_str() {
             "status_bar" => {
-                render_status_bar(pix, pitch, w, h, font, cfg, meta, &pal, rect, &block.variant, sf);
+                render_status_bar(pix, pitch, w, h, font, cfg, meta, &pal, rect, &block.variant, status_sf);
             }
             "clock_hero" => {
-                render_clock_hero(pix, pitch, w, h, font, meta, &pal, rect, block, sf);
+                render_clock_hero(pix, pitch, w, h, font, meta, &pal, rect, block, text_sf);
             }
             "beast_orb" => {
                 render_beast_orb(
                     pix, pitch, w, h, font, cfg, meta, &pal, rect, block,
-                    primary_glow, secondary_glow, sf,
+                    primary_glow, secondary_glow, text_sf,
                 );
             }
             "metric_row" => {
-                render_metric_row(pix, pitch, w, h, font, meta, &pal, rect, block, card_r, sf);
+                render_metric_row(pix, pitch, w, h, font, meta, &pal, rect, block, card_r, metric_sf);
             }
             "chat_feed" => {
                 render_chat_feed(
                     pix, pitch, w, h, font, cfg, meta, &pal, rect, block,
-                    primary_glow, card_r, sf,
+                    primary_glow, card_r, text_sf,
                 );
             }
             "widgets" => {
@@ -1692,13 +1713,13 @@ pub fn render_phone_shell(
                     if let Some(&wrect) = layout.widget_rects.get(widget_cursor) {
                         widget_cursor += 1;
                         render_widget_card(
-                            pix, pitch, w, h, font, &pal, wrect, &cfg.widgets[wi], wi, card_r, sf,
+                            pix, pitch, w, h, font, &pal, wrect, &cfg.widgets[wi], wi, card_r, text_sf,
                         );
                     }
                 }
             }
             "quote" => {
-                render_quote_block(pix, pitch, w, h, font, &pal, rect, block, card_r, sf);
+                render_quote_block(pix, pitch, w, h, font, &pal, rect, block, card_r, text_sf);
             }
             "action_grid" => {
                 let count = cfg.actions.len().min(6);
@@ -1712,7 +1733,7 @@ pub fn render_phone_shell(
                         action_cursor += 1;
                         render_action_pill(
                             pix, pitch, w, h, font, meta, &pal, arect, &cfg.actions[ai],
-                            ai, &block.size, pill_r, sf,
+                            ai, &block.size, pill_r, text_sf,
                         );
                     }
                 }
@@ -1720,7 +1741,7 @@ pub fn render_phone_shell(
             "voice_bar" => {
                 render_voice_bar(
                     pix, pitch, w, h, font, meta, &pal, rect, &block.variant,
-                    primary_glow, secondary_glow, sf,
+                    primary_glow, secondary_glow, text_sf,
                 );
             }
             "spacer" | _ => {}
@@ -1732,7 +1753,7 @@ pub fn render_phone_shell(
         if let Some(reply) = meta.reply_body {
             render_reply_sheet(
                 pix, pitch, w, h, font, cfg, meta, &pal,
-                layout.reply_sheet, layout.dismiss_pill, reply, primary_glow, sf,
+                layout.reply_sheet, layout.dismiss_pill, reply, primary_glow, text_sf,
             );
         }
     }
@@ -2395,7 +2416,8 @@ fn render_action_pill(
         "large" => 36.0 * sf,
         "compact" => 22.0 * sf,
         _ => 25.0 * sf,
-    };
+    }
+    .min((rect.h as f32) * 0.52);
     let lw = ui_measure(&act.label, px_label, 0);
     let total_w = lw + (24.0 * sf) as i32;
     let sx = (rect.x + rect.w / 2) as i32 - total_w / 2;
@@ -2459,7 +2481,7 @@ fn render_voice_bar(
         pix, pitch, w, h, rect, vd_r,
         vd_top, vd_bot, vd_border, blend_rgb(pal.border_lo, vd_border, 90), 242, Some(vd_sheen),
     );
-    let px_voice = 25.0 * sf;
+    let px_voice = (25.0 * sf).min((rect.h as f32) * 0.44);
     let recognizing = meta.live_line == Some("识别语音中…");
     let voice_label = if meta.holding {
         "正在聆听 · 松开发送语音"
@@ -2511,11 +2533,12 @@ fn render_reply_sheet(
         &hdr_title, 27.0 * sf, 0, true, primary_glow,
     );
     fill_glass_rect(pix, pitch, w, h, dp, dp.h / 2, pal.pill_top, pal.pill_bot, pal.border_hi, pal.border_lo, 220, None);
+    let dp_px = (20.0 * sf).min((dp.h as f32) * 0.62);
     ui_text_centered(
         pix, pitch, w, h, font,
         (dp.x + dp.w / 2) as i32,
-        (dp.y as f32 + (dp.h as f32 - 20.0 * sf) * 0.44) as i32,
-        "收起", 20.0 * sf, 1, true, pal.ink_sub,
+        (dp.y as f32 + (dp.h as f32 - dp_px) * 0.44) as i32,
+        "收起", dp_px, 1, true, pal.ink_sub,
     );
 
     let div_y = dp.y + dp.h + (16.0 * sf) as usize;
@@ -3464,6 +3487,46 @@ variant = "orb"
             rt.shared.lock().unwrap().live_line.as_deref(),
             Some("没听清，请按住再说一次")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_scale_resolves_layout_over_theme_and_clamps_bounds() {
+        let dir = std::env::temp_dir().join(format!("baize-font-scale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui")).unwrap();
+
+        // Theme-only scale
+        fs::write(dir.join("ui/theme.toml"), "font_scale = 1.35\n").unwrap();
+        let c1 = PhoneUiConfig::load(&dir);
+        assert!((c1.effective_font_scale() - 1.35).abs() < 1e-4);
+
+        // Layout overrides theme
+        fs::write(
+            dir.join("ui/layout.toml"),
+            "font_scale = 1.5\n[[block]]\ntype = \"chat_feed\"\nflex = 1\n",
+        )
+        .unwrap();
+        let c2 = PhoneUiConfig::load(&dir);
+        assert!((c2.effective_font_scale() - 1.5).abs() < 1e-4);
+
+        // Extreme values clamp safely (negative bounds check)
+        fs::write(
+            dir.join("ui/layout.toml"),
+            "font_scale = 99.0\n[[block]]\ntype = \"chat_feed\"\nflex = 1\n",
+        )
+        .unwrap();
+        let c3 = PhoneUiConfig::load(&dir);
+        assert!((c3.effective_font_scale() - 1.65).abs() < 1e-4);
+
+        fs::write(
+            dir.join("ui/layout.toml"),
+            "font_scale = 0.1\n[[block]]\ntype = \"chat_feed\"\nflex = 1\n",
+        )
+        .unwrap();
+        let c4 = PhoneUiConfig::load(&dir);
+        assert!((c4.effective_font_scale() - 0.8).abs() < 1e-4);
 
         let _ = fs::remove_dir_all(&dir);
     }

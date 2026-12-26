@@ -144,6 +144,10 @@ pub struct Vm {
     /// 自由文本改投新前台（N2②）。false = 老行为（没听懂地板）。
     /// new() 恒 false——既有测试不动，开前台一律 with_front()。
     front: bool,
+    /// Phone Shell 在场（三代白泽原生对话面）：放行「你好/在吗/帮助」等自然
+    /// 问候直入 Act::Chat，不截胡成旧版固定死话；离线救生词（连网/扫码/念读/
+    /// 关机/直拨）仍本地优先。
+    phone_ui: bool,
     /// 面法B 关机/重启口令。None = 未设置 = fail-closed（词收下、闸不开、
     /// 拒绝执行）。daemon 从 env 读入并 norm 后注入；值永不进日志/脸/报告。
     power_key: Option<String>,
@@ -156,6 +160,7 @@ impl Vm {
         Vm {
             lines: Vec::new(),
             front: false,
+            phone_ui: false,
             power_key: None,
             power_wait: None,
         }
@@ -166,6 +171,14 @@ impl Vm {
         Vm {
             front: true,
             ..Vm::new()
+        }
+    }
+
+    /// 同步 Phone Shell 在场态：开时问候/帮助自然进 Chat，避免旧词表截胡。
+    pub fn set_phone_ui(&mut self, active: bool) {
+        self.phone_ui = active;
+        if active {
+            self.front = true;
         }
     }
 
@@ -469,9 +482,9 @@ impl Vm {
                     );
                 }
             }
-        } else if is_hello(text) {
+        } else if !self.phone_ui && is_hello(text) {
             self.say(outs, "我在。说连网，或说扫码、念一下。");
-        } else if is_help(text) {
+        } else if !self.phone_ui && is_help(text) {
             self.say(
                 outs,
                 "我能连网、扫码、念字、关机、重启。回应都在屏幕上，要听我说，说你说给我听。",
@@ -1402,5 +1415,23 @@ mod tests {
         let mut vm = Vm::new().with_power_key(Some("口令".into()));
         let o = heard(&mut vm, "关机");
         assert_eq!(speaks(&o), vec!["请说口令。"]);
+    }
+
+    #[test]
+    fn phone_ui_routes_greetings_to_chat_while_keeping_offline_commands_local() {
+        let mut vm = Vm::with_front();
+        vm.set_phone_ui(true);
+
+        // Positive: natural greetings reach baize brain instead of legacy canned reply
+        let o = heard(&mut vm, "你好");
+        assert_eq!(acts(&o), vec![Act::Chat("你好".into())]);
+        let o2 = heard(&mut vm, "你在吗");
+        assert_eq!(acts(&o2), vec![Act::Chat("你在吗".into())]);
+
+        // Offline survival commands still stay local
+        let o3 = heard(&mut vm, "连接无线网络");
+        assert!(acts(&o3).contains(&Act::NetConnect));
+        let o4 = heard(&mut vm, "找mac语音");
+        assert_eq!(acts(&o4), vec![Act::Call { target: "mac".into() }]);
     }
 }

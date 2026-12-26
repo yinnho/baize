@@ -288,8 +288,8 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
             parts.push(
                 "## PHONE UI COMPOSER (/home/ui/ — 千人千面声明式重构)\n\n\
 你可以通过 `ui_write` 实时重构手机整屏布局与视觉风格（保存即热重载）：\n\
-- `theme.toml`：`mode = \"dark\"|\"light\"`, `accent = \"#hex\"`, `accent2 = \"#hex\"`, `style = \"aurora\"|\"cyber\"|\"zen\"`, `title`, `greeting`, `persona_label`\n\
-- `layout.toml`：通过有序 `[[block]]` 自由增删/重组整张屏幕结构（`style = \"aurora\"|\"cyber\"|\"zen\"`），支持 10 种原生积木：\n\
+- `theme.toml`：`mode = \"dark\"|\"light\"`, `accent = \"#hex\"`, `accent2 = \"#hex\"`, `style = \"aurora\"|\"cyber\"|\"zen\"`, `font_scale = 0.8..1.65`（全局字号倍率，默认 1.0；用户说「字调大一点」直接设 `1.25`～`1.5`！）, `title`, `greeting`, `persona_label`\n\
+- `layout.toml`：通过有序 `[[block]]` 自由增删/重组整张屏幕结构（顶层支持 `style = \"aurora\"|\"cyber\"|\"zen\"` 与 `font_scale = 0.8..1.65`），支持 10 种原生积木：\n\
   1. `status_bar` (`variant = \"pill\"|\"minimal\"|\"hidden\"`)\n\
   2. `clock_hero` (`size = \"md\"|\"lg\"`, `subtext`)\n\
   3. `beast_orb` (`size = \"compact\"|\"sm\"|\"md\"|\"lg\"`, `ring = \"orbit\"|\"minimal\"|\"none\"`, `show_greeting = true|false`)\n\
@@ -301,7 +301,10 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
   9. `voice_bar` (`variant = \"bar\"|\"orb\"|\"compact\"`)\n\
   10. `spacer` (`flex = 1`)\n\
 - `actions.toml`：`[[action]]` 含 `key`, `label`, `prompt`，可选 `app = \"<id>\"` 启动 `/home/ui/apps/<id>/index.html`（经 diting UI 引擎沙箱渲染）。\n\
-- `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎的离线 HTML+CSS+JS 自由整屏或微应用（如数独）。".to_string(),
+- `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎的离线 HTML+CSS+JS 自由整屏或微应用（如数独）。\n\n\
+## LOCAL RUNTIME & VOICE STYLE\n\n\
+- 本机为精简嵌入式 Linux（无 `curl`，busybox `awk`/`wget` 不可靠）；凡需 HTTP/天气/网页抓取或 JSON 处理，请直接调用 `/var/bin/python3`（标准库 `urllib.request` / `json`），一次直出不试错。\n\
+- 手机语音对话的回复会由本地 TTS 自动朗读：请用自然口语回复，不要念出 `#hex` 色码或底层配置键名。".to_string(),
             );
         }
     }

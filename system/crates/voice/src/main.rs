@@ -541,6 +541,7 @@ fn daemon() {
                                         // run_outs 的 Say/Speak 换行。
                                         face::set_line(Some(&text));
                                         face::write(false);
+                                        vm.set_phone_ui(face::phone_ui_active());
                                         let outs = vm.step(Ev::Heard(text));
                                         run_outs(&mut vm, outs, brain.as_ref(), &mut eye, &mut call);
                                     }
@@ -622,6 +623,7 @@ fn daemon() {
                                 eprintln!("aginx-voice: heard {text:?}");
                                 face::set_line(Some(&text));
                                 face::write(false);
+                                vm.set_phone_ui(face::phone_ui_active());
                                 let outs = vm.step(Ev::Heard(text));
                                 run_outs(&mut vm, outs, brain.as_ref(), &mut eye, &mut call);
                             }
@@ -1184,7 +1186,7 @@ fn chat_agent_uds(sock: &std::path::Path, text: &str, conv: &str) -> Result<Stri
     }
 }
 
-/// 清理 Markdown 符号与过长正文，转为自然顺耳的 TTS 播报文本（≤180 字，优先在句末截断）。
+/// 清理 Markdown、十六进制色码（如 `#f59e0b`）与配置键名，转为自然顺耳的 TTS 播报文本（≤180 字）。
 fn clean_for_tts(raw: &str) -> String {
     let mut out = String::new();
     let mut in_code = false;
@@ -1207,10 +1209,17 @@ fn clean_for_tts(raw: &str) -> String {
         if stripped.is_empty() {
             continue;
         }
-        let mut line_clean = String::with_capacity(stripped.len());
+        // 去掉 `#RRGGBB` / `#RGB` 色码与 `style=xxx` 等内联配置片段
+        let no_hex = strip_hex_and_kv(stripped);
+        let mut line_clean = String::with_capacity(no_hex.len());
         let mut prev_space = false;
-        for ch in stripped.chars() {
+        for ch in no_hex.chars() {
             if matches!(ch, '*' | '`' | '_' | '~' | '[' | ']' | '|') {
+                continue;
+            }
+            if ch == '→' {
+                line_clean.push('到');
+                prev_space = false;
                 continue;
             }
             if ch.is_whitespace() {
@@ -1223,7 +1232,7 @@ fn clean_for_tts(raw: &str) -> String {
                 prev_space = false;
             }
         }
-        let line_clean = line_clean.trim();
+        let line_clean = line_clean.trim().trim_matches('/');
         if line_clean.is_empty() {
             continue;
         }
@@ -1250,6 +1259,32 @@ fn clean_for_tts(raw: &str) -> String {
         .find(|&i| matches!(chars[i - 1], '。' | '！' | '？' | '；' | '.' | '!' | '?'))
         .unwrap_or(MAX_CHARS);
     chars[..cut].iter().collect()
+}
+
+fn strip_hex_and_kv(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut res = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '#' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let hex_len = j - (i + 1);
+            if hex_len == 3 || hex_len == 6 || hex_len == 8 {
+                i = j;
+                // 跳过两个色码之间紧跟的斜杠，如 `#f59e0b/#ea580c`
+                if i < chars.len() && chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '#' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        res.push(chars[i]);
+        i += 1;
+    }
+    res
 }
 
 fn chat_front(text: &str, name: Option<&str>) -> Result<String, String> {
@@ -1740,6 +1775,13 @@ mod roster_tests {
         let md = "## **晨报摘要**\n- `机身`：全绿。\n```sh\necho skip\n```\n- **太史公**：大纲已定。";
         let out = clean_for_tts(md);
         assert_eq!(out, "晨报摘要。机身：全绿。太史公：大纲已定。");
+
+        let zen = "已入**禅意大师**形态：琥珀暖色 #f59e0b/#ea580c，兽球 compact→sm，大时钟已就绪。";
+        let zen_out = clean_for_tts(zen);
+        assert!(!zen_out.contains("#f59e0b"));
+        assert!(!zen_out.contains("#ea580c"));
+        assert!(!zen_out.contains('→'));
+        assert!(zen_out.contains("大时钟已就绪"));
 
         let long = format!("{}。{}", "白泽测试".repeat(30), "尾部追加".repeat(30));
         let capped = clean_for_tts(&long);

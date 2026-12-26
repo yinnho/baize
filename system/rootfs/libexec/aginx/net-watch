@@ -311,17 +311,22 @@ cpu_check() {
 }
 
 # ---- USB Gadget / UDC 热插拔守门腿（2026-12-26 收据）----
-# 拔插 USB 线触发 DWC3 进/出 LPM 后，无 Android usbd 重绑 UDC 会停在未枚举态，
-# 直到重启。本腿机型盲（无 /config/usb_gadget/g1/UDC 的服务器板直接 no-op）：
-# 当 extcon 报 USB=1（非 HOST）且 UDC 连续两拍未到 configured 时，清 UDC 并
-# 重启 adbd（由 inittab respawn 重开 ep0 + 重绑 UDC）。每次插线至多尝试 2 次，
-# 插纯充电头不会刷日志；拔线后自动重置计数。
+# 拔插 USB 线或线材微动触发 DWC3 进/出 LPM 后，无 Android usbd 重绑 UDC 会停在
+# not attached，直到重启。本腿机型盲（无 /config/usb_gadget/g1/UDC 的服务器板直接
+# no-op）：
+# - configured 与正常节能挂起态 suspended 一律视为健康，绝不误杀。
+# - 当 extcon 报 USB=1（非 HOST）且 UDC 连续两拍未就绪时，清 UDC 并重启 adbd。
+# - 前 USB_MAX_TRIES(2) 次快速重试；若仍未枚举（如插着纯充电头或主机瞬忙），
+#   不永久放弃，而是切入慢速退避（每 USB_BACKOFF_PROBES 拍≈5分钟再试一次），
+#   既不刷日志又能在主机就绪后自动拉回；拔线或恢复后立即清零重回快档。
 USB_GADGET_UDC=${USB_GADGET_UDC:-/config/usb_gadget/g1/UDC}
 USB_UDC_ROOT=${USB_UDC_ROOT:-/sys/class/udc}
 USB_EXTCON_ROOT=${USB_EXTCON_ROOT:-/sys/class/extcon}
 USB_MAX_TRIES=${USB_MAX_TRIES:-2}
+USB_BACKOFF_PROBES=${USB_BACKOFF_PROBES:-20}
 usb_stuck=0
 usb_tries=0
+usb_backoff=0
 
 usb_rebind_adbd() {
   [ -w "$USB_GADGET_UDC" ] && echo "" >"$USB_GADGET_UDC" 2>/dev/null || true
@@ -347,14 +352,17 @@ usb_check() {
   udc=$(ls "$USB_UDC_ROOT" 2>/dev/null | head -n 1)
   [ -n "$udc" ] || return 0
   ust=$(cat "$USB_UDC_ROOT/$udc/state" 2>/dev/null)
-  if [ "$ust" = "configured" ]; then
-    if [ "$usb_tries" -gt 0 ]; then
-      log "usb: recovered (udc=$udc state=configured)"
-    fi
-    usb_stuck=0
-    usb_tries=0
-    return 0
-  fi
+  case "$ust" in
+    configured|suspended)
+      if [ "$usb_tries" -gt 0 ]; then
+        log "usb: recovered (udc=$udc state=$ust)"
+      fi
+      usb_stuck=0
+      usb_tries=0
+      usb_backoff=0
+      return 0
+      ;;
+  esac
   usb_attached=0
   for es in "$USB_EXTCON_ROOT"/extcon*/state; do
     [ -r "$es" ] || continue
@@ -366,13 +374,25 @@ usb_check() {
   if [ "$usb_attached" -eq 0 ]; then
     usb_stuck=0
     usb_tries=0
+    usb_backoff=0
     return 0
   fi
-  [ "$usb_tries" -ge "$USB_MAX_TRIES" ] && return 0
+  if [ "$usb_tries" -ge "$USB_MAX_TRIES" ]; then
+    usb_backoff=$((usb_backoff + 1))
+    if [ "$usb_backoff" -lt "$USB_BACKOFF_PROBES" ]; then
+      return 0
+    fi
+    usb_backoff=0
+    usb_tries=$((usb_tries + 1))
+    log "usb: attached still udc=$udc state=${ust:-unknown} — backoff retry #$usb_tries"
+    usb_rebind_adbd
+    return 0
+  fi
   usb_stuck=$((usb_stuck + 1))
   if [ "$usb_stuck" -ge 2 ]; then
     usb_tries=$((usb_tries + 1))
     usb_stuck=0
+    usb_backoff=0
     log "usb: attached but udc=$udc state=${ust:-unknown} — rebinding UDC & restarting adbd (try $usb_tries/$USB_MAX_TRIES)"
     usb_rebind_adbd
   fi
