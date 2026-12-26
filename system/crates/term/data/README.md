@@ -1,27 +1,28 @@
-# aginx-term pinyin table (M40 aterm)
+# aginx-term Chinese Pinyin Dictionary (Full-Sentence Offline IME)
 
-`pinyin.tsv` — one line per syllable, tab-separated: toneless syllable,
-then up to 12 candidate hanzi pre-ranked by frequency (most frequent
-first). 413 syllables ≈ 14 KB, embedded into the aginx-term binary via
-`include_bytes!` (../src/pinyin.rs) — the 拼 key always has its data, no
-runtime file, no fallback path.
+- `pinyin-dict.tsv.gz` (~500 KB gzip-compressed, embedded via `include_bytes!` in `../src/pinyin.rs`):
+  55,000+ GB2312-renderable Mandarin characters and multi-character phrases with quantized
+  log-frequency weights (`<space-separated pinyin>\t<word>\t<weight>`), enabling `<1ms`
+  offline full-sentence Viterbi decoding, initials (`简拼`), and progressive phrase selection
+  with zero external runtime files and zero C++ dependencies.
+- `pinyin.tsv` (14 KB): legacy single-syllable baseline table preserved as provenance input.
 
-Typing convention: ü is `v` (`nv` 女, `lv` 绿, `nve` 虐) — nü/lü stay
-distinct from nu/lu; after j/q/x/y ü is spelled `u` (standard pinyin).
+Typing convention: `ü` is typed `v` (`nv` 女, `lv` 绿, `nve` 虐); after `j/q/x/y`, `ü` is `u`.
 
-## Provenance
+## Provenance (100% Permissive Apache-2.0 + MIT)
 
-Derived on the host by `scripts/gen-pinyin-table.sh` (deterministic given
-its two inputs; upstream files stay in /tmp, never committed):
+Generated deterministically by `system/scripts/gen-pinyin-dict.py`:
 
-- Readings: [mozillazg/pinyin-data](https://github.com/mozillazg/pinyin-data)
-  `pinyin.txt` (MIT) — hanzi → pinyin readings; tones stripped (NFD),
-  ü → v.
-- Ranking: Jun Da *Modern Chinese Character Frequency List*
-  (mandarintools.com / lingua.mtsu.edu) — rank order per syllable;
-  characters absent from the list rank last.
-- Coverage constraint: GB2312 level 1+2 hanzi only — the exact set
-  `scripts/subset-cjk-font.sh` baked into `agterm-cjk.otf`, because the
-  font is what can actually render a candidate.
+1. **AOSP Google Pinyin (`rawdict_utf16_65105_freq.txt`)** — Apache License 2.0
+   (mirrored in Qt Virtual Keyboard `3rdparty/pinyin/data`): 65,105 characters & phrases with
+   statistical corpus frequencies, filtered to simplified GB2312 entries.
+2. **`mozillazg/pinyin-data` + Jun Da frequency list (`pinyin.tsv`)** — MIT License:
+   single-character reading floor across all 413 Mandarin syllables.
+3. **Curated modern 2020s / AI / `baize` supplement** — MIT License (authored in-repo inside
+   `gen-pinyin-dict.py`): fills contemporary daily & developer terms (`白泽`, `微信`, `大模型`,
+   `智能体`, `数独`, `微应用`, `输入法`, etc.).
 
-Regenerate: `./scripts/gen-pinyin-table.sh` (writes this directory).
+Coverage constraint: strictly GB2312 level 1+2 hanzi so `agterm-cjk.otf` renders 100% of
+candidates cleanly with zero missing-glyph tofu boxes.
+
+Regenerate: `python3 system/scripts/gen-pinyin-dict.py`

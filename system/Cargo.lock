@@ -257,6 +257,7 @@ dependencies = [
  "aginx-img",
  "aginx-qr",
  "baize-common",
+ "flate2",
  "hwd",
  "libc",
  "serde",

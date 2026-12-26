@@ -28,3 +28,4 @@ hwd = { path = "../hwd" }
 # 解析）。feature 纪律同 voice：绝不选 jpeg（quircs/aginx-img 不进 term）。
 aginx-qr = { path = "../qr", default-features = false }
 baize-common = { path = "../common" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

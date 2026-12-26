@@ -173,7 +173,6 @@ pub struct KeyGeom {
     pub extra_h: usize,
     pub x_off: usize, // side margin
     pub gap: usize, // uniform keycap gap, H+V (≈0.8% of span)
-    pub label_scale: usize, // letter labels: ~half the cap, not edge-to-edge
     pub span: usize,
     pub cell_h: usize,
 }
@@ -185,11 +184,8 @@ impl Kb {
 
     pub fn geom(w: usize, h: usize) -> KeyGeom {
         let span = w - 2 * KB_M;
-        let cell_w = span / 10;
         let cell_h = (h / 2 / 5).min(KB_ROW_H);
         let gap = span / 128; // ≈0.8% of span
-        // letter labels: ~half the keycap so rows read as separate keys
-        let label_scale = ((cell_w - 24) / 6).min((cell_h - 24) / 8).max(2);
         let panel_y = h - KB_B - cell_h * KB_ROWS;
         let extra_h = cell_h * 3 / 4;
         KeyGeom {
@@ -198,7 +194,6 @@ impl Kb {
             extra_h,
             x_off: KB_M,
             gap,
-            label_scale,
             span,
             cell_h,
         }

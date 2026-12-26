@@ -17,6 +17,10 @@ pub const FACE_DIR: &str = "/run/aginx-voice";
 pub const FACE_FILE: &str = "/run/aginx-voice/face";
 /// term 按住说话圆：文件在 = 按下，消失 = 松开。与音量下 PTT 并列。
 pub const HOLD_FILE: &str = "/run/aginx-voice/hold";
+/// 键盘听写请求：文件在 = 键盘麦克风录音中，消失 = 结束并仅返回纯文本（不触发 Agent 对话）。
+pub const DICTATE_FILE: &str = "/run/aginx-voice/dictate";
+/// 键盘听写结果（原子 JSON `{"seq":..,"text":"..."}` 或 `{"seq":..,"error":"..."}`），由 aginx-term 消费后删除。
+pub const DICTATED_FILE: &str = "/run/aginx-voice/dictated";
 /// Phone Shell 在场标记：aginx-term Phone Shell 启动后写入，voice 见此标记
 /// 把自由语音转交 Phone Shell（流式调 aginx-agent + 热重载 + TTS 回播）。
 pub const PHONE_UI_FILE: &str = "/run/aginx-voice/phone_ui";
@@ -178,6 +182,44 @@ pub fn write_heard_error(msg: &str) {
     }));
 }
 
+fn write_dictated_doc_to(path: &Path, val: serde_json::Value) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if let Ok(bytes) = serde_json::to_vec(&val) {
+        if fs::write(&tmp, &bytes).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// 原子发布键盘纯听写文本（直接注入焦点输入框或终端，不触发白泽对话）。
+pub fn write_dictated_text(text: &str) {
+    write_dictated_doc_to(
+        Path::new(DICTATED_FILE),
+        serde_json::json!({
+            "seq": next_seq(),
+            "text": text,
+        }),
+    );
+}
+
+/// 原子发布键盘听写失败提示（防止键盘麦克风按钮一直停在「识别中…」）。
+pub fn write_dictated_error(msg: &str) {
+    write_dictated_doc_to(
+        Path::new(DICTATED_FILE),
+        serde_json::json!({
+            "seq": next_seq(),
+            "error": msg,
+        }),
+    );
+}
+
+pub fn clear_dictated() {
+    let _ = fs::remove_file(DICTATED_FILE);
+}
+
 /// 原子取出 Phone Shell 写入的播报文本（读完即删，避免重复念）。
 pub fn take_speak_request() -> Option<String> {
     let p = Path::new(SPEAK_FILE);
@@ -242,6 +284,27 @@ mod tests {
         // Expired budget -> false (simulates stale marker after term exit/restart)
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!phone_ui_active_at(&marker, std::time::Duration::from_millis(5)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dictated_doc_writes_text_and_error_atomically() {
+        let dir = std::env::temp_dir().join(format!("baize-face-dictate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dst = dir.join("dictated");
+
+        write_dictated_doc_to(&dst, serde_json::json!({"seq": 1, "text": "帮我写一个数独"}));
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&dst).unwrap()).unwrap();
+        assert_eq!(v["text"], "帮我写一个数独");
+        assert!(v.get("error").is_none());
+
+        write_dictated_doc_to(&dst, serde_json::json!({"seq": 2, "error": "没听清"}));
+        let v2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&dst).unwrap()).unwrap();
+        assert_eq!(v2["error"], "没听清");
+        assert!(v2.get("text").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

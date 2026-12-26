@@ -17,6 +17,7 @@ mod cjk;
 mod diting_host;
 mod drm;
 mod font;
+mod ime_ui;
 mod input;
 mod kb;
 mod launch;
@@ -26,8 +27,9 @@ mod pty;
 mod term;
 
 use drm::Drm;
+use ime_ui::{DictationController, KeyboardMode, StripHit, StripLayout};
 use input::InputEvent;
-use kb::{Act, Kb, KeyDef, KeyGeom, KeyReader, Touch, TouchReader, KEY_POWER};
+use kb::{Kb, KeyReader, Touch, TouchReader, KEY_POWER};
 use pty::{
     child_exited, dispatch_diting_ime_event, inject_child, spawn_shell, spawn_shell_in,
     terminate_child_async, tui_toolbar_height, tui_toolbar_hit, TuiToolbarBtn,
@@ -40,12 +42,7 @@ use term::{Style, Term};
 const BG: u32 = 0x0000_0000;
 const GREEN: u32 = 0x0034_D399;
 const WHITE: u32 = 0x00F5_F7FA;
-const DIM: u32 = 0x001E_3A2E;
 const ROW_GAP: usize = 8;
-const KEYCAP: u32 = 0x000A_1410;
-
-// M40 candidate strip: floats over the bottom band while 拼 is on (8 slots).
-const IME_STRIP_H: usize = 120;
 
 // Power management: short press toggles blank; hold >= 1.2s shuts down; 60s idle blanks non-Desktop modes.
 const POWER_HOLD: Duration = Duration::from_millis(1200);
@@ -1084,287 +1081,6 @@ impl<'a> Render<'a> {
             }
         }
     }
-
-    fn keyboard(&self, pix: &mut [u32], kg: &KeyGeom, kb: &Kb) {
-        self.keyboard_ext(pix, kg, kb, false);
-    }
-
-    fn keyboard_ext(&self, pix: &mut [u32], kg: &KeyGeom, kb: &Kb, web_mode: bool) {
-        let (w, h) = (self.w, self.h);
-        let m = kg.x_off;
-        if web_mode {
-            fill_rect(
-                pix,
-                self.pitch,
-                w,
-                h,
-                0,
-                kg.extra_y as i32,
-                w as i32,
-                (h - kg.extra_y) as i32,
-                0x0005_0A08,
-            );
-            fill_rect(pix, self.pitch, w, h, 0, kg.extra_y as i32 - 2, w as i32, 2, DIM);
-        } else {
-            fill_rect(
-                pix,
-                self.pitch,
-                w,
-                h,
-                m as i32,
-                kg.extra_y as i32,
-                (w - 2 * m) as i32,
-                (h - kg.extra_y) as i32,
-                0x0005_0A08,
-            );
-            fill_rect(
-                pix,
-                self.pitch,
-                w,
-                h,
-                m as i32,
-                kg.extra_y as i32 - 2,
-                (w - 2 * m) as i32,
-                2,
-                DIM,
-            );
-        }
-        let gi = kg.gap / 2;
-        let ekw = (w - 2 * m) / kb::EXTRA_KEYS.len();
-        for (i, kd) in kb::EXTRA_KEYS.iter().enumerate() {
-            let x0 = m + i * ekw + gi;
-            let y0 = kg.extra_y + gi;
-            let active = self.mod_active(kd, kb) || kb.is_pressed(kb::AREA_EXTRA, 0, i as u8);
-            let (lbl, ks) = if web_mode && i == 0 {
-                ("收起", 3)
-            } else if i >= 3 {
-                (kd.label, 5)
-            } else {
-                (kd.label, 3)
-            };
-            self.keycap(pix, x0, y0, ekw - kg.gap, kg.extra_h - kg.gap, lbl, ks, active);
-        }
-        let grids = kb.grids();
-        for r in 0..2 {
-            let s = grids[r];
-            let n = s.len();
-            let cw = (w - 2 * m) / n;
-            for (col, ch) in s.chars().enumerate() {
-                let lbl = if kb.shift_on() && kb.page() == kb::Page::Letters {
-                    ch.to_ascii_uppercase().to_string()
-                } else {
-                    ch.to_string()
-                };
-                let x0 = m + col * cw + gi;
-                let y0 = kg.panel_y + r * kg.cell_h + gi;
-                let lit = kb.is_pressed(kb::AREA_PANEL, r as u8, col as u8);
-                self.keycap(
-                    pix,
-                    x0,
-                    y0,
-                    cw - kg.gap,
-                    kg.cell_h - kg.gap,
-                    &lbl,
-                    kg.label_scale,
-                    lit,
-                );
-            }
-        }
-        for (r, row) in [kb.row2(), kb.row3()].iter().enumerate() {
-            let units: usize = row.iter().map(|k| k.w).sum();
-            let mut acc = 0usize;
-            for (idx, kd) in row.iter().enumerate() {
-                let x0 = m + kg.span * acc / units + gi;
-                let kw = kg.span * kd.w / units - kg.gap;
-                acc += kd.w;
-                let y0 = kg.panel_y + (r + 2) * kg.cell_h + gi;
-                let lit = kb.is_pressed(kb::AREA_PANEL, (r + 2) as u8, idx as u8);
-                let (lbl, ls): (&str, usize) = match &kd.act {
-                    kb::Act::Letter(c) => {
-                        let up = if kb.shift_on() && kb.page() == kb::Page::Letters {
-                            c.to_ascii_uppercase().to_string()
-                        } else {
-                            c.to_string()
-                        };
-                        self.keycap(
-                            pix,
-                            x0,
-                            y0,
-                            kw,
-                            kg.cell_h - kg.gap,
-                            &up,
-                            kg.label_scale,
-                            lit,
-                        );
-                        continue;
-                    }
-                    kb::Act::Period => (if kb.pinyin_on() { "。" } else { "." }, 4),
-                    kb::Act::Space => (if kb.pinyin_on() { "空格" } else { "" }, 4),
-                    _ => (kd.label, 4),
-                };
-                let active = self.mod_active(kd, kb) || lit;
-                self.keycap(pix, x0, y0, kw, kg.cell_h - kg.gap, lbl, ls, active);
-            }
-        }
-    }
-
-    fn mod_active(&self, kd: &KeyDef, kb: &Kb) -> bool {
-        match kd.act {
-            Act::Ctrl => kb.ctrl_on(),
-            Act::Shift => kb.shift_on(),
-            Act::Pinyin => kb.pinyin_on(),
-            Act::Page(_) | Act::Period | Act::Space | Act::Letter(_) | Act::Text(_) | Act::Ev(_) => {
-                false
-            }
-        }
-    }
-
-    fn ime_strip(&self, pix: &mut [u32], ime: &pinyin::Ime, kg: &KeyGeom) {
-        let (w, h) = (self.w, self.h);
-        let y0 = kg.extra_y.saturating_sub(IME_STRIP_H);
-        fill_rect(pix, self.pitch, w, h, 0, y0 as i32, w as i32, (IME_STRIP_H - 2) as i32, BG);
-        fill_rect(pix, self.pitch, w, h, 0, y0 as i32, w as i32, 2, DIM);
-        let sw = w / 8;
-        for slot in 0..8 {
-            let x0 = slot * sw;
-            if slot > 0 {
-                fill_rect(
-                    pix,
-                    self.pitch,
-                    w,
-                    h,
-                    x0 as i32,
-                    y0 as i32 + 10,
-                    2,
-                    (IME_STRIP_H - 20) as i32,
-                    DIM,
-                );
-            }
-            match slot {
-                0 => {
-                    let s: &str = if ime.buf.is_empty() { "拼" } else { &ime.buf };
-                    let c = if ime.buf.is_empty() { DIM } else { WHITE };
-                    let tw = text_w(s, 3) as i32;
-                    draw_text(
-                        pix,
-                        self.pitch,
-                        w,
-                        h,
-                        self.font,
-                        x0 as i32 + (sw as i32 - tw) / 2,
-                        y0 as i32 + (IME_STRIP_H as i32 - 8 * 3) / 2,
-                        s,
-                        3,
-                        c,
-                    );
-                }
-                7 => {
-                    let len = ime.candidates().len();
-                    let pages = if len == 0 {
-                        0
-                    } else {
-                        len.div_ceil(pinyin::PAGE)
-                    };
-                    let c = if pages > 1 { GREEN } else { DIM };
-                    let tw = text_w("›", 5) as i32;
-                    draw_text(
-                        pix,
-                        self.pitch,
-                        w,
-                        h,
-                        self.font,
-                        x0 as i32 + (sw as i32 - tw) / 2,
-                        y0 as i32 + (IME_STRIP_H as i32 - 8 * 5) / 2,
-                        "›",
-                        5,
-                        c,
-                    );
-                }
-                i => {
-                    if let Some(ch) = ime.page_candidate(i - 1) {
-                        let s = ch.to_string();
-                        let tw = text_w(&s, 10) as i32;
-                        draw_text(
-                            pix,
-                            self.pitch,
-                            w,
-                            h,
-                            self.font,
-                            x0 as i32 + (sw as i32 - tw) / 2,
-                            y0 as i32 + (IME_STRIP_H as i32 - 8 * 10) / 2,
-                            &s,
-                            10,
-                            GREEN,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    fn keycap(
-        &self,
-        pix: &mut [u32],
-        x0: usize,
-        y0: usize,
-        kw: usize,
-        kh: usize,
-        label: &str,
-        scale: usize,
-        active: bool,
-    ) {
-        let (w, h) = (self.w, self.h);
-        let edge = if active { GREEN } else { DIM };
-        fill_rect(pix, self.pitch, w, h, x0 as i32, y0 as i32, kw as i32, 2, edge);
-        fill_rect(
-            pix,
-            self.pitch,
-            w,
-            h,
-            x0 as i32,
-            (y0 + kh) as i32 - 2,
-            kw as i32,
-            2,
-            edge,
-        );
-        fill_rect(pix, self.pitch, w, h, x0 as i32, y0 as i32, 2, kh as i32, edge);
-        fill_rect(
-            pix,
-            self.pitch,
-            w,
-            h,
-            (x0 + kw) as i32 - 2,
-            y0 as i32,
-            2,
-            kh as i32,
-            edge,
-        );
-        fill_rect(
-            pix,
-            self.pitch,
-            w,
-            h,
-            x0 as i32 + 2,
-            y0 as i32 + 2,
-            kw as i32 - 4,
-            kh as i32 - 4,
-            KEYCAP,
-        );
-        let tw = text_w(label, scale) as i32;
-        let tc = if active { WHITE } else { GREEN };
-        draw_text(
-            pix,
-            self.pitch,
-            w,
-            h,
-            self.font,
-            x0 as i32 + (kw as i32 - tw) / 2,
-            y0 as i32 + (kh as i32 - 8 * scale as i32) / 2,
-            label,
-            scale,
-            tc,
-        );
-    }
 }
 
 // ---------------- CPU affinity & inotify watch ----------------
@@ -1501,7 +1217,7 @@ fn host_ppm(out: &str) {
     let cfg = phone_ui::PhoneUiConfig::load(&phone_ui::resolve_home_dir());
 
     let area_top0 = tui_bar_h + 16;
-    let area_h0 = kg.extra_y.saturating_sub(area_top0);
+    let area_h0 = KeyboardMode::Tui.top_y(&kg).saturating_sub(area_top0);
     let sc0 = 4usize;
     let mut t = Term::new((w - 2 * kb::KB_M) / (6 * sc0), (area_h0 / (8 * sc0 + ROW_GAP)).max(4));
     let mut parser = vte::Parser::new();
@@ -1511,11 +1227,24 @@ fn host_ppm(out: &str) {
     for &b in demo_owned.as_bytes() {
         parser.advance(&mut t, b);
     }
+    let dictation = DictationController::new();
     let mut pix = vec![0u32; pitch * h];
     fill_rect(&mut pix, pitch, w, h, 0, 0, w as i32, h as i32, BG);
     r.tui_toolbar(&mut pix, tui_bar_h, "终端", true, &cfg);
     r.terminal(&mut pix, &t, area_top0, sc0, true, kb::KB_M);
-    r.keyboard(&mut pix, &kg, &Kb::new());
+    ime_ui::paint_keyboard(
+        &mut pix,
+        pitch,
+        w,
+        h,
+        &font,
+        &kg,
+        &Kb::new(),
+        &pinyin::Ime::new(),
+        &dictation,
+        &cfg,
+        KeyboardMode::Tui,
+    );
     if let Err(e) = ppm_dump(out, &pix, w, h, pitch) {
         eprintln!("ppm: {e}");
     } else {
@@ -1526,15 +1255,26 @@ fn host_ppm(out: &str) {
         let mut k = Kb::new();
         k.set_pinyin(true);
         let mut ime = pinyin::Ime::new();
-        for c in syl.chars().filter(|c| c.is_ascii_lowercase()) {
+        for c in syl.chars().filter(|c| c.is_ascii_lowercase() || *c == '\'') {
             ime.feed(&InputEvent::Text(c.to_string()));
         }
         let mut pix_ime = vec![0u32; pitch * h];
-        fill_rect(&mut pix_ime, pitch, w, h, 0, 0, w as i32, h as i32, BG);
-        r.tui_toolbar(&mut pix_ime, tui_bar_h, "终端", true, &cfg);
+        fill_rect(&mut pix_ime, pitch, w, h, 0, 0, w as i32, h as i32, cfg.palette().bg);
+        r.tui_toolbar(&mut pix_ime, tui_bar_h, "白泽 · 输入法预览", true, &cfg);
         r.terminal(&mut pix_ime, &t, area_top0, sc0, true, kb::KB_M);
-        r.keyboard(&mut pix_ime, &kg, &k);
-        r.ime_strip(&mut pix_ime, &ime, &kg);
+        ime_ui::paint_keyboard(
+            &mut pix_ime,
+            pitch,
+            w,
+            h,
+            &font,
+            &kg,
+            &k,
+            &ime,
+            &dictation,
+            &cfg,
+            KeyboardMode::Web { single_line: true },
+        );
         let ime_path = format!("{out}-ime");
         if let Err(e) = ppm_dump(&ime_path, &pix_ime, w, h, pitch) {
             eprintln!("ppm: {e}");
@@ -1848,15 +1588,21 @@ fn main() {
         }
     }
 
+    pinyin::prewarm();
+    let mut phone_shell = phone_ui::PhoneShellRuntime::new(
+        phone_ui::resolve_home_dir(),
+        std::path::PathBuf::from(phone_ui::DEFAULT_AGENT_SOCKET),
+    );
     let mut kb = Kb::new();
-    let mut ime = pinyin::Ime::new();
+    let mut ime = pinyin::Ime::with_home(&phone_shell.home_dir);
+    let mut dictation = DictationController::new();
     let kg = Kb::geom(w, h);
     let lg = launch::Geom::new(w, h);
 
     let mut scale = 5usize;
     let tui_bar_h = tui_toolbar_height(h);
     let area_top = tui_bar_h + 16;
-    let area_bottom = |vis: bool| if vis { kg.extra_y } else { h - 24 };
+    let area_bottom = |vis: bool| if vis { KeyboardMode::Tui.top_y(&kg) } else { h - 24 };
     let rows_for = |vis: bool, sc: usize| ((area_bottom(vis) - area_top) / (8 * sc + ROW_GAP)).max(4);
     let cols_for = |sc: usize| ((w - 2 * kb::KB_M) / (6 * sc)).max(20);
     let mut term_cols = cols_for(scale);
@@ -1877,13 +1623,10 @@ fn main() {
     let tz = hwd::load_or_exit().tz.clone();
     let mut clock = read_clock(&tz);
     let mut clock_at = Instant::now();
-    let mut phone_shell = phone_ui::PhoneShellRuntime::new(
-        phone_ui::resolve_home_dir(),
-        std::path::PathBuf::from(phone_ui::DEFAULT_AGENT_SOCKET),
-    );
     let mut diting = diting_host::DitingHost::new(diting_host::resolve_diting_socket());
     let mut diting_last_xy: (usize, usize) = (0, 0);
     let mut diting_kb_touch = false;
+    let mut web_ime_was_active = false;
 
     let mut eye_on_prev = voice.alive && voice.doc.eye;
     let mut eye_for_app_install = false;
@@ -1952,10 +1695,19 @@ fn main() {
             }
         }
         if kb_visible {
-            r.keyboard(buf, &kg, &kb);
-            if kb.pinyin_on() {
-                r.ime_strip(buf, &ime, &kg);
-            }
+            ime_ui::paint_keyboard(
+                buf,
+                pitch,
+                w,
+                h,
+                &font,
+                &kg,
+                &kb,
+                &ime,
+                &dictation,
+                &phone_shell.cfg,
+                KeyboardMode::Tui,
+            );
         }
         d.back_buf().copy_from_slice(&canvas);
         if let Err(e) = d.initial_modeset() {
@@ -2041,6 +1793,8 @@ fn main() {
             0
         } else if held.is_some() || power_down.is_some() {
             30
+        } else if dictation.is_active() {
+            50
         } else if matches!(mode, Mode::Eye) {
             if ino_wd >= 0 {
                 200
@@ -2077,64 +1831,73 @@ fn main() {
                                     Mode::Desktop => {
                                         if diting.is_active() {
                                             let web_ime_on = diting.ime_active();
-                                            let strip_top = if web_ime_on && kb.pinyin_on() {
-                                                kg.extra_y.saturating_sub(IME_STRIP_H)
-                                            } else {
-                                                kg.extra_y
+                                            let kb_mode = KeyboardMode::Web {
+                                                single_line: diting.ime_input_type() != "textarea",
                                             };
-                                            if web_ime_on && y >= strip_top {
+                                            let kb_top = kb_mode.top_y(&kg);
+                                            if web_ime_on && y >= kb_top {
                                                 diting_kb_touch = true;
-                                                if y < kg.extra_y {
-                                                    let slot = (x / (w / 8)).min(7);
-                                                    if slot == 7 {
-                                                        ime.next_page();
-                                                    } else if slot >= 1 {
-                                                        if let Some(ch) = ime.take_candidate(slot - 1) {
-                                                            diting.send_text_input(&ch.to_string(), false);
+                                                if y < kg.panel_y {
+                                                    let strip = StripLayout::compute(
+                                                        w,
+                                                        kb_mode.strip_y(&kg),
+                                                        &ime,
+                                                    );
+                                                    match strip.hit(x, y) {
+                                                        Some(StripHit::Candidate(idx)) => {
+                                                            if let Some(txt) =
+                                                                ime.take_candidate_at(idx)
+                                                            {
+                                                                diting.send_text_input(&txt, false);
+                                                            }
                                                         }
+                                                        Some(StripHit::NextPage(vis)) => {
+                                                            ime.next_page_by(vis);
+                                                        }
+                                                        Some(StripHit::ClearIme) => {
+                                                            ime.clear();
+                                                        }
+                                                        Some(StripHit::VoiceMic) => {
+                                                            dictation.on_mic_down();
+                                                        }
+                                                        Some(StripHit::DismissKb) => {
+                                                            ime.clear();
+                                                            dictation.cancel();
+                                                            diting.clear_ime();
+                                                        }
+                                                        None => {}
                                                     }
                                                 } else {
                                                     let py_was = kb.pinyin_on();
-                                                    let key_ev = if y >= kg.panel_y {
-                                                        kb.key_at(&kg, x, y)
-                                                    } else {
-                                                        kb.extra_key_at(&kg, x, y)
-                                                    };
-                                                    if let Some(key_ev) = key_ev {
-                                                        if matches!(
-                                                            key_ev,
-                                                            InputEvent::Key(input::KeyEvent::Esc)
-                                                        ) {
-                                                            ime.clear();
-                                                            diting.clear_ime();
+                                                    if let Some(key_ev) = kb.key_at(&kg, x, y) {
+                                                        match if py_was {
+                                                            ime.feed(&key_ev)
                                                         } else {
-                                                            match if py_was {
-                                                                ime.feed(&key_ev)
-                                                            } else {
-                                                                pinyin::Outcome::Pass
-                                                            } {
-                                                                pinyin::Outcome::Commit(s) => {
-                                                                    diting.send_text_input(&s, false);
-                                                                }
-                                                                pinyin::Outcome::Consumed => {}
-                                                                pinyin::Outcome::Pass => {
-                                                                    dispatch_diting_ime_event(
-                                                                        &mut diting,
-                                                                        &mut ime,
-                                                                        &key_ev,
-                                                                    );
-                                                                    if input::repeatable(&key_ev) {
-                                                                        held = Some((
-                                                                            key_ev,
-                                                                            Instant::now()
-                                                                                + Duration::from_millis(400),
-                                                                        ));
-                                                                    }
+                                                            pinyin::Outcome::Pass
+                                                        } {
+                                                            pinyin::Outcome::Commit(s) => {
+                                                                diting.send_text_input(&s, false);
+                                                            }
+                                                            pinyin::Outcome::Consumed => {}
+                                                            pinyin::Outcome::Pass => {
+                                                                dispatch_diting_ime_event(
+                                                                    &mut diting,
+                                                                    &mut ime,
+                                                                    &key_ev,
+                                                                );
+                                                                if input::repeatable(&key_ev) {
+                                                                    held = Some((
+                                                                        key_ev,
+                                                                        Instant::now()
+                                                                            + Duration::from_millis(
+                                                                                400,
+                                                                            ),
+                                                                    ));
                                                                 }
                                                             }
-                                                            if py_was != kb.pinyin_on() {
-                                                                ime.clear();
-                                                            }
+                                                        }
+                                                        if py_was != kb.pinyin_on() {
+                                                            ime.clear();
                                                         }
                                                     }
                                                     kb.press_locate(&kg, x, y);
@@ -2233,21 +1996,65 @@ fn main() {
                                             }
                                         } else {
                                             sess.toolbar_touch = false;
-                                            let strip_top = kg.extra_y.saturating_sub(IME_STRIP_H);
-                                            if kb_visible && kb.pinyin_on() && y >= strip_top && y < kg.extra_y {
-                                                let slot = (x / (w / 8)).min(7);
-                                                if slot == 7 {
-                                                    ime.next_page();
-                                                } else if slot >= 1 {
-                                                    if let Some(ch) = ime.take_candidate(slot - 1) {
-                                                        inject_child(
-                                                            &mut sess.child,
-                                                            &mut term,
-                                                            &mut parser,
-                                                            &InputEvent::Text(ch.to_string()),
+                                            let kb_mode = KeyboardMode::Tui;
+                                            let strip_top = kb_mode.top_y(&kg);
+                                            if kb_visible && y >= strip_top && y < kg.extra_y {
+                                                let strip = StripLayout::compute(w, strip_top, &ime);
+                                                match strip.hit(x, y) {
+                                                    Some(StripHit::Candidate(idx)) => {
+                                                        if let Some(txt) = ime.take_candidate_at(idx)
+                                                        {
+                                                            inject_child(
+                                                                &mut sess.child,
+                                                                &mut term,
+                                                                &mut parser,
+                                                                &InputEvent::Text(txt),
+                                                            );
+                                                        }
+                                                    }
+                                                    Some(StripHit::NextPage(vis)) => {
+                                                        ime.next_page_by(vis);
+                                                    }
+                                                    Some(StripHit::ClearIme) => {
+                                                        ime.clear();
+                                                    }
+                                                    Some(StripHit::VoiceMic) => {
+                                                        dictation.on_mic_down();
+                                                    }
+                                                    Some(StripHit::DismissKb) => {
+                                                        kb_visible = false;
+                                                        ime.clear();
+                                                        dictation.cancel();
+                                                        let nr = rows_for(false, scale);
+                                                        term.resize_rows(nr);
+                                                        let ws = libc::winsize {
+                                                            ws_row: nr as u16,
+                                                            ws_col: term_cols as u16,
+                                                            ws_xpixel: 0,
+                                                            ws_ypixel: 0,
+                                                        };
+                                                        unsafe {
+                                                            libc::ioctl(
+                                                                sess.child.master.as_raw_fd(),
+                                                                libc::TIOCSWINSZ as _,
+                                                                &ws,
+                                                            );
+                                                        }
+                                                        fill_rect(
+                                                            &mut canvas,
+                                                            pitch,
+                                                            w,
+                                                            h,
+                                                            0,
+                                                            tui_bar_h as i32,
+                                                            w as i32,
+                                                            (h - tui_bar_h) as i32,
+                                                            BG,
                                                         );
                                                     }
+                                                    None => {}
                                                 }
+                                                kb_dirty = true;
                                                 redraw = true;
                                             } else if kb_visible && y >= kg.extra_y {
                                                 let py_was = kb.pinyin_on();
@@ -2289,9 +2096,6 @@ fn main() {
                                                     }
                                                     if py_was != kb.pinyin_on() {
                                                         ime.clear();
-                                                        for row in 0..term.rows {
-                                                            term.mark_row(row);
-                                                        }
                                                     }
                                                 }
                                                 kb.press_locate(&kg, x, y);
@@ -2323,6 +2127,7 @@ fn main() {
                                             }
                                             if diting_kb_touch {
                                                 diting_kb_touch = false;
+                                                let _ = dictation.on_mic_up();
                                             } else {
                                                 diting.handle_touch("up", x, y, h);
                                             }
@@ -2340,17 +2145,22 @@ fn main() {
                                             kb_dirty = true;
                                             redraw = true;
                                         }
-                                        let kb_bot = if kb_visible { kg.extra_y } else { h };
-                                        let in_strip = kb_visible
-                                            && kb.pinyin_on()
-                                            && y >= kg.extra_y.saturating_sub(IME_STRIP_H);
+                                        if dictation.on_mic_up() {
+                                            kb_dirty = true;
+                                            redraw = true;
+                                        }
+                                        let kb_bot = if kb_visible {
+                                            KeyboardMode::Tui.top_y(&kg)
+                                        } else {
+                                            h
+                                        };
                                         let was_toolbar_touch = sess.toolbar_touch;
                                         sess.toolbar_touch = false;
                                         if !was_toolbar_touch
                                             && down_y >= tui_bar_h + 24
                                             && y >= tui_bar_h + 24
                                             && y < kb_bot
-                                            && !in_strip
+                                            && down_y < kb_bot
                                         {
                                             kb_visible = !kb_visible;
                                             let nr = rows_for(kb_visible, scale);
@@ -2396,6 +2206,7 @@ fn main() {
                                             }
                                             if diting_kb_touch {
                                                 diting_kb_touch = false;
+                                                let _ = dictation.on_mic_up();
                                             } else {
                                                 let (lx, ly) = diting_last_xy;
                                                 diting.handle_touch("up", lx, ly, h);
@@ -2411,6 +2222,10 @@ fn main() {
                                     }
                                     Mode::TuiApp(sess) => {
                                         sess.toolbar_touch = false;
+                                        if dictation.on_mic_up() {
+                                            kb_dirty = true;
+                                            redraw = true;
+                                        }
                                         if kb.clear_pressed_if_any() {
                                             kb_dirty = true;
                                             redraw = true;
@@ -2453,7 +2268,11 @@ fn main() {
                                         }
                                     }
                                     Mode::TuiApp(_) => {
-                                        let kb_bot = if kb_visible { kg.extra_y } else { h };
+                                        let kb_bot = if kb_visible {
+                                            KeyboardMode::Tui.top_y(&kg)
+                                        } else {
+                                            h
+                                        };
                                         if down_y < kb_bot {
                                             let lines = dy / (8 * scale) as isize;
                                             if lines != 0 {
@@ -2530,6 +2349,31 @@ fn main() {
                 *next = Instant::now() + Duration::from_millis(60);
                 redraw = true;
             }
+        }
+
+        // 4b. Poll keyboard-integrated voice dictation result
+        let (dict_changed, dict_text) = dictation.poll();
+        if dict_changed {
+            kb_dirty = true;
+            redraw = true;
+        }
+        if let Some(text) = dict_text {
+            match &mut mode {
+                Mode::Desktop if diting.is_active() && diting.ime_active() => {
+                    diting.send_text_input(&text, false);
+                }
+                Mode::TuiApp(sess) => {
+                    inject_child(
+                        &mut sess.child,
+                        &mut term,
+                        &mut parser,
+                        &InputEvent::Text(text),
+                    );
+                }
+                _ => {}
+            }
+            kb_dirty = true;
+            redraw = true;
         }
 
         // 5. Voice face & eye flag transitions
@@ -2796,11 +2640,13 @@ fn main() {
                             3
                         };
                         kb_visible = true;
+                        kb.set_pinyin(false);
                         term_cols = cols_for(scale);
                         let nr = rows_for(true, scale);
                         term = Term::new(term_cols, nr);
                         parser = vte::Parser::new();
                         ime.clear();
+                        dictation.cancel();
                         let argv_refs: Vec<&str> = exec.iter().map(String::as_str).collect();
                         match spawn_shell_in(
                             term_cols as u16,
@@ -2866,6 +2712,19 @@ fn main() {
             }
         }
 
+        let web_ime_now = matches!(mode, Mode::Desktop) && diting.is_active() && diting.ime_active();
+        if web_ime_now && !web_ime_was_active {
+            // Default Web inputs to full-sentence Chinese Pinyin (user can tap 中/英 anytime)
+            kb.set_pinyin(true);
+            ime.clear();
+            redraw = true;
+        } else if !web_ime_now && web_ime_was_active {
+            ime.clear();
+            dictation.cancel();
+            redraw = true;
+        }
+        web_ime_was_active = web_ime_now;
+
         // 9. Present frame
         if !blanked && (redraw || term.dirty) {
             term.dirty = false;
@@ -2894,10 +2753,22 @@ fn main() {
                             ),
                         );
                         if diting.ime_active() {
-                            r.keyboard_ext(buf, &kg, &kb, true);
-                            if kb.pinyin_on() {
-                                r.ime_strip(buf, &ime, &kg);
-                            }
+                            let kb_mode = KeyboardMode::Web {
+                                single_line: diting.ime_input_type() != "textarea",
+                            };
+                            ime_ui::paint_keyboard(
+                                buf,
+                                pitch,
+                                w,
+                                h,
+                                &font,
+                                &kg,
+                                &kb,
+                                &ime,
+                                &dictation,
+                                &phone_shell.cfg,
+                                kb_mode,
+                            );
                         }
                     } else {
                         phone_shell.render(
@@ -2935,11 +2806,20 @@ fn main() {
                     if kb_dirty {
                         r.tui_toolbar(buf, tui_bar_h, &sess.title, kb_visible, &phone_shell.cfg);
                         if kb_visible {
-                            r.keyboard(buf, &kg, &kb);
+                            ime_ui::paint_keyboard(
+                                buf,
+                                pitch,
+                                w,
+                                h,
+                                &font,
+                                &kg,
+                                &kb,
+                                &ime,
+                                &dictation,
+                                &phone_shell.cfg,
+                                KeyboardMode::Tui,
+                            );
                         }
-                    }
-                    if kb_visible && kb.pinyin_on() {
-                        r.ime_strip(buf, &ime, &kg);
                     }
                 }
             }

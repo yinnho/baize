@@ -481,6 +481,8 @@ fn daemon() {
 
     let mut capturing: Option<std::process::Child> = None;
     let mut screen_hold = false;
+    let mut screen_dictate = false;
+    let mut dictate_since: Option<Instant> = None;
     // 音量下键按下时刻：短按(<300ms)=音量−10、长按=PTT（M42e 产品面）
     let mut ptt_down: Option<Instant> = None;
     // 眼取景（M42g→M47⑤）：Some = 取景中（常驻子进程 + 命中轮询）。音量+
@@ -538,7 +540,9 @@ fn daemon() {
             && capturing.is_none()
             && call.is_none()
             && !screen_hold
+            && !screen_dictate
             && !std::path::Path::new(face::HOLD_FILE).exists()
+            && !std::path::Path::new(face::DICTATE_FILE).exists()
             && wake_resume_at.map_or(true, |t| Instant::now() >= t);
         if want_wake_cap && wake_cap.is_none() {
             wake_resume_at = None;
@@ -555,7 +559,7 @@ fn daemon() {
         }
 
         // ---- PTT ----
-        let wait_ms = if wake_cap.is_some() { 50 } else { 200 };
+        let wait_ms = if wake_cap.is_some() || screen_hold || screen_dictate { 50 } else { 200 };
         if let Some(p) = ptt.as_mut() {
             for ev in p.wait(wait_ms) {
                 match ev {
@@ -725,8 +729,75 @@ fn daemon() {
             }
         }
 
+        // ---- 键盘内置语音听写（/run/aginx-voice/dictate -> /run/aginx-voice/dictated）----
+        // 复用硅基流动/Groq/本地 ASR 管线，仅输出纯文本给键盘焦点，绝不触发白泽对话或 TTS。
+        {
+            let want_file = std::path::Path::new(face::DICTATE_FILE).exists();
+            let timed_out = dictate_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(18));
+            let want = want_file && !timed_out;
+            if want && !screen_dictate && !screen_hold {
+                screen_dictate = true;
+                dictate_since = Some(Instant::now());
+                face::clear_speak_request();
+                face::clear_dictated();
+                pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
+                wake_router.reset();
+                if capturing.is_none() && call.is_none() {
+                    std::thread::sleep(Duration::from_millis(50));
+                    match audio::capture_start() {
+                        Ok(c) => {
+                            capturing = Some(c);
+                            eprintln!("aginx-voice: dictate cap start");
+                            let cfg = voice_cfg_watch.config();
+                            face::write_voice_state(
+                                cfg.mode.as_str(),
+                                "dictating",
+                                cfg.primary_wake_word(),
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("aginx-voice: dictate cap start {e}");
+                            face::write_dictated_error("麦克风未就绪");
+                        }
+                    }
+                }
+            } else if !want && screen_dictate {
+                screen_dictate = false;
+                dictate_since = None;
+                let _ = std::fs::remove_file(face::DICTATE_FILE);
+                if let Some(mut c) = capturing.take() {
+                    std::thread::sleep(Duration::from_millis(320));
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    if let Some(wav) = audio::capture_take() {
+                        sync_voice_state(voice_cfg_watch.config(), false, false, true, false);
+                        match hear_with_cfg(&wav, voice_cfg_watch.config(), brain.as_ref(), false) {
+                            Ok(text) if !text.trim().is_empty() => {
+                                eprintln!("aginx-voice: dictated {:?}", text.trim());
+                                face::write_dictated_text(text.trim());
+                            }
+                            Ok(_) => {
+                                eprintln!("aginx-voice: dictate empty text");
+                                face::write_dictated_error("没听清，请重试");
+                            }
+                            Err(e) => {
+                                eprintln!("aginx-voice: dictate asr {e}");
+                                face::write_dictated_error("没听清，请重试");
+                            }
+                        }
+                    } else {
+                        eprintln!("aginx-voice: dictate cap empty");
+                        face::write_dictated_error("录音为空，请重试");
+                    }
+                    wake_resume_at = Some(Instant::now() + Duration::from_millis(200));
+                    sync_voice_state(voice_cfg_watch.config(), false, false, false, false);
+                }
+            }
+        }
+
         // ---- 免手触唤醒流式片段处理（VAD 切出整句 → SenseVoice → 唤醒词路由）----
-        if capturing.is_none() && call.is_none() && !screen_hold {
+        if capturing.is_none() && call.is_none() && !screen_hold && !screen_dictate {
             let mut utterances: Vec<Vec<u8>> = Vec::new();
             if let Some(cap) = wake_cap.as_ref() {
                 while let Some(ev) = cap.try_recv() {
