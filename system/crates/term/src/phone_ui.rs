@@ -993,6 +993,15 @@ impl PhoneLayout {
     }
 }
 
+/// Live hands-free wake-word & listening status published atomically by
+/// `aginx-voice` at `/run/aginx-voice/state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceLiveStatus {
+    pub mode: String,      // "wake" | "ptt"
+    pub state: String,     // "standby" | "awake" | "listening" | "recognizing" | "speaking" | "ptt"
+    pub wake_word: String, // customizable live wake word (e.g. "白泽" or user-renamed)
+}
+
 pub struct FrameMeta<'a> {
     pub time: &'a str,
     pub net: bool,
@@ -1009,6 +1018,7 @@ pub struct FrameMeta<'a> {
     pub chat_history: &'a [ChatMessage],
     pub telemetry: &'a DeviceTelemetry,
     pub approval: Option<&'a ApprovalPrompt>,
+    pub voice_status: Option<&'a VoiceLiveStatus>,
 }
 
 // ============================================================================
@@ -1740,7 +1750,7 @@ pub fn render_phone_shell(
             }
             "voice_bar" => {
                 render_voice_bar(
-                    pix, pitch, w, h, font, meta, &pal, rect, &block.variant,
+                    pix, pitch, w, h, font, cfg, meta, &pal, rect, &block.variant,
                     primary_glow, secondary_glow, text_sf,
                 );
             }
@@ -2437,21 +2447,39 @@ fn render_action_pill(
 #[allow(clippy::too_many_arguments)]
 fn render_voice_bar(
     pix: &mut [u32], pitch: usize, w: usize, h: usize, font: &[[u8; 8]; 128],
-    meta: &FrameMeta<'_>, pal: &Palette, rect: Rect, variant: &str,
+    cfg: &PhoneUiConfig, meta: &FrameMeta<'_>, pal: &Palette, rect: Rect, variant: &str,
     primary_glow: u32, secondary_glow: u32, sf: f32,
 ) {
+    let vs = meta.voice_status;
+    let wake_word = vs
+        .map(|s| s.wake_word.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg.theme.persona_label.trim().is_empty() {
+                "白泽"
+            } else {
+                cfg.theme.persona_label.as_str()
+            }
+        });
+    let vstate = vs.map(|s| s.state.as_str()).unwrap_or("ptt");
+    let wake_mode = vs.is_some_and(|s| s.mode == "wake");
+    let awake_or_listening = meta.holding || matches!(vstate, "awake" | "listening");
+    let recognizing = meta.live_line == Some("识别语音中…") || vstate == "recognizing";
+    let speaking = vstate == "speaking";
+
     let cx = (rect.x + rect.w / 2) as i32;
     let cy = (rect.y + rect.h / 2) as i32;
     paint_radial_glow(
         pix, pitch, w, h, cx, cy, (w as i32) * 38 / 100,
-        if meta.holding { pal.listen } else { primary_glow },
-        if meta.holding { 90 } else { 36 }, pal.is_light,
+        if awake_or_listening { pal.listen } else { primary_glow },
+        if awake_or_listening { 96 } else if speaking { 60 } else { 36 },
+        pal.is_light,
     );
 
     if variant == "orb" {
         let d = rect.h.min((164.0 * sf) as usize);
         let orb = Rect { x: (w.saturating_sub(d)) / 2, y: rect.y + (rect.h - d) / 2, w: d, h: d };
-        let col = if meta.holding { pal.listen } else { primary_glow };
+        let col = if awake_or_listening { pal.listen } else { primary_glow };
         fill_glass_rect(
             pix, pitch, w, h, orb, d / 2,
             blend_rgb(pal.pill_top, col, 45), pal.pill_bot,
@@ -2461,13 +2489,14 @@ fn render_voice_bar(
         paint_waveform(
             pix, pitch, w, h,
             (w.saturating_sub(wave_w)) / 2, cy as usize,
-            (52.0 * sf).round() as usize, col, secondary_glow, meta.phase, meta.holding,
+            (52.0 * sf).round() as usize, col, secondary_glow, meta.phase,
+            awake_or_listening || recognizing || speaking,
         );
         return;
     }
 
     let vd_r = if pal.style == VisualStyle::Cyber { (16.0 * sf) as usize } else { rect.h / 2 };
-    let (vd_top, vd_bot, vd_border, vd_sheen) = if meta.holding {
+    let (vd_top, vd_bot, vd_border, vd_sheen) = if awake_or_listening {
         (0x003B_1709, 0x001E_0A05, pal.listen, pal.listen)
     } else {
         (
@@ -2482,33 +2511,46 @@ fn render_voice_bar(
         vd_top, vd_bot, vd_border, blend_rgb(pal.border_lo, vd_border, 90), 242, Some(vd_sheen),
     );
     let px_voice = (25.0 * sf).min((rect.h as f32) * 0.44);
-    let recognizing = meta.live_line == Some("识别语音中…");
-    let voice_label = if meta.holding {
-        "正在聆听 · 松开发送语音"
+    let voice_label: String = if meta.holding {
+        "正在聆听 · 松开发送语音".into()
+    } else if vstate == "listening" {
+        "正在聆听 · 说完自动发送".into()
+    } else if vstate == "awake" {
+        format!("{wake_word}已唤醒 · 请直接说话")
     } else if recognizing {
-        "识别语音中 · 请稍候"
+        "识别语音中 · 请稍候".into()
+    } else if speaking {
+        format!("{wake_word}播报中 · 按住可打断")
     } else if meta.thinking {
-        "白泽思考中 · 按住可继续说"
+        format!("{wake_word}思考中 · 说话可排队")
+    } else if wake_mode {
+        format!("说「{wake_word}」唤醒 · 或按住说话")
     } else {
-        "按住说话 · 随时唤醒白泽"
+        format!("按住说话 · 随时呼叫{wake_word}")
     };
     let wave_w = (7 * 6 + 6 * 8) as usize;
-    let vtw = ui_measure(voice_label, px_voice, 0) as usize;
+    let vtw = ui_measure(&voice_label, px_voice, 0) as usize;
     let group_w = wave_w + (24.0 * sf) as usize + vtw;
     let group_x = rect.x + rect.w.saturating_sub(group_w) / 2;
     paint_waveform(
         pix, pitch, w, h,
         group_x, cy as usize, (46.0 * sf).round() as usize,
-        if meta.holding { pal.listen } else { primary_glow },
-        if meta.holding { 0x00EB_3300 } else { secondary_glow },
-        meta.phase, meta.holding || recognizing,
+        if awake_or_listening { pal.listen } else { primary_glow },
+        if awake_or_listening { 0x00EB_3300 } else { secondary_glow },
+        meta.phase, awake_or_listening || recognizing || speaking,
     );
     ui_text(
         pix, pitch, w, h, font,
         (group_x + wave_w + (24.0 * sf) as usize) as i32,
         (cy as f32 - px_voice * 0.56) as i32,
-        voice_label, px_voice, 0, true,
-        if meta.holding { pal.listen } else if recognizing { primary_glow } else { pal.ink },
+        &voice_label, px_voice, 0, true,
+        if awake_or_listening {
+            pal.listen
+        } else if recognizing || speaking {
+            primary_glow
+        } else {
+            pal.ink
+        },
     );
 }
 
@@ -2597,6 +2639,7 @@ struct LiveAgentState {
     live_line: Option<String>,
     reply_body: Option<String>,
     tool_status: Option<String>,
+    queued_voice_prompt: Option<String>,
     ui_reload_pending: bool,
     chat_reload_pending: bool,
     dirty: bool,
@@ -2614,14 +2657,17 @@ pub struct PhoneShellRuntime {
     pub telemetry: DeviceTelemetry,
     pub chat_history: Vec<ChatMessage>,
     pub last_layout: Option<PhoneLayout>,
+    pub voice_status: Option<VoiceLiveStatus>,
     shared: Arc<Mutex<LiveAgentState>>,
     last_fs_check: Instant,
     last_net_check: Instant,
     last_tel_check: Instant,
+    last_voice_state_check: Option<Instant>,
     last_net_warn: Option<String>,
     voice_marker_at: Option<Instant>,
     recognizing_until: Option<Instant>,
     voice_notice_until: Option<Instant>,
+    screen_wake_pending: bool,
 }
 
 impl PhoneShellRuntime {
@@ -2653,15 +2699,35 @@ impl PhoneShellRuntime {
             telemetry,
             chat_history,
             last_layout: None,
+            voice_status: None,
             shared: Arc::new(Mutex::new(LiveAgentState::default())),
             last_fs_check: Instant::now(),
             last_net_check: Instant::now(),
             last_tel_check: Instant::now(),
+            last_voice_state_check: None,
             last_net_warn,
             voice_marker_at: None,
             recognizing_until: None,
             voice_notice_until: None,
+            screen_wake_pending: false,
         }
+    }
+
+    /// True while voice wake/listening/recognizing/speaking is active so the
+    /// bottom waveform stays animated smoothly.
+    pub fn is_voice_active(&self) -> bool {
+        self.voice_status.as_ref().is_some_and(|s| {
+            matches!(
+                s.state.as_str(),
+                "awake" | "listening" | "recognizing" | "speaking"
+            )
+        })
+    }
+
+    /// Consumes a one-shot screen-wake flag raised when hands-free wake word
+    /// triggers or a voice utterance arrives while the OLED is blanked.
+    pub fn take_screen_wake(&mut self) -> bool {
+        std::mem::take(&mut self.screen_wake_pending)
     }
 
     pub fn is_active(&self) -> bool {
@@ -2688,6 +2754,52 @@ impl PhoneShellRuntime {
         }
     }
 
+    fn poll_voice_state(&mut self) -> bool {
+        let due = self
+            .last_voice_state_check
+            .map_or(true, |t| t.elapsed() >= Duration::from_millis(120));
+        if !due {
+            return false;
+        }
+        self.last_voice_state_check = Some(Instant::now());
+        let state_path = self.voice_dir.join("state");
+        let parsed = fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .map(|v| VoiceLiveStatus {
+                mode: v
+                    .get("mode")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("ptt")
+                    .to_string(),
+                state: v
+                    .get("state")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("ptt")
+                    .to_string(),
+                wake_word: v
+                    .get("wake_word")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("白泽")
+                    .to_string(),
+            });
+        if parsed != self.voice_status {
+            let became_awake = parsed
+                .as_ref()
+                .is_some_and(|s| matches!(s.state.as_str(), "awake" | "listening"));
+            let was_awake = self
+                .voice_status
+                .as_ref()
+                .is_some_and(|s| matches!(s.state.as_str(), "awake" | "listening"));
+            if became_awake && !was_awake {
+                self.screen_wake_pending = true;
+            }
+            self.voice_status = parsed;
+            return true;
+        }
+        false
+    }
+
     fn poll_voice_heard(&mut self) -> bool {
         let heard = self.voice_dir.join("heard");
         if !heard.exists() {
@@ -2709,6 +2821,7 @@ impl PhoneShellRuntime {
         if let Some(text) = v.get("text").and_then(|s| s.as_str()).map(str::trim) {
             if !text.is_empty() {
                 self.voice_notice_until = None;
+                self.screen_wake_pending = true;
                 self.trigger_voice_prompt(text);
                 return true;
             }
@@ -2731,7 +2844,22 @@ impl PhoneShellRuntime {
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         self.ensure_voice_marker();
+        if self.poll_voice_state() {
+            changed = true;
+        }
         if self.poll_voice_heard() {
+            changed = true;
+        }
+        // Drain 1-slot queued follow-up voice prompt once current agent turn completes
+        let next_queued = self.shared.lock().ok().and_then(|mut st| {
+            if !st.busy {
+                st.queued_voice_prompt.take()
+            } else {
+                None
+            }
+        });
+        if let Some(prompt) = next_queued {
+            self.trigger_voice_prompt(&prompt);
             changed = true;
         }
         if let Some(until) = self.recognizing_until {
@@ -2914,13 +3042,31 @@ impl PhoneShellRuntime {
     }
 
     pub fn trigger_voice_prompt(&mut self, text: &str) {
-        let short: String = text.chars().take(18).collect();
-        let label = if text.chars().count() > 18 {
+        let trimmed = text.trim();
+        if trimmed == "取消排队" {
+            if let Ok(mut st) = self.shared.lock() {
+                st.queued_voice_prompt = None;
+                st.live_line = Some("已取消排队指令".into());
+                st.dirty = true;
+            }
+            return;
+        }
+        if let Ok(mut st) = self.shared.lock() {
+            if st.busy {
+                st.queued_voice_prompt = Some(trimmed.to_string());
+                let preview: String = trimmed.chars().take(14).collect();
+                st.live_line = Some(format!("已排队：{preview}"));
+                st.dirty = true;
+                return;
+            }
+        }
+        let short: String = trimmed.chars().take(18).collect();
+        let label = if trimmed.chars().count() > 18 {
             format!("「{short}…」")
         } else {
             format!("「{short}」")
         };
-        self.trigger_prompt_inner(None, &label, text, true);
+        self.trigger_prompt_inner(None, &label, trimmed, true);
     }
 
     fn trigger_prompt_inner(
@@ -3064,6 +3210,7 @@ impl PhoneShellRuntime {
                 chat_history: &self.chat_history,
                 telemetry: &self.telemetry,
                 approval: None,
+                voice_status: self.voice_status.as_ref(),
             },
         );
         self.last_layout = Some(layout);
@@ -3237,7 +3384,7 @@ variant = "orb"
                 holding: false, thinking: false, active_action: None,
                 prompt_echo: None, live_line: None, reply_body: None, tool_status: None,
                 chat_history: &[ChatMessage { is_user: true, text: "你好白泽".into() }],
-                telemetry: &tel, approval: None,
+                telemetry: &tel, approval: None, voice_status: None,
             },
         );
         assert_eq!(layout.block_rects.len(), 5);
@@ -3304,7 +3451,7 @@ variant = "orb"
                 prompt_echo: Some("读早报"), live_line: None,
                 reply_body: Some("**晨报摘要**\n- 机身全绿\n- 太史公等发令"),
                 tool_status: Some("[ui_write] running"),
-                chat_history: &[], telemetry: &tel, approval: Some(&approval),
+                chat_history: &[], telemetry: &tel, approval: Some(&approval), voice_status: None,
             },
         );
 
@@ -3527,6 +3674,64 @@ variant = "orb"
         .unwrap();
         let c4 = PhoneUiConfig::load(&dir);
         assert!((c4.effective_font_scale() - 0.8).abs() < 1e-4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phone_shell_voice_state_wakes_screen_and_tracks_custom_wake_word() {
+        let dir = std::env::temp_dir().join(format!("baize-voice-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let voice_dir = dir.join("voice");
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        fs::create_dir_all(&voice_dir).unwrap();
+
+        let mut rt = PhoneShellRuntime::with_paths(
+            dir.clone(),
+            dir.join("missing.sock"),
+            dir.join("net-warn"),
+            voice_dir.clone(),
+        );
+
+        // Standby state: does not wake screen, records custom wake_word
+        fs::write(
+            voice_dir.join("state"),
+            r#"{"mode":"wake","state":"standby","wake_word":"小星"}"#,
+        )
+        .unwrap();
+        assert!(rt.poll());
+        assert!(!rt.take_screen_wake());
+        assert!(!rt.is_voice_active());
+        assert_eq!(rt.voice_status.as_ref().unwrap().wake_word, "小星");
+
+        // Transition to awake raises one-shot screen wake flag + activates waveform
+        std::thread::sleep(Duration::from_millis(130));
+        fs::write(
+            voice_dir.join("state"),
+            r#"{"mode":"wake","state":"awake","wake_word":"小星"}"#,
+        )
+        .unwrap();
+        assert!(rt.poll());
+        assert!(rt.is_voice_active());
+        assert!(rt.take_screen_wake());
+        assert!(!rt.take_screen_wake()); // consumed once
+
+        // Renders cleanly with live custom wake status
+        let (w, h) = (720usize, 1280usize);
+        let mut pix = vec![0u32; w * h];
+        let font = [[0u8; 8]; 128];
+        rt.render(&mut pix, w, w, h, &font, "14:30", true, 8, 4, false);
+        assert!(rt.last_layout.as_ref().unwrap().voice_dock.is_some());
+
+        // Busy voice prompt queues cleanly and "取消排队" clears it
+        rt.shared.lock().unwrap().busy = true;
+        rt.trigger_voice_prompt("查一下北京天气");
+        assert_eq!(
+            rt.shared.lock().unwrap().queued_voice_prompt.as_deref(),
+            Some("查一下北京天气")
+        );
+        rt.trigger_voice_prompt("取消排队");
+        assert!(rt.shared.lock().unwrap().queued_voice_prompt.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

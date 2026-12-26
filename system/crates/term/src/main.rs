@@ -2743,6 +2743,7 @@ variant = "compact"
             chat_history: &chat_sample,
             telemetry: &tel,
             approval: None,
+            voice_status: None,
         },
     );
     if let Err(e) = ppm_dump(out, &pix, w, h, pitch) {
@@ -4491,9 +4492,10 @@ fn main() {
         }
         // v4⑤ breath tick — the prompt cursor's only animation: advance the
         // triangle phase, the next dispatch repaints the face. A result on
-        // the panel holds the frame still (结果页不超时).
-        if matches!(mode, Mode::Talk)
-            && !voice.doc.result
+        // the panel holds the frame still (结果页不超时); when hands-free wake
+        // is awake/listening/speaking, keep animating the voice waveform.
+        if (matches!(mode, Mode::Talk) && !voice.doc.result
+            || (matches!(mode, Mode::Talk | Mode::Home) && phone_shell.is_voice_active()))
             && last_breath.elapsed() >= Duration::from_millis(125)
         {
             last_breath = Instant::now();
@@ -4549,6 +4551,16 @@ fn main() {
             clock_at = Instant::now();
         }
         if phone_shell.poll() {
+            redraw = true;
+        }
+        if phone_shell.take_screen_wake() {
+            last_input = Instant::now();
+            if blanked {
+                blanked = false;
+                if let Some(dm) = d.as_mut() {
+                    dm.dpms(true);
+                }
+            }
             redraw = true;
         }
         if matches!(mode, Mode::Home | Mode::Talk)

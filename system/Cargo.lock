@@ -343,6 +343,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "toml",
  "ureq",
  "wificonf",
 ]

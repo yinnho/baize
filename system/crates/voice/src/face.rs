@@ -24,6 +24,8 @@ pub const PHONE_UI_FILE: &str = "/run/aginx-voice/phone_ui";
 pub const HEARD_FILE: &str = "/run/aginx-voice/heard";
 /// Phone Shell 回播请求（原子换名写，voice 消费后走本地 TTS 播报）。
 pub const SPEAK_FILE: &str = "/run/aginx-voice/speak";
+/// 语音唤醒与聆听实时状态（原子 JSON，供 Phone Shell 渲染免手触唤醒栏）。
+pub const STATE_FILE: &str = "/run/aginx-voice/state";
 /// 眼取景当前帧（M42g）。voice 原子换名写，term 轮询 mtime 重渲染。
 pub const EYE_JPG: &str = "/run/aginx-voice/eye.jpg";
 /// AF 握手（cam-shot --af-state 落笔）：scan=扫描中 / focus=终码落 /
@@ -177,4 +179,28 @@ pub fn take_speak_request() -> Option<String> {
 
 pub fn clear_speak_request() {
     let _ = fs::remove_file(SPEAK_FILE);
+}
+
+static LAST_VOICE_STATE: Mutex<String> = Mutex::new(String::new());
+
+/// 原子发布当前语音模式/状态/唤醒词给 Phone Shell（仅在内容变化时落盘）。
+pub fn write_voice_state(mode: &str, state: &str, wake_word: &str) {
+    let payload = serde_json::json!({
+        "mode": mode,
+        "state": state,
+        "wake_word": wake_word,
+    })
+    .to_string();
+    {
+        let mut last = LAST_VOICE_STATE.lock().unwrap();
+        if *last == payload {
+            return;
+        }
+        *last = payload.clone();
+    }
+    let _ = fs::create_dir_all(FACE_DIR);
+    let tmp = format!("{STATE_FILE}.tmp");
+    if fs::write(&tmp, payload.as_bytes()).is_ok() {
+        let _ = fs::rename(&tmp, STATE_FILE);
+    }
 }

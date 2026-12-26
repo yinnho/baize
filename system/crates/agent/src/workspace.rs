@@ -301,6 +301,12 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
   9. `voice_bar` (`variant = \"bar\"|\"orb\"|\"compact\"`)\n\
   10. `spacer` (`flex = 1`)\n\
 - `actions.toml`：`[[action]]` 含 `key`, `label`, `prompt`，可选 `app = \"<id>\"` 启动 `/home/ui/apps/<id>/index.html`（经 diting UI 引擎沙箱渲染）。\n\
+- `voice.toml`：免手触语音唤醒配置（1 秒热重载，无需重启）：\n\
+  - `mode = \"wake\"|\"ptt\"`（默认 `\"wake\"` 免手触语音唤醒；`\"ptt\"` 仅按住说话）\n\
+  - `wake_words = [\"白泽\"]`（可随时改成主人喜欢的任意唤醒名，如 `[\"小星\"]`）\n\
+  - `wake_aliases = [\"百择\", \"白则\", ...]`（改名时请顺手填入 3~6 个常见中文同音近音字，大幅提升离线语音唤醒率！）\n\
+  - `awake_window_secs = 10`（单喊唤醒词后的免唤醒聆听秒数，3..60）、`followup_window_secs = 0`（回复播报完后是否自动延续聆听秒数）、`auto_speak = true|false`\n\
+  - 当主人说「以后叫你 XX」「把唤醒词改成 XX」「给你改名叫 XX」时，请同时用 `ui_write` 更新 `voice.toml`（写入新 `wake_words` 与同音 `wake_aliases`）和 `theme.toml` 的 `persona_label` / `title`（保留原有 `style`/`accent`/`font_scale`）。\n\
 - `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎的离线 HTML+CSS+JS 自由整屏或微应用（如数独）。\n\n\
 ## LOCAL RUNTIME & VOICE STYLE\n\n\
 - 本机为精简嵌入式 Linux（无 `curl`，busybox `awk`/`wget` 不可靠）；凡需 HTTP/天气/网页抓取或 JSON 处理，请直接调用 `/var/bin/python3`（标准库 `urllib.request` / `json`），一次直出不试错。\n\

@@ -15,8 +15,10 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const SND_CAP: &str = "/bin/snd-cap";
@@ -318,6 +320,136 @@ pub fn capture_start() -> std::io::Result<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
+}
+
+/// 连续免手触采集流事件（由 `WakeCapture` 后台线程经 `StreamVad` 产出）。
+pub enum WakeAudioEv {
+    SpeechActive(bool),
+    Utterance(Vec<u8>),
+}
+
+/// 免手触常驻唤醒采集器：后台运行 `snd-cap <pcm> 3600 - <rate> <chans>`，
+/// 把连续 PCM 管道流送入低功耗纯 Rust `StreamVad`，只在检测到完整人声后才
+/// 产出 16kHz AGC WAV。调用 `stop()` 会在 <30ms 内杀死 `snd-cap` 并回收子
+/// 进程，确保 `snd-play` / PTT / 通话零 PCM 争用与零扬声器回声环路。
+pub struct WakeCapture {
+    stop: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+    rx: Receiver<WakeAudioEv>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl WakeCapture {
+    pub fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_pid = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel();
+        let stop_bg = Arc::clone(&stop);
+        let pid_bg = Arc::clone(&child_pid);
+        let pcm = pcm_cap().to_string();
+        let sr = rate();
+        let ch = chans();
+
+        let handle = std::thread::spawn(move || {
+            let rate_s = sr.to_string();
+            let ch_s = ch.to_string();
+            let mut vad = crate::wake::StreamVad::new(sr, ch);
+            // 40ms @ 48kHz mono S16_LE = 3840 bytes；小块读保证 VAD 延迟 < 50ms
+            let mut buf = vec![0u8; 3840 * ch.max(1) as usize];
+            while !stop_bg.load(Ordering::SeqCst) {
+                let mut child = match Command::new(SND_CAP)
+                    .args([pcm.as_str(), "3600", "-", &rate_s, &ch_s])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("aginx-voice: wake snd-cap spawn: {e}");
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                };
+                pid_bg.store(child.id(), Ordering::SeqCst);
+                if stop_bg.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    pid_bg.store(0, Ordering::SeqCst);
+                    break;
+                }
+                if let Some(mut out) = child.stdout.take() {
+                    loop {
+                        if stop_bg.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        match out.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                for ev in vad.push_pcm(&buf[..n]) {
+                                    match ev {
+                                        crate::wake::VadEvent::SpeechStart => {
+                                            let _ = tx.send(WakeAudioEv::SpeechActive(true));
+                                        }
+                                        crate::wake::VadEvent::SpeechEnd => {
+                                            let _ = tx.send(WakeAudioEv::SpeechActive(false));
+                                        }
+                                        crate::wake::VadEvent::UtteranceWav(wav) => {
+                                            let _ = tx.send(WakeAudioEv::Utterance(wav));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                pid_bg.store(0, Ordering::SeqCst);
+                if !stop_bg.load(Ordering::SeqCst) {
+                    // snd-cap 意外退出或 EBUSY，短暂停顿后自动重连
+                    vad = crate::wake::StreamVad::new(sr, ch);
+                    std::thread::sleep(Duration::from_millis(350));
+                }
+            }
+        });
+
+        Self {
+            stop,
+            child_pid,
+            rx,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<WakeAudioEv> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let pid = self.child_pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for WakeCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let pid = self.child_pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// 读采集产物并做语音前端 DSP 预处理后封 16kHz mono WAV：
@@ -820,6 +952,19 @@ fn tidy_asr_text_with_file(raw: &str, hotwords_path: Option<&std::path::Path>) -
         "极简晨报".into(),
         "变形换脸".into(),
     ];
+    // 同步吸纳用户自定义唤醒词（/home/ui/voice.toml 的 wake_words），确保 3~6 字自定义唤醒词也享受模糊吸附
+    if let Some(hw_path) = hotwords_path {
+        if let Some(ui_dir) = hw_path.parent() {
+            if let Some(home_dir) = ui_dir.parent() {
+                let vcfg = crate::wake::VoiceConfig::load(home_dir);
+                for w in vcfg.wake_words {
+                    if !hotwords.iter().any(|h| h == &w) {
+                        hotwords.push(w);
+                    }
+                }
+            }
+        }
+    }
     if let Some(p) = hotwords_path {
         if let Ok(content) = fs::read_to_string(p) {
             for line in content.lines() {
@@ -1011,23 +1156,66 @@ fn split_clauses(text: &str) -> Vec<String> {
 }
 
 /// 逐句流水：合成一句 → 转 raw 落盘 → 等上一句放完 → 接棒放本句。
+/// 播报期间若用户按住屏幕语音条（HOLD_FILE 出现），立即中止剩余播报实现触摸打断。
 fn speak_streamed(clauses: &[String]) -> Result<(), String> {
     let mut playing: Option<(Child, u32)> = None;
     for c in clauses {
+        if std::path::Path::new(crate::face::HOLD_FILE).exists() {
+            if let Some((mut prev, _)) = playing.take() {
+                let _ = prev.kill();
+                let _ = prev.wait();
+            }
+            return Ok(());
+        }
         resident_tts(c)?;
         let wav = fs::read(TTS_WAV).map_err(|e| format!("tts read: {e}"))?;
         let samples = stage_wav(&wav)?;
         if let Some((mut prev, budget)) = playing.take() {
-            wait_limited(&mut prev, budget).map_err(|e| format!("prev snd-play: {e}"))?;
+            if wait_play_interruptible(&mut prev, budget)? {
+                return Ok(());
+            }
+        }
+        if std::path::Path::new(crate::face::HOLD_FILE).exists() {
+            return Ok(());
         }
         if let Some(child) = play_stereo_spawn()? {
             playing = Some((child, (samples / rate() as usize + 5) as u32));
         }
     }
     if let Some((mut last, budget)) = playing.take() {
-        wait_limited(&mut last, budget).map_err(|e| format!("snd-play: {e}"))?;
+        let _ = wait_play_interruptible(&mut last, budget)?;
     }
     Ok(())
+}
+
+/// 等 snd-play 放完；若中途用户按住语音条（HOLD_FILE），立刻杀掉放音并返回 Ok(true)（打断）。
+fn wait_play_interruptible(child: &mut Child, secs: u32) -> Result<bool, String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs as u64);
+    loop {
+        if std::path::Path::new(crate::face::HOLD_FILE).exists() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(true);
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                return if st.success() {
+                    Ok(false)
+                } else {
+                    Err(format!("exit {st}"))
+                };
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timeout".into());
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Err(e) => return Err(format!("wait: {e}")),
+        }
+    }
 }
 
 /// wav（TTS 产物）→ FIR 升采样 48k → 7.5k 低通 → 声道布局展开（quirk）

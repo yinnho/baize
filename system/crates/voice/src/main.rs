@@ -33,6 +33,7 @@ mod face;
 mod protocol;
 mod ptt;
 mod screen;
+mod wake;
 
 use protocol::{Act, CallEnd, Ev, NetState, Out, PowerAction, Vm};
 use std::io::Read as _;
@@ -455,6 +456,24 @@ fn daemon() {
     // #282 开机等网：光标面上「正在联网…」→ internet ok → 问候。
     let mut boot_net = boot_net_arm();
 
+    // 免手触自定义唤醒词配置（热重载 /home/ui/voice.toml）+ 连续流式 VAD 采集器。
+    let mut voice_cfg_watch = wake::VoiceConfigWatcher::new(wake::default_home_dir());
+    let mut wake_router = wake::WakeRouter::new();
+    let mut wake_cap: Option<audio::WakeCapture> = None;
+    let mut wake_resume_at: Option<Instant> = None;
+    let mut wake_in_speech = false;
+    {
+        let cfg = voice_cfg_watch.config();
+        eprintln!(
+            "aginx-voice: wake mode={} wake_words={:?} awake_window={}s auto_speak={}",
+            cfg.mode.as_str(),
+            cfg.wake_words,
+            cfg.awake_window_secs,
+            cfg.auto_speak
+        );
+        sync_voice_state(cfg, wake_router.is_awake(Instant::now()), false, false, false);
+    }
+
     let mut capturing: Option<std::process::Child> = None;
     let mut screen_hold = false;
     // 音量下键按下时刻：短按(<300ms)=音量−10、长按=PTT（M42e 产品面）
@@ -472,9 +491,67 @@ fn daemon() {
     let mut last_tick = Instant::now();
 
     loop {
+        // ---- 热重载 /home/ui/voice.toml（用户改唤醒词或切回 PTT 秒级生效）----
+        if voice_cfg_watch.poll() {
+            let cfg = voice_cfg_watch.config();
+            eprintln!(
+                "aginx-voice: reloaded voice.toml mode={} wake_words={:?} aliases={:?} awake={}s",
+                cfg.mode.as_str(),
+                cfg.wake_words,
+                cfg.wake_aliases,
+                cfg.awake_window_secs
+            );
+            if cfg.mode != wake::VoiceMode::Wake {
+                pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
+                wake_router.reset();
+            }
+            sync_voice_state(
+                cfg,
+                wake_router.is_awake(Instant::now()),
+                wake_in_speech,
+                false,
+                false,
+            );
+        }
+
+        // 唤醒窗口过期回收
+        if wake_router.expire_if_due(Instant::now()) {
+            eprintln!("aginx-voice: awake window expired -> standby");
+            sync_voice_state(
+                voice_cfg_watch.config(),
+                false,
+                wake_in_speech,
+                false,
+                false,
+            );
+        }
+
+        // ---- 维持免手触连续监听生命周期（仅在空闲且非通话/非手动录音/非播报冷却期开启）----
+        let want_wake_cap = voice_cfg_watch.config().mode == wake::VoiceMode::Wake
+            && audio::local_voice_ready()
+            && capturing.is_none()
+            && call.is_none()
+            && !screen_hold
+            && !std::path::Path::new(face::HOLD_FILE).exists()
+            && wake_resume_at.map_or(true, |t| Instant::now() >= t);
+        if want_wake_cap && wake_cap.is_none() {
+            wake_resume_at = None;
+            wake_cap = Some(audio::WakeCapture::start());
+            sync_voice_state(
+                voice_cfg_watch.config(),
+                wake_router.is_awake(Instant::now()),
+                false,
+                false,
+                false,
+            );
+        } else if !want_wake_cap && wake_cap.is_some() {
+            pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
+        }
+
         // ---- PTT ----
+        let wait_ms = if wake_cap.is_some() { 50 } else { 200 };
         if let Some(p) = ptt.as_mut() {
-            for ev in p.wait(200) {
+            for ev in p.wait(wait_ms) {
                 match ev {
                     ptt::PttEv::Down => {
                         // 取景中音量下 = 闭眼（吞掉本次按压周期：不开采集，
@@ -494,10 +571,13 @@ fn daemon() {
                         }
                         ptt_down = Some(Instant::now());
                         face::clear_speak_request();
+                        pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
+                        wake_router.reset();
                         // 刀4：PTT 无页上下文——清靶（新任务；清掉可能残留的
                         // 上一轮屏上 hold 靶）。
                         *CHAT_PAGE.lock().unwrap() = None;
                         if capturing.is_none() {
+                            std::thread::sleep(Duration::from_millis(60));
                             match audio::capture_start() {
                                 Ok(c) => {
                                     capturing = Some(c);
@@ -532,6 +612,7 @@ fn daemon() {
                             let _ = c.wait();
                             if let Some(wav) = audio::capture_take() {
                                 face::write(false);
+                                sync_voice_state(voice_cfg_watch.config(), false, false, true, false);
                                 match hear(&wav, brain.as_ref()) {
                                     Ok(text) => {
                                         eprintln!("aginx-voice: heard {text:?}");
@@ -554,6 +635,8 @@ fn daemon() {
                                 // 静音闸 / 过短：上脸「没听懂」，不出声。
                                 miss_on_face();
                             }
+                            wake_resume_at = Some(Instant::now() + Duration::from_millis(200));
+                            sync_voice_state(voice_cfg_watch.config(), false, false, false, false);
                             // 尾部不得再写 face：run_outs 尾部 flush_pending
                             // 刚翻 result:true，此处写会亚 60ms 清旗，term
                             // 轮询永远看不见上升沿（v4⑥ 真人 PTT 首雷）。
@@ -580,7 +663,7 @@ fn daemon() {
                 }
             }
         } else {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(wait_ms as u64));
         }
 
         // 屏上按住说话（term 写 /run/aginx-voice/hold）。松手=提交，无短按音量。
@@ -590,6 +673,8 @@ fn daemon() {
             if want && !screen_hold {
                 screen_hold = true;
                 face::clear_speak_request();
+                pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
+                wake_router.reset();
                 // 按下沿读靶：文件由 term 一次写成，出现即内容完整。
                 let target = std::fs::read_to_string(face::HOLD_FILE)
                     .ok()
@@ -600,6 +685,7 @@ fn daemon() {
                 // 通话中不采集（刀5b：mic 归 aginx-call；松手 take 空
                 // 自然空走）。
                 if capturing.is_none() && call.is_none() {
+                    std::thread::sleep(Duration::from_millis(60));
                     match audio::capture_start() {
                         Ok(c) => {
                             capturing = Some(c);
@@ -618,6 +704,7 @@ fn daemon() {
                     let _ = c.wait();
                     if let Some(wav) = audio::capture_take() {
                         face::write(false);
+                        sync_voice_state(voice_cfg_watch.config(), false, false, true, false);
                         match hear(&wav, brain.as_ref()) {
                             Ok(text) => {
                                 eprintln!("aginx-voice: heard {text:?}");
@@ -636,18 +723,138 @@ fn daemon() {
                         eprintln!("aginx-voice: cap empty");
                         miss_on_face();
                     }
+                    wake_resume_at = Some(Instant::now() + Duration::from_millis(200));
+                    sync_voice_state(voice_cfg_watch.config(), false, false, false, false);
+                }
+            }
+        }
+
+        // ---- 免手触唤醒流式片段处理（VAD 切出整句 → SenseVoice → 唤醒词路由）----
+        if capturing.is_none() && call.is_none() && !screen_hold {
+            let mut utterances: Vec<Vec<u8>> = Vec::new();
+            if let Some(cap) = wake_cap.as_ref() {
+                while let Some(ev) = cap.try_recv() {
+                    match ev {
+                        audio::WakeAudioEv::SpeechActive(active) => {
+                            wake_in_speech = active;
+                            if wake_router.is_awake(Instant::now()) {
+                                sync_voice_state(
+                                    voice_cfg_watch.config(),
+                                    true,
+                                    wake_in_speech,
+                                    false,
+                                    false,
+                                );
+                            }
+                        }
+                        audio::WakeAudioEv::Utterance(wav) => {
+                            utterances.push(wav);
+                        }
+                    }
+                }
+            }
+            for wav in utterances {
+                let was_awake = wake_router.is_awake(Instant::now());
+                if was_awake {
+                    sync_voice_state(voice_cfg_watch.config(), true, false, true, false);
+                }
+                match hear(&wav, brain.as_ref()) {
+                    Ok(raw_text) => {
+                        let cfg = voice_cfg_watch.config().clone();
+                        let decision = wake_router.decide(&raw_text, Instant::now(), &cfg);
+                        match decision {
+                            wake::WakeDecision::WakeAck { wake_word } => {
+                                eprintln!("aginx-voice: wake ack ({wake_word:?}) from {raw_text:?}");
+                                // 先停 mic 再播「我在」（防 Pixel 5 aDSP 扬声器回环），播完再开启满额唤醒倒计时
+                                pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
+                                sync_voice_state(&cfg, true, false, false, false);
+                                if cfg.auto_speak {
+                                    std::thread::sleep(Duration::from_millis(80));
+                                    say("我在", brain.as_ref());
+                                }
+                                wake_router.arm_awake(Instant::now(), cfg.awake_window_secs);
+                                wake_resume_at = Some(Instant::now() + Duration::from_millis(240));
+                                sync_voice_state(&cfg, true, false, false, false);
+                            }
+                            wake::WakeDecision::Command { text, woke_by } => {
+                                eprintln!(
+                                    "aginx-voice: wake cmd {:?} (by={:?}, raw={:?})",
+                                    text, woke_by, raw_text
+                                );
+                                face::clear_speak_request();
+                                face::set_line(Some(&text));
+                                face::write(false);
+                                *CHAT_PAGE.lock().unwrap() = None;
+                                vm.set_phone_ui(face::phone_ui_active());
+                                let outs = vm.step(Ev::Heard(text));
+                                let will_speak = outs.iter().any(|o| matches!(o, Out::Speak(_)));
+                                if will_speak {
+                                    pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
+                                    sync_voice_state(&cfg, false, false, false, true);
+                                    std::thread::sleep(Duration::from_millis(80));
+                                }
+                                run_outs(&mut vm, outs, brain.as_ref(), &mut eye, &mut call);
+                                if will_speak {
+                                    wake_resume_at =
+                                        Some(Instant::now() + Duration::from_millis(320));
+                                }
+                                sync_voice_state(
+                                    &cfg,
+                                    wake_router.is_awake(Instant::now()),
+                                    false,
+                                    false,
+                                    false,
+                                );
+                            }
+                            wake::WakeDecision::CancelAwake => {
+                                eprintln!("aginx-voice: wake canceled by {raw_text:?}");
+                                sync_voice_state(&cfg, false, false, false, false);
+                            }
+                            wake::WakeDecision::IgnoreStandby => {
+                                eprintln!("aginx-voice: standby ignored {raw_text:?}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if was_awake {
+                            eprintln!("aginx-voice: wake awake asr {e}");
+                            sync_voice_state(
+                                voice_cfg_watch.config(),
+                                wake_router.is_awake(Instant::now()),
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                    }
                 }
             }
         }
 
         // ---- Phone Shell TTS 回播请求（/run/aginx-voice/speak） ----
-        if capturing.is_none() && call.is_none() {
+        if capturing.is_none() && call.is_none() && !screen_hold {
             if let Some(req) = face::take_speak_request() {
                 let clean = clean_for_tts(&req);
-                if !clean.is_empty() {
+                let cfg = voice_cfg_watch.config().clone();
+                if !clean.is_empty() && cfg.auto_speak {
+                    // 关键硬件约束（aDSP 放采回环）：播报前必停连续麦，播完冷静 320ms 再恢复
+                    pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
+                    sync_voice_state(&cfg, false, false, false, true);
+                    std::thread::sleep(Duration::from_millis(80));
                     eprintln!("aginx-voice: speak_req {clean}");
                     let _ = vm.inject_say(&clean);
                     say(&clean, brain.as_ref());
+                    if cfg.followup_window_secs > 0 && cfg.mode == wake::VoiceMode::Wake {
+                        wake_router.arm_awake(Instant::now(), cfg.followup_window_secs);
+                    }
+                    wake_resume_at = Some(Instant::now() + Duration::from_millis(320));
+                    sync_voice_state(
+                        &cfg,
+                        wake_router.is_awake(Instant::now()),
+                        false,
+                        false,
+                        false,
+                    );
                 }
             }
         }
@@ -784,6 +991,36 @@ fn daemon() {
             run_outs(&mut vm, outs, brain.as_ref(), &mut eye, &mut call);
         }
     }
+}
+
+fn pause_wake_cap(wake_cap: &mut Option<audio::WakeCapture>, wake_in_speech: &mut bool) {
+    if let Some(cap) = wake_cap.take() {
+        cap.stop();
+    }
+    *wake_in_speech = false;
+}
+
+fn sync_voice_state(
+    cfg: &wake::VoiceConfig,
+    awake: bool,
+    listening: bool,
+    recognizing: bool,
+    speaking: bool,
+) {
+    let state = if speaking {
+        "speaking"
+    } else if recognizing {
+        "recognizing"
+    } else if awake && listening {
+        "listening"
+    } else if awake {
+        "awake"
+    } else if cfg.mode == wake::VoiceMode::Wake {
+        "standby"
+    } else {
+        "ptt"
+    };
+    face::write_voice_state(cfg.mode.as_str(), state, cfg.primary_wake_word());
 }
 
 /// 静音闸 / ASR 失败：只上脸；Phone Shell 在场时同步原子反馈，清掉「识别语音中…」。

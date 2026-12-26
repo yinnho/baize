@@ -95,12 +95,12 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
         ),
         fn_schema(
             "ui_write",
-            "Write or update a customizable UI file under /home/ui/ (theme.toml, layout.toml, actions.toml, widgets/*.toml, home/index.html, or apps/<id>/index.html) and trigger instant hot-reload.",
+            "Write or update a customizable UI or voice file under /home/ui/ (theme.toml, layout.toml, actions.toml, voice.toml, voice-hotwords.txt, widgets/*.toml, home/index.html, or apps/<id>/index.html) and trigger instant hot-reload.",
             json!({
                 "type": "object",
                 "properties": {
-                    "rel_path": { "type": "string", "description": "Relative path under /home/ui/, e.g. layout.toml, theme.toml, actions.toml, widgets/brief.toml, home/index.html, or apps/sudoku/index.html" },
-                    "content": { "type": "string", "description": "Valid TOML (for .toml) or self-contained HTML/CSS/JS (for .html/.css/.js)" }
+                    "rel_path": { "type": "string", "description": "Relative path under /home/ui/, e.g. layout.toml, theme.toml, actions.toml, voice.toml, voice-hotwords.txt, widgets/brief.toml, home/index.html, or apps/sudoku/index.html" },
+                    "content": { "type": "string", "description": "Valid TOML (for .toml), plain text (for .txt), or self-contained HTML/CSS/JS (for .html/.css/.js)" }
                 },
                 "required": ["rel_path", "content"]
             }),
@@ -436,6 +436,39 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
                     );
                 }
             }
+        } else if rel == "voice.toml" {
+            if let Some(mode) = val.get("mode").and_then(|v| v.as_str()) {
+                if mode != "wake" && mode != "ptt" {
+                    bail!("voice.toml mode must be 'wake' or 'ptt', got '{mode}'");
+                }
+            } else if val.get("mode").is_some() {
+                bail!("voice.toml mode must be a string ('wake' or 'ptt')");
+            }
+            if let Some(ww) = val.get("wake_words") {
+                let arr = ww
+                    .as_array()
+                    .ok_or_else(|| anyhow!("voice.toml wake_words must be a string array"))?;
+                if arr.is_empty() {
+                    bail!("voice.toml wake_words cannot be empty");
+                }
+                for (i, item) in arr.iter().enumerate() {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .ok_or_else(|| anyhow!("voice.toml wake_words[{i}] must be a string"))?;
+                    if s.is_empty() || s.chars().count() > 16 {
+                        bail!("voice.toml wake_words[{i}] must be 1..=16 characters");
+                    }
+                }
+            }
+            if let Some(sec) = val.get("awake_window_secs") {
+                let n = sec
+                    .as_integer()
+                    .ok_or_else(|| anyhow!("voice.toml awake_window_secs must be an integer"))?;
+                if !(3..=60).contains(&n) {
+                    bail!("voice.toml awake_window_secs must be in 3..=60, got {n}");
+                }
+            }
         }
     } else if rel.ends_with(".html") {
         if content.trim().is_empty() {
@@ -504,4 +537,61 @@ pub fn truncate_utf8_head_tail(text: &str, max_bytes: usize) -> String {
         text.len() - head_end - (text.len() - tail_start),
         &text[tail_start..]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_write_validates_voice_toml_positive_and_negative() {
+        let dir = std::env::temp_dir().join(format!("baize-ui-voice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        let ws = Workspace::load(&dir, "system");
+
+        // Positive: valid customizable wake-word config writes & triggers reload
+        let ok = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "voice.toml",
+                "content": "mode = \"wake\"\nwake_words = [\"小星\"]\nwake_aliases = [\"小新\", \"晓星\"]\nawake_window_secs = 12\nauto_speak = true\n"
+            }),
+        )
+        .expect("valid voice.toml accepted");
+        assert!(ok.ui_reload);
+        assert!(dir.join("ui/voice.toml").exists());
+
+        // Negative 1: bogus mode rejected
+        let bad_mode = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "voice.toml",
+                "content": "mode = \"always_scream\"\nwake_words = [\"白泽\"]\n"
+            }),
+        );
+        assert!(bad_mode.is_err(), "invalid voice mode must be rejected");
+
+        // Negative 2: empty wake_words rejected
+        let bad_words = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "voice.toml",
+                "content": "mode = \"wake\"\nwake_words = []\n"
+            }),
+        );
+        assert!(bad_words.is_err(), "empty wake_words must be rejected");
+
+        // Negative 3: out-of-range awake_window_secs rejected
+        let bad_win = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "voice.toml",
+                "content": "mode = \"wake\"\nwake_words = [\"白泽\"]\nawake_window_secs = 999\n"
+            }),
+        );
+        assert!(bad_win.is_err(), "awake_window_secs > 60 must be rejected");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
