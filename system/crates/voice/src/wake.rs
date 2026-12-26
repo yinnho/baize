@@ -65,6 +65,11 @@ pub struct VoiceConfig {
     pub awake_window_secs: u64,
     pub followup_window_secs: u64,
     pub auto_speak: bool,
+    /// Free Cloud ASR backend: "auto" | "siliconflow" | "groq" | "openai" | "local"
+    pub asr_provider: String,
+    pub asr_url: String,
+    pub asr_model: String,
+    pub asr_language: String,
 }
 
 impl Default for VoiceConfig {
@@ -76,6 +81,10 @@ impl Default for VoiceConfig {
             awake_window_secs: DEFAULT_AWAKE_WINDOW_SECS,
             followup_window_secs: 0,
             auto_speak: true,
+            asr_provider: "auto".to_string(),
+            asr_url: String::new(),
+            asr_model: String::new(),
+            asr_language: "zh".to_string(),
         }
     }
 }
@@ -88,6 +97,10 @@ struct RawVoiceToml {
     awake_window_secs: Option<u64>,
     followup_window_secs: Option<u64>,
     auto_speak: Option<bool>,
+    asr_provider: Option<String>,
+    asr_url: Option<String>,
+    asr_model: Option<String>,
+    asr_language: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -181,6 +194,28 @@ impl VoiceConfig {
             .clamp(3, 60);
         let followup_window_secs = raw.followup_window_secs.unwrap_or(0).clamp(0, 30);
         let auto_speak = raw.auto_speak.unwrap_or(true);
+        let asr_provider = match raw
+            .asr_provider
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("auto")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "siliconflow" | "groq" | "openai" | "custom" | "local" | "auto" => raw
+                .asr_provider
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("auto")
+                .to_ascii_lowercase(),
+            _ => "auto".to_string(),
+        };
+        let asr_url = raw.asr_url.unwrap_or_default().trim().to_string();
+        let asr_model = raw.asr_model.unwrap_or_default().trim().to_string();
+        let asr_language = raw
+            .asr_language
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "zh".to_string());
 
         Self {
             mode,
@@ -189,6 +224,10 @@ impl VoiceConfig {
             awake_window_secs,
             followup_window_secs,
             auto_speak,
+            asr_provider,
+            asr_url,
+            asr_model,
+            asr_language,
         }
     }
 }

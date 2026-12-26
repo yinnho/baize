@@ -256,8 +256,9 @@ fn main() {
         Some("--hear") => {
             let path = args.get(2).expect("usage: aginx-voice --hear <wav>");
             let brain = audio::Brain::from_env();
+            let vcfg = wake::VoiceConfig::load(&wake::default_home_dir());
             let wav = std::fs::read(path).expect("read wav");
-            let text = hear(&wav, brain.as_ref()).expect("asr failed");
+            let text = hear_with_cfg(&wav, &vcfg, brain.as_ref(), false).expect("asr failed");
             println!("{text}");
         }
         Some("--inject") => {
@@ -465,12 +466,18 @@ fn daemon() {
     let mut wake_in_speech = false;
     {
         let cfg = voice_cfg_watch.config();
+        let cloud_desc = audio::CloudAsrConfig::resolve(cfg)
+            .map(|c| c.describe())
+            .unwrap_or_else(|| "none".to_string());
         eprintln!(
-            "aginx-voice: wake mode={} wake_words={:?} awake_window={}s auto_speak={}",
+            "aginx-voice: wake mode={} wake_words={:?} awake_window={}s auto_speak={} asr_provider={} cloud_asr={} local_asr={}",
             cfg.mode.as_str(),
             cfg.wake_words,
             cfg.awake_window_secs,
-            cfg.auto_speak
+            cfg.auto_speak,
+            cfg.asr_provider,
+            cloud_desc,
+            audio::local_asr_ready()
         );
         sync_voice_state(cfg, wake_router.is_awake(Instant::now()), false, false, false);
     }
@@ -527,9 +534,10 @@ fn daemon() {
             );
         }
 
-        // ---- 维持免手触连续监听生命周期（仅在空闲且非通话/非手动录音/非播报冷却期开启）----
+        // ---- 维持免手触连续监听生命周期（仅在空闲且非通话/非手动录音/非播报冷却期开启；
+        // 有免费云端 ASR 或本地 aginx-asr 任意一个即可工作，无需强制安装本地识别模型）----
         let want_wake_cap = voice_cfg_watch.config().mode == wake::VoiceMode::Wake
-            && audio::local_voice_ready()
+            && audio::asr_backend_ready(voice_cfg_watch.config())
             && capturing.is_none()
             && call.is_none()
             && !screen_hold
@@ -614,7 +622,7 @@ fn daemon() {
                             if let Some(wav) = audio::capture_take() {
                                 face::write(false);
                                 sync_voice_state(voice_cfg_watch.config(), false, false, true, false);
-                                match hear(&wav, brain.as_ref()) {
+                                match hear_with_cfg(&wav, voice_cfg_watch.config(), brain.as_ref(), false) {
                                     Ok(text) => {
                                         eprintln!("aginx-voice: heard {text:?}");
                                         // v4③：transcript 原子上脸——term
@@ -706,7 +714,7 @@ fn daemon() {
                     if let Some(wav) = audio::capture_take() {
                         face::write(false);
                         sync_voice_state(voice_cfg_watch.config(), false, false, true, false);
-                        match hear(&wav, brain.as_ref()) {
+                        match hear_with_cfg(&wav, voice_cfg_watch.config(), brain.as_ref(), false) {
                             Ok(text) => {
                                 eprintln!("aginx-voice: heard {text:?}");
                                 face::set_line(Some(&text));
@@ -756,12 +764,15 @@ fn daemon() {
             }
             for wav in utterances {
                 let was_awake = wake_router.is_awake(Instant::now());
+                let cfg = voice_cfg_watch.config().clone();
                 if was_awake {
-                    sync_voice_state(voice_cfg_watch.config(), true, false, true, false);
+                    sync_voice_state(&cfg, true, false, true, false);
                 }
-                match hear(&wav, brain.as_ref()) {
+                // Standby uses fast local SenseVoice when installed (0 wasted cloud requests on TV/chatter);
+                // Active (awake) OR local-less devices go straight to free Cloud ASR!
+                let used_standby_local = !was_awake && audio::local_asr_ready();
+                match hear_with_cfg(&wav, &cfg, brain.as_ref(), used_standby_local) {
                     Ok(raw_text) => {
-                        let cfg = voice_cfg_watch.config().clone();
                         let decision = wake_router.decide(&raw_text, Instant::now(), &cfg);
                         match decision {
                             wake::WakeDecision::WakeAck { wake_word } => {
@@ -778,16 +789,43 @@ fn daemon() {
                                 sync_voice_state(&cfg, true, false, false, false);
                             }
                             wake::WakeDecision::Command { text, woke_by } => {
+                                // One-shot wake command detected locally -> upgrade accuracy with free Cloud ASR if configured!
+                                let final_text = if used_standby_local && woke_by.is_some() {
+                                    if let Some(cloud) = audio::CloudAsrConfig::resolve(&cfg) {
+                                        sync_voice_state(&cfg, true, false, true, false);
+                                        match audio::cloud_asr(&wav, &cloud, cfg.primary_wake_word()) {
+                                            Ok(cloud_raw) => {
+                                                let upgraded = wake::match_wake_prefix(&cloud_raw, &cfg)
+                                                    .map(|(_, rem)| rem)
+                                                    .filter(|r| !r.trim().is_empty())
+                                                    .unwrap_or(cloud_raw);
+                                                eprintln!(
+                                                    "aginx-voice: cloud upgraded oneshot {:?} -> {:?}",
+                                                    text, upgraded
+                                                );
+                                                upgraded
+                                            }
+                                            Err(e) => {
+                                                eprintln!("aginx-voice: cloud upgrade failed ({e}), keeping local");
+                                                text
+                                            }
+                                        }
+                                    } else {
+                                        text
+                                    }
+                                } else {
+                                    text
+                                };
                                 eprintln!(
                                     "aginx-voice: wake cmd {:?} (by={:?}, raw={:?})",
-                                    text, woke_by, raw_text
+                                    final_text, woke_by, raw_text
                                 );
                                 face::clear_speak_request();
-                                face::set_line(Some(&text));
+                                face::set_line(Some(&final_text));
                                 face::write(false);
                                 *CHAT_PAGE.lock().unwrap() = None;
                                 vm.set_phone_ui(face::phone_ui_active());
-                                let outs = vm.step(Ev::Heard(text));
+                                let outs = vm.step(Ev::Heard(final_text));
                                 let will_speak = outs.iter().any(|o| matches!(o, Out::Speak(_)));
                                 if will_speak {
                                     pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
@@ -1033,9 +1071,9 @@ fn miss_on_face() {
     }
 }
 
-/// 嘴：本地 aginx-tts 优先（M42d，离线即产品），失败/缺件落 brain TTS。
+/// 嘴：本地 aginx-tts 优先（独立于本地 ASR，卸掉本地识别模型也能正常播报），失败/缺件落 brain TTS。
 fn say(text: &str, brain: Option<&audio::Brain>) {
-    if audio::local_voice_ready() {
+    if audio::local_tts_ready() {
         match audio::local_speak(text) {
             Ok(()) => return,
             Err(e) => eprintln!("aginx-voice: local tts {e}"),
@@ -1050,17 +1088,46 @@ fn say(text: &str, brain: Option<&audio::Brain>) {
     }
 }
 
-/// 耳：本地 aginx-asr 优先，失败/缺件落 brain ASR（brain 对本机采集链幻听，
-/// 见 audio.rs 法医收据——本地在位时实际不会走到云）。
-fn hear(wav: &[u8], brain: Option<&audio::Brain>) -> Result<String, String> {
-    if audio::local_voice_ready() {
-        // 本地在就不走云：redfin 收据是云 ASR 对未校准麦幻听。 // D14-exempt: device receipt note
+/// 耳：方案 A（硅基流动免费 SenseVoiceSmall / Groq 免费 Whisper-v3-turbo / 自定义 OpenAI ASR）
+/// 优先；未配置或断网时自动无缝降级到本地 `aginx-asr`（完全不装本地识别模型也能独立工作）。
+fn hear_with_cfg(
+    wav: &[u8],
+    cfg: &wake::VoiceConfig,
+    brain: Option<&audio::Brain>,
+    prefer_local_for_standby: bool,
+) -> Result<String, String> {
+    if prefer_local_for_standby && audio::local_asr_ready() {
+        return audio::local_asr(wav);
+    }
+    if let Some(cloud) = audio::CloudAsrConfig::resolve(cfg) {
+        match audio::cloud_asr(wav, &cloud, cfg.primary_wake_word()) {
+            Ok(text) => {
+                eprintln!("aginx-voice: cloud asr ({}) -> {:?}", cloud.describe(), text);
+                return Ok(text);
+            }
+            Err(e) => {
+                eprintln!("aginx-voice: {e}");
+                if audio::local_asr_ready() {
+                    eprintln!("aginx-voice: falling back to local aginx-asr");
+                    return audio::local_asr(wav);
+                }
+                return Err(e);
+            }
+        }
+    }
+    if audio::local_asr_ready() {
         return audio::local_asr(wav);
     }
     match brain {
         Some(b) => b.asr(wav),
-        None => Err("no asr backend".into()),
+        None => Err("no asr backend (set SILICONFLOW_API_KEY or GROQ_API_KEY in /etc/aginx/env, or install aginx-asr)".into()),
     }
+}
+
+#[allow(dead_code)]
+fn hear(wav: &[u8], brain: Option<&audio::Brain>) -> Result<String, String> {
+    let cfg = wake::VoiceConfig::load(&wake::default_home_dir());
+    hear_with_cfg(wav, &cfg, brain, false)
 }
 
 /// 落地状态机输出。拉式语音：Say 只上脸（行已在 vm.lines 里，末尾统一

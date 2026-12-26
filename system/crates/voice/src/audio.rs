@@ -688,12 +688,286 @@ pub const ASR_MODEL_DIR: &str = "/var/models/asr";
 // Latin——OCR 念读「AginxOS/TEL」无声的根因（2026-09-04 用户收据）。
 pub const TTS_MODEL_DIR: &str = "/var/models/tts/vits-melo-tts-zh_en";
 
-/// 本地嘴耳是否在位（binary + 模型目录）。真调用失败仍返回 Err 由调用方落云。
+/// 本地嘴（TTS）是否在位。
+pub fn local_tts_ready() -> bool {
+    std::path::Path::new(AG_TTS).exists() && std::path::Path::new(TTS_MODEL_DIR).exists()
+}
+
+/// 本地耳（SenseVoice ASR）是否在位。
+pub fn local_asr_ready() -> bool {
+    std::path::Path::new(AG_ASR).exists() && std::path::Path::new(ASR_MODEL_DIR).exists()
+}
+
+/// 本地嘴耳是否均在位（保留旧名供兼容调用）。
 pub fn local_voice_ready() -> bool {
-    std::path::Path::new(AG_TTS).exists()
-        && std::path::Path::new(TTS_MODEL_DIR).exists()
-        && std::path::Path::new(AG_ASR).exists()
-        && std::path::Path::new(ASR_MODEL_DIR).exists()
+    local_tts_ready() && local_asr_ready()
+}
+
+// ---------------- 免费云端 OpenAI 兼容 ASR（方案 A：硅基流动 / Groq / 自定义）----------------
+
+pub const SILICONFLOW_ASR_URL: &str = "https://api.siliconflow.cn/v1/audio/transcriptions";
+pub const SILICONFLOW_ASR_MODEL: &str = "FunAudioLLM/SenseVoiceSmall";
+pub const GROQ_ASR_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+pub const GROQ_ASR_MODEL: &str = "whisper-large-v3-turbo";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudAsrConfig {
+    pub provider: String, // "siliconflow" | "groq" | "openai" | "custom"
+    pub url: String,
+    pub model: String,
+    pub api_key: String,
+    pub language: String,
+}
+
+impl CloudAsrConfig {
+    /// Resolve free cloud ASR configuration from `/home/ui/voice.toml` + process env + `/etc/aginx/env`.
+    /// Keys live strictly in `/etc/aginx/env` (never in `voice.toml` or logs).
+    pub fn resolve(vcfg: &crate::wake::VoiceConfig) -> Option<Self> {
+        let env_file_map = read_env_file("/etc/aginx/env");
+        Self::resolve_with_env(vcfg, |k| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| env_file_map.get(k).cloned())
+        })
+    }
+
+    pub fn resolve_with_env<F>(vcfg: &crate::wake::VoiceConfig, get_env: F) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let clean = |opt: Option<String>| -> Option<String> {
+            opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+        let pick = |toml_v: &str, env_k: &str, default_v: &str| -> String {
+            if !toml_v.trim().is_empty() {
+                return toml_v.trim().to_string();
+            }
+            if let Some(ev) = clean(get_env(env_k)) {
+                return ev;
+            }
+            default_v.to_string()
+        };
+
+        let prov = vcfg.asr_provider.trim().to_ascii_lowercase();
+        if prov == "local" {
+            return None;
+        }
+
+        let sf_key = clean(get_env("SILICONFLOW_API_KEY"));
+        let groq_key = clean(get_env("GROQ_API_KEY"));
+        let generic_key = clean(get_env("BAIZE_ASR_API_KEY")).or_else(|| clean(get_env("OPENAI_API_KEY")));
+        let generic_url = clean(get_env("BAIZE_ASR_URL"));
+
+        let (resolved_prov, url, model, api_key) = match prov.as_str() {
+            "siliconflow" => {
+                let key = sf_key.or(generic_key)?;
+                (
+                    "siliconflow".to_string(),
+                    pick(&vcfg.asr_url, "BAIZE_ASR_URL", SILICONFLOW_ASR_URL),
+                    pick(&vcfg.asr_model, "BAIZE_ASR_MODEL", SILICONFLOW_ASR_MODEL),
+                    key,
+                )
+            }
+            "groq" => {
+                let key = groq_key.or(generic_key)?;
+                (
+                    "groq".to_string(),
+                    pick(&vcfg.asr_url, "BAIZE_ASR_URL", GROQ_ASR_URL),
+                    pick(&vcfg.asr_model, "BAIZE_ASR_MODEL", GROQ_ASR_MODEL),
+                    key,
+                )
+            }
+            "openai" | "custom" => {
+                let url = pick(&vcfg.asr_url, "BAIZE_ASR_URL", "");
+                if url.is_empty() {
+                    return None;
+                }
+                let key = generic_key.or(sf_key).or(groq_key)?;
+                (
+                    prov,
+                    url,
+                    pick(&vcfg.asr_model, "BAIZE_ASR_MODEL", "whisper-1"),
+                    key,
+                )
+            }
+            _ => {
+                // "auto": explicit BAIZE_ASR_URL > SiliconFlow (domestic free) > Groq (free Whisper)
+                if let (Some(u), Some(k)) = (generic_url, generic_key.clone()) {
+                    (
+                        "custom".to_string(),
+                        if !vcfg.asr_url.trim().is_empty() {
+                            vcfg.asr_url.trim().to_string()
+                        } else {
+                            u
+                        },
+                        pick(&vcfg.asr_model, "BAIZE_ASR_MODEL", "whisper-1"),
+                        k,
+                    )
+                } else if let Some(k) = sf_key {
+                    (
+                        "siliconflow".to_string(),
+                        pick(&vcfg.asr_url, "BAIZE_ASR_URL", SILICONFLOW_ASR_URL),
+                        pick(&vcfg.asr_model, "BAIZE_ASR_MODEL", SILICONFLOW_ASR_MODEL),
+                        k,
+                    )
+                } else if let Some(k) = groq_key {
+                    (
+                        "groq".to_string(),
+                        pick(&vcfg.asr_url, "BAIZE_ASR_URL", GROQ_ASR_URL),
+                        pick(&vcfg.asr_model, "BAIZE_ASR_MODEL", GROQ_ASR_MODEL),
+                        k,
+                    )
+                } else {
+                    return None;
+                }
+            }
+        };
+
+        Some(CloudAsrConfig {
+            provider: resolved_prov,
+            url,
+            model,
+            api_key,
+            language: vcfg.asr_language.trim().to_string(),
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        format!("{}:{}", self.provider, self.model)
+    }
+}
+
+/// True when EITHER a free cloud ASR backend is configured OR local `aginx-asr` is installed.
+/// Allows devices with ZERO local ASR binary/model to run full wake + PTT + voice input!
+pub fn asr_backend_ready(vcfg: &crate::wake::VoiceConfig) -> bool {
+    CloudAsrConfig::resolve(vcfg).is_some() || local_asr_ready()
+}
+
+fn read_env_file(path: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return map;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        if let Some((k, v)) = body.split_once('=') {
+            let key = k.trim();
+            let val = v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string();
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key.to_string(), val);
+            }
+        }
+    }
+    map
+}
+
+fn asr_http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_body(Some(Duration::from_secs(20)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+/// Build an RFC 7578 `multipart/form-data` payload for OpenAI-compatible `/v1/audio/transcriptions`.
+pub fn build_asr_multipart(
+    boundary: &str,
+    wav: &[u8],
+    cfg: &CloudAsrConfig,
+    wake_word: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(wav.len() + 512);
+
+    // File part
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    out.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n\
+          Content-Type: audio/wav\r\n\r\n",
+    );
+    out.extend_from_slice(wav);
+    out.extend_from_slice(b"\r\n");
+
+    let mut push_field = |name: &str, value: &str| {
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        out.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    };
+
+    push_field("model", &cfg.model);
+
+    // SiliconFlow SenseVoiceSmall strictly wants only `file` + `model`;
+    // Groq / OpenAI Whisper benefit from `response_format`, `language`, and a short vocabulary `prompt`.
+    if cfg.provider != "siliconflow" {
+        push_field("response_format", "json");
+        if !cfg.language.is_empty() {
+            push_field("language", &cfg.language);
+        }
+        let ww = if wake_word.trim().is_empty() {
+            "小白泽"
+        } else {
+            wake_word.trim()
+        };
+        let prompt = format!("{ww}、白泽、数独、极速飞车、Claude Code、Grok、恢复主屏、应用桌面");
+        push_field("prompt", &prompt);
+    }
+
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    out
+}
+
+/// Transcribe 16kHz mono WAV via free OpenAI-compatible Cloud ASR (SiliconFlow / Groq / Custom).
+/// Never leaks `cfg.api_key` into returned error strings.
+pub fn cloud_asr(wav: &[u8], cfg: &CloudAsrConfig, wake_word: &str) -> Result<String, String> {
+    if wav.len() < 44 {
+        return Err("cloud asr: wav too short".into());
+    }
+    let boundary = "----BaizeAsrBoundary9f3a2c71";
+    let body = build_asr_multipart(boundary, wav, cfg, wake_word);
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+
+    let resp = asr_http_agent()
+        .post(&cfg.url)
+        .header("Authorization", &format!("Bearer {}", cfg.api_key))
+        .header("Content-Type", &content_type)
+        .send(&body[..])
+        .map_err(|e| format!("cloud asr ({}) request failed: {e}", cfg.provider))?;
+
+    let status = resp.status().as_u16();
+    let txt = resp
+        .into_body()
+        .read_to_string()
+        .map_err(|e| format!("cloud asr ({}) read body failed: {e}", cfg.provider))?;
+
+    if status != 200 {
+        let preview = txt.chars().take(180).collect::<String>().replace(&cfg.api_key, "***");
+        return Err(format!("cloud asr ({}) http {status}: {preview}", cfg.provider));
+    }
+
+    let v: serde_json::Value = serde_json::from_str(&txt)
+        .map_err(|e| format!("cloud asr ({}) invalid json: {e}", cfg.provider))?;
+    let raw_text = v
+        .get("text")
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| format!("cloud asr ({}) missing text field", cfg.provider))?;
+
+    let clean = tidy_asr_text(raw_text);
+    if !asr_text_ok(&clean) {
+        return Err(format!("cloud asr ({}) unusable {clean:?}", cfg.provider));
+    }
+    Ok(clean)
 }
 
 /// 钉推理子进程到大核（拓扑来自 device.toml [affinity] big_cores——A76 大
@@ -1842,5 +2116,137 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloud_asr_config_resolves_siliconflow_groq_and_respects_local_override() {
+        let mut vcfg = crate::wake::VoiceConfig::default();
+
+        // Auto picks SiliconFlow when SILICONFLOW_API_KEY is present
+        let sf = CloudAsrConfig::resolve_with_env(&vcfg, |k| match k {
+            "SILICONFLOW_API_KEY" => Some("sf-test-key".into()),
+            _ => None,
+        })
+        .expect("siliconflow auto resolved");
+        assert_eq!(sf.provider, "siliconflow");
+        assert_eq!(sf.url, SILICONFLOW_ASR_URL);
+        assert_eq!(sf.model, SILICONFLOW_ASR_MODEL);
+
+        // Auto picks Groq when only GROQ_API_KEY is present
+        let gq = CloudAsrConfig::resolve_with_env(&vcfg, |k| match k {
+            "GROQ_API_KEY" => Some("gsk-test-key".into()),
+            _ => None,
+        })
+        .expect("groq auto resolved");
+        assert_eq!(gq.provider, "groq");
+        assert_eq!(gq.url, GROQ_ASR_URL);
+        assert_eq!(gq.model, GROQ_ASR_MODEL);
+
+        // Negative: explicit asr_provider = "local" disables cloud even if keys exist
+        vcfg.asr_provider = "local".into();
+        assert!(CloudAsrConfig::resolve_with_env(&vcfg, |k| match k {
+            "SILICONFLOW_API_KEY" => Some("sf-test-key".into()),
+            _ => None,
+        })
+        .is_none());
+
+        // Negative: auto with no keys returns None (graceful local fallback)
+        vcfg.asr_provider = "auto".into();
+        assert!(CloudAsrConfig::resolve_with_env(&vcfg, |_| None).is_none());
+    }
+
+    #[test]
+    fn cloud_asr_multipart_roundtrip_positive_and_negative_http_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let wav = wav_wrap(&vec![0u8; 3200], 16_000, 1);
+        let secret = "sk-super-secret-do-not-leak";
+
+        // 1. Positive: real local HTTP server accepts multipart POST and returns {"text": "..."}
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Read headers + body until Content-Length satisfied
+            let mut content_len = 0usize;
+            let mut hdr_end = None;
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if hdr_end.is_none() {
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        hdr_end = Some(pos + 4);
+                        let hdr_s = String::from_utf8_lossy(&req[..pos]);
+                        for line in hdr_s.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = hdr_end {
+                    if req.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let req_str = String::from_utf8_lossy(&req);
+            let req_low = req_str.to_ascii_lowercase();
+            assert!(req_str.contains("POST /v1/audio/transcriptions HTTP/1.1"));
+            assert!(req_low.contains("authorization: bearer sk-super-secret-do-not-leak"));
+            assert!(req_low.contains("multipart/form-data; boundary="));
+            assert!(req_str.contains("FunAudioLLM/SenseVoiceSmall"));
+            assert!(req_str.contains("filename=\"audio.wav\""));
+            let resp_body = r#"{"text":"帮我安装 Claude Code"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+
+        let cfg = CloudAsrConfig {
+            provider: "siliconflow".into(),
+            url: format!("http://{addr}/v1/audio/transcriptions"),
+            model: SILICONFLOW_ASR_MODEL.into(),
+            api_key: secret.into(),
+            language: "zh".into(),
+        };
+        let text = cloud_asr(&wav, &cfg, "小白泽").expect("cloud_asr succeeded");
+        assert_eq!(text, "帮我安装 Claude Code");
+        srv.join().unwrap();
+
+        // 2. Negative: HTTP 401 returns Err AND scrubs secret from error message
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = std::thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let mut tmp = [0u8; 1024];
+            let _ = s.read(&mut tmp);
+            let body = r#"{"error":"invalid token sk-super-secret-do-not-leak"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let cfg2 = CloudAsrConfig {
+            url: format!("http://{addr2}/v1/audio/transcriptions"),
+            ..cfg
+        };
+        let err = cloud_asr(&wav, &cfg2, "小白泽").unwrap_err();
+        assert!(err.contains("http 401"), "unexpected err: {err}");
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+        srv2.join().unwrap();
     }
 }

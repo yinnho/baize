@@ -469,6 +469,24 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
                     bail!("voice.toml awake_window_secs must be in 3..=60, got {n}");
                 }
             }
+            if let Some(prov) = val.get("asr_provider") {
+                let p = prov
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or_else(|| anyhow!("voice.toml asr_provider must be a string"))?;
+                const VALID_ASR: &[&str] =
+                    &["auto", "siliconflow", "groq", "openai", "custom", "local"];
+                if !VALID_ASR.contains(&p) {
+                    bail!(
+                        "voice.toml asr_provider must be one of {:?}, got '{p}'",
+                        VALID_ASR
+                    );
+                }
+            }
+            // Secret hygiene: never allow API keys to be stored inside /home/ui/voice.toml
+            if val.get("api_key").is_some() || val.get("asr_api_key").is_some() {
+                bail!("voice.toml must not store secrets/api_key; configure SILICONFLOW_API_KEY or GROQ_API_KEY in /etc/aginx/env");
+            }
         }
     } else if rel == ".open_app" {
         let v: Value = serde_json::from_str(content)
@@ -736,6 +754,16 @@ mod tests {
             }),
         );
         assert!(bad_win.is_err(), "awake_window_secs > 60 must be rejected");
+
+        // Negative 4: storing api_key in voice.toml MUST be rejected (secrets live in /etc/aginx/env)
+        let bad_secret = execute_ui_write(
+            &ws,
+            &json!({
+                "rel_path": "voice.toml",
+                "content": "mode = \"wake\"\nasr_provider = \"siliconflow\"\nasr_api_key = \"sk-leak\"\n"
+            }),
+        );
+        assert!(bad_secret.is_err(), "api_key in voice.toml must be rejected");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
