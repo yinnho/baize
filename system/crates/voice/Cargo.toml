@@ -22,5 +22,6 @@ wificonf = { path = "../wificonf" } # #64 回退表：persist_wifi 换值不覆�
 aginx-qr = { path = "../qr", default-features = false }
 # D14: 机型事实（PTT 节点/键码、audio、panel、quirks、affinity）唯一来源。
 hwd = { path = "../hwd" }
+baize-common = { path = "../common" }
 
 [dev-dependencies]

@@ -16,9 +16,8 @@ name = "aginx_agent"
 path = "src/lib.rs"
 
 [dependencies]
-aginx-file = { path = "../aginx-file" }
-aginx-mem = { path = "../aginx-mem" }
 aginx-secret = { path = "../secret" }
+baize-common = { path = "../common" }
 hwd = { path = "../hwd" }
 
 anyhow.workspace = true

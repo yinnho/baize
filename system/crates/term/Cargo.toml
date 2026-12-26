@@ -27,3 +27,4 @@ hwd = { path = "../hwd" }
 # C6: 扫码配网——QR payload 分诊（parse_pair_payload/parse_wifi_payload 纯
 # 解析）。feature 纪律同 voice：绝不选 jpeg（quircs/aginx-img 不进 term）。
 aginx-qr = { path = "../qr", default-features = false }
+baize-common = { path = "../common" }

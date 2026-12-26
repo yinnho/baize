@@ -336,7 +336,7 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
     2. 若本机尚无该软件：下载或解压其 **`aarch64-unknown-linux-musl`** 静态二进制到 `/home/apps/bin/<bin>` 并 `chmod 755` 验证可运行（切勿下载 glibc/x86_64 版本）。\n\
     3. 用 `ui_write` 写入 `apps/<id>/app.json`，例如：`{\"name\":\"Claude Code\",\"kind\":\"tui\",\"exec\":[\"/var/bin/claude\"],\"cwd\":\"/home\",\"icon\":\"claude\"}`（若二进制是你新安装到 `/home/apps/bin/<bin>` 的，再附带 `\"managed_bin\":\"/home/apps/bin/<bin>\"` 以便主人长按卸载时一并清理；系统内置 `/var/bin/` 勿填 `managed_bin`）。\n\
     4. 写完即刻在左滑应用桌面出现专属图标，点击直接弹出全屏交互终端与中文系统键盘，左上角 `< 返回` 回到桌面！\n\
-  - **真机渲染注意**：精简 Linux 手机缺系统 Emoji 字库，界面图标请使用**内联 `<svg>`** 或纯中文/ASCII，**不要依赖 Emoji**；动态/实时小游戏（如赛车、贪吃蛇、俄罗斯方块、打飞机）请优先使用**纯 DOM+CSS 纯色块对象池 + `setInterval(..., 60)`**（更新 `style.left/top`，每帧 JS `< 2ms`，脏矩形局刷快且零看门狗熔断），**切勿**创建 `1080×1800` 全屏软渲 `<canvas>` 配 `requestAnimationFrame`（易超 50ms JS 熔断预算而被安全退出）；若确需 `<canvas>`，请固定小尺寸 `<= 320×480` 且避免在首屏或点击回调里 `resize` 或交错读 `clientWidth` 与 `getContext('2d')`。\n\
+  - **真机渲染注意**：精简 Linux 手机缺系统 Emoji 字库，界面图标请使用**内联 `<svg>`** 或纯中文/ASCII，**不要依赖 Emoji**；动态/实时小游戏（如赛车、贪吃蛇、俄罗斯方块、打飞机）请优先使用**纯 DOM+CSS 纯色块对象池 + `setInterval(..., 60)`**（更新 `style.left/top`，每帧 JS `< 2ms`，脏矩形局刷快且零看门狗熔断），**切勿**创建高分辨率全屏软渲 `<canvas>` 配 `requestAnimationFrame`（易超 50ms JS 熔断预算而被安全退出）；若确需 `<canvas>`，请固定小尺寸 `<= 320×480` 且避免在首屏或点击回调里 `resize` 或交错读 `clientWidth` 与 `getContext('2d')`。\n\
   - **严禁**通过 `bash` 调用旧版 `http://127.0.0.1:8089/open` 或写入 `/run/diting/show.html`，旧面板会抢占 Phone Shell 屏幕导致黑屏。\n\n\
 ## LOCAL RUNTIME & VOICE STYLE\n\n\
 - 本机为精简嵌入式 Linux（无 `curl`，busybox `awk`/`wget` 不可靠）；凡需 HTTP/天气/网页抓取或 JSON 处理，请直接调用 `/var/bin/python3`（标准库 `urllib.request` / `json`），一次直出不试错。\n\

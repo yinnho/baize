@@ -930,13 +930,6 @@ fn read_env_file(path: &str) -> std::collections::HashMap<String, String> {
     map
 }
 
-fn local_socks_proxy_open(addr: &str) -> bool {
-    let Ok(sock_addr) = addr.parse::<std::net::SocketAddr>() else {
-        return false;
-    };
-    std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_millis(120)).is_ok()
-}
-
 /// Choose proxy URI for a Cloud ASR target:
 /// - Explicit `BAIZE_ASR_PROXY` / `ALL_PROXY` / `HTTPS_PROXY` wins (set `"none"` to force direct);
 /// - Domestic `.cn` endpoints (e.g. SiliconFlow) stay direct IPv4 for lowest latency;
@@ -970,8 +963,8 @@ fn resolve_asr_proxy_uri(cfg: &CloudAsrConfig) -> Option<String> {
             return Some(t.to_string());
         }
     }
-    if local_socks_proxy_open("127.0.0.1:8800") {
-        return Some("socks5h://127.0.0.1:8800".to_string());
+    if baize_common::local_socks_proxy_open(baize_common::DEFAULT_SOCKS_PROXY_ADDR) {
+        return Some(baize_common::DEFAULT_SOCKS_PROXY_URL.to_string());
     }
     None
 }

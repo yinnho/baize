@@ -712,8 +712,7 @@ fi
 # non-executable init script or shim is invisible at boot. Sidecars (.aginxmd)
 # stay 644 — they are data read next to the binary.
 chmod 755 "${TREE}"/etc/init.d/*
-chmod 755 "${TREE}"/usr/bin/aginx-file "${TREE}"/usr/bin/aginx-mem \
-  "${TREE}"/usr/bin/aginx-sys-status "${TREE}"/usr/bin/aginx-backup
+chmod 755 "${TREE}"/usr/bin/aginx-sys-status "${TREE}"/usr/bin/aginx-backup
 chmod 755 "${TREE}"/usr/libexec/aginx/net-watch "${TREE}"/usr/libexec/aginx/net-rejoin \
   "${TREE}"/usr/libexec/aginx/net-timesync
 # NB: wifi.conf.example rides along in ${RECIPE}/etc — the real

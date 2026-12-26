@@ -1,7 +1,7 @@
-//! Native tool registry and sandbox boundaries (zero MCP).
+//! Native tool registry and sandbox boundaries (zero MCP, zero legacy carrier crates).
 //!
-//! Direct-links `aginx-file` and `aginx-mem` in-process, provides a sanitized
-//! `bash` tool, and a schema-validated `ui_write` tool for `/home/ui/`
+//! Owns sandboxed file & canonical `/home/knowledge/` tools directly, provides a
+//! sanitized `bash` tool, and a schema-validated `ui_write` tool for `/home/ui/`
 //! (enabling Agent-generated customizable interfaces with Safe Shell fallback).
 
 use std::path::{Component, Path, PathBuf};
@@ -13,11 +13,13 @@ use tokio::process::Command;
 
 use crate::api_leg::{api_tool_definitions, try_execute_api_tool};
 use crate::experience::{ExperienceOutcome, ExperienceStore};
+use crate::knowledge;
 use crate::research::ResearchEngine;
 use crate::workspace::Workspace;
 
 const BASH_TIMEOUT_SECS: u64 = 120;
 const BASH_OUTPUT_CAP_BYTES: usize = 6 * 1024;
+const FILE_READ_CAP_BYTES: usize = 64 * 1024;
 
 const STRIPPED_ENV_VARS: &[&str] = &[
     "AGINXBRAIN_API_KEY",
@@ -92,6 +94,19 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
             "knowledge_rulings",
             "List all ruling knowledge entries (owner decisions).",
             json!({ "type": "object", "properties": {} }),
+        ),
+        fn_schema(
+            "knowledge_write",
+            "Create or update a canonical knowledge entry under /home/knowledge/<name>.md (rulings must include '场景' and '钦定').",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Entry slug (without slashes), e.g. wifi-ruling" },
+                    "type": { "type": "string", "enum": ["fact", "ruling", "gap", "preference", "procedure"] },
+                    "content": { "type": "string", "description": "Markdown content of the knowledge entry" }
+                },
+                "required": ["name", "type", "content"]
+            }),
         ),
         fn_schema(
             "ui_write",
@@ -263,58 +278,98 @@ fn canonicalize_allowing_missing_leaf(path: &Path) -> Result<PathBuf> {
 /// Dispatch a tool call by name.
 pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<ToolOutput> {
     match name {
-        "file_read" | "file_write" | "file_list" => {
+        "file_read" => {
             let raw_path = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .unwrap_or(".");
+                .ok_or_else(|| anyhow!("missing 'path'"))?;
             let resolved = resolve_sandboxed_path(ws, raw_path)?;
-            let mut input = args.clone();
-            if let Some(obj) = input.as_object_mut() {
-                obj.insert(
-                    "_ctx".to_string(),
-                    json!({
-                        "home_dir": ws.home_dir.to_string_lossy(),
-                        "agent_name": ws.agent_id,
-                        "resolved": { "path": resolved.to_string_lossy() }
-                    }),
-                );
+            let raw = std::fs::read(&resolved)
+                .map_err(|e| anyhow!("file_read {} failed: {e}", resolved.display()))?;
+            let text = String::from_utf8_lossy(&raw);
+            Ok(ToolOutput {
+                content: baize_common::truncate_utf8_head_tail(&text, FILE_READ_CAP_BYTES),
+                ui_reload: false,
+            })
+        }
+        "file_write" => {
+            let raw_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("missing 'path'"))?;
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("missing 'content'"))?;
+            let resolved = resolve_sandboxed_path(ws, raw_path)?;
+            if let Some(parent) = resolved.parent() {
+                std::fs::create_dir_all(parent)?;
             }
-            let res = aginx_file::execute_tool(name, &input)
-                .await
-                .ok_or_else(|| anyhow!("aginx-file rejected unknown tool {name}"))?;
-            let content = res.map_err(|e| anyhow!("{e}"))?;
+            std::fs::write(&resolved, content)
+                .map_err(|e| anyhow!("file_write {} failed: {e}", resolved.display()))?;
             let ui_dir = canonicalize_allowing_missing_leaf(&ws.home_dir.join("ui"))
                 .unwrap_or_else(|_| ws.home_dir.join("ui"));
-            let ui_reload = name == "file_write" && resolved.starts_with(&ui_dir);
-            Ok(ToolOutput { content, ui_reload })
-        }
-        "knowledge_list" | "knowledge_read" | "knowledge_rulings" => {
-            let mut input = args.clone();
-            if let Some(obj) = input.as_object_mut() {
-                obj.insert(
-                    "_ctx".to_string(),
-                    json!({
-                        "agent_id": ws.agent_id,
-                        "home_dir": ws.home_dir.to_string_lossy(),
-                        "workspace_root": ws.home_dir.to_string_lossy(),
-                    }),
-                );
-            }
-            let fallback = aginx_mem::AgmemCtx {
-                agent_id: ws.agent_id.clone(),
-                owner_id: Some("default".to_string()),
-                user_id: Some("local".to_string()),
-                home_dir: Some(ws.home_dir.clone()),
-                db_path: None,
-                workspace_root: Some(ws.home_dir.clone()),
-            };
-            let res = aginx_mem::execute_tool(name, &input, None, Some(&ws.home_dir), fallback)
-                .await
-                .ok_or_else(|| anyhow!("aginx-mem rejected unknown tool {name}"))?;
-            let content = res.map_err(|e| anyhow!("{e}"))?;
+            let ui_reload = resolved.starts_with(&ui_dir);
             Ok(ToolOutput {
-                content,
+                content: format!("wrote {} bytes to {}", content.len(), resolved.display()),
+                ui_reload,
+            })
+        }
+        "file_list" => {
+            let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let resolved = resolve_sandboxed_path(ws, raw_path)?;
+            let rd = std::fs::read_dir(&resolved)
+                .map_err(|e| anyhow!("file_list {} failed: {e}", resolved.display()))?;
+            let mut entries = Vec::new();
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let kind = if p.is_dir() { "dir" } else { "file" };
+                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                entries.push(json!({ "name": name, "kind": kind, "size": size }));
+            }
+            entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            Ok(ToolOutput {
+                content: serde_json::to_string_pretty(&json!({
+                    "path": resolved.display().to_string(),
+                    "entries": entries,
+                }))?,
+                ui_reload: false,
+            })
+        }
+        "knowledge_list" => Ok(ToolOutput {
+            content: knowledge::list_entries(&ws.home_dir)?,
+            ui_reload: false,
+        }),
+        "knowledge_read" => {
+            let entry_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("missing 'name'"))?;
+            Ok(ToolOutput {
+                content: knowledge::read_entry(&ws.home_dir, entry_name)?,
+                ui_reload: false,
+            })
+        }
+        "knowledge_rulings" => Ok(ToolOutput {
+            content: knowledge::list_rulings(&ws.home_dir)?,
+            ui_reload: false,
+        }),
+        "knowledge_write" => {
+            let entry_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("missing 'name'"))?;
+            let entry_type = args
+                .get("type")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("missing 'type'"))?;
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("missing 'content'"))?;
+            Ok(ToolOutput {
+                content: knowledge::write_entry(&ws.home_dir, entry_name, entry_type, content)?,
                 ui_reload: false,
             })
         }
@@ -416,77 +471,9 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
         let val: toml::Value = toml::from_str(content)
             .map_err(|e| anyhow!("invalid TOML for /home/ui/{rel}: {e}"))?;
         if rel == "layout.toml" {
-            const VALID_BLOCKS: &[&str] = &[
-                "status_bar", "clock_hero", "beast_orb", "metric_row",
-                "chat_feed", "widgets", "quote", "action_grid", "voice_bar", "spacer",
-            ];
-            let blocks = val
-                .get("block")
-                .and_then(|b| b.as_array())
-                .ok_or_else(|| anyhow!("layout.toml must declare non-empty [[block]] entries"))?;
-            if blocks.is_empty() {
-                bail!("layout.toml [[block]] list cannot be empty");
-            }
-            for (i, b) in blocks.iter().enumerate() {
-                let kind = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                if !VALID_BLOCKS.contains(&kind) {
-                    bail!(
-                        "layout.toml block[{i}] unknown type '{kind}'; valid: {}",
-                        VALID_BLOCKS.join(", ")
-                    );
-                }
-            }
+            baize_common::validate_layout_toml(&val).map_err(|e| anyhow!("{e}"))?;
         } else if rel == "voice.toml" {
-            if let Some(mode) = val.get("mode").and_then(|v| v.as_str()) {
-                if mode != "wake" && mode != "ptt" {
-                    bail!("voice.toml mode must be 'wake' or 'ptt', got '{mode}'");
-                }
-            } else if val.get("mode").is_some() {
-                bail!("voice.toml mode must be a string ('wake' or 'ptt')");
-            }
-            if let Some(ww) = val.get("wake_words") {
-                let arr = ww
-                    .as_array()
-                    .ok_or_else(|| anyhow!("voice.toml wake_words must be a string array"))?;
-                if arr.is_empty() {
-                    bail!("voice.toml wake_words cannot be empty");
-                }
-                for (i, item) in arr.iter().enumerate() {
-                    let s = item
-                        .as_str()
-                        .map(str::trim)
-                        .ok_or_else(|| anyhow!("voice.toml wake_words[{i}] must be a string"))?;
-                    if s.is_empty() || s.chars().count() > 16 {
-                        bail!("voice.toml wake_words[{i}] must be 1..=16 characters");
-                    }
-                }
-            }
-            if let Some(sec) = val.get("awake_window_secs") {
-                let n = sec
-                    .as_integer()
-                    .ok_or_else(|| anyhow!("voice.toml awake_window_secs must be an integer"))?;
-                if !(3..=60).contains(&n) {
-                    bail!("voice.toml awake_window_secs must be in 3..=60, got {n}");
-                }
-            }
-            if let Some(prov) = val.get("asr_provider") {
-                let p = prov
-                    .as_str()
-                    .map(str::trim)
-                    .ok_or_else(|| anyhow!("voice.toml asr_provider must be a string"))?;
-                const VALID_ASR: &[&str] =
-                    &["auto", "siliconflow", "groq", "openai", "custom", "local"];
-                if !VALID_ASR.contains(&p) {
-                    bail!(
-                        "voice.toml asr_provider must be one of {:?}, got '{p}'",
-                        VALID_ASR
-                    );
-                }
-            }
-            // Secret hygiene: never allow API keys to be stored inside /home/ui/voice.toml
-            if val.get("api_key").is_some() || val.get("asr_api_key").is_some() {
-                bail!("voice.toml must not store secrets/api_key; configure SILICONFLOW_API_KEY or GROQ_API_KEY in /etc/aginx/env");
-            }
+            baize_common::validate_voice_toml(&val).map_err(|e| anyhow!("{e}"))?;
         }
     } else if rel == ".open_app" {
         let v: Value = serde_json::from_str(content)
@@ -629,7 +616,8 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
 
         // Auto-launch newly written mini-app `/home/ui/apps/<id>/index.html` onto the phone screen!
         if let Some(app_id) = parse_mini_app_id(rel) {
-            let title = extract_html_title_str(content).unwrap_or_else(|| app_id.to_string());
+            let title = baize_common::extract_html_title_str(content)
+                .unwrap_or_else(|| app_id.to_string());
             let sig = json!({ "app": app_id, "title": title }).to_string();
             let tmp = ui_root.join(".open_app.tmp");
             let dst = ui_root.join(".open_app");
@@ -656,99 +644,24 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
 fn parse_mini_app_id(rel: &str) -> Option<&str> {
     let rest = rel.strip_prefix("apps/")?;
     let id = rest.strip_suffix("/index.html")?;
-    if !id.is_empty() && !id.contains('/') && !id.contains("..") {
-        Some(id)
-    } else {
-        None
-    }
+    baize_common::is_valid_app_id(id).then_some(id)
 }
 
 fn parse_app_manifest_id(rel: &str) -> Option<&str> {
     let rest = rel.strip_prefix("apps/")?;
     let id = rest.strip_suffix("/app.json")?;
-    if !id.is_empty()
-        && id.len() <= 48
-        && !id.starts_with('.')
-        && !id.starts_with('-')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        Some(id)
-    } else {
-        None
-    }
-}
-
-fn extract_html_title_str(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title>")? + 7;
-    let end = lower[start..].find("</title>")? + start;
-    let raw = html.get(start..end)?.trim();
-    let clean = raw.split(['·', '|', '-', '—']).next().unwrap_or(raw).trim();
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.chars().take(12).collect())
-    }
+    baize_common::is_valid_app_id(id).then_some(id)
 }
 
 fn run_diting_ui_check(target: &Path, app_root: &Path) -> Result<()> {
-    let bin = std::env::var("DITING_BIN").unwrap_or_else(|_| "/var/bin/diting".to_string());
-    if !Path::new(&bin).is_file() {
-        return Ok(());
-    }
-    let mut child = std::process::Command::new(&bin)
-        .args([
-            "ui-check",
-            &target.to_string_lossy(),
-            "--width",
-            "1080",
-            "--height",
-            "2252",
-            "--sandbox",
-            "--app-root",
-            &app_root.to_string_lossy(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow!("failed to spawn {bin} ui-check: {e}"))?;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(12);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("ui-check timed out after 12s");
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => bail!("ui-check wait error: {e}"),
-        }
-    }
-    let out = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !out.status.success() {
-        let detail = if !stdout.is_empty() {
-            stdout
-        } else if !stderr.is_empty() {
-            stderr
-        } else {
-            format!("exit code {:?}", out.status.code())
-        };
-        bail!("{}", truncate_utf8_head_tail(&detail, 1200));
-    }
-    if let Ok(v) = serde_json::from_str::<Value>(&stdout) {
-        if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-            bail!("{}", truncate_utf8_head_tail(&stdout, 1200));
-        }
-    }
-    Ok(())
+    baize_common::run_diting_ui_check(
+        target,
+        app_root,
+        1080, // D14-exempt: standard vertical phone viewport for ui-check gate
+        2252, // D14-exempt: standard vertical phone viewport for ui-check gate
+        Duration::from_secs(12),
+    )
+    .map_err(|e| anyhow!("{e}"))
 }
 
 async fn execute_bash(ws: &Workspace, command: &str) -> Result<String> {
@@ -782,24 +695,7 @@ async fn execute_bash(ws: &Workspace, command: &str) -> Result<String> {
 
 /// Truncate UTF-8 text safely on `char_boundary`, preserving head and tail.
 pub fn truncate_utf8_head_tail(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let half = max_bytes / 2;
-    let mut head_end = half;
-    while head_end > 0 && !text.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = text.len().saturating_sub(half);
-    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    format!(
-        "{}\n...[truncated {} bytes]...\n{}",
-        &text[..head_end],
-        text.len() - head_end - (text.len() - tail_start),
-        &text[tail_start..]
-    )
+    baize_common::truncate_utf8_head_tail(text, max_bytes)
 }
 
 #[cfg(test)]

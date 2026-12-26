@@ -5,7 +5,7 @@
 //!
 //! Two surface modes:
 //! - **Fullscreen Web Desktop (`session == "home"`)**: renders `/home/ui/home/index.html`
-//!   edge-to-edge (`1080×2340`, `bar_h = 0`, `app_root = /home/ui` so `../tokens.css` loads
+//!   edge-to-edge (full panel, `bar_h = 0`, `app_root = /home/ui` so `../tokens.css` loads
 //!   inside the sandbox). `aginx-term` injects `window.baize` via `preload_js`, serves
 //!   controlled RPC calls (`sys`, `list_apps`, `open_app`, `delete_app`, `ask`, `voice_hold`,
 //!   `scan_install`, `open_safe_shell`, `storage_get/set`), and pushes `sys_update` /
@@ -23,10 +23,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
+use baize_common::{extract_html_title, is_valid_app_id, send_agent_prompt};
+
 use crate::fill_rect;
 use crate::phone_ui::{
-    extract_html_title, fill_circle_aa, fill_glass_rect, send_agent_prompt, ui_measure, ui_text,
-    ui_text_centered, PhoneShellRuntime, PhoneUiConfig, Rect,
+    fill_circle_aa, fill_glass_rect, ui_measure, ui_text, ui_text_centered, PhoneShellRuntime,
+    PhoneUiConfig, Rect,
 };
 
 pub const DEFAULT_DITING_UI_SOCKET: &str = "/run/diting-ui.sock";
@@ -252,6 +254,7 @@ impl DitingHost {
         }));
     }
 
+    #[cfg(test)]
     pub fn last_error(&self) -> Option<String> {
         self.shared.lock().ok().and_then(|s| s.last_error.clone())
     }
@@ -277,6 +280,7 @@ impl DitingHost {
     }
 
     /// Lightweight poll (used by standalone tests without a full `PhoneShellRuntime`).
+    #[cfg(test)]
     pub fn poll(
         &mut self,
         home_dir: &Path,
@@ -706,7 +710,14 @@ impl DitingHost {
                     let sess = call.session.clone();
                     let req_id = call.id.clone();
                     std::thread::spawn(move || {
-                        let res = send_agent_prompt(&sock, "baize", "phone-app", &prompt, |_| {});
+                        let res = send_agent_prompt(
+                            &sock,
+                            "baize",
+                            "phone-app",
+                            &prompt,
+                            Duration::from_secs(120),
+                            |_| {},
+                        );
                         let rep = match res {
                             Ok(reply) => AsyncHostReply {
                                 session: sess,
@@ -1112,7 +1123,7 @@ impl DitingHost {
         let pal = cfg.palette();
         let fullscreen = self.is_fullscreen();
         let bar_h = if fullscreen { 0 } else { top_bar_height(h) };
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
 
         let (title, toast) = self
             .shared
@@ -1303,17 +1314,6 @@ impl DitingHost {
             );
         }
     }
-}
-
-/// Strict app-id validator: ASCII alphanumeric, `-`, `_` only, 1..=48 chars (immune to path traversal).
-pub fn is_valid_app_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 48
-        && !id.starts_with('.')
-        && !id.starts_with('-')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Parse an optional native TUI app manifest from `/home/ui/apps/<id>/app.json`.
@@ -1724,40 +1724,12 @@ pub fn install_app_from_qr(home_dir: &Path, raw: &str) -> Result<(String, String
 }
 
 fn run_diting_ui_check(entry: &Path, app_root: &Path) -> Result<(), String> {
-    let bin = std::env::var("DITING_BIN").unwrap_or_else(|_| "/var/bin/diting".to_string());
-    if !Path::new(&bin).is_file() {
-        // Host unit test fallback when DITING_BIN is unset and /var/bin/diting doesn't exist
-        return Ok(());
-    }
-    let out = Command::new(&bin)
-        .args([
-            "ui-check",
-            &entry.to_string_lossy(),
-            "--width",
-            "1080",
-            "--height",
-            "2252",
-            "--sandbox",
-            "--app-root",
-            &app_root.to_string_lossy(),
-        ])
-        .output()
-        .map_err(|e| format!("无法执行 diting ui-check: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        return Err(format!(
-            "安全验检未通过: {} {}",
-            stdout.trim(),
-            stderr.trim()
-        ));
-    }
-    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
-        if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-            return Err(format!("应用未通过沙箱验检: {}", v));
-        }
-    }
-    Ok(())
+    let (w, h) = hwd::from_path(&hwd::default_path())
+        .ok()
+        .map(|d| (d.panel.width as usize, d.panel.height as usize))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((720, 1280));
+    baize_common::run_diting_ui_check(entry, app_root, w, h, Duration::from_secs(12))
 }
 
 fn parse_install_url(
@@ -2419,6 +2391,10 @@ mod tests {
             assert_eq!(replies[2]["id"], 3);
             assert_eq!(replies[2]["ok"], true);
             assert_eq!(replies[2]["result"]["apps"].as_array().unwrap().len(), 0);
+
+            // Keep socket open until client finishes compositing and drops `host`.
+            line.clear();
+            let _ = r.read_line(&mut line);
         });
 
         let cfg = PhoneUiConfig::load(&dir);
@@ -2445,6 +2421,7 @@ mod tests {
         assert!(dir.join("knowledge/sacred.md").is_file());
         assert!(!dir.join("ui/apps/demo").exists());
 
+        drop(host);
         srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

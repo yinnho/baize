@@ -125,7 +125,7 @@ fn apply_pair(p: &PairPaths, b: &PairBundle) -> Result<String, ApplyErr> {
     eprintln!("aginx-pair: gateway config merged");
     let clock_ok = quick_clock(p);
     let net_ok = internet_probe(p);
-    let up = svc_ready_after_restart(p, "aginx-gateway") && svc_ready_after_restart(p, "aginx-server");
+    let up = svc_ready_after_restart(p, "aginx-gateway") && svc_ready_after_restart(p, "aginx-agent");
     refresh_state(p, &b.ssid, Some(&ip), net_ok, if clock_ok { Some(true) } else { None });
     let mut msg = String::from("网已连");
     if !clock_ok {

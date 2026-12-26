@@ -20,11 +20,12 @@ MODE="${1:-all}"
 # excluded and only its lib (host-testable, also what aginx-term links) runs.
 if [ "${MODE}" != "lint" ]; then
   if [ "$(uname -s)" = "Linux" ]; then
-    echo "==> cargo test --workspace"
-    cargo test --workspace
+    echo "==> cargo test (default-members + aginx-svc)"
+    cargo test
+    cargo test -p aginx-svc
   else
-    echo "==> cargo test --workspace --exclude aginx-svc (+ its lib)"
-    cargo test --workspace --exclude aginx-svc
+    echo "==> cargo test (default-members + aginx-svc --lib)"
+    cargo test
     cargo test -p aginx-svc --lib
   fi
 fi

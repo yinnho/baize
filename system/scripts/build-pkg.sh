@@ -180,17 +180,12 @@ case "${PKG}" in
     MEMBERS="pkg.toml SKILL.md files"
     ;;
   aginx)
-    # 前台树包（刀④-4 裁形，2026-10-02）：两件——aginx（router face）
-    # + aginx-server（UDS 面：list/status/install/remove + 系统直通条目）。
-    # 第三件 aginx-carrier 随引擎商品化拆迁退役（#68 刀④；send/create
-    # 面退役，对话走网关 agent://）。exec=bin/aginx
-    # → /var/bin/aginx symlink 面；[service] cmd 指 pkgfiles 真身。
-    echo "==> zigbuild 前台两件（musl，缓存则秒过）"
+    # 前台树包（三代瘦身：aginx-server 已退役，由 aginx-agent 统一承接；本包仅出 aginx 路由面）。
+    echo "==> zigbuild aginx-router（musl，缓存则秒过）"
     (cd "${ROOT}" && cargo zigbuild --release --target aarch64-unknown-linux-musl \
-      -p aginx-router -p aginx-server)
+      -p aginx-router)
     mkdir -p "${STAGE}/files/bin"
-    install -m 755 "${TARGET_DIR}/aginx" "${TARGET_DIR}/aginx-server" \
-      "${STAGE}/files/bin/"
+    install -m 755 "${TARGET_DIR}/aginx" "${STAGE}/files/bin/"
     MEMBERS="pkg.toml SKILL.md files"
     ;;
   aginx-term)
@@ -241,23 +236,6 @@ case "${PKG}" in
     (cd "${ROOT}" && cargo zigbuild --release --target aarch64-unknown-linux-musl -p aginx-update)
     mkdir -p "${STAGE}/files/bin"
     install -m 755 "${TARGET_DIR}/aginx-update" "${STAGE}/files/bin/aginx-update"
-    MEMBERS="pkg.toml SKILL.md files"
-    ;;
-  aginx-file | aginx-mem)
-    # 工具面双包（D13 改姓 2026-09-26，原 agf/agmem）：母体桥 spawn
-    # `aginx-file|aginx-mem tool <name>`（stdin=JSON 含 _ctx，stdout=D1
-    # 信封）——缺包=母体文件/记忆工具整线死（09-26 晨报根因）。装包
-    # 自动生成 .aginxmd，/var/bin 真身遮住镜像 /usr/bin 桥壳。
-    echo "==> zigbuild ${PKG}（musl，缓存则秒过）"
-    (cd "${ROOT}" && cargo zigbuild --release --target aarch64-unknown-linux-musl -p "${PKG}")
-    mkdir -p "${STAGE}/files/bin"
-    install -m 755 "${TARGET_DIR}/${PKG}" "${STAGE}/files/bin/${PKG}"
-    # v0.2.0 日循环腿：wrapper 随树（[cron] 23:47 线指 pkgfiles 真身）。
-    if [ "${PKG}" = "aginx-mem" ]; then
-      mkdir -p "${STAGE}/files/libexec"
-      install -m 755 "${ROOT}/pkgs/aginx-mem/files/libexec/day-review.sh" \
-        "${STAGE}/files/libexec/day-review.sh"
-    fi
     MEMBERS="pkg.toml SKILL.md files"
     ;;
   aginx-channels)

@@ -1,11 +1,9 @@
 [workspace]
 resolver = "3"
-# 单 workspace（2026-09-24 结构刀①合并）。刀④-4（2026-10-02）引擎商品
-# 化拆迁：carrier/kernel/runtime/carrier-gateway 四 crate 删除（in-process
-# 引擎退役，对话真源=网关 agent://）；types/memory/clone/dup/lifecycle
-# 留役改嫁（aginx-mem/aginx-file/server 装卸链供养）。
+# 三代 baize 原生单 workspace（2026-12-27 彻底卸载二代 carrier-* / server /
+# aginx-mem / aginx-file / wizard 遗留层，知识库与文件读写收归 aginx-agent）。
 members = [
-    # ── OS 面（aginx-*）──
+    "crates/common",
     "crates/agent",
     "crates/agio",
     "crates/qr",
@@ -13,11 +11,9 @@ members = [
     "crates/download",
     "crates/update",
     "crates/router",
-    "crates/server",
     "crates/voice",
     "crates/call",
     "crates/channels",
-    "crates/wizard",
     "crates/svc",
     "crates/img",
     "crates/term",
@@ -33,22 +29,41 @@ members = [
     "crates/netgate",
     "crates/homemig",
     "crates/usage",
-    # ── 引擎遗留面（types/memory/clone/dup/lifecycle——人格真源与
-    #    格式层，④-5 接手 memory 线）──
-    "crates/types",
-    "crates/memory",
-    "crates/clone",
-    "crates/dup",
-    "crates/lifecycle",
-    "crates/aginx-file",
-    "crates/aginx-mem",
+]
+# 默认检查/测试排除重量级可选 SIP 包（crates/call → rvoip-sip）与 Linux 专属监督守护（crates/svc），
+# 二者保留在 members 中可按需 `-p aginx-call` / `-p aginx-svc` 单独构建。
+default-members = [
+    "crates/common",
+    "crates/agent",
+    "crates/agio",
+    "crates/qr",
+    "crates/sign",
+    "crates/download",
+    "crates/update",
+    "crates/router",
+    "crates/voice",
+    "crates/channels",
+    "crates/img",
+    "crates/term",
+    "crates/pkg",
+    "crates/testkit",
+    "crates/done",
+    "crates/secret",
+    "crates/api",
+    "crates/pair",
+    "crates/hwd",
+    "crates/wificonf",
+    "crates/fg",
+    "crates/netgate",
+    "crates/homemig",
+    "crates/usage",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/yinnho/aginxos"
+repository = "https://github.com/yinnho/baize"
 authors = ["yinnho"]
 rust-version = "1.101"
 
@@ -73,28 +88,19 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # CLI
 clap = { version = "4", features = ["derive"] }
 
-# Time
+# Time & IDs
 chrono = { version = "0.4", features = ["serde"] }
-# IDs
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
-async-trait = "0.1"
-dirs = "6"
-# Security
-sha2 = "0.10"
+
+# Security & testing
 hex = "0.4"
 rand = "0.8"
-# Testing
-rmp-serde = "1"
 tempfile = "3"
 
-# Storage / misc
-rusqlite = { version = "0.31", features = ["bundled"] }
-regex = "1"
+# Misc
 regex-lite = "0.1"
-lazy_static = "1.4"
 dashmap = "6"
 libc = "0.2"
-
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "deflate", "brotli", "blocking", "multipart", "cookies"] }
 base64 = "0.22"
 urlencoding = "2"
@@ -103,12 +109,6 @@ zeroize = { version = "1", features = ["derive"] }
 # ilink channel deps
 md-5 = "0.10"
 aes = "0.8"
-
-# Internal crates（引擎遗留面：格式层/人格真源线）
-carrier-types = { path = "crates/types" }
-carrier-memory = { path = "crates/memory" }
-carrier-clone = { path = "crates/clone" }
-carrier-lifecycle = { path = "crates/lifecycle" }
 
 [profile.release]
 lto = true

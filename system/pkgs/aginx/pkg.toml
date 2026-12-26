@@ -54,16 +54,9 @@
 # AGINX_BIN 指 /var/bin/aginx（face symlink）。刀F 起 depends 锚
 # aginx-update（装母体自动带自更新器；裸箱升级=重刷）。
 name = "aginx"
-version = "0.1.16"
-summary = "前台：路由器 face /var/bin/aginx + server（UDS 装卸链+系统直通条目，codex 家 env 钉死；引擎商品化，对话走网关 agent://）"
+version = "0.1.17"
+summary = "前台：命令宇宙路由器 face /var/bin/aginx（L1 对话与知识库读写由原生 aginx-agent 承担）"
 group = "agent"
 depends = "aginx-update"
-url = "https://pkgs.aginx.net/aginx/v0.1.16/aginx-v0.1.16-4pc.tar"
+url = "https://pkgs.aginx.net/aginx/v0.1.17/aginx-v0.1.17-4pc.tar"
 exec = "bin/aginx"
-
-[service]
-cmd = "/var/lib/aginx/pkgfiles/aginx/bin/aginx-server"
-args = []
-type = "simple"
-envs = ["AGINX_HOME=/home", "AGINX_BIN=/var/bin/aginx", "AGINX_DATA_DIR=/var/lib/aginx/gateway"]
-env_file = "/etc/aginx/env"

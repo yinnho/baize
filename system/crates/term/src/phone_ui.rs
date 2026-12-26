@@ -11,18 +11,20 @@
 //!   built-in default layout with a non-blocking amber badge — never bricks the screen.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use baize_common::{
+    extract_html_title, send_agent_prompt as common_send_agent_prompt, AgentStreamEvent as ShellStreamEvent,
+    AgentTurnReply,
+};
+pub use baize_common::DEFAULT_AGENT_SOCKET;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{cjk, draw_text, fill_rect, talk, text_w};
+use crate::{cjk, draw_text, fill_rect, text_w};
 
-pub const DEFAULT_AGENT_SOCKET: &str = "/run/aginx-agent.sock";
 pub const WARN_NET_PATH: &str = "/run/aginx-warn/net";
 
 /// D14/D18 hardware gate: Phone Shell only runs when `hwd` reports `ShellMode::Phone`.
@@ -30,16 +32,9 @@ pub fn should_start_phone_shell(dev: &hwd::Device) -> bool {
     dev.capabilities().shell_mode == hwd::ShellMode::Phone
 }
 
-/// Resolve `/home` root for Phone Shell (`BAIZE_HOME` > `AGINX_HOME` > `/home`).
+/// Resolve `/home` root for Phone Shell (`AGINX_HOME` > `BAIZE_HOME` > `/home`).
 pub fn resolve_home_dir() -> PathBuf {
-    for k in ["BAIZE_HOME", "AGINX_HOME"] {
-        if let Ok(v) = std::env::var(k) {
-            if !v.trim().is_empty() {
-                return PathBuf::from(v);
-            }
-        }
-    }
-    PathBuf::from("/home")
+    baize_common::home_dir()
 }
 
 /// Read the active network warning written by `net-watch` (`/run/aginx-warn/net`), if any.
@@ -1042,6 +1037,7 @@ impl PhoneLayout {
         }
     }
 
+    #[cfg(test)]
     pub fn hit_action<'a>(&self, cfg: &'a PhoneUiConfig, x: usize, y: usize) -> Option<&'a QuickAction> {
         for (i, r) in self.action_rects.iter().enumerate() {
             if r.contains(x, y) {
@@ -1051,6 +1047,7 @@ impl PhoneLayout {
         None
     }
 
+    #[cfg(test)]
     pub fn hit_approval(&self, x: usize, y: usize) -> Option<bool> {
         if self.approve_rect.contains(x, y) {
             Some(true)
@@ -1634,14 +1631,6 @@ pub fn wrap_styled_lines(raw: &str, max_px: i32, px: f32, max_lines: usize) -> V
     lines
 }
 
-pub fn wrap_reply_lines(raw: &str, max_px: usize, scale: usize, max_lines: usize) -> Vec<String> {
-    let px = (scale as f32 * 9.0).max(16.0);
-    wrap_styled_lines(raw, max_px as i32, px, max_lines)
-        .into_iter()
-        .map(|l| l.text)
-        .collect()
-}
-
 // ============================================================================
 // Declarative Block Renderer (`render_phone_shell`)
 // ============================================================================
@@ -1723,7 +1712,7 @@ pub fn render_phone_shell(
     let layout = PhoneLayout::compute(w, h, cfg);
     let pad = layout.pad;
     let cx = w as i32 / 2;
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
     let font_scale = cfg.effective_font_scale();
     let text_sf = sf * font_scale;
     let status_sf = sf * font_scale.min(1.22);
@@ -2022,9 +2011,9 @@ fn render_beast_orb(
         let bcx = (rect.x + (br as usize) + (28.0 * sf) as usize) as i32;
         let bcy = (rect.y + rect.h / 2) as i32;
         paint_radial_glow(pix, pitch, w, h, bcx, bcy, br * 2, primary_glow, 90, pal.is_light);
-        talk::paint_beast_smooth(
+        paint_beast_smooth(
             pix, pitch, w, h,
-            talk::Disc { cx: bcx, cy: bcy, r: br },
+            BeastDisc { cx: bcx, cy: bcy, r: br },
             meta.holding, meta.breath, meta.thinking,
         );
         let tx = bcx + br + (22.0 * sf) as i32;
@@ -2097,9 +2086,9 @@ fn render_beast_orb(
         );
     }
 
-    talk::paint_beast_smooth(
+    paint_beast_smooth(
         pix, pitch, w, h,
-        talk::Disc { cx, cy: beast_cy, r: beast_r },
+        BeastDisc { cx, cy: beast_cy, r: beast_r },
         meta.holding, meta.breath, meta.thinking,
     );
 
@@ -2819,6 +2808,7 @@ impl PhoneShellRuntime {
 
     /// True while voice wake/listening/recognizing/speaking is active so the
     /// bottom waveform stays animated smoothly.
+    #[cfg(test)]
     pub fn is_voice_active(&self) -> bool {
         self.voice_status.as_ref().is_some_and(|s| {
             matches!(
@@ -3208,10 +3198,6 @@ impl PhoneShellRuntime {
         true
     }
 
-    pub fn dismiss_reply_if_tapped(&mut self, y: usize, _h: usize) -> bool {
-        self.handle_reply_overlay_tap(0, y)
-    }
-
     /// Hit-test the declarative bottom Voice Bar / Voice Orb with generous thumb padding.
     pub fn hit_voice_bar(&self, x: usize, y: usize) -> bool {
         let Some(r) = self.last_layout.as_ref().and_then(|l| l.voice_dock) else {
@@ -3406,7 +3392,7 @@ impl PhoneShellRuntime {
                 .or_else(|| fs::read_to_string("/etc/TZ").ok().map(|s| s.trim().to_string()))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "CST-8".to_string());
-            let clk = crate::home::read_clock(&tz);
+            let clk = crate::read_clock(&tz);
             let spoken = clk.time.replace(':', "点");
             return Some((format!("现在是 {spoken} 分（{}）。", clk.date), true));
         }
@@ -3684,107 +3670,172 @@ impl PhoneShellRuntime {
     }
 }
 
-/// Synchronous UDS bridge from `aginx-term` to `aginx-agent serve` (zero tokio dependency).
-#[derive(Debug, Clone)]
-pub struct AgentTurnReply {
-    pub reply: String,
-    pub ui_reloaded: bool,
-}
-
-#[derive(Debug, Clone)]
-pub enum ShellStreamEvent {
-    Chunk(String),
-    ToolStatus { name: String, status: String },
-    UiReload,
-}
-
+/// Synchronous UDS bridge from `aginx-term` to `aginx-agent serve` (delegates to `baize-common`).
 pub fn send_agent_prompt<F>(
     socket_path: &Path,
     agent: &str,
     conv: &str,
     message: &str,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<AgentTurnReply, String>
 where
     F: FnMut(ShellStreamEvent),
 {
-    let mut stream = UnixStream::connect(socket_path)
-        .map_err(|e| format!("无法连接 aginx-agent ({}): {e}", socket_path.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    common_send_agent_prompt(
+        socket_path,
+        agent,
+        conv,
+        message,
+        Duration::from_secs(120),
+        on_event,
+    )
+}
 
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "prompt",
-        "params": {
-            "agent": agent,
-            "conversation": conv,
-            "message": message,
-        }
-    });
-    let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    line.push('\n');
-    stream
-        .write_all(line.as_bytes())
-        .map_err(|e| format!("发送请求失败: {e}"))?;
-    stream.flush().map_err(|e| e.to_string())?;
+#[derive(Clone, Copy, Debug)]
+struct BeastDisc {
+    cx: i32,
+    cy: i32,
+    r: i32,
+}
 
-    let mut reader = BufReader::new(stream);
-    let mut buf = String::new();
-    let mut ui_reloaded = false;
+fn beast_frames() -> &'static [aginx_img::Bitmap; 3] {
+    use std::sync::OnceLock;
+    static FRAMES: OnceLock<[aginx_img::Bitmap; 3]> = OnceLock::new();
+    FRAMES.get_or_init(|| {
+        let dec = |bytes: &[u8]| aginx_img::decode_scaled(bytes, 640, 700).expect("beast frame");
+        [
+            dec(include_bytes!("../assets/beast-idle.jpg")),
+            dec(include_bytes!("../assets/beast-blink.jpg")),
+            dec(include_bytes!("../assets/beast-hold.jpg")),
+        ]
+    })
+}
 
-    loop {
-        buf.clear();
-        let n = reader
-            .read_line(&mut buf)
-            .map_err(|e| format!("读取响应失败: {e}"))?;
-        if n == 0 {
-            return Err("aginx-agent 连接意外关闭".into());
-        }
-        let v: Value = serde_json::from_str(&buf).map_err(|e| format!("响应 JSON 无效: {e}"))?;
-        if v.get("method").and_then(|m| m.as_str()) == Some("agent/event") {
-            if let Some(p) = v.get("params") {
-                match p.get("event").and_then(|e| e.as_str()) {
-                    Some("chunk") => {
-                        if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
-                            on_event(ShellStreamEvent::Chunk(t.to_string()));
-                        }
-                    }
-                    Some("tool_status") => {
-                        on_event(ShellStreamEvent::ToolStatus {
-                            name: p.get("name").and_then(|x| x.as_str()).unwrap_or("").into(),
-                            status: p.get("status").and_then(|x| x.as_str()).unwrap_or("").into(),
-                        });
-                    }
-                    Some("ui_reload") => {
-                        ui_reloaded = true;
-                        on_event(ShellStreamEvent::UiReload);
-                    }
-                    _ => {}
-                }
-            }
+fn blit_beast_smooth(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    bm: &aginx_img::Bitmap,
+    cx: i32,
+    cy: i32,
+    dest_h: i32,
+) {
+    if bm.w < 2 || bm.h < 2 || dest_h <= 0 {
+        return;
+    }
+    let dest_w = (dest_h * bm.w as i32 / bm.h as i32).max(1);
+    let x0 = cx - dest_w / 2;
+    let y0 = cy - dest_h / 2;
+    let key = bm.pix[0] & 0x00ff_ffff;
+    let kr = ((key >> 16) & 0xff) as i32;
+    let kg = ((key >> 8) & 0xff) as i32;
+    let kb = (key & 0xff) as i32;
+
+    let bw = bm.w as usize;
+    let bh = bm.h as usize;
+    let max_sx = (bw - 1) as f32;
+    let max_sy = (bh - 1) as f32;
+
+    for dy in 0..dest_h {
+        let py = y0 + dy;
+        if py < 0 || py >= h as i32 {
             continue;
         }
-        if let Some(err) = v.get("error") {
-            return Err(err
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("agent error")
-                .to_string());
-        }
-        if let Some(res) = v.get("result") {
-            return Ok(AgentTurnReply {
-                reply: res["reply"].as_str().unwrap_or("").to_string(),
-                ui_reloaded: ui_reloaded || res["uiReloaded"].as_bool().unwrap_or(false),
-            });
+        let fy = ((dy as f32 + 0.5) * bh as f32 / dest_h as f32 - 0.5).clamp(0.0, max_sy);
+        let sy0 = fy as usize;
+        let sy1 = (sy0 + 1).min(bh - 1);
+        let wy = ((fy - sy0 as f32) * 256.0) as i32;
+        let iwy = 256 - wy;
+        let row_dst = py as usize * pitch;
+        let srow0 = sy0 * bw;
+        let srow1 = sy1 * bw;
+
+        for dx in 0..dest_w {
+            let px = x0 + dx;
+            if px < 0 || px >= w as i32 {
+                continue;
+            }
+            let fx = ((dx as f32 + 0.5) * bw as f32 / dest_w as f32 - 0.5).clamp(0.0, max_sx);
+            let sx0 = fx as usize;
+            let sx1 = (sx0 + 1).min(bw - 1);
+            let wx = ((fx - sx0 as f32) * 256.0) as i32;
+            let iwx = 256 - wx;
+
+            let c00 = bm.pix[srow0 + sx0];
+            let c10 = bm.pix[srow0 + sx1];
+            let c01 = bm.pix[srow1 + sx0];
+            let c11 = bm.pix[srow1 + sx1];
+
+            let bilerp = |sh: u32| -> i32 {
+                let v00 = ((c00 >> sh) & 0xff) as i32;
+                let v10 = ((c10 >> sh) & 0xff) as i32;
+                let v01 = ((c01 >> sh) & 0xff) as i32;
+                let v11 = ((c11 >> sh) & 0xff) as i32;
+                let top = (v00 * iwx + v10 * wx) >> 8;
+                let bot = (v01 * iwx + v11 * wx) >> 8;
+                (top * iwy + bot * wy) >> 8
+            };
+
+            let r = bilerp(16);
+            let g = bilerp(8);
+            let b = bilerp(0);
+
+            let diff = (r - kr).abs().max((g - kg).abs()).max((b - kb).abs());
+            if diff <= 18 {
+                continue;
+            }
+            let idx = row_dst + px as usize;
+            if diff >= 58 {
+                pix[idx] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            } else {
+                let a = (diff - 18) * 255 / 40;
+                let dst = pix[idx];
+                let dr = ((dst >> 16) & 0xff) as i32;
+                let dg = ((dst >> 8) & 0xff) as i32;
+                let db = (dst & 0xff) as i32;
+                let nr = (dr + (((r - dr) * a + 128) >> 8)).clamp(0, 255) as u32;
+                let ng = (dg + (((g - dg) * a + 128) >> 8)).clamp(0, 255) as u32;
+                let nb = (db + (((b - db) * a + 128) >> 8)).clamp(0, 255) as u32;
+                pix[idx] = (nr << 16) | (ng << 8) | nb;
+            }
         }
     }
+}
+
+fn paint_beast_smooth(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    d: BeastDisc,
+    holding: bool,
+    breath: u8,
+    thinking: bool,
+) {
+    let frames = beast_frames();
+    let idx = if holding {
+        2
+    } else if !thinking && breath <= 1 {
+        1
+    } else {
+        0
+    };
+    let bob = if holding {
+        0
+    } else {
+        (breath as i32 - 8) * (d.r / 72).max(1)
+    };
+    let idle_h = (d.r * 2 * 98 / 100).max(56);
+    let dest_h = if holding { idle_h * 108 / 100 } else { idle_h };
+    let cy = d.cy + bob / 4;
+    blit_beast_smooth(pix, pitch, w, h, &frames[idx], d.cx, cy, dest_h);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
     #[test]
@@ -4252,7 +4303,7 @@ variant = "orb"
         let voice_dir = dir.join("voice");
         fs::create_dir_all(dir.join("ui")).unwrap();
         fs::create_dir_all(&voice_dir).unwrap();
-        // Exact Zen layout (no flex blocks) + 4 actions (2 rows in 3 cols, matching redfin!)
+        // Exact Zen layout (no flex blocks) + 4 actions (2 rows in 3 cols, matching OLED phone profile)
         fs::write(
             dir.join("ui/layout.toml"),
             r#"
@@ -4310,7 +4361,7 @@ prompt = "游戏"
             dir.join("net-warn"),
             voice_dir.clone(),
         );
-        let (w, h) = (1080usize, 2340usize);
+        let (w, h) = (1080usize, 2340usize); // D14-exempt: fixture panel geometry
         let font = [[0u8; 8]; 128];
 
         // 1. Positive: base render without modal — trailing action_grid + voice_bar must dock
@@ -4435,24 +4486,5 @@ prompt = "游戏"
         assert!(rt.try_instant_local_command_ex("做一个极速飞车游戏").is_none());
 
         let _ = fs::remove_dir_all(&dir);
-    }
-}
-
-/// Extract clean short title from an app's `index.html` (`<title>极速飞车 · baize</title>` -> `"极速飞车"`).
-pub(crate) fn extract_html_title(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let lower = raw.to_ascii_lowercase();
-    let start = lower.find("<title>")? + 7;
-    let end = lower[start..].find("</title>")? + start;
-    let title = raw.get(start..end)?.trim();
-    let clean = title
-        .split(['·', '|', '-', '—'])
-        .next()
-        .unwrap_or(title)
-        .trim();
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.chars().take(8).collect())
     }
 }
