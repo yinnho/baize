@@ -748,6 +748,7 @@ version = "0.1.6"
 dependencies = [
  "aes",
  "anyhow",
+ "baize-common",
  "base64 0.22.1",
  "dashmap",
  "hex",

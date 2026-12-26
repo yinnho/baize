@@ -77,39 +77,140 @@ fn take_channel_name(args: &[String], usage: &str) -> Result<String> {
     Ok(name)
 }
 
-/// `login <名> [--bind <agent>]`：qr_login 阻塞到扫码完成，会话落频道家
+/// `login <名> [--bind <agent>] [--qr-state <path>]`：qr_login 阻塞到扫码完成，会话落频道家
 /// （set_sessions_root 后 register→save 即落 `senders/<uid>/session.json`，
-/// 绑定=文件字段）。二维码用终端半块字符画——无头机唯一人面是 ssh。
+/// 绑定=文件字段）。终端输出半块二维码；带 `--qr-state` 时同时原子写 SVG JSON 供手机「建木」屏显扫码。
 fn cmd_login(args: &[String]) -> Result<()> {
-    let name = take_channel_name(args, "login <名> [--bind <agent>]")?;
+    let name = take_channel_name(args, "login <名> [--bind <agent>] [--qr-state <path>]")?;
     let bind = flag_value(args, "--bind");
+    let qr_state = flag_value(args, "--qr-state");
     let root = channel_root(&name);
     std::fs::create_dir_all(&root)?;
     ChannelConfig::seed_default_file(&root, &name);
     weixin::token::set_sessions_root(&root);
 
+    if let Some(ref sp) = qr_state {
+        write_qr_state(
+            sp,
+            serde_json::json!({
+                "status": "starting",
+                "ts": baize_common::jianmu::now_unix_secs(),
+            }),
+        );
+    }
+
     let http = weixin::build_http_client();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let on_qr = |url: &str| {
+    let qr_state_cb = qr_state.clone();
+    let on_qr = move |url: &str| {
+        if let Some(ref sp) = qr_state_cb {
+            let svg = render_qr_svg(url);
+            write_qr_state(
+                sp,
+                serde_json::json!({
+                    "status": "qr",
+                    "url": url,
+                    "svg": svg,
+                    "ts": baize_common::jianmu::now_unix_secs(),
+                }),
+            );
+        }
         println!("微信扫码登录（过期自动换码，共 8 分钟窗）：");
         println!("{url}\n");
         print_terminal_qr(url);
     };
     // qr_login 的返回已是完整成功语——原样打，别再拼一遍。
-    let tenant = rt.block_on(weixin::auth::qr_login(
+    let res = rt.block_on(weixin::auth::qr_login(
         &http,
         "",
         bind.as_deref(),
         Some(&on_qr),
-    ))?;
-    let bind_note = bind
-        .as_deref()
-        .map(|a| format!("绑定字段={a}"))
-        .unwrap_or_else(|| "未指名绑定（路由走 channel.toml default_agent）".to_string());
-    println!("\n{tenant}（会话家 {}，{bind_note}）", root.join("senders").display());
-    Ok(())
+    ));
+    match res {
+        Ok(tenant) => {
+            if let Some(ref sp) = qr_state {
+                write_qr_state(
+                    sp,
+                    serde_json::json!({
+                        "status": "ok",
+                        "message": tenant,
+                        "ts": baize_common::jianmu::now_unix_secs(),
+                    }),
+                );
+            }
+            let bind_note = bind
+                .as_deref()
+                .map(|a| format!("绑定字段={a}"))
+                .unwrap_or_else(|| "未指名绑定（路由走 channel.toml default_agent）".to_string());
+            println!("\n{tenant}（会话家 {}，{bind_note}）", root.join("senders").display());
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(ref sp) = qr_state {
+                write_qr_state(
+                    sp,
+                    serde_json::json!({
+                        "status": "error",
+                        "error": format!("{e:#}"),
+                        "ts": baize_common::jianmu::now_unix_secs(),
+                    }),
+                );
+            }
+            Err(e.into())
+        }
+    }
+}
+
+fn write_qr_state(path: &str, val: serde_json::Value) {
+    let p = std::path::Path::new(path);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = p.with_extension("json.tmp");
+    if let Ok(body) = serde_json::to_string(&val) {
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, p);
+        }
+    }
+}
+
+/// 生成纯净矢量 SVG 二维码（run-length 合并 `<rect>`，兼容所有 SVG 渲染器与 diting，零外部图片依赖）。
+fn render_qr_svg(text: &str) -> String {
+    use qrcodegen::{QrCode, QrCodeEcc};
+    use std::fmt::Write as _;
+    let Ok(qr) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
+        return String::new();
+    };
+    let size = qr.size();
+    let border = 3;
+    let total = size + border * 2;
+    let mut rects = String::with_capacity((size * size) as usize * 12);
+    for y in 0..size {
+        let mut x = 0;
+        while x < size {
+            if qr.get_module(x, y) {
+                let start = x;
+                while x < size && qr.get_module(x, y) {
+                    x += 1;
+                }
+                let w = x - start;
+                let _ = write!(
+                    rects,
+                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"1\" fill=\"#111111\"/>",
+                    start + border,
+                    y + border,
+                    w
+                );
+            } else {
+                x += 1;
+            }
+        }
+    }
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"520\" height=\"520\" viewBox=\"0 0 {total} {total}\" shape-rendering=\"crispEdges\"><rect x=\"0\" y=\"0\" width=\"{total}\" height=\"{total}\" fill=\"#ffffff\"/>{rects}</svg>"
+    )
 }
 
 /// 终端二维码（qrcodegen EcLevel M，两模块一格半块字符；暗底终端
@@ -158,7 +259,7 @@ fn cmd_status(args: &[String]) -> Result<()> {
                 for e in rd.flatten() {
                     if e.path().is_dir() {
                         let n = e.file_name().to_string_lossy().to_string();
-                        if !n.starts_with('.') {
+                        if !n.starts_with('.') && n != "jianmu" {
                             out.push(n);
                         }
                     }

@@ -55,7 +55,19 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     storage: {
       get: function(k){ return h.call("storage_get", { key: String(k || "") }).then(function(r){ return r ? r.value : null; }); },
       set: function(k, v){ return h.call("storage_set", { key: String(k || ""), value: v }); }
-    }
+    },
+    jianmuOverview: function(){ return h.call("jianmu_overview", {}); },
+    jianmuMessages: function(threadId, limit){ return h.call("jianmu_messages", { thread_id: String(threadId || ""), limit: limit || 80 }); },
+    jianmuSend: function(threadId, text, mediaPath, kind){ return h.call("jianmu_send", { thread_id: String(threadId || ""), text: String(text || ""), media_path: mediaPath ? String(mediaPath) : "", kind: kind ? String(kind) : "" }); },
+    jianmuWeixinLogin: function(){ return h.call("jianmu_weixin_login", {}); },
+    jianmuSetAutoReply: function(enabled){ return h.call("jianmu_set_auto_reply", { enabled: !!enabled }); },
+    jianmuAddPeer: function(name, uri, mode, note){ return h.call("jianmu_add_peer", { name: String(name || ""), uri: String(uri || ""), mode: String(mode || "direct"), note: String(note || "") }); },
+    jianmuDeletePeer: function(id){ return h.call("jianmu_delete_peer", { id: String(id || "") }); },
+    photosList: function(){ return h.call("photos_list", {}); },
+    filesList: function(){ return h.call("files_list", {}); },
+    mediaRead: function(path){ return h.call("media_read", { path: String(path || "") }); },
+    filePreview: function(path){ return h.call("file_preview", { path: String(path || "") }); },
+    fileDelete: function(path){ return h.call("file_delete", { path: String(path || "") }); }
   };
 })();"#;
 
@@ -161,6 +173,8 @@ pub struct DitingHost {
     last_pushed_sys: Option<Value>,
     last_pushed_apps: Option<Vec<Value>>,
     last_apps_scan: Instant,
+    last_jianmu_watch: Instant,
+    last_jianmu_stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
 }
 
 impl DitingHost {
@@ -184,6 +198,8 @@ impl DitingHost {
             last_pushed_sys: None,
             last_pushed_apps: None,
             last_apps_scan: Instant::now() - Duration::from_secs(10),
+            last_jianmu_watch: Instant::now() - Duration::from_secs(10),
+            last_jianmu_stamp: (None, None, None),
         }
     }
 
@@ -544,6 +560,24 @@ impl DitingHost {
             }
         }
 
+        // Zero-idle-CPU live push for 建木 (`app-jianmu`): watch ledger + QR login + WeChat bindings
+        if active_now
+            && cur_session == "app-jianmu"
+            && self.last_jianmu_watch.elapsed() >= Duration::from_millis(350)
+        {
+            self.last_jianmu_watch = Instant::now();
+            let stamp = crate::jianmu_host::jianmu_watch_stamp(home_dir);
+            if stamp != self.last_jianmu_stamp {
+                self.last_jianmu_stamp = stamp;
+                self.send_host_event(
+                    "app-jianmu",
+                    "jianmu_updated",
+                    &json!({ "ts": baize_common::jianmu::now_unix_secs() }),
+                );
+                changed = true;
+            }
+        }
+
         // Auto-attach fullscreen `/home/ui/home/index.html` when diting-ui socket is live
         let should_probe_home = self.return_to_home_pending
             || self.last_home_probe.elapsed() >= Duration::from_secs(3);
@@ -798,6 +832,221 @@ impl DitingHost {
                     let _ = write_state_map(p, &map);
                 }
                 let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (false, None, false, false)
+            }
+            "jianmu_overview"
+            | "jianmu_messages"
+            | "jianmu_send"
+            | "jianmu_weixin_login"
+            | "jianmu_set_auto_reply"
+            | "jianmu_add_peer"
+            | "jianmu_delete_peer"
+            | "photos_list"
+            | "files_list"
+            | "media_read"
+            | "file_preview"
+            | "file_delete" => {
+                if !crate::jianmu_host::is_system_session(&call.session) {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅系统内置应用可访问建木、相册与文件"),
+                    );
+                    return (false, None, false, false);
+                }
+                match call.method.as_str() {
+                    "jianmu_overview" => {
+                        let ov = crate::jianmu_host::jianmu_overview(home_dir);
+                        let _ = self.send_host_reply(&call.session, &call.id, true, ov);
+                    }
+                    "jianmu_messages" => {
+                        let tid = call
+                            .params
+                            .get("thread_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(baize_common::jianmu::THREAD_SELF_BAIZE);
+                        let lim = call
+                            .params
+                            .get("limit")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(80) as usize;
+                        let out = crate::jianmu_host::jianmu_messages_json(home_dir, tid, lim);
+                        let _ = self.send_host_reply(&call.session, &call.id, true, out);
+                    }
+                    "jianmu_send" => {
+                        let tid = call
+                            .params
+                            .get("thread_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let text = call
+                            .params
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let media_path = call
+                            .params
+                            .get("media_path")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .filter(|s| !s.trim().is_empty());
+                        let kind_hint = call
+                            .params
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .filter(|s| !s.trim().is_empty());
+                        let sock = phone_shell
+                            .map(|ps| ps.socket_path.clone())
+                            .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
+                        let home_owned = home_dir.to_path_buf();
+                        let replies = Arc::clone(&self.async_replies);
+                        let sess = call.session.clone();
+                        let req_id = call.id.clone();
+                        std::thread::spawn(move || {
+                            let res = crate::jianmu_host::jianmu_send_blocking(
+                                &home_owned,
+                                &sock,
+                                &tid,
+                                &text,
+                                media_path.as_deref(),
+                                kind_hint.as_deref(),
+                            );
+                            let rep = match res {
+                                Ok(v) => AsyncHostReply {
+                                    session: sess,
+                                    id: req_id,
+                                    ok: true,
+                                    payload: v,
+                                },
+                                Err(e) => AsyncHostReply {
+                                    session: sess,
+                                    id: req_id,
+                                    ok: false,
+                                    payload: json!(e),
+                                },
+                            };
+                            if let Ok(mut q) = replies.lock() {
+                                q.push(rep);
+                            }
+                        });
+                    }
+                    "jianmu_weixin_login" => {
+                        match crate::jianmu_host::start_weixin_qr_login() {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_set_auto_reply" => {
+                        let enabled = call
+                            .params
+                            .get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        match crate::jianmu_host::set_auto_reply(home_dir, enabled) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_add_peer" => {
+                        let name = call.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let uri = call.params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+                        let mode = call.params.get("mode").and_then(|v| v.as_str()).unwrap_or("direct");
+                        let note = call.params.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                        match baize_common::jianmu::add_peer(home_dir, name, uri, mode, note) {
+                            Ok(peer) => {
+                                let _ = self.send_host_reply(
+                                    &call.session,
+                                    &call.id,
+                                    true,
+                                    json!({ "ok": true, "peer": peer }),
+                                );
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_delete_peer" => {
+                        let id = call.params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        match baize_common::jianmu::delete_peer(home_dir, id) {
+                            Ok(()) => {
+                                let _ = self.send_host_reply(
+                                    &call.session,
+                                    &call.id,
+                                    true,
+                                    json!({ "ok": true }),
+                                );
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "photos_list" => {
+                        let photos = crate::jianmu_host::list_photos(home_dir);
+                        let _ = self.send_host_reply(
+                            &call.session,
+                            &call.id,
+                            true,
+                            json!({ "photos": photos }),
+                        );
+                    }
+                    "files_list" => {
+                        let files = crate::jianmu_host::list_files(home_dir);
+                        let _ = self.send_host_reply(
+                            &call.session,
+                            &call.id,
+                            true,
+                            json!({ "files": files }),
+                        );
+                    }
+                    "media_read" => {
+                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        match crate::jianmu_host::read_media_data_url(home_dir, p) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "file_preview" => {
+                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        match crate::jianmu_host::preview_file(home_dir, p) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "file_delete" => {
+                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        match crate::jianmu_host::delete_jailed_file(home_dir, p) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 (false, None, false, false)
             }
             other => {
@@ -1538,10 +1787,30 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
                 "icon": icon,
                 "author": author,
                 "version": version,
+                "system": crate::jianmu_host::is_protected_core_app(&id),
             }),
         ));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    // Pin built-in core OS apps (`jianmu`, `photos`, `files`) at the front of the desktop,
+    // followed by the remaining apps sorted newest-first.
+    let core_rank = |id: &str| -> u8 {
+        match id {
+            "jianmu" => 0,
+            "photos" => 1,
+            "files" => 2,
+            "grok" => 3,
+            "claude" => 4,
+            "codex" => 5,
+            "terminal" => 6,
+            _ => 9,
+        }
+    };
+    rows.sort_by(|a, b| {
+        core_rank(&a.1)
+            .cmp(&core_rank(&b.1))
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     rows.into_iter().map(|(_, _, v)| v).collect()
 }
 
@@ -1552,6 +1821,9 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
 pub fn delete_app_jailed(home_dir: &Path, id: &str) -> Result<Vec<Value>, String> {
     if !is_valid_app_id(id) {
         return Err(format!("非法应用 ID: {id}"));
+    }
+    if crate::jianmu_host::is_protected_core_app(id) {
+        return Err(format!("「{id}」为系统核心应用，不可删除"));
     }
     let apps_root = home_dir.join("ui/apps");
     let apps_canon = std::fs::canonicalize(&apps_root)

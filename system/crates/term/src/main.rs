@@ -19,6 +19,7 @@ mod drm;
 mod font;
 mod ime_ui;
 mod input;
+mod jianmu_host;
 mod kb;
 mod launch;
 mod phone_ui;

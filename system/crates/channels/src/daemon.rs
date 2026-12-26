@@ -103,7 +103,7 @@ fn scan_channels(root: &Path) -> Vec<ChannelEntry> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
+        if name.starts_with('.') || name == "jianmu" {
             continue;
         }
         let root = entry.path();
@@ -211,25 +211,141 @@ fn bridge_one(
     acp: &AcpClient,
     msg: PluginMessage,
 ) -> Result<()> {
-    let text = match &msg.content {
-        PluginContent::Text(t) => t.clone(),
-        PluginContent::Voice { .. } => "（语音消息：本频道 v0.1 只接文字）".to_string(),
-        PluginContent::Image { .. } => "（图片消息：本频道 v0.1 只接文字）".to_string(),
-        PluginContent::File { filename, data, .. } => {
-            match save_inbound_file(filename, data.as_deref()) {
-                Some(path) => format!(
-                    "收到文件 {filename}（{} B），已存 {}",
-                    data.as_deref().map_or(0, <[u8]>::len),
-                    path.display()
-                ),
-                None => format!(
-                    "（收到文件 {filename}：本体未落盘——CDN 下载失败或文件名不可用，请重发）"
+    let home = home_dir();
+    let thread_id = format!("weixin:{}", msg.sender_id);
+    let peer_uri = format!("weixin://{}", msg.sender_id);
+    let sender_label = if msg.sender_name.trim().is_empty() {
+        "我 (微信)".to_string()
+    } else {
+        msg.sender_name.clone()
+    };
+
+    let (text, inbound_kind, saved_path, filename, size) = match &msg.content {
+        PluginContent::Text(t) => (t.clone(), "text", None, None, None),
+        PluginContent::Voice { .. } => (
+            "（收到一条语音消息）".to_string(),
+            "voice",
+            None,
+            None,
+            None,
+        ),
+        PluginContent::Image { caption, data, .. } => {
+            let saved = data
+                .as_deref()
+                .and_then(|b| baize_common::jianmu::save_inbound_image(&home, "wx", b).ok());
+            match saved {
+                Some((path, fname)) => {
+                    let sz = data.as_deref().map_or(0, <[u8]>::len) as u64;
+                    let cap = caption.as_deref().unwrap_or("").trim();
+                    let prompt = if cap.is_empty() {
+                        format!(
+                            "收到微信图片 {fname}（{} B），已自动存入相册 {}",
+                            sz,
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "收到微信图片 {fname}（{} B，附言：{cap}），已自动存入相册 {}",
+                            sz,
+                            path.display()
+                        )
+                    };
+                    (
+                        prompt,
+                        "image",
+                        Some(path.to_string_lossy().to_string()),
+                        Some(fname),
+                        Some(sz),
+                    )
+                }
+                None => (
+                    "（收到图片：CDN 下载失败，未能落盘，请重发）".to_string(),
+                    "image",
+                    None,
+                    None,
+                    None,
                 ),
             }
         }
-        PluginContent::Video { .. } => "（视频消息：本频道 v0.1 只接文字）".to_string(),
-        other => format!("（暂不支持的消息类型 {other:?}）"),
+        PluginContent::File { filename, data, .. } => {
+            match save_inbound_file(filename, data.as_deref()) {
+                Some(path) => {
+                    let sz = data.as_deref().map_or(0, <[u8]>::len) as u64;
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| filename.clone());
+                    (
+                        format!(
+                            "收到文件 {fname}（{sz} B），已自动存入文件库 {}",
+                            path.display()
+                        ),
+                        "file",
+                        Some(path.to_string_lossy().to_string()),
+                        Some(fname),
+                        Some(sz),
+                    )
+                }
+                None => (
+                    format!(
+                        "（收到文件 {filename}：本体未落盘——CDN 下载失败或文件名不可用，请重发）"
+                    ),
+                    "file",
+                    None,
+                    Some(filename.clone()),
+                    None,
+                ),
+            }
+        }
+        PluginContent::Video { .. } => (
+            "（收到视频消息：暂不支持自动下载）".to_string(),
+            "text",
+            None,
+            None,
+            None,
+        ),
+        other => (
+            format!("（暂不支持的消息类型 {other:?}）"),
+            "text",
+            None,
+            None,
+            None,
+        ),
     };
+
+    // 落建木统一消息账本（所有通道入站消息永久留痕，便于手机端回看、跳转相册/文件与交 Agent 处理）
+    let display_text = match inbound_kind {
+        "image" => match &msg.content {
+            PluginContent::Image { caption: Some(c), .. } if !c.trim().is_empty() => c.clone(),
+            _ => String::new(),
+        },
+        "file" => String::new(),
+        _ => text.clone(),
+    };
+    let _ = baize_common::jianmu::append_message(
+        &home,
+        &baize_common::jianmu::JianmuMessage {
+            id: baize_common::jianmu::new_msg_id(),
+            thread_id: thread_id.clone(),
+            transport: baize_common::jianmu::TRANSPORT_WEIXIN_ILINK.into(),
+            peer_uri: peer_uri.clone(),
+            direction: "in".into(),
+            sender: sender_label,
+            ts: baize_common::jianmu::now_unix_secs(),
+            kind: inbound_kind.into(),
+            text: display_text,
+            saved_path,
+            filename,
+            size,
+        },
+    );
+
+    // 建木「纯传输助手模式」：自动归档到 /home/photos 或 /home/files + 留痕后即止，不自动调用 LLM 回复。
+    let jm_settings = baize_common::jianmu::read_settings(&home);
+    if !jm_settings.weixin_auto_reply {
+        info!(sender = %msg.sender_id, kind = inbound_kind, "weixin_auto_reply=false — archived to jianmu without LLM turn");
+        return Ok(());
+    }
 
     // 路由：账号 bind_agent 字段 → channel.toml default_agent。
     let account_bind = crate::weixin::token::WEIXIN_STATE
@@ -251,18 +367,51 @@ fn bridge_one(
     }
 
     info!(sender = %msg.sender_id, agent = %agent, conversation = %msg.sender_id, "bridge turn");
-    // HARNESS：传对话键，不再回喂引擎 sessionId
-    let (reply_text, reply_media) = match acp.prompt(&agent, &text, Some(msg.sender_id.as_str())) {
-        Ok(r) => {
-            gw.agent = agent;
-            // 收割值仅观测入库；下轮不回喂
-            gw.session_id = r.session_id;
-            write_gw(&gw_path, &gw);
-            (r.text, r.media)
+    // 优先直连 L1 原生 aginx-agent UDS（同人格、零网关依赖）；不可用时回退旧 ACP 桥
+    let agent_sock = PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET);
+    let (reply_text, reply_media) = if agent_sock.exists() {
+        match baize_common::send_agent_prompt(
+            &agent_sock,
+            &agent,
+            &msg.sender_id,
+            &text,
+            std::time::Duration::from_secs(180),
+            |_| {},
+        ) {
+            Ok(r) => {
+                let (clean_text, media) = crate::acp::extract_media_markers(&r.reply);
+                gw.agent = agent;
+                write_gw(&gw_path, &gw);
+                (clean_text, media)
+            }
+            Err(e) => {
+                warn!(sender = %msg.sender_id, error = %e, "native aginx-agent failed, falling back to ACP");
+                match acp.prompt(&agent, &text, Some(msg.sender_id.as_str())) {
+                    Ok(r) => {
+                        gw.agent = agent;
+                        gw.session_id = r.session_id;
+                        write_gw(&gw_path, &gw);
+                        (r.text, r.media)
+                    }
+                    Err(ae) => {
+                        warn!(sender = %msg.sender_id, error = %ae, "ACP turn failed — replying honestly");
+                        (format!("（白泽频道开小差：{ae}）"), Vec::new())
+                    }
+                }
+            }
         }
-        Err(e) => {
-            warn!(sender = %msg.sender_id, agent = %agent, error = %e, "ACP turn failed — replying honestly");
-            (format!("（频道桥开小差：{e}）"), Vec::new())
+    } else {
+        match acp.prompt(&agent, &text, Some(msg.sender_id.as_str())) {
+            Ok(r) => {
+                gw.agent = agent;
+                gw.session_id = r.session_id;
+                write_gw(&gw_path, &gw);
+                (r.text, r.media)
+            }
+            Err(e) => {
+                warn!(sender = %msg.sender_id, agent = %agent, error = %e, "ACP turn failed — replying honestly");
+                (format!("（频道桥开小差：{e}）"), Vec::new())
+            }
         }
     };
 
@@ -271,6 +420,23 @@ fn bridge_one(
         watcher
             .send(&msg.bot_id, &msg.sender_id, &reply_text)
             .map_err(|e| anyhow::anyhow!("weixin send failed: {e}"))?;
+        let _ = baize_common::jianmu::append_message(
+            &home,
+            &baize_common::jianmu::JianmuMessage {
+                id: baize_common::jianmu::new_msg_id(),
+                thread_id: thread_id.clone(),
+                transport: baize_common::jianmu::TRANSPORT_WEIXIN_ILINK.into(),
+                peer_uri: peer_uri.clone(),
+                direction: "out".into(),
+                sender: "白泽".into(),
+                ts: baize_common::jianmu::now_unix_secs(),
+                kind: "text".into(),
+                text: reply_text.clone(),
+                saved_path: None,
+                filename: None,
+                size: None,
+            },
+        );
     }
     for m in &reply_media {
         let path = std::path::Path::new(&m.path);
@@ -287,6 +453,27 @@ fn bridge_one(
         watcher
             .send_media(&msg.bot_id, &msg.sender_id, path, Some(m.kind.as_str()))
             .map_err(|e| anyhow::anyhow!("weixin send media failed: {e}"))?;
+        let fname = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
+        let sz = std::fs::metadata(path).ok().map(|md| md.len());
+        let _ = baize_common::jianmu::append_message(
+            &home,
+            &baize_common::jianmu::JianmuMessage {
+                id: baize_common::jianmu::new_msg_id(),
+                thread_id: thread_id.clone(),
+                transport: baize_common::jianmu::TRANSPORT_WEIXIN_ILINK.into(),
+                peer_uri: peer_uri.clone(),
+                direction: "out".into(),
+                sender: "白泽".into(),
+                ts: baize_common::jianmu::now_unix_secs(),
+                kind: m.kind.as_str().into(),
+                text: String::new(),
+                saved_path: Some(m.path.clone()),
+                filename: fname,
+                size: sz,
+            },
+        );
     }
     if reply_text.trim().is_empty() && reply_media.is_empty() {
         info!(sender = %msg.sender_id, "engine reply empty — nothing to send");

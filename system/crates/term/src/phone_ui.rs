@@ -3543,9 +3543,28 @@ impl PhoneShellRuntime {
         }
         let sock = self.socket_path.clone();
         let voice_dir = self.voice_dir.clone();
+        let home_dir_owned = self.home_dir.clone();
         let prompt = prompt_text.to_string();
         let shared = Arc::clone(&self.shared);
         let inline_chat = self.cfg.layout.has_chat_feed();
+        // Mirror voice/quick prompts into 建木 `self:baize` so voice and text chat live in one stream
+        let _ = baize_common::jianmu::append_message(
+            &home_dir_owned,
+            &baize_common::jianmu::JianmuMessage {
+                id: baize_common::jianmu::new_msg_id(),
+                thread_id: baize_common::jianmu::THREAD_SELF_BAIZE.into(),
+                transport: baize_common::jianmu::TRANSPORT_LOCAL_AGENT.into(),
+                peer_uri: "local://baize".into(),
+                direction: "out".into(),
+                sender: "我".into(),
+                ts: baize_common::jianmu::now_unix_secs(),
+                kind: if speak_reply { "voice" } else { "text" }.into(),
+                text: prompt.clone(),
+                saved_path: None,
+                filename: None,
+                size: None,
+            },
+        );
         std::thread::spawn(move || {
             let mut acc = String::new();
             let res = send_agent_prompt(&sock, "system", "phone", &prompt, |ev| {
@@ -3569,12 +3588,16 @@ impl PhoneShellRuntime {
                 }
             });
             let mut tts_text: Option<String> = None;
+            let mut jianmu_reply: Option<String> = None;
             if let Ok(mut st) = shared.lock() {
                 st.busy = false;
                 st.active_action = None;
                 st.chat_reload_pending = true;
                 match res {
                     Ok(done) => {
+                        if !done.reply.trim().is_empty() {
+                            jianmu_reply = Some(done.reply.clone());
+                        }
                         if speak_reply && !done.reply.trim().is_empty() {
                             tts_text = Some(done.reply.clone());
                         }
@@ -3598,6 +3621,25 @@ impl PhoneShellRuntime {
                     }
                 }
                 st.dirty = true;
+            }
+            if let Some(reply) = jianmu_reply {
+                let _ = baize_common::jianmu::append_message(
+                    &home_dir_owned,
+                    &baize_common::jianmu::JianmuMessage {
+                        id: baize_common::jianmu::new_msg_id(),
+                        thread_id: baize_common::jianmu::THREAD_SELF_BAIZE.into(),
+                        transport: baize_common::jianmu::TRANSPORT_LOCAL_AGENT.into(),
+                        peer_uri: "local://baize".into(),
+                        direction: "in".into(),
+                        sender: "白泽".into(),
+                        ts: baize_common::jianmu::now_unix_secs(),
+                        kind: "text".into(),
+                        text: reply,
+                        saved_path: None,
+                        filename: None,
+                        size: None,
+                    },
+                );
             }
             if let Some(reply) = tts_text {
                 let _ = fs::create_dir_all(&voice_dir);

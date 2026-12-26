@@ -3,6 +3,8 @@
 //! Zero heavy dependencies (no tokio, no HTTP/TLS client, no SQLite) — keeps all consumer binaries
 //! lean and eliminates cross-crate schema/protocol drift.
 
+pub mod jianmu;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
