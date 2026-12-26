@@ -319,7 +319,7 @@ static int aes_unwrap(const unsigned char kek[16], const unsigned char *in,
 /* generic netlink                                                     */
 /* ------------------------------------------------------------------ */
 
-static int nl_fd, nl80211_fam = -1;
+static int nl_fd, nl80211_fam = -1, last_nl_err;
 
 static struct nlattr *nla_put(struct nlmsghdr *n, int maxlen, __u16 type,
 			      const void *data, int len)
@@ -361,6 +361,7 @@ static int nl_read_loop(int (*cb)(struct nlmsghdr *, void *), void *arg,
 {
 	struct pollfd pf = { .fd = nl_fd, .events = POLLIN };
 	int waited = 0;
+	last_nl_err = 0;
 	for (;;) {
 		int rc = poll(&pf, 1, 200);
 		if (rc < 0) { perror("poll"); return -1; }
@@ -378,6 +379,7 @@ static int nl_read_loop(int (*cb)(struct nlmsghdr *, void *), void *arg,
 			if (r->nlmsg_type == NLMSG_ERROR) {
 				struct nlmsgerr *e = NLMSG_DATA(r);
 				if (e->error) {
+					last_nl_err = e->error;
 					fprintf(stderr, "nlmsg error %d (%s)\n",
 						e->error, strerror(-e->error));
 					return -1;
@@ -604,9 +606,11 @@ static int scan_cb(struct nlmsghdr *r, void *arg)
 	return 0;
 }
 
-static int scan_and_find(struct target *t)
+static void nl_disconnect(unsigned ifindex);
+
+static int trigger_scan_once(struct target *t, int seq)
 {
-	struct nlmsghdr *n = mkmsg(NL80211_CMD_TRIGGER_SCAN, NLM_F_ACK, 100);
+	struct nlmsghdr *n = mkmsg(NL80211_CMD_TRIGGER_SCAN, NLM_F_ACK, seq);
 	nla_put(n, BUF, NL80211_ATTR_IFINDEX, &t->ifindex, 4);
 	/* Carry an IE in TRIGGER_SCAN: HDD saves NL80211_ATTR_IE into
 	 * scan_add_ie and mirrors it to roam_profile->pAddIEScan (comment in
@@ -620,9 +624,22 @@ static int scan_and_find(struct target *t)
 	 * answers (wildcard probes get nothing). */
 	nla_put(n, BUF, NL80211_ATTR_SSID, t->ssid, strlen(t->ssid));
 	nl_send(n, nl80211_fam);
-	nl_read_loop(NULL, NULL, 1500);
+	return nl_read_loop(NULL, NULL, 1500);
+}
+
+static int scan_and_find(struct target *t)
+{
+	if (trigger_scan_once(t, 100) < 0 && last_nl_err == -EBUSY) {
+		/* qcacld rejects scans (-EBUSY, Session 0 Reason 3) while
+		 * stuck in WAIT_FOR_KEY from a prior half-associated join.
+		 * Disconnect cleanly and retry the scan once so net-rejoin
+		 * retries and fallback SSIDs are not poisoned for ~70s. */
+		fprintf(stderr, "scan busy — disconnecting stale session and retrying\n");
+		nl_disconnect(t->ifindex);
+		trigger_scan_once(t, 102);
+	}
 	sleep(3);
-	n = mkmsg(NL80211_CMD_GET_SCAN, NLM_F_DUMP, 101);
+	struct nlmsghdr *n = mkmsg(NL80211_CMD_GET_SCAN, NLM_F_DUMP, 101);
 	nla_put(n, BUF, NL80211_ATTR_IFINDEX, &t->ifindex, 4);
 	nl_send(n, nl80211_fam);
 	nl_read_loop(scan_cb, t, 5000);
@@ -670,6 +687,15 @@ static int wait_event(__u8 cmd, int timeout_ms, int *status)
 	int rc = nl_read_loop(ev_cb, &w, timeout_ms);
 	*status = w.status;
 	return rc;	/* 1 = event seen, 0 = timeout, -1 = error */
+}
+
+static void nl_disconnect(unsigned ifindex)
+{
+	struct nlmsghdr *n = mkmsg(NL80211_CMD_DISCONNECT, 0, 199);
+	nla_put(n, BUF, NL80211_ATTR_IFINDEX, &ifindex, 4);
+	nl_send(n, nl80211_fam);
+	int dst = 0;
+	wait_event(NL80211_CMD_DISCONNECT, 3000, &dst);
 }
 
 /* ------------------------------------------------------------------ */
@@ -897,13 +923,7 @@ int main(int argc, char **argv)
 	/* tear down any existing association first — CONNECT returns
 	 * EALREADY on qcacld while associated (observed on device) */
 	struct nlmsghdr *n;
-	n = mkmsg(NL80211_CMD_DISCONNECT, 0, 199);
-	nla_put(n, BUF, NL80211_ATTR_IFINDEX, &t.ifindex, 4);
-	nl_send(n, nl80211_fam);
-	{
-		int dst;
-		wait_event(NL80211_CMD_DISCONNECT, 3000, &dst);
-	}
+	nl_disconnect(t.ifindex);
 
 	int st;
 	if (split) {
@@ -1039,8 +1059,16 @@ int main(int argc, char **argv)
 			got_m3 = 1;	/* pairwise | ACK | secure | encrypted kd (M3) */
 		}
 	}
-	if (!have_ptk) { fprintf(stderr, "no EAPOL M1\n"); return 3; }
-	if (!got_m3) { fprintf(stderr, "no EAPOL M3 (M2 sent %dx)\n", m2_count); return 3; }
+	if (!have_ptk) {
+		fprintf(stderr, "no EAPOL M1\n");
+		nl_disconnect(t.ifindex);
+		return 3;
+	}
+	if (!got_m3) {
+		fprintf(stderr, "no EAPOL M3 (M2 sent %dx)\n", m2_count);
+		nl_disconnect(t.ifindex);
+		return 3;
+	}
 
 	/* verify MIC: zero the mic field in place, recompute, restore.
 	 * Range = full EAPOL PDU (version byte onward), as in TX */
@@ -1054,6 +1082,7 @@ int main(int argc, char **argv)
 	memcpy(raw + 77, mic_save, 16);
 	if (memcmp(mic, mic_save, 16)) {
 		fprintf(stderr, "M3 MIC mismatch — wrong passphrase?\n");
+		nl_disconnect(t.ifindex);
 		return 5;
 	}
 	printf("M3 MIC verified — passphrase correct\n");
@@ -1062,6 +1091,7 @@ int main(int argc, char **argv)
 	unsigned char plain[512];
 	if (aes_unwrap(kek, kd, k.kdlen, plain)) {
 		fprintf(stderr, "GTK unwrap failed\n");
+		nl_disconnect(t.ifindex);
 		return 5;
 	}
 	size_t plen = k.kdlen - 8;
