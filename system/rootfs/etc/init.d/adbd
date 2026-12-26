@@ -17,7 +17,7 @@ fi
 # FUNCTIONFS_DISABLE kills adbd's ffs session when Android init is absent).
 for _u in /sys/class/udc/*; do
   [ -e "$_u" ] || continue
-  for _p in "$_u/device/power/control" "$_u/device/../power/control"; do
+  for _p in "$_u/device/power/control" "$_u/device/../power/control" "$_u/device/gadget/power/control"; do
     [ -w "$_p" ] && echo on > "$_p" 2>/dev/null || true
   done
 done
@@ -27,18 +27,20 @@ done
 [ -w "$G/UDC" ] && [ -n "$(cat "$G/UDC" 2>/dev/null)" ] && echo "" > "$G/UDC" 2>>"$LOG" || true
 
 # Bind UDC right after adbd opens ep0 and publishes ep1 (descriptors ready).
-( n=0
-  while [ $n -lt 10 ]; do
-    n=$((n+1))
-    [ -e /dev/usb-ffs/adb/ep1 ] && break
-    sleep 1
-  done
-  n=0
-  while [ $n -lt 5 ]; do
-    n=$((n+1))
-    UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
-    [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>>"$LOG" && break
-    sleep 1
-  done ) &
+# Double-fork so PID 1 (init) reaps the helper instead of leaving a zombie [adbd] child.
+( ( sleep 1
+    n=0
+    while [ $n -lt 10 ]; do
+      n=$((n+1))
+      [ -e /dev/usb-ffs/adb/ep1 ] && break
+      sleep 1
+    done
+    n=0
+    while [ $n -lt 5 ]; do
+      n=$((n+1))
+      UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+      [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>>"$LOG" && break
+      sleep 1
+    done ) </dev/null >/dev/null 2>&1 & )
 exec >>"$LOG" 2>&1
 exec /system/bin/adbd

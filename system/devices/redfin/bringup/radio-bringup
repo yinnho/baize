@@ -141,9 +141,13 @@ if [ -f /vendor_a/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini ]; then
       -e 's/^roaming_scan_policy=1$/roaming_scan_policy=0/' \
       -e 's/^btm_offload_config=.*/btm_offload_config=0/' \
       -e 's/^gAllowDFSChannelRoam=1$/gAllowDFSChannelRoam=0/' \
+      -e 's/^gEnablePowerSaveOffload=.*/gEnablePowerSaveOffload=0/' \
+      -e 's/^gEnableModulatedDTIM=.*/gEnableModulatedDTIM=1/' \
+      -e 's/^gMaxLIModulatedDTIM=.*/gMaxLIModulatedDTIM=1/' \
+      -e 's/^END$/gRoamOffloadEnabled=0\nEND/' \
       /vendor_a/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini \
       > /lib/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini
-  echo "wlan ini patched: FastRoamEnabled=0 btm_offload_config=0 roaming_scan_policy=0"
+  echo "wlan ini patched: FastRoamEnabled=0 gRoamOffloadEnabled=0 gEnablePowerSaveOffload=0"
 fi
 ln -sfn /vendor_a /vendor
 # tftp_server serves firmware from /vendor/firmware_mnt; the same vfat is

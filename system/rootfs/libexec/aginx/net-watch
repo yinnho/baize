@@ -323,7 +323,7 @@ USB_GADGET_UDC=${USB_GADGET_UDC:-/config/usb_gadget/g1/UDC}
 USB_UDC_ROOT=${USB_UDC_ROOT:-/sys/class/udc}
 USB_EXTCON_ROOT=${USB_EXTCON_ROOT:-/sys/class/extcon}
 USB_MAX_TRIES=${USB_MAX_TRIES:-2}
-USB_BACKOFF_PROBES=${USB_BACKOFF_PROBES:-20}
+USB_BACKOFF_PROBES=${USB_BACKOFF_PROBES:-4}
 usb_stuck=0
 usb_tries=0
 usb_backoff=0
@@ -350,7 +350,7 @@ usb_rebind_adbd() {
 usb_keep_awake() {
   for _u in "$USB_UDC_ROOT"/*; do
     [ -e "$_u" ] || continue
-    for _p in "$_u/device/power/control" "$_u/device/../power/control"; do
+    for _p in "$_u/device/power/control" "$_u/device/../power/control" "$_u/device/gadget/power/control"; do
       [ -w "$_p" ] || continue
       if [ "$(cat "$_p" 2>/dev/null)" != "on" ]; then
         echo on >"$_p" 2>/dev/null && log "usb: pinned $_p=on"
