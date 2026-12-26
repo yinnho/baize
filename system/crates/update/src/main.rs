@@ -275,7 +275,7 @@ const STATE_MAX: u64 = 2 << 30; // 2 GiB — was 512 MiB; research/engines blew 
 /// memtrace（引擎积累语境）/bundled/vendor。只排铁定瞬态
 /// （sessions/logs/docs），392→38MB。.codex 25MB 整留，长出大宗
 /// 再排（asr/tts/ocr 的 STATE_MAX 先例同律）。
-const STATE_TAR_EXCLUDES: &str = "--exclude=etc/aginx/svc.d --exclude=etc/aginx/secret.policy --exclude=etc/aginx/gateway.toml --exclude=etc/aginx/groups.desc --exclude=etc/aginx/device.toml --exclude=var/lib/aginx/pkgfiles/aginx-asr --exclude=var/lib/aginx/pkgfiles/aginx-tts --exclude=var/lib/aginx/pkgfiles/aginx-ocr --exclude=home/research --exclude=home/ops --exclude=home/.grok/sessions --exclude=home/.grok/logs --exclude=home/.grok/docs";
+const STATE_TAR_EXCLUDES: &str = "--exclude=etc/aginx/svc.d --exclude=etc/aginx/secret.policy --exclude=etc/aginx/gateway.toml --exclude=etc/aginx/groups.desc --exclude=etc/aginx/device.toml --exclude=etc/aginx/profiles --exclude=var/lib/aginx/pkgfiles/aginx-asr --exclude=var/lib/aginx/pkgfiles/aginx-tts --exclude=var/lib/aginx/pkgfiles/aginx-ocr --exclude=home/research --exclude=home/ops --exclude=home/sessions/*/archive --exclude=home/.grok/sessions --exclude=home/.grok/logs --exclude=home/.grok/docs";
 
 /// state tar 的成员白名单（testable 单一真源）。/etc/agpkg.manifest(+.sig)
 /// 随行（#472①）：重刷否则把设备的包钉回烤机版——B 线 mirror repair 腿
@@ -1211,13 +1211,17 @@ mod tests {
         // policy/groups.desc 盖回老版（网关拿不到 relay.primary 直到重推）。
         // 五件 image-owned：单元表/策略/网关形状/命令组表/机型档案（D14——
         // device.toml 归烤机线，老 tar 盖回=读错机型）。
-        for image_owned in ["svc.d", "secret.policy", "gateway.toml", "groups.desc", "device.toml"] {
+        for image_owned in ["svc.d", "secret.policy", "gateway.toml", "groups.desc", "device.toml", "profiles"] {
             assert!(
                 STATE_TAR_EXCLUDES
                     .contains(&format!("--exclude=etc/aginx/{image_owned}")),
                 "missing --exclude for {image_owned}"
             );
         }
+        assert!(
+            STATE_TAR_EXCLUDES.contains("--exclude=home/sessions/*/archive"),
+            "missing --exclude for rotated session archives"
+        );
     }
 
     #[test]

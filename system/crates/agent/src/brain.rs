@@ -31,7 +31,15 @@ impl BrainConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_BRAIN_URL.to_string());
-        let api_key = std::env::var("AGINXBRAIN_API_KEY").unwrap_or_default();
+        // On-device first: ask aginx-secretd UDS (never exposes key in env);
+        // fall back to host env var AGINXBRAIN_API_KEY for local dev.
+        let api_key = fetch_brain_key_from_secretd()
+            .or_else(|| {
+                std::env::var("AGINXBRAIN_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_default();
         let model = std::env::var("AGINXBRAIN_MODEL")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -45,6 +53,27 @@ impl BrainConfig {
             frame_timeout: Duration::from_secs(30),
         }
     }
+}
+
+/// Request `AGINXBRAIN_API_KEY` from local `aginx-secretd` (`brain.primary` scope).
+/// Silently returns `None` when `aginx-secretd` is absent (e.g. dev hosts / tests).
+fn fetch_brain_key_from_secretd() -> Option<String> {
+    let sock = aginx_secret::client::default_socket();
+    if !sock.exists() {
+        return None;
+    }
+    let resp = aginx_secret::client::request(
+        &sock,
+        &serde_json::json!({"op": "env", "name": "AGINXBRAIN_API_KEY"}),
+    )
+    .ok()?;
+    if !resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    resp.pointer("/data/value")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

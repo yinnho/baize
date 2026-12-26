@@ -17,6 +17,7 @@ path = "src/lib.rs"
 [dependencies]
 aginx-file = { path = "../aginx-file" }
 aginx-mem = { path = "../aginx-mem" }
+aginx-secret = { path = "../secret" }
 hwd = { path = "../hwd" }
 
 anyhow.workspace = true

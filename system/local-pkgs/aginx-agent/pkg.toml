@@ -1,0 +1,36 @@
+# aginx-agent — L1 三态一体原生 Agent 内核与 L3 终端壳（D19，2026-12-26）。
+#
+# 整机唯一生命体内核：
+#   - React（在场态，最高优抢占）：UDS `/run/aginx-agent.sock` 服务 Phone Shell /
+#     Terminal Shell / Channels，原生流式 SSE、直链 aginx-file & aginx-mem、D17 api 腿
+#     隔离桥、`/home/ui/` 校验热重载。
+#   - Research（探索态，空闲自治）：消费 `/home/research/*/agenda.toml` 与 knowledge gap，
+#     受独立日预算闸与前台抢占约束。
+#   - Evolve（进化态，周期反思）：ruling 考卷基线 + meta 提案硬门 + judge != synth
+#     独立裁判 + Harness 白名单快照与一键 rollback。
+#
+# 安全与网络：
+#   - 只监听本地 UDS `/run/aginx-agent.sock`（零新增 TCP 端口，aginx-netgate 零扩面）。
+#   - `AGINXBRAIN_API_KEY` 优先经 `aginx-secretd`（`brain.primary` 白名单）取得，永不进日志。
+name = "aginx-agent"
+version = "0.1.0"
+summary = "L1 三态一体原生 Agent 内核与 L3 终端壳（React/Research/Evolve + /home/ui/ 热重载 + UDS 守护）"
+group = "sys"
+depends = "aginx-secretd"
+url = "https://pkgs.aginx.net/aginx-agent/v0.1.0/aginx-agent-v0.1.0-4pc.tar"
+exec = "bin/aginx-agent"
+args = "chat | run <prompt> | serve | research [--rounds N] | evolve [--apply] | snapshot | rollback | doctor"
+examples = [
+  "doctor",
+  "chat",
+  "research --rounds 1",
+  "evolve",
+]
+
+[service]
+cmd = "/var/bin/aginx-agent"
+args = ["serve", "--socket", "/run/aginx-agent.sock", "--home", "/home"]
+type = "simple"
+envs = ["AGINX_HOME=/home", "BAIZE_HOME=/home", "TZ=CST-8"]
+env_file = "/etc/aginx/env"
+requires_weak = ["aginx-secretd"]

@@ -706,11 +706,10 @@ case "${PKG}" in
     done
     MEMBERS="pkg.toml SKILL.md files"
     ;;
-  aginx-netgate | aginx-home-migrate | aginx-agent-usage)
-    # 定稿成码轮三件（2026-10-31，NETWORK-SURFACE v2 P0 + omacom 新轮）：
-    # 各单 bin → files/bin/；PATH 面 CLI 不铸 aginx 命令面（无 sidecar，
-    # sqlite3/git 口味）。netgate=监听盘点门（夜巡门腿第一枪）、
-    # home-migrate=人格树迁移层、agent-usage=引擎用量归一。
+  aginx-agent | aginx-netgate | aginx-home-migrate | aginx-agent-usage)
+    # 本地包单 bin（musl 全静态 → files/bin/）：
+    # aginx-agent=L1 三态一体原生 Agent 内核 + svcd UDS 守护（D19，2026-12-26）；
+    # netgate=监听盘点门、home-migrate=人格树迁移层、agent-usage=引擎用量归一。
     echo "==> zigbuild ${PKG}（musl，缓存则秒过）"
     (cd "${ROOT}" && cargo zigbuild --release --target aarch64-unknown-linux-musl -p "${PKG}")
     mkdir -p "${STAGE}/files/bin"
