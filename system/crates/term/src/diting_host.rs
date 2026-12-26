@@ -57,6 +57,8 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
       set: function(k, v){ return h.call("storage_set", { key: String(k || ""), value: v }); }
     },
     jianmuOverview: function(){ return h.call("jianmu_overview", {}); },
+    jianmuMyCard: function(){ return h.call("jianmu_my_card", {}); },
+    jianmuQrState: function(){ return h.call("jianmu_qr_state", {}); },
     jianmuMessages: function(threadId, limit){ return h.call("jianmu_messages", { thread_id: String(threadId || ""), limit: limit || 80 }); },
     jianmuSend: function(threadId, text, mediaPath, kind){ return h.call("jianmu_send", { thread_id: String(threadId || ""), text: String(text || ""), media_path: mediaPath ? String(mediaPath) : "", kind: kind ? String(kind) : "" }); },
     jianmuWeixinLogin: function(){ return h.call("jianmu_weixin_login", {}); },
@@ -195,12 +197,7 @@ pub struct DitingHost {
     last_pushed_apps: Option<Vec<Value>>,
     last_apps_scan: Instant,
     last_jianmu_watch: Instant,
-    last_jianmu_stamp: (
-        Option<SystemTime>,
-        Option<SystemTime>,
-        Option<SystemTime>,
-        Option<SystemTime>,
-    ),
+    last_jianmu_stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
     last_unread_check: Instant,
     last_unread_stamp: (Option<SystemTime>, Option<SystemTime>),
     cached_unread: usize,
@@ -230,7 +227,7 @@ impl DitingHost {
             last_pushed_apps: None,
             last_apps_scan: Instant::now() - Duration::from_secs(10),
             last_jianmu_watch: Instant::now() - Duration::from_secs(10),
-            last_jianmu_stamp: (None, None, None, None),
+            last_jianmu_stamp: (None, None, None),
             last_unread_check: Instant::now() - Duration::from_secs(10),
             last_unread_stamp: (None, None),
             cached_unread: 0,
@@ -926,6 +923,8 @@ impl DitingHost {
                 (false, None, false, false)
             }
             "jianmu_overview"
+            | "jianmu_my_card"
+            | "jianmu_qr_state"
             | "jianmu_messages"
             | "jianmu_send"
             | "jianmu_weixin_login"
@@ -964,6 +963,19 @@ impl DitingHost {
                             .unwrap_or(&cfg.theme.title);
                         let ov = crate::jianmu_host::jianmu_overview(home_dir, def_nick);
                         let _ = self.send_host_reply(&call.session, &call.id, true, ov);
+                    }
+                    "jianmu_my_card" => {
+                        let def_nick = phone_shell
+                            .as_deref()
+                            .and_then(|ps| ps.voice_status.as_ref().map(|v| v.wake_word.as_str()))
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&cfg.theme.title);
+                        let card = crate::jianmu_host::jianmu_my_card(home_dir, def_nick);
+                        let _ = self.send_host_reply(&call.session, &call.id, true, card);
+                    }
+                    "jianmu_qr_state" => {
+                        let qs = crate::jianmu_host::jianmu_qr_state();
+                        let _ = self.send_host_reply(&call.session, &call.id, true, qs);
                     }
                     "jianmu_messages" => {
                         let tid = call
@@ -2543,6 +2555,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
             "error" => {
                 let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("error");
                 let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("diting error");
+                eprintln!("aginx-term: diting surface '{session}' error ({code}): {msg}");
                 if let Ok(mut st) = shared.lock() {
                     st.active = false;
                     st.fullscreen = false;

@@ -173,14 +173,11 @@ fn read_login_state() -> Value {
 }
 
 /// Fingerprint mtime changes for live push to `app-jianmu` (zero-CPU `stat` check).
+/// Intentionally does NOT watch `settings.json` so `mark_read` / contact edits never cause a
+/// self-triggering `jianmu_updated` feedback storm.
 pub fn jianmu_watch_stamp(
     home: &Path,
-) -> (
-    Option<SystemTime>,
-    Option<SystemTime>,
-    Option<SystemTime>,
-    Option<SystemTime>,
-) {
+) -> (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>) {
     let msg_mt = fs::metadata(jianmu::messages_path(home))
         .and_then(|m| m.modified())
         .ok();
@@ -190,10 +187,7 @@ pub fn jianmu_watch_stamp(
     let wx_mt = fs::metadata(home.join("channels/weixin/senders"))
         .and_then(|m| m.modified())
         .ok();
-    let set_mt = fs::metadata(jianmu::settings_path(home))
-        .and_then(|m| m.modified())
-        .ok();
-    (msg_mt, qr_mt, wx_mt, set_mt)
+    (msg_mt, qr_mt, wx_mt)
 }
 
 /// Resolve this device's canonical `agent://` relay URI from gateway/relay config or hostname.
@@ -425,8 +419,9 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
     };
     let my_base_uri = resolve_my_agent_base_uri(home);
     let my_card_uri = jianmu::build_my_agent_card_uri(&my_base_uri, &nick);
-    let my_card_svg = jianmu::render_qr_svg(&my_card_uri, 480);
 
+    // Keep overview payload ultra-compact (< 2 KB): heavy SVG QR payloads are fetched on demand
+    // via `jianmu_my_card` and `jianmu_qr_state` so V8 never stalls parsing 30+ KB SVG strings.
     json!({
         "threads": threads,
         "weixin_bound": weixin_active,
@@ -434,13 +429,11 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         "auto_reply": settings.weixin_auto_reply,
         "notify_sound": settings.notify_sound,
         "unread_total": unread_total,
-        "login_state": read_login_state(),
         "peers_count": peers.len(),
         "my_card": {
             "nickname": nick,
             "uri": my_base_uri,
             "card_uri": my_card_uri,
-            "svg": my_card_svg,
         },
         "counts": {
             "photos": photos_count,
@@ -448,6 +441,32 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
             "messages": messages.len(),
         }
     })
+}
+
+/// On-demand SVG QR business card for this device (`agent://...`).
+pub fn jianmu_my_card(home: &Path, default_nickname: &str) -> Value {
+    let settings = jianmu::read_settings(home);
+    let nick = if !settings.my_nickname.trim().is_empty() {
+        settings.my_nickname.trim().to_string()
+    } else if !default_nickname.trim().is_empty() {
+        default_nickname.trim().to_string()
+    } else {
+        "小白泽".to_string()
+    };
+    let my_base_uri = resolve_my_agent_base_uri(home);
+    let my_card_uri = jianmu::build_my_agent_card_uri(&my_base_uri, &nick);
+    let svg = jianmu::render_qr_svg(&my_card_uri, 480);
+    json!({
+        "nickname": nick,
+        "uri": my_base_uri,
+        "card_uri": my_card_uri,
+        "svg": svg,
+    })
+}
+
+/// On-demand WeChat iLink QR login state (including SVG) polled only while QR modal is open.
+pub fn jianmu_qr_state() -> Value {
+    read_login_state()
 }
 
 /// Fast unread count & latest external inbound message check for Home badge + wake/chime.
@@ -904,8 +923,21 @@ pub fn remove_weixin_contact_rpc(home: &Path, uid: &str) -> Result<Value, String
 }
 
 pub fn mark_read_rpc(home: &Path, thread_id: &str) -> Result<Value, String> {
-    jianmu::mark_thread_read(home, thread_id, jianmu::now_unix_secs())?;
-    Ok(json!({ "ok": true, "thread_id": thread_id }))
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return Err("无效会话 ID".into());
+    }
+    let latest_ts = jianmu::read_messages(home, Some(tid), 1)
+        .last()
+        .map(|m| m.ts)
+        .unwrap_or(0);
+    let mut settings = jianmu::read_settings(home);
+    let prev = settings.last_read.get(tid).copied().unwrap_or(0);
+    if latest_ts > prev {
+        settings.last_read.insert(tid.to_string(), latest_ts);
+        jianmu::write_settings(home, &settings)?;
+    }
+    Ok(json!({ "ok": true, "thread_id": tid, "ts": latest_ts.max(prev) }))
 }
 
 pub fn set_profile_rpc(
@@ -1296,8 +1328,10 @@ mod tests {
         assert_eq!(threads.len(), 3);
         assert_eq!(threads[0]["id"], THREAD_SELF_BAIZE);
         assert_eq!(ov["my_card"]["nickname"], "小白泽");
-        assert!(ov["my_card"]["svg"].as_str().unwrap().starts_with("<svg "));
-        assert!(is_agent_peer_qr(ov["my_card"]["card_uri"].as_str().unwrap()));
+        assert!(ov["my_card"].get("svg").is_none(), "overview must stay slim without inline SVG");
+        let card = jianmu_my_card(&h, "小白泽");
+        assert!(card["svg"].as_str().unwrap().starts_with("<svg "));
+        assert!(is_agent_peer_qr(card["card_uri"].as_str().unwrap()));
         let added = add_peer_from_qr(&h, "agent://lisi.relay.aginx.net/system?name=%E6%9D%8E%E5%9B%9B").unwrap();
         assert_eq!(added.name, "李四");
         assert_eq!(added.uri, "agent://lisi.relay.aginx.net/system");
