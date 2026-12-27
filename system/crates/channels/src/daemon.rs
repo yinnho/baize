@@ -824,6 +824,101 @@ fn save_inbound_chat_file(
     }
 }
 
+fn read_gw(path: &Path) -> GwState {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_gw(path: &Path, gw: &GwState) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(gw) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// 一次性旧世界迁移（weixin 腿每次启动跑，幂等：目标在=只清源）。
+/// 扫两处 legacy 布局：`workflows/*/senders/*/session.json`（分身轴）
+/// 与 `senders/*/session.json`（家根，刀5 v0.1.12 搬家后的落点）。
+/// 绑定语义随迁翻转：legacy 目录=真源 → 频道字段=真源（迁移时把
+/// 目录名写进 bind_agent 字段，文件自带绑定）。
+fn migrate_legacy_sessions(root: &Path) -> usize {
+    let home = home_dir();
+    let mut moved = 0;
+
+    // (path, dir_asserted_agent) 收集
+    let mut legacy: Vec<(PathBuf, Option<String>)> = Vec::new();
+    if let Ok(workflows) = std::fs::read_dir(home.join("workflows")) {
+        for agent_entry in workflows.flatten() {
+            let agent = agent_entry.file_name().to_string_lossy().to_string();
+            if let Ok(senders) = std::fs::read_dir(agent_entry.path().join("senders")) {
+                for s in senders.flatten() {
+                    let p = s.path().join("session.json");
+                    if p.is_file() {
+                        legacy.push((p, Some(agent.clone())));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(senders) = std::fs::read_dir(home.join("senders")) {
+        for s in senders.flatten() {
+            let p = s.path().join("session.json");
+            if p.is_file() {
+                legacy.push((p, None)); // 家根无分身可依，信文件字段
+            }
+        }
+    }
+
+    for (path, dir_agent) in legacy {
+        let Ok(content) = std::fs::read_to_string(&path) else { continue };
+        let Ok(mut tf) = serde_json::from_str::<crate::weixin::models::BotTokenFile>(&content)
+        else {
+            continue;
+        };
+        if tf.channel != "weixin" {
+            continue;
+        }
+        // 目录断言优先（legacy 不变式），家根信字段本身。
+        if let Some(a) = dir_agent {
+            tf.bind_agent = Some(a);
+        }
+        let key = tf.user_id.clone().unwrap_or_else(|| tf.bot_id.clone());
+        let dest = root.join("senders").join(&key).join("session.json");
+        if !dest.exists() {
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let Ok(json) = serde_json::to_string_pretty(&tf) else {
+                warn!(path = %path.display(), "migration serialize failed — keeping source");
+                continue;
+            };
+            let tmp = dest.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, &dest).is_err() {
+                warn!(path = %path.display(), "migration write failed — keeping source");
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        // 频道世界接管；旧文件退场（防 legacy 扫描复活双份）。
+        let _ = std::fs::remove_file(&path);
+        moved += 1;
+        info!(src = %path.display(), dest = %dest.display(), "session migrated to channel home");
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,99 +1080,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
-}
-
-fn read_gw(path: &Path) -> GwState {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn write_gw(path: &Path, gw: &GwState) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(gw) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
-}
-
-/// 一次性旧世界迁移（weixin 腿每次启动跑，幂等：目标在=只清源）。
-/// 扫两处 legacy 布局：`workflows/*/senders/*/session.json`（分身轴）
-/// 与 `senders/*/session.json`（家根，刀5 v0.1.12 搬家后的落点）。
-/// 绑定语义随迁翻转：legacy 目录=真源 → 频道字段=真源（迁移时把
-/// 目录名写进 bind_agent 字段，文件自带绑定）。
-fn migrate_legacy_sessions(root: &Path) -> usize {
-    let home = home_dir();
-    let mut moved = 0;
-
-    // (path, dir_asserted_agent) 收集
-    let mut legacy: Vec<(PathBuf, Option<String>)> = Vec::new();
-    if let Ok(workflows) = std::fs::read_dir(home.join("workflows")) {
-        for agent_entry in workflows.flatten() {
-            let agent = agent_entry.file_name().to_string_lossy().to_string();
-            if let Ok(senders) = std::fs::read_dir(agent_entry.path().join("senders")) {
-                for s in senders.flatten() {
-                    let p = s.path().join("session.json");
-                    if p.is_file() {
-                        legacy.push((p, Some(agent.clone())));
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(senders) = std::fs::read_dir(home.join("senders")) {
-        for s in senders.flatten() {
-            let p = s.path().join("session.json");
-            if p.is_file() {
-                legacy.push((p, None)); // 家根无分身可依，信文件字段
-            }
-        }
-    }
-
-    for (path, dir_agent) in legacy {
-        let Ok(content) = std::fs::read_to_string(&path) else { continue };
-        let Ok(mut tf) = serde_json::from_str::<crate::weixin::models::BotTokenFile>(&content)
-        else {
-            continue;
-        };
-        if tf.channel != "weixin" {
-            continue;
-        }
-        // 目录断言优先（legacy 不变式），家根信字段本身。
-        if let Some(a) = dir_agent {
-            tf.bind_agent = Some(a);
-        }
-        let key = tf.user_id.clone().unwrap_or_else(|| tf.bot_id.clone());
-        let dest = root.join("senders").join(&key).join("session.json");
-        if !dest.exists() {
-            if let Some(parent) = dest.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let Ok(json) = serde_json::to_string_pretty(&tf) else {
-                warn!(path = %path.display(), "migration serialize failed — keeping source");
-                continue;
-            };
-            let tmp = dest.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_err() || std::fs::rename(&tmp, &dest).is_err() {
-                warn!(path = %path.display(), "migration write failed — keeping source");
-                let _ = std::fs::remove_file(&tmp);
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
-            }
-        }
-        // 频道世界接管；旧文件退场（防 legacy 扫描复活双份）。
-        let _ = std::fs::remove_file(&path);
-        moved += 1;
-        info!(src = %path.display(), dest = %dest.display(), "session migrated to channel home");
-    }
-    moved
 }
