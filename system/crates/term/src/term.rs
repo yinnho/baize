@@ -203,15 +203,11 @@ impl Term {
     }
 
     pub fn clear_row_dirty(&mut self) {
-        for r in &mut self.row_dirty {
-            *r = false;
-        }
+        self.row_dirty.fill(false);
     }
 
     pub fn mark_all(&mut self) {
-        for r in &mut self.row_dirty {
-            *r = true;
-        }
+        self.row_dirty.fill(true);
         self.dirty = true;
     }
 

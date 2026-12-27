@@ -164,6 +164,7 @@ pub struct Kb {
 pub const AREA_EXTRA: u8 = 0;
 pub const AREA_PANEL: u8 = 1;
 
+#[derive(Clone, Copy)]
 pub struct KeyGeom {
     pub panel_y: usize, // letter panel top edge (px)
     pub extra_y: usize, // extra-keys row top edge (px)
@@ -177,6 +178,16 @@ pub struct KeyGeom {
 }
 
 impl KeyGeom {
+    /// Return an identical geometry translated upward by `dy` pixels (for offscreen sheet caching).
+    pub fn shifted_up(&self, dy: usize) -> Self {
+        Self {
+            panel_y: self.panel_y.saturating_sub(dy),
+            extra_y: self.extra_y.saturating_sub(dy),
+            dock_y: self.dock_y.saturating_sub(dy),
+            ..*self
+        }
+    }
+
     /// Uniform 10-column cell width + centering inset for grid rows 0 (10 keys) & 1 (9 keys).
     /// Matches iPhone keyboard geometry: row 1 (`a..l`) shares row 0's exact key width and is
     /// indented half a key on both left and right edges.
@@ -339,8 +350,8 @@ impl Kb {
         self.pressed.take().is_some()
     }
 
-    pub fn is_pressed(&self, area: u8, row: u8, idx: u8) -> bool {
-        self.pressed == Some((area, row, idx))
+    pub fn pressed(&self) -> Option<(u8, u8, u8)> {
+        self.pressed
     }
 
     /// (area, row, index) of the key at panel coords — the same walks

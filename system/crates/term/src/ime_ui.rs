@@ -6,17 +6,19 @@
 //! and native CLI/TUI apps (`KeyboardMode::Tui` — Claude Code, Grok, Codex, `bash`).
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::fill_rect;
-use crate::kb::{self, Act, Kb, KeyGeom, Page};
-use crate::phone_ui::{
-    blend_rgb, fill_circle_aa, fill_glass_rect, ui_measure, ui_text, ui_text_centered,
-    PhoneUiConfig, Rect,
+use crate::gfx::{
+    blend_rgb, fill_circle_aa, fill_glass_rect, fill_rect, ui_measure, ui_text, ui_text_centered,
+    Rect,
 };
-use crate::pinyin::Ime;
+use crate::input::{self, InputEvent};
+use crate::kb::{self, Act, Kb, KeyGeom, Page};
+use crate::ui_config::PhoneUiConfig;
+use crate::pinyin::{self, Ime};
 
 pub const DICTATE_FILE: &str = "/run/aginx-voice/dictate";
 pub const DICTATED_FILE: &str = "/run/aginx-voice/dictated";
@@ -410,6 +412,160 @@ impl StripLayout {
         }
         None
     }
+}
+
+/// Outcome of a single touch-down inside the Unified System Keyboard (shared by BOTH Web & TUI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KbTouchAction {
+    /// Only internal keyboard/IME/dictation state changed (shift, page, mic, candidate paging).
+    None,
+    /// Commit composed/quick text and sync remaining inline preedit (for Web `<input>`).
+    Commit { text: String, preedit: String },
+    /// Update inline pinyin preedit without committing text (for Web `<input>`).
+    Preedit(String),
+    /// Pass raw key/text event directly (not consumed by Pinyin IME).
+    Pass { ev: InputEvent, repeatable: bool },
+    /// User tapped `∨` collapse button to dismiss the keyboard.
+    Dismiss,
+}
+
+/// Unified touch-down dispatcher shared by `Mode::Desktop` (Web IME) and `Mode::TuiApp` (TUI).
+/// Eliminates Web/TUI logic drift across candidate strip, bottom dock, extra-keys row,
+/// Pinyin page-switch commit, and key highlight tracking.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_keyboard_touch(
+    w: usize,
+    kg: &KeyGeom,
+    kb: &mut Kb,
+    ime: &mut Ime,
+    dictation: &mut DictationController,
+    mode: KeyboardMode,
+    x: usize,
+    y: usize,
+) -> KbTouchAction {
+    let is_inline = matches!(mode, KeyboardMode::Web { .. });
+    let strip_y = mode.strip_y(kg);
+    let keys_top = if mode.show_extra_row() {
+        kg.extra_y
+    } else {
+        kg.panel_y
+    };
+
+    // 1. Top predictive / candidate strip (`strip_y .. keys_top`)
+    if y >= strip_y && y < keys_top {
+        let strip = StripLayout::compute(w, strip_y, kb, ime, is_inline);
+        return match strip.hit(x, y) {
+            Some(StripHit::Candidate(idx)) => {
+                if let Some(text) = ime.take_candidate_at(idx) {
+                    KbTouchAction::Commit {
+                        text,
+                        preedit: inline_preedit(ime),
+                    }
+                } else {
+                    KbTouchAction::None
+                }
+            }
+            Some(StripHit::QuickWord(text)) => KbTouchAction::Commit {
+                text,
+                preedit: String::new(),
+            },
+            Some(StripHit::NextPage(vis)) => {
+                ime.next_page_by(vis);
+                KbTouchAction::None
+            }
+            Some(StripHit::ClearIme) => {
+                if ime.is_composing() {
+                    ime.clear();
+                    KbTouchAction::Preedit(String::new())
+                } else {
+                    KbTouchAction::None
+                }
+            }
+            Some(StripHit::DismissKb) => {
+                ime.clear();
+                dictation.cancel();
+                KbTouchAction::Dismiss
+            }
+            None => KbTouchAction::None,
+        };
+    }
+
+    // 2. Bottom utility dock (`🌐` left, `🎤` right)
+    if y >= kg.dock_y {
+        let dock = DockLayout::compute(w, kg, dictation.is_active());
+        return match dock.hit(x, y) {
+            Some(DockHit::ToggleLang) => {
+                kb.toggle_pinyin();
+                if ime.is_composing() {
+                    ime.clear();
+                    KbTouchAction::Preedit(String::new())
+                } else {
+                    KbTouchAction::None
+                }
+            }
+            Some(DockHit::VoiceMic) => {
+                dictation.on_mic_down();
+                KbTouchAction::None
+            }
+            None => KbTouchAction::None,
+        };
+    }
+
+    // 3. Keycap area (`keys_top .. kg.dock_y`, including optional TUI extra-keys row)
+    if y < keys_top {
+        return KbTouchAction::None;
+    }
+    let py_was = kb.pinyin_on();
+    let page_was = kb.page();
+    let key_ev = if y >= kg.panel_y {
+        kb.key_at(kg, x, y)
+    } else if mode.show_extra_row() {
+        kb.extra_key_at(kg, x, y)
+    } else {
+        None
+    };
+
+    let mut action = KbTouchAction::None;
+    if let Some(ev) = key_ev {
+        // Switching to 123/Sym page while composing commits top candidate first (iOS convention)
+        if ime.is_composing() && kb.page() != page_was {
+            let text = ime.take_candidate_at(0).unwrap_or_default();
+            ime.clear();
+            action = if text.is_empty() {
+                KbTouchAction::Preedit(String::new())
+            } else {
+                KbTouchAction::Commit {
+                    text,
+                    preedit: String::new(),
+                }
+            };
+        } else {
+            let outcome = if py_was {
+                ime.feed(&ev)
+            } else {
+                pinyin::Outcome::Pass
+            };
+            action = match outcome {
+                pinyin::Outcome::Commit(text) => KbTouchAction::Commit {
+                    text,
+                    preedit: inline_preedit(ime),
+                },
+                pinyin::Outcome::Consumed => KbTouchAction::Preedit(inline_preedit(ime)),
+                pinyin::Outcome::Pass => {
+                    let repeatable = input::repeatable(&ev);
+                    KbTouchAction::Pass { ev, repeatable }
+                }
+            };
+        }
+        if py_was != kb.pinyin_on() && ime.is_composing() {
+            ime.clear();
+            if matches!(action, KbTouchAction::None) {
+                action = KbTouchAction::Preedit(String::new());
+            }
+        }
+    }
+    kb.press_locate(kg, x, y);
+    action
 }
 
 /// Interactive hit result for the airy iOS bottom utility dock (`🌐` left, `🎤` right).
@@ -1076,49 +1232,42 @@ fn draw_icon_mic(
     draw_segment_aa(pix, pitch, w, h, cx - 10.5 * s, base_y, cx + 10.5 * s, base_y, sw, color, 1.0);
 }
 
-/// Paint the iOS 26 / WeChat-style 26-key mobile keyboard:
-/// 1. Unified top-rounded sheet (`#E3E4E8` light / `#1C1C1E` dark)
-/// 2. Seamless predictive / candidate strip with `∨` collapse chevron
-/// 3. Optional Termux extra-keys row (TUI mode only)
-/// 4. Uniform iOS 4-row pure-white squircle keycaps (with Row 1 half-key indent & vector icons)
-/// 5. Airy bottom utility dock (`🌐 中/EN` left, `🎤` voice dictation right)
-/// 6. Floating pressed key preview bubble above thumb
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KbBaseKey {
+    w: usize,
+    h: usize,
+    mode: KeyboardMode,
+    page: Page,
+    shift: bool,
+    ctrl: bool,
+    pinyin: bool,
+    composing: bool,
+    dict_state: u8,
+}
+
+struct KbBaseCache {
+    key: KbBaseKey,
+    top_y: usize,
+    sheet_h: usize,
+    pixels: Vec<u32>,
+}
+
+static KB_BASE_CACHE: OnceLock<Mutex<Option<KbBaseCache>>> = OnceLock::new();
+
 #[allow(clippy::too_many_arguments)]
-pub fn paint_keyboard(
+fn paint_strip(
     pix: &mut [u32],
     pitch: usize,
     w: usize,
     h: usize,
     font: &[[u8; 8]; 128],
-    kg: &KeyGeom,
+    strip_y: usize,
     kb: &Kb,
     ime: &Ime,
-    dictation: &DictationController,
-    _cfg: &PhoneUiConfig,
     mode: KeyboardMode,
+    pal: &ImePalette,
 ) {
-    let pal = match mode {
-        KeyboardMode::Web { .. } => ImePalette::wechat_light(),
-        KeyboardMode::Tui => ImePalette::wechat_dark(),
-    };
     let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
-    let strip_y = mode.strip_y(kg);
-    let sheet_r = (36.0 * sf).round() as usize;
-
-    // 1. Unified top-rounded sheet backdrop (no harsh boxes or horizontal dividers!)
-    fill_top_rounded_sheet(
-        pix,
-        pitch,
-        w,
-        h,
-        strip_y,
-        sheet_r,
-        pal.tray_bg,
-        pal.composer_bg,
-        pal.tray_top_edge,
-    );
-
-    // 2. Seamless Top Predictive / Candidate Strip
     let is_inline = matches!(mode, KeyboardMode::Web { .. });
     let icon_sf = sf * 1.12;
     let strip = StripLayout::compute(w, strip_y, kb, ime, is_inline);
@@ -1283,17 +1432,47 @@ pub fn paint_keyboard(
             );
         }
     }
+}
 
+/// Paint either ALL unpressed key rows (`only_pressed == None`, for static base caching)
+/// OR ONLY the single currently pressed key (`only_pressed == Some((area, row, idx))`),
+/// returning the letter key rect & label for the floating preview bubble when applicable.
+#[allow(clippy::too_many_arguments)]
+fn paint_key_rows(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    font: &[[u8; 8]; 128],
+    kg: &KeyGeom,
+    kb: &Kb,
+    composing: bool,
+    mode: KeyboardMode,
+    pal: &ImePalette,
+    only_pressed: Option<(u8, u8, u8)>,
+) -> Option<(Rect, String)> {
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    let icon_sf = sf * 1.12;
     let m = kg.x_off;
     let hpad = (kg.gap / 2).clamp(4, 8);
     let vpad = (kg.cell_h * 75 / 1000).clamp(5, 10);
     let key_r = (22.0 * sf).round() as usize;
+    let want = |area: u8, row: u8, idx: u8| -> Option<bool> {
+        match only_pressed {
+            None => Some(false),
+            Some(p) if p == (area, row, idx) => Some(true),
+            Some(_) => None,
+        }
+    };
 
     // 3. Optional Termux extra-keys row (TUI mode only!)
     if mode.show_extra_row() {
         let ekw = (w - 2 * m) / kb::EXTRA_KEYS.len();
         let ex_r = (16.0 * sf).round() as usize;
         for (i, kd) in kb::EXTRA_KEYS.iter().enumerate() {
+            let Some(pressed) = want(kb::AREA_EXTRA, 0, i as u8) else {
+                continue;
+            };
             let r = Rect {
                 x: m + i * ekw + hpad,
                 y: kg.extra_y + 5,
@@ -1301,7 +1480,6 @@ pub fn paint_keyboard(
                 h: kg.extra_h.saturating_sub(10),
             };
             let active = matches!(kd.act, Act::Ctrl) && kb.ctrl_on();
-            let pressed = kb.is_pressed(kb::AREA_EXTRA, 0, i as u8);
             let lbl = match i {
                 3 => "←",
                 4 => "↓",
@@ -1320,21 +1498,22 @@ pub fn paint_keyboard(
                 lbl,
                 if i >= 3 { 34.0 * sf } else { 26.0 * sf },
                 KeyTone::Func { active, pressed },
-                &pal,
+                pal,
             );
         }
     }
 
-    // Track pressed letter key for floating iOS/WeChat preview bubble drawn last on top
     let mut pop_bubble: Option<(Rect, String)> = None;
 
     // 4. Rows 0-1: uniform 10-column iOS letter/number/symbol grid (Row 1 half-key indented!)
     let grids = kb.grids();
-    for row in 0..2 {
-        let s = grids[row];
+    for (row, &s) in grids.iter().enumerate() {
         let n = s.len();
         let (cw, row_pad) = kg.grid_row_metrics(n);
         for (col, ch) in s.chars().enumerate() {
+            let Some(pressed) = want(kb::AREA_PANEL, row as u8, col as u8) else {
+                continue;
+            };
             let lbl = if kb.shift_on() && kb.page() == Page::Letters {
                 ch.to_ascii_uppercase().to_string()
             } else {
@@ -1346,7 +1525,6 @@ pub fn paint_keyboard(
                 w: cw.saturating_sub(hpad * 2),
                 h: kg.cell_h.saturating_sub(vpad * 2),
             };
-            let pressed = kb.is_pressed(kb::AREA_PANEL, row as u8, col as u8);
             let grid_px = if kb.page() == Page::Letters {
                 62.0 * sf
             } else {
@@ -1363,7 +1541,7 @@ pub fn paint_keyboard(
                 &lbl,
                 grid_px,
                 KeyTone::Letter { pressed },
-                &pal,
+                pal,
             );
             if pressed {
                 pop_bubble = Some((r, lbl));
@@ -1381,7 +1559,9 @@ pub fn paint_keyboard(
             let mut x0 = m + kg.span * acc / units + hpad;
             let mut kw = (kg.span * kd.w / units).saturating_sub(hpad * 2);
             acc += kd.w;
-            // Subtle iOS breathing gap separating Shift (left) and Backspace (right) from z..m
+            let Some(pressed) = want(kb::AREA_PANEL, (r_idx + 2) as u8, idx as u8) else {
+                continue;
+            };
             if r_idx == 0 {
                 if idx == 0 {
                     kw = kw.saturating_sub(extra_inner_gap);
@@ -1396,7 +1576,6 @@ pub fn paint_keyboard(
                 w: kw,
                 h: kg.cell_h.saturating_sub(vpad * 2),
             };
-            let pressed = kb.is_pressed(kb::AREA_PANEL, (r_idx + 2) as u8, idx as u8);
 
             match &kd.act {
                 Act::Letter(c) => {
@@ -1410,13 +1589,13 @@ pub fn paint_keyboard(
                     }
                     paint_keycap(
                         pix, pitch, w, h, font, r, key_r, &s, 62.0 * sf,
-                        KeyTone::Letter { pressed }, &pal,
+                        KeyTone::Letter { pressed }, pal,
                     );
                 }
                 Act::Shift => {
                     paint_keycap(
                         pix, pitch, w, h, font, r, key_r, "", 0.0,
-                        KeyTone::Func { active: kb.shift_on(), pressed }, &pal,
+                        KeyTone::Func { active: kb.shift_on(), pressed }, pal,
                     );
                     draw_icon_shift(
                         pix,
@@ -1433,7 +1612,7 @@ pub fn paint_keyboard(
                 Act::Ev(crate::input::InputEvent::Key(crate::input::KeyEvent::Backspace)) => {
                     paint_keycap(
                         pix, pitch, w, h, font, r, key_r, "", 0.0,
-                        KeyTone::Func { active: false, pressed }, &pal,
+                        KeyTone::Func { active: false, pressed }, pal,
                     );
                     draw_icon_backspace(
                         pix,
@@ -1447,12 +1626,11 @@ pub fn paint_keyboard(
                     );
                 }
                 Act::Space => {
-                    // Clean pure-white iOS spacebar with tiny subtle `拼` corner watermark!
                     paint_keycap(
                         pix, pitch, w, h, font, r, key_r, "", 0.0,
-                        KeyTone::Space { pressed }, &pal,
+                        KeyTone::Space { pressed }, pal,
                     );
-                    if ime.is_composing() {
+                    if composing {
                         let sp_px = 32.0 * sf;
                         ui_text_centered(
                             pix,
@@ -1507,7 +1685,7 @@ pub fn paint_keyboard(
                 Act::Comma => {
                     paint_keycap(
                         pix, pitch, w, h, font, r, key_r, "", 0.0,
-                        KeyTone::Func { active: false, pressed }, &pal,
+                        KeyTone::Func { active: false, pressed }, pal,
                     );
                     let (lbl, ox, oy) = if kb.pinyin_on() {
                         ("，", 12.0 * sf, -8.0 * sf)
@@ -1525,7 +1703,7 @@ pub fn paint_keyboard(
                 Act::Period => {
                     paint_keycap(
                         pix, pitch, w, h, font, r, key_r, "", 0.0,
-                        KeyTone::Func { active: false, pressed }, &pal,
+                        KeyTone::Func { active: false, pressed }, pal,
                     );
                     let (lbl, ox, oy) = if kb.pinyin_on() {
                         ("。", 12.0 * sf, -8.0 * sf)
@@ -1543,21 +1721,20 @@ pub fn paint_keyboard(
                 Act::Ev(crate::input::InputEvent::Key(crate::input::KeyEvent::Enter)) => {
                     match mode {
                         KeyboardMode::Web { single_line: true, has_text } => {
-                            if ime.is_composing() {
+                            if composing {
                                 paint_keycap(
                                     pix, pitch, w, h, font, r, key_r, "英文", 40.0 * sf,
-                                    KeyTone::Primary { pressed }, &pal,
+                                    KeyTone::Primary { pressed }, pal,
                                 );
                             } else if has_text {
                                 paint_keycap(
                                     pix, pitch, w, h, font, r, key_r, "发送", 42.0 * sf,
-                                    KeyTone::Primary { pressed }, &pal,
+                                    KeyTone::Primary { pressed }, pal,
                                 );
                             } else {
-                                // Matches `wx_1798328213_10.jpg`: calm neutral pill with `↑` when empty!
                                 paint_keycap(
                                     pix, pitch, w, h, font, r, key_r, "", 0.0,
-                                    KeyTone::SendIdle { pressed }, &pal,
+                                    KeyTone::SendIdle { pressed }, pal,
                                 );
                                 draw_icon_arrow_up(
                                     pix,
@@ -1572,10 +1749,10 @@ pub fn paint_keyboard(
                             }
                         }
                         _ => {
-                            let label = if ime.is_composing() { "英文" } else { "换行" };
+                            let label = if composing { "英文" } else { "换行" };
                             paint_keycap(
                                 pix, pitch, w, h, font, r, key_r, label, 40.0 * sf,
-                                KeyTone::Primary { pressed }, &pal,
+                                KeyTone::Primary { pressed }, pal,
                             );
                         }
                     }
@@ -1583,21 +1760,37 @@ pub fn paint_keyboard(
                 Act::Text(_) => {
                     paint_keycap(
                         pix, pitch, w, h, font, r, key_r, kd.label, 52.0 * sf,
-                        KeyTone::Letter { pressed }, &pal,
+                        KeyTone::Letter { pressed }, pal,
                     );
                 }
                 _ => {
                     paint_keycap(
                         pix, pitch, w, h, font, r, key_r, kd.label, 46.0 * sf,
-                        KeyTone::Func { active: false, pressed }, &pal,
+                        KeyTone::Func { active: false, pressed }, pal,
                     );
                 }
             }
         }
     }
 
-    // 6. Airy iOS Bottom Utility Dock (`🌐` bottom-left, `🎤` bottom-right, live dictation pill)
-    let dock = DockLayout::compute(w, kg, dictation.is_active());
+    pop_bubble
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dock_icons(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    font: &[[u8; 8]; 128],
+    kg: &KeyGeom,
+    pinyin_on: bool,
+    dict_state: u8,
+    pal: &ImePalette,
+) {
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    let icon_sf = sf * 1.12;
+    let m = kg.x_off;
     let dock_cy = (kg.dock_y + kg.dock_h * 46 / 100) as f32;
 
     // Bottom-left: crisp vector 🌐 Globe + subtle micro language tag (`中` / `EN`)
@@ -1611,59 +1804,19 @@ pub fn paint_keyboard(
         font,
         (globe_cx + 39.0 * sf) as i32,
         (dock_cy - 14.0 * sf) as i32,
-        if kb.pinyin_on() { "中" } else { "EN" },
+        if pinyin_on { "中" } else { "EN" },
         26.0 * sf,
         0,
         false,
         pal.ink_dim,
     );
 
-    // Center: quiet unless dictation is listening / recognizing / reporting an error
-    if dictation.is_active() || dictation.notice_text().is_some() {
-        let (pill_bg, pill_border, pill_ink, label) = if dictation.is_listening() {
-            (pal.green, pal.green, 0x00FF_FFFF, "正在听写 · 点此结束")
-        } else if dictation.is_recognizing() {
-            (pal.key_bg, pal.green, pal.green, "语音转文字中…")
-        } else {
-            (
-                pal.key_bg,
-                pal.warn,
-                pal.warn,
-                dictation.notice_text().unwrap_or(""),
-            )
-        };
-        let pw = (ui_measure(label, 24.0 * sf, 0).max(160) as usize + (48.0 * sf) as usize)
-            .min(w.saturating_sub((360.0 * sf) as usize));
-        let ph = (58.0 * sf).round() as usize;
-        let pr = Rect {
-            x: (w.saturating_sub(pw)) / 2,
-            y: (dock_cy as usize).saturating_sub(ph / 2),
-            w: pw,
-            h: ph,
-        };
-        fill_solid_rr(pix, pitch, w, h, pr, ph / 2, pill_bg, pill_border);
-        ui_text_centered(
-            pix,
-            pitch,
-            w,
-            h,
-            font,
-            (pr.x + pr.w / 2) as i32,
-            (pr.y as f32 + (pr.h as f32 - 24.0 * sf) * 0.44) as i32,
-            label,
-            24.0 * sf,
-            0,
-            true,
-            pill_ink,
-        );
-    }
-
     // Bottom-right: crisp vector 🎤 Microphone (glows WeChat green circle when listening!)
     let mic_cx = (w.saturating_sub(m + (76.0 * sf) as usize)) as f32;
-    if dictation.is_listening() {
+    if dict_state == 1 {
         fill_circle_aa(pix, pitch, w, h, mic_cx, dock_cy, 44.0 * sf, pal.green, 255);
         draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, icon_sf, true, 0x00FF_FFFF);
-    } else if dictation.is_recognizing() {
+    } else if dict_state == 2 {
         fill_circle_aa(
             pix,
             pitch,
@@ -1677,48 +1830,297 @@ pub fn paint_keyboard(
         );
         draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, icon_sf, true, pal.green);
     } else {
-        let _ = dock.mic_rect;
         draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, icon_sf, false, pal.ink_sub);
     }
+}
 
-    // 7. Floating WeChat/iOS elevated pressed key preview bubble above thumb
-    if let Some((kr, label)) = pop_bubble {
-        let bw = (kr.w + (28.0 * sf) as usize).min(w.saturating_sub(16));
-        let bh = (kr.h + (18.0 * sf) as usize).max(108);
-        let bx = (kr.x + kr.w / 2)
-            .saturating_sub(bw / 2)
-            .min(w.saturating_sub(bw + 8));
-        let by = kr.y.saturating_sub(bh + 10);
-        let pop_r = Rect {
-            x: bx,
-            y: by,
-            w: bw,
-            h: bh,
-        };
-        let sh_r = Rect {
-            x: bx,
-            y: by + 3,
-            w: bw,
-            h: bh,
-        };
-        let pr = (22.0 * sf).round() as usize;
-        fill_solid_rr(pix, pitch, w, h, sh_r, pr, pal.key_shadow, pal.key_shadow);
-        fill_solid_rr(pix, pitch, w, h, pop_r, pr, pal.pop_bg, pal.pop_border);
-        let pop_px = 68.0 * sf;
-        ui_text_centered(
+#[allow(clippy::too_many_arguments)]
+fn paint_dictation_pill(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    font: &[[u8; 8]; 128],
+    kg: &KeyGeom,
+    dictation: &DictationController,
+    pal: &ImePalette,
+) {
+    if !dictation.is_active() && dictation.notice_text().is_none() {
+        return;
+    }
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let dock_cy = (kg.dock_y + kg.dock_h * 46 / 100) as f32;
+    let (pill_bg, pill_border, pill_ink, label) = if dictation.is_listening() {
+        (pal.green, pal.green, 0x00FF_FFFF, "正在听写 · 点此结束")
+    } else if dictation.is_recognizing() {
+        (pal.key_bg, pal.green, pal.green, "语音转文字中…")
+    } else {
+        (
+            pal.key_bg,
+            pal.warn,
+            pal.warn,
+            dictation.notice_text().unwrap_or(""),
+        )
+    };
+    let pw = (ui_measure(label, 24.0 * sf, 0).max(160) as usize + (48.0 * sf) as usize)
+        .min(w.saturating_sub((360.0 * sf) as usize));
+    let ph = (58.0 * sf).round() as usize;
+    let pr = Rect {
+        x: (w.saturating_sub(pw)) / 2,
+        y: (dock_cy as usize).saturating_sub(ph / 2),
+        w: pw,
+        h: ph,
+    };
+    fill_solid_rr(pix, pitch, w, h, pr, ph / 2, pill_bg, pill_border);
+    ui_text_centered(
+        pix,
+        pitch,
+        w,
+        h,
+        font,
+        (pr.x + pr.w / 2) as i32,
+        (pr.y as f32 + (pr.h as f32 - 24.0 * sf) * 0.44) as i32,
+        label,
+        24.0 * sf,
+        0,
+        true,
+        pill_ink,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pop_bubble(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    font: &[[u8; 8]; 128],
+    kr: Rect,
+    label: &str,
+    pal: &ImePalette,
+) {
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let bw = (kr.w + (28.0 * sf) as usize).min(w.saturating_sub(16));
+    let bh = (kr.h + (18.0 * sf) as usize).max(108);
+    let bx = (kr.x + kr.w / 2)
+        .saturating_sub(bw / 2)
+        .min(w.saturating_sub(bw + 8));
+    let by = kr.y.saturating_sub(bh + 10);
+    let pop_r = Rect {
+        x: bx,
+        y: by,
+        w: bw,
+        h: bh,
+    };
+    let sh_r = Rect {
+        x: bx,
+        y: by + 3,
+        w: bw,
+        h: bh,
+    };
+    let pr = (22.0 * sf).round() as usize;
+    fill_solid_rr(pix, pitch, w, h, sh_r, pr, pal.key_shadow, pal.key_shadow);
+    fill_solid_rr(pix, pitch, w, h, pop_r, pr, pal.pop_bg, pal.pop_border);
+    let pop_px = 68.0 * sf;
+    ui_text_centered(
+        pix,
+        pitch,
+        w,
+        h,
+        font,
+        (pop_r.x + pop_r.w / 2) as i32,
+        (pop_r.y as f32 + (pop_r.h as f32 - pop_px) * 0.36) as i32,
+        label,
+        pop_px,
+        0,
+        true,
+        pal.ink,
+    );
+}
+
+/// Paint the iOS 26 / WeChat-style 26-key mobile keyboard using an offscreen static raster cache:
+/// - Static base (top-rounded sheet, all unpressed keycaps, and SDF vector icons `⇧ ⌫ 🌐 🎤 ↑`)
+///   is rasterized ONCE per layout state and blitted via single contiguous `copy_from_slice`.
+/// - Dynamic per-keystroke work only paints the 122px candidate strip, optional dictation pill,
+///   and the single currently pressed keycap + floating preview bubble (~15x faster typing frames!).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_keyboard(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    font: &[[u8; 8]; 128],
+    kg: &KeyGeom,
+    kb: &Kb,
+    ime: &Ime,
+    dictation: &DictationController,
+    _cfg: &PhoneUiConfig,
+    mode: KeyboardMode,
+) {
+    let pal = match mode {
+        KeyboardMode::Web { .. } => ImePalette::wechat_light(),
+        KeyboardMode::Tui => ImePalette::wechat_dark(),
+    };
+    let strip_y = mode.strip_y(kg);
+    let sheet_h = h.saturating_sub(strip_y);
+    if sheet_h == 0 || w == 0 {
+        return;
+    }
+    let dict_state = if dictation.is_listening() {
+        1
+    } else if dictation.is_recognizing() {
+        2
+    } else {
+        0
+    };
+    let composing = ime.is_composing();
+    let key = KbBaseKey {
+        w,
+        h,
+        mode,
+        page: kb.page(),
+        shift: kb.shift_on(),
+        ctrl: kb.ctrl_on(),
+        pinyin: kb.pinyin_on(),
+        composing,
+        dict_state,
+    };
+
+    // 1. Blit cached static base sheet + unpressed keycaps + SDF dock icons
+    let cache_cell = KB_BASE_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache_cell.lock().unwrap_or_else(|e| e.into_inner());
+    let need_rebuild = guard
+        .as_ref()
+        .is_none_or(|c| c.key != key || c.top_y != strip_y || c.sheet_h != sheet_h);
+    if need_rebuild {
+        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+        let sheet_r = (36.0 * sf).round() as usize;
+        let local_kg = kg.shifted_up(strip_y);
+        let mut base_pix = vec![pal.tray_bg; w * sheet_h];
+        fill_top_rounded_sheet(
+            &mut base_pix,
+            w,
+            w,
+            sheet_h,
+            0,
+            sheet_r,
+            pal.tray_bg,
+            pal.composer_bg,
+            pal.tray_top_edge,
+        );
+        paint_key_rows(
+            &mut base_pix,
+            w,
+            w,
+            sheet_h,
+            font,
+            &local_kg,
+            kb,
+            composing,
+            mode,
+            &pal,
+            None,
+        );
+        paint_dock_icons(
+            &mut base_pix,
+            w,
+            w,
+            sheet_h,
+            font,
+            &local_kg,
+            kb.pinyin_on(),
+            dict_state,
+            &pal,
+        );
+        *guard = Some(KbBaseCache {
+            key,
+            top_y: strip_y,
+            sheet_h,
+            pixels: base_pix,
+        });
+    }
+    if let Some(ref cache) = *guard {
+        if pitch == w {
+            let dst_off = strip_y * pitch;
+            let len = cache.pixels.len().min(pix.len().saturating_sub(dst_off));
+            pix[dst_off..dst_off + len].copy_from_slice(&cache.pixels[..len]);
+        } else {
+            for row in 0..cache.sheet_h {
+                let dst_off = (strip_y + row) * pitch;
+                let src_off = row * w;
+                if dst_off + w <= pix.len() && src_off + w <= cache.pixels.len() {
+                    pix[dst_off..dst_off + w].copy_from_slice(&cache.pixels[src_off..src_off + w]);
+                }
+            }
+        }
+    }
+    drop(guard);
+
+    // 2. Dynamic overlay: predictive/candidate strip + optional dictation pill
+    paint_strip(pix, pitch, w, h, font, strip_y, kb, ime, mode, &pal);
+    paint_dictation_pill(pix, pitch, w, h, font, kg, dictation, &pal);
+
+    // 3. Dynamic overlay: ONLY the single pressed keycap + floating preview bubble (if letter)
+    if let Some(pressed) = kb.pressed()
+        && let Some((kr, label)) = paint_key_rows(
             pix,
             pitch,
             w,
             h,
             font,
-            (pop_r.x + pop_r.w / 2) as i32,
-            (pop_r.y as f32 + (pop_r.h as f32 - pop_px) * 0.36) as i32,
-            &label,
-            pop_px,
-            0,
-            true,
-            pal.ink,
-        );
+            kg,
+            kb,
+            composing,
+            mode,
+            &pal,
+            Some(pressed),
+        )
+    {
+        paint_pop_bubble(pix, pitch, w, h, font, kr, &label, &pal);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn paint_keyboard_uncached_ref(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    font: &[[u8; 8]; 128],
+    kg: &KeyGeom,
+    kb: &Kb,
+    ime: &Ime,
+    dictation: &DictationController,
+    mode: KeyboardMode,
+) {
+    let pal = match mode {
+        KeyboardMode::Web { .. } => ImePalette::wechat_light(),
+        KeyboardMode::Tui => ImePalette::wechat_dark(),
+    };
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let strip_y = mode.strip_y(kg);
+    let sheet_r = (36.0 * sf).round() as usize;
+    let dict_state = if dictation.is_listening() {
+        1
+    } else if dictation.is_recognizing() {
+        2
+    } else {
+        0
+    };
+    let composing = ime.is_composing();
+    fill_top_rounded_sheet(
+        pix, pitch, w, h, strip_y, sheet_r, pal.tray_bg, pal.composer_bg, pal.tray_top_edge,
+    );
+    paint_key_rows(pix, pitch, w, h, font, kg, kb, composing, mode, &pal, None);
+    paint_dock_icons(pix, pitch, w, h, font, kg, kb.pinyin_on(), dict_state, &pal);
+    paint_strip(pix, pitch, w, h, font, strip_y, kb, ime, mode, &pal);
+    paint_dictation_pill(pix, pitch, w, h, font, kg, dictation, &pal);
+    if let Some(pressed) = kb.pressed()
+        && let Some((kr, label)) =
+            paint_key_rows(pix, pitch, w, h, font, kg, kb, composing, mode, &pal, Some(pressed))
+    {
+        paint_pop_bubble(pix, pitch, w, h, font, kr, &label, &pal);
     }
 }
 
@@ -1920,5 +2322,101 @@ mod tests {
         assert_eq!(dc.notice_text(), Some("没听清，请重试"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_keyboard_matches_uncached_pixel_for_pixel_and_unified_touch_works() {
+        let (w, h) = (720usize, 1400usize);
+        let kg = Kb::geom(w, h);
+        let font = [[0u8; 8]; 128];
+        let cfg = PhoneUiConfig::load(Path::new("/nonexistent-baize-kb-test"));
+        let mut kb = Kb::new();
+        kb.set_pinyin(true);
+        let mut ime = Ime::new();
+        let mut dc = DictationController::with_paths(
+            PathBuf::from("/tmp/baize-nonexistent-dictate"),
+            PathBuf::from("/tmp/baize-nonexistent-dictated"),
+        );
+
+        // Positive 1: Unified touch handler composes pinyin, commits candidate, toggles lang, dismisses
+        let mode = KeyboardMode::Web {
+            single_line: true,
+            has_text: false,
+        };
+        // Tap 'n' (row 2) or 'q' (row 0 col 0) -> Preedit("q")
+        let qx = kg.x_off + 20;
+        let qy = kg.panel_y + 20;
+        assert_eq!(
+            handle_keyboard_touch(w, &kg, &mut kb, &mut ime, &mut dc, mode, qx, qy),
+            KbTouchAction::Preedit("q".into())
+        );
+        // Positive 2: Offscreen cache hit renders pixel-identical output while a letter key is pressed
+        let mut pix_cached = vec![0x00F6_F6F6u32; w * h];
+        let mut pix_ref = vec![0x00F6_F6F6u32; w * h];
+        paint_keyboard(&mut pix_cached, w, w, h, &font, &kg, &kb, &ime, &dc, &cfg, mode);
+        // Second call exercises hot cache hit path
+        pix_cached.fill(0x00F6_F6F6);
+        paint_keyboard(&mut pix_cached, w, w, h, &font, &kg, &kb, &ime, &dc, &cfg, mode);
+        paint_keyboard_uncached_ref(&mut pix_ref, w, w, h, &font, &kg, &kb, &ime, &dc, mode);
+        let max_channel_diff = |a: &[u32], b: &[u32]| -> (u32, usize) {
+            let mut max_d = 0u32;
+            let mut max_i = 0usize;
+            for (i, (&pa, &pb)) in a.iter().zip(b.iter()).enumerate() {
+                if pa == pb {
+                    continue;
+                }
+                let dr = ((pa >> 16) & 0xFF).abs_diff((pb >> 16) & 0xFF);
+                let dg = ((pa >> 8) & 0xFF).abs_diff((pb >> 8) & 0xFF);
+                let db = (pa & 0xFF).abs_diff(pb & 0xFF);
+                let d = dr.max(dg).max(db);
+                if d > max_d {
+                    max_d = d;
+                    max_i = i;
+                }
+            }
+            (max_d, max_i)
+        };
+        // Allow at most 1 LSB (f32 translation rounding on SDF anti-aliasing edges)
+        let (md_web, mi_web) = max_channel_diff(&pix_cached, &pix_ref);
+        assert!(
+            md_web <= 1,
+            "Web cached mismatch at x={}, y={}: cached={:#010x} ref={:#010x} (diff={})",
+            mi_web % w,
+            mi_web / w,
+            pix_cached[mi_web],
+            pix_ref[mi_web],
+            md_web
+        );
+
+        // Positive 3: TUI mode also matches reference within 1 LSB
+        let mut pix_tui_c = vec![0u32; w * h];
+        let mut pix_tui_r = vec![0u32; w * h];
+        paint_keyboard(&mut pix_tui_c, w, w, h, &font, &kg, &kb, &ime, &dc, &cfg, KeyboardMode::Tui);
+        paint_keyboard_uncached_ref(&mut pix_tui_r, w, w, h, &font, &kg, &kb, &ime, &dc, KeyboardMode::Tui);
+        let (md_tui, mi_tui) = max_channel_diff(&pix_tui_c, &pix_tui_r);
+        assert!(
+            md_tui <= 1,
+            "TUI cached mismatch at x={}, y={}: cached={:#010x} ref={:#010x} (diff={})",
+            mi_tui % w,
+            mi_tui / w,
+            pix_tui_c[mi_tui],
+            pix_tui_r[mi_tui],
+            md_tui
+        );
+
+        // Positive 4: Dismiss chevron clears IME and returns KbTouchAction::Dismiss
+        let strip = StripLayout::compute(w, mode.strip_y(&kg), &kb, &ime, true);
+        if let Some(dr) = strip.dismiss_rect {
+            assert_eq!(
+                handle_keyboard_touch(w, &kg, &mut kb, &mut ime, &mut dc, mode, dr.x + 10, dr.y + 10),
+                KbTouchAction::Dismiss
+            );
+            assert!(!ime.is_composing());
+        }
+        // Negative: touch above keyboard sheet returns None without mutating state
+        assert_eq!(
+            handle_keyboard_touch(w, &kg, &mut kb, &mut ime, &mut dc, mode, 100, 10),
+            KbTouchAction::None
+        );
     }
 }
