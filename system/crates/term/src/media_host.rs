@@ -11,7 +11,11 @@ use std::time::UNIX_EPOCH;
 use baize_common::jianmu;
 use serde_json::{json, Value};
 
-const MAX_MEDIA_READ_BYTES: u64 = 8 * 1024 * 1024;
+use crate::media_player::{
+    extract_video_thumb, is_audio_filename, is_video_filename, probe_video_duration_secs,
+};
+
+const MAX_MEDIA_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 
 /// Canonicalize `raw_path` and verify it lives strictly inside allowed user media/file/chat roots.
@@ -89,12 +93,21 @@ pub fn list_photos(home: &Path) -> Vec<Value> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || !is_image_filename(&name) {
+        let is_img = is_image_filename(&name);
+        let is_vid = is_video_filename(&name);
+        if name.starts_with('.') || (!is_img && !is_vid) {
             continue;
         }
         let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         let mtime = file_mtime_secs(&p);
-        let source = if name.starts_with("cam_") || name.starts_with("IMG_") {
+        let dur = if is_vid {
+            probe_video_duration_secs(&p)
+        } else {
+            0
+        };
+        let source = if is_vid {
+            "视频"
+        } else if name.starts_with("cam_") || name.starts_with("IMG_") {
             "相机"
         } else if name.starts_with("wx_") || name.starts_with("jm_") || name.starts_with("sent_") {
             "建木"
@@ -110,6 +123,8 @@ pub fn list_photos(home: &Path) -> Vec<Value> {
                 "size": size,
                 "mtime": mtime,
                 "source": source,
+                "kind": if is_vid { "video" } else { "image" },
+                "duration_secs": dur,
             }),
         ));
     }
@@ -145,6 +160,8 @@ pub fn list_files(home: &Path) -> Vec<Value> {
                 "mtime": mtime,
                 "category": category,
                 "is_image": is_image_filename(&name),
+                "is_video": is_video_filename(&name),
+                "is_audio": is_audio_filename(&name),
             }),
         ));
     }
@@ -159,12 +176,31 @@ pub fn read_media_data_url(
     crop_square: bool,
 ) -> Result<Value, String> {
     let target = resolve_jailed_file(home, raw_path, true, true, true)?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cap_dim = max_dim.filter(|&d| d >= 64).unwrap_or(960).clamp(120, 1440);
+    if is_video_filename(&name) {
+        let (jpg, img_w, img_h, dur) = extract_video_thumb(&target, cap_dim, crop_square)?;
+        let b64 = jianmu::base64_encode(&jpg);
+        return Ok(json!({
+            "name": name,
+            "path": target.to_string_lossy(),
+            "mime": "image/jpeg",
+            "size": jpg.len(),
+            "width": img_w,
+            "height": img_h,
+            "duration_secs": dur,
+            "kind": "video",
+            "data_url": format!("data:image/jpeg;base64,{b64}"),
+        }));
+    }
     let md = fs::metadata(&target).map_err(|e| format!("读取元数据失败：{e}"))?;
     if md.len() > MAX_MEDIA_READ_BYTES {
         return Err(format!("图片过大（超过 {} MB）", MAX_MEDIA_READ_BYTES / 1024 / 1024));
     }
     let orig_bytes = fs::read(&target).map_err(|e| format!("读取图片失败：{e}"))?;
-    let cap_dim = max_dim.filter(|&d| d >= 64).unwrap_or(960).clamp(120, 1440);
     let (max_w, max_h) = if crop_square {
         (cap_dim, cap_dim)
     } else if cap_dim >= 960 {

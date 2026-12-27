@@ -25,6 +25,7 @@ mod jianmu_host;
 mod kb;
 mod launch;
 mod media_host;
+mod media_player;
 mod phone_ui;
 mod pinyin;
 mod pty;
@@ -713,6 +714,7 @@ enum Mode {
     Desktop,
     TuiApp(TuiSession),
     Eye,
+    VideoPlayer(media_player::VideoSession),
 }
 
 // ---------------- voice face & raw 565 viewfinder ----------------
@@ -1222,7 +1224,8 @@ impl<'a> Render<'a> {
         let (w, h) = (self.w, self.h);
         let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
 
-        // Unified sleek dark iOS 26 slate toolbar matching WeChat dark TUI keyboard
+        // Unified dark mini-program header: punch-hole-safe `键盘` toggle on left,
+        // centered title, and WeChat mini-program `• ● • | ◉` capsule on top-right.
         let bar_bg = 0x001C_1C1Eu32;
         let bar_div = 0x002C_2C2E;
         let pill_bg = 0x002C_2C2E;
@@ -1243,66 +1246,19 @@ impl<'a> Render<'a> {
             bar_div,
         );
 
-        let top_inset = (strip_h * 34 / 100).min(52);
+        let top_inset = (strip_h * 30 / 100).min(38);
         let usable_h = strip_h.saturating_sub(top_inset);
-        let pill_h = (74.0 * sf).round().min(usable_h.saturating_sub(10) as f32) as usize;
+        let pill_h = (56.0 * sf).round().min(usable_h.saturating_sub(8).max(36) as f32) as usize;
         let pill_y = top_inset + usable_h.saturating_sub(pill_h) / 2;
-        let side_pad = (24.0 * sf) as usize;
-        let back_w = (196.0 * sf).round() as usize;
-        let kb_w = (212.0 * sf).round() as usize;
-
-        let back_rect = phone_ui::Rect {
-            x: side_pad,
-            y: pill_y,
-            w: back_w,
-            h: pill_h,
+        let left_x = if w >= 900 {
+            (124.0 * sf).round() as usize
+        } else {
+            (24.0 * sf).round() as usize
         };
-        phone_ui::fill_glass_rect(
-            pix,
-            self.pitch,
-            w,
-            h,
-            back_rect,
-            pill_h / 2,
-            pill_bg,
-            pill_bg,
-            pill_border,
-            pill_border,
-            255,
-            None,
-        );
-        phone_ui::ui_text_centered(
-            pix,
-            self.pitch,
-            w,
-            h,
-            self.font,
-            (back_rect.x + back_rect.w / 2) as i32,
-            (back_rect.y as f32 + (pill_h as f32 - 26.0 * sf) * 0.44) as i32,
-            "< 返回",
-            26.0 * sf,
-            0,
-            true,
-            ink,
-        );
-
-        phone_ui::ui_text_centered(
-            pix,
-            self.pitch,
-            w,
-            h,
-            self.font,
-            w as i32 / 2,
-            (pill_y as f32 + (pill_h as f32 - 28.0 * sf) * 0.44) as i32,
-            title,
-            28.0 * sf,
-            0,
-            true,
-            ink,
-        );
+        let kb_w = (156.0 * sf).round() as usize;
 
         let kb_rect = phone_ui::Rect {
-            x: w.saturating_sub(side_pad + kb_w),
+            x: left_x,
             y: pill_y,
             w: kb_w,
             h: pill_h,
@@ -1333,13 +1289,31 @@ impl<'a> Render<'a> {
             h,
             self.font,
             (kb_rect.x + kb_rect.w / 2) as i32,
-            (kb_rect.y as f32 + (pill_h as f32 - 26.0 * sf) * 0.44) as i32,
+            (kb_rect.y as f32 + (pill_h as f32 - 22.0 * sf) * 0.44) as i32,
             if kb_visible { "收起键盘" } else { "弹出键盘" },
-            26.0 * sf,
+            22.0 * sf,
             0,
             true,
             kb_ink,
         );
+
+        let row_cy = top_inset + usable_h / 2;
+        phone_ui::ui_text_centered(
+            pix,
+            self.pitch,
+            w,
+            h,
+            self.font,
+            w as i32 / 2,
+            (row_cy as f32 - 13.5 * sf) as i32,
+            title,
+            27.0 * sf,
+            0,
+            true,
+            ink,
+        );
+
+        let _ = diting_host::draw_mini_capsule(pix, self.pitch, w, h, strip_h, sf, true);
     }
 
     fn terminal(
@@ -2105,11 +2079,14 @@ fn main() {
         let buf = &mut canvas[..];
         match &mode {
             Mode::Desktop => {
-                // Calm misty ocean-teal boot backdrop matching iOS 26 Home wallpaper so the legacy
+                // Deep ocean-midnight boot backdrop matching Home wallpaper so the legacy
                 // Safe Shell never flashes before `diting` attaches its first frame (~50ms later).
-                fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x0049_7E94);
+                fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x000A_2138);
             }
             Mode::Eye => r.eye(buf, &voice, &lg),
+            Mode::VideoPlayer(_) => {
+                fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x0000_0000);
+            }
             Mode::TuiApp(sess) => {
                 let cg = term_cell_geom(w, scale);
                 fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, term.canvas_bg());
@@ -2215,6 +2192,8 @@ fn main() {
 
         let mut timeout: libc::c_int = if matches!(mode, Mode::TuiApp(_)) && term.sync_output {
             10
+        } else if matches!(mode, Mode::VideoPlayer(_)) {
+            16
         } else if redraw {
             0
         } else if held.is_some() || power_down.is_some() {
@@ -2570,6 +2549,7 @@ fn main() {
                                             let _ = std::fs::write(VOICE_EYE_CLOSE, "");
                                         }
                                     }
+                                    Mode::VideoPlayer(_) => {}
                                 }
                             }
                             Touch::Tap(x, y) => {
@@ -2683,6 +2663,31 @@ fn main() {
                                             let _ = std::fs::write(VOICE_EYE_CLOSE, "");
                                         }
                                     }
+                                    Mode::VideoPlayer(vid) => {
+                                        match vid.handle_tap(x, y) {
+                                            media_player::VideoTouchOutcome::Close => {
+                                                let ret = vid.return_app.take();
+                                                let prev = std::mem::replace(&mut mode, Mode::Desktop);
+                                                drop(prev);
+                                                if let Some((aid, atitle)) = ret {
+                                                    let _ = diting.open_app(
+                                                        &aid,
+                                                        &atitle,
+                                                        &phone_shell.home_dir,
+                                                        w,
+                                                        h,
+                                                        &phone_shell.cfg,
+                                                    );
+                                                } else {
+                                                    diting.resume_home();
+                                                }
+                                                redraw = true;
+                                            }
+                                            media_player::VideoTouchOutcome::Redraw => {
+                                                redraw = true;
+                                            }
+                                        }
+                                    }
                                 }
                                 }
                             }
@@ -2725,6 +2730,7 @@ fn main() {
                                         }
                                     }
                                     Mode::Eye => {}
+                                    Mode::VideoPlayer(_) => {}
                                 }
                                 }
                             }
@@ -2811,6 +2817,7 @@ fn main() {
                                         }
                                     }
                                     Mode::Eye => {}
+                                    Mode::VideoPlayer(_) => {}
                                 }
                             }
                             Touch::None => {}
@@ -3269,6 +3276,36 @@ fn main() {
                             }
                         }
                     }
+                    diting_host::HostAction::OpenVideo {
+                        path,
+                        title,
+                        return_app,
+                    } => {
+                        diting.close();
+                        match media_player::VideoSession::open(path, title, return_app.clone()) {
+                            Ok(vid) => {
+                                mode = Mode::VideoPlayer(vid);
+                                redraw = true;
+                            }
+                            Err(e) => {
+                                eprintln!("aginx-term: open video failed: {e}");
+                                if let Some((aid, atitle)) = return_app {
+                                    let _ = diting.open_app(
+                                        &aid,
+                                        &atitle,
+                                        &phone_shell.home_dir,
+                                        w,
+                                        h,
+                                        &phone_shell.cfg,
+                                    );
+                                } else {
+                                    diting.resume_home();
+                                }
+                                diting.show_toast(format!("无法播放视频: {e}"));
+                                redraw = true;
+                            }
+                        }
+                    }
                     diting_host::HostAction::ScanInstall { return_app } => {
                         if term_eye.is_none() {
                             diting.close();
@@ -3322,6 +3359,11 @@ fn main() {
             }
         }
 
+        if let Mode::VideoPlayer(ref vid) = mode {
+            if vid.take_dirty() {
+                redraw = true;
+            }
+        }
         let web_ime_now = matches!(mode, Mode::Desktop) && diting.is_active() && diting.ime_active();
         if web_ime_now && !web_ime_was_active {
             // Default Web inputs to full-sentence Chinese Pinyin (user can tap 中/英 anytime)
@@ -3348,7 +3390,7 @@ fn main() {
             let r = Render { font: &font, w, h, pitch };
             let buf = &mut canvas[..];
             let mut direct = false;
-            match &mode {
+            match &mut mode {
                 Mode::Desktop => {
                     let level = if breath_tick <= 16 {
                         breath_tick
@@ -3401,8 +3443,11 @@ fn main() {
                             talk_holding,
                         );
                     } else {
-                        fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x0049_7E94);
+                        fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x000A_2138);
                     }
+                }
+                Mode::VideoPlayer(vid) => {
+                    vid.render(buf, pitch, w, h, &font);
                 }
                 Mode::Eye => {
                     direct = voice.blit_eye_raw(d.back_buf(), pitch, w, h);

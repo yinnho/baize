@@ -27,26 +27,41 @@ pub enum TuiToolbarBtn {
     ToggleKb,
 }
 
-/// Top bar height for native TUI apps (`Claude Code`, `Grok`, `Codex`, `终端`).
-/// Includes a ~50px top safe-area inset on OLED punch-hole screens so `< 返回` and `收起键盘`
-/// clear rounded bezels and the front camera completely.
+/// Top bar height for native TUI mini-programs (`Claude Code`, `Grok`, `Codex`, `终端`).
+/// Matches the WeChat mini-program header height cleanly below Pixel 5's top-left camera hole.
 pub fn tui_toolbar_height(screen_h: usize) -> usize {
-    (screen_h * 64 / 1000).clamp(112, 152)
+    diting_host::top_bar_height(screen_h)
 }
 
-/// Generous thumb-reachable hit zones for TUI top bar pills (`< 返回` on left, `收起键盘`/`弹出键盘` on right).
+/// Hit zones for the unified WeChat-style TUI top bar:
+/// - Left punch-hole-safe `键盘` pill -> `ToggleKb`
+/// - Right capsule `• ● •` half -> `ToggleKb`
+/// - Right capsule `◉` close half -> `Back` (close TUI back to Desktop)
 pub fn tui_toolbar_hit(x: usize, y: usize, w: usize, strip_h: usize) -> Option<TuiToolbarBtn> {
     if y >= strip_h + 24 {
         return None;
     }
-    let side_hit = (w * 28 / 100).clamp(220, 310);
-    if x < side_hit {
-        Some(TuiToolbarBtn::Back)
-    } else if x >= w.saturating_sub(side_hit) {
-        Some(TuiToolbarBtn::ToggleKb)
-    } else {
-        None
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let cap_w = (182.0 * sf).round() as usize;
+    let right_pad = (26.0 * sf).round() as usize;
+    let cap_x = w.saturating_sub(right_pad + cap_w);
+    let cap_mid = cap_x + cap_w / 2;
+    if x >= cap_mid.saturating_sub(4) {
+        return Some(TuiToolbarBtn::Back);
     }
+    if x >= cap_x.saturating_sub(20) {
+        return Some(TuiToolbarBtn::ToggleKb);
+    }
+    let left_x = if w >= 900 {
+        (124.0 * sf).round() as usize
+    } else {
+        (24.0 * sf).round() as usize
+    };
+    let kb_w = (164.0 * sf).round() as usize;
+    if x >= left_x.saturating_sub(20) && x <= left_x + kb_w + 20 {
+        return Some(TuiToolbarBtn::ToggleKb);
+    }
+    None
 }
 
 /// Compute default proxy env vars for native TUI children (e.g. Grok / Codex / git) when
@@ -331,25 +346,18 @@ mod tests {
     }
 
     #[test]
-    fn tui_toolbar_hit_clears_bezel_and_matches_left_right_pills() {
+    fn tui_toolbar_hit_clears_bezel_and_matches_wechat_capsule() {
         let (w, h) = (1080usize, 2340usize); // D14-exempt: fixture panel geometry
         let bar_h = tui_toolbar_height(h);
-        assert!(bar_h >= 140, "OLED toolbar must clear punch-hole camera inset");
-        assert_eq!(tui_toolbar_hit(110, 95, w, bar_h), Some(TuiToolbarBtn::Back));
-        assert_eq!(
-            tui_toolbar_hit(150, bar_h + 10, w, bar_h),
-            Some(TuiToolbarBtn::Back)
-        );
-        assert_eq!(
-            tui_toolbar_hit(960, 95, w, bar_h),
-            Some(TuiToolbarBtn::ToggleKb)
-        );
-        assert_eq!(
-            tui_toolbar_hit(920, bar_h + 10, w, bar_h),
-            Some(TuiToolbarBtn::ToggleKb)
-        );
-        assert_eq!(tui_toolbar_hit(540, 95, w, bar_h), None);
-        assert_eq!(tui_toolbar_hit(110, bar_h + 30, w, bar_h), None);
-        assert_eq!(tui_toolbar_hit(960, bar_h + 30, w, bar_h), None);
+        assert!((100..=114).contains(&bar_h), "bar_h={bar_h}");
+        // Right capsule `◉` closes TUI mini-program
+        assert_eq!(tui_toolbar_hit(1010, 72, w, bar_h), Some(TuiToolbarBtn::Back));
+        // Right capsule `• ● •` and left punch-hole-safe `键盘` pill toggle keyboard
+        assert_eq!(tui_toolbar_hit(910, 72, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
+        assert_eq!(tui_toolbar_hit(200, 72, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
+        // Negative: center title and below-toolbar y must NOT trigger
+        assert_eq!(tui_toolbar_hit(540, 72, w, bar_h), None);
+        assert_eq!(tui_toolbar_hit(1010, bar_h + 30, w, bar_h), None);
+        assert_eq!(tui_toolbar_hit(200, bar_h + 30, w, bar_h), None);
     }
 }

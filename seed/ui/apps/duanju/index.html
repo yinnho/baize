@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>短剧研究</title>
+<style>
+  :root {
+    --dj-bg: #f5f5f7;
+    --dj-card: #ffffff;
+    --dj-ink: #111114;
+    --dj-ink-2: #52525b;
+    --dj-dim: #71717a;
+    --dj-line: #e4e4e7;
+    --dj-green: #07c160;
+    --dj-amber: #d97706;
+    --dj-red: #e5484d;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--dj-bg);
+    color: var(--dj-ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .app { width: 100%; height: 100%; display: flex; flex-direction: column; overflow-y: auto; padding: 28px 30px 64px; gap: 22px; }
+
+  .card {
+    background: var(--dj-card);
+    border-radius: 28px;
+    border: 1px solid var(--dj-line);
+    padding: 30px 30px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .status-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 22px;
+    border-radius: 999px;
+    font-size: 25px;
+    font-weight: 700;
+  }
+  .badge.on { background: rgba(7, 193, 96, 0.14); color: #059669; }
+  .badge.off { background: rgba(217, 119, 6, 0.14); color: #b45309; }
+  .b-dot { width: 12px; height: 12px; border-radius: 999px; background: currentColor; }
+
+  .toggle-btn {
+    height: 76px;
+    padding: 0 34px;
+    border-radius: 999px;
+    font-size: 27px;
+    font-weight: 700;
+    color: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .toggle-btn.start { background: var(--dj-green); }
+  .toggle-btn.stop { background: var(--dj-red); }
+
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .m-box {
+    background: var(--dj-bg);
+    border-radius: 22px;
+    padding: 24px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .m-lbl { font-size: 24px; color: var(--dj-dim); font-weight: 600; }
+  .m-val { font-size: 46px; font-weight: 800; color: var(--dj-ink); }
+
+  .sec-title { font-size: 28px; font-weight: 700; color: var(--dj-ink); }
+  .code-box {
+    background: #14171f;
+    color: #e4e4e7;
+    border-radius: 20px;
+    padding: 22px 24px;
+    font-size: 22px;
+    line-height: 1.56;
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+    max-height: 460px;
+    overflow-y: auto;
+  }
+  .prog-box {
+    font-size: 26px;
+    line-height: 1.62;
+    color: var(--dj-ink-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="card">
+    <div class="status-row">
+      <div class="badge off" id="stBadge"><span class="b-dot"></span><span id="stText">读取中…</span></div>
+      <div class="toggle-btn start" id="btnToggle">开启任务</div>
+    </div>
+    <div class="metrics">
+      <div class="m-box">
+        <div class="m-lbl">研究数据库</div>
+        <div class="m-val" id="mDb">-- MB</div>
+      </div>
+      <div class="m-box">
+        <div class="m-lbl">采集素材</div>
+        <div class="m-val" id="mAssets">-- 份</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="sec-title">最近运行记录</div>
+    <div class="code-box" id="logBox">暂无日志</div>
+  </div>
+
+  <div class="card">
+    <div class="sec-title">研究纲领</div>
+    <div class="prog-box" id="progBox">读取中…</div>
+  </div>
+</div>
+<script>
+(function () {
+  var running = false;
+  function toast(m) { if (window.baize && window.baize.toast) window.baize.toast(m); }
+
+  function render(d) {
+    running = !!(d && d.running);
+    var badge = document.getElementById("stBadge");
+    var txt = document.getElementById("stText");
+    var btn = document.getElementById("btnToggle");
+    badge.className = running ? "badge on" : "badge off";
+    txt.textContent = running ? "后台运行中" : "已暂停（低功耗）";
+    btn.className = running ? "toggle-btn stop" : "toggle-btn start";
+    btn.textContent = running ? "停止研究" : "恢复研究";
+    document.getElementById("mDb").textContent = (d && d.db_mb ? d.db_mb : 0) + " MB";
+    document.getElementById("mAssets").textContent = (d && d.assets_count ? d.assets_count : 0) + " 份";
+    document.getElementById("logBox").textContent = (d && d.recent_log) ? d.recent_log : "（暂无运行日志）";
+    document.getElementById("progBox").textContent = (d && d.program_excerpt) ? d.program_excerpt : "（未找到研究纲领）";
+  }
+
+  function load() {
+    if (!window.baize || !window.baize.flowSnapshot) {
+      render({ running: false, db_mb: 107, assets_count: 14, recent_log: "已按指令暂停短剧研究后台循环。", program_excerpt: "短剧题材追踪与自动化研究。" });
+      return;
+    }
+    window.baize.flowSnapshot("duanju").then(render).catch(function (e) { toast("读取失败：" + e); });
+  }
+
+  document.getElementById("btnToggle").addEventListener("click", function () {
+    if (!window.baize || !window.baize.researchToggle) return;
+    var next = !running;
+    window.baize.researchToggle("duanju", next).then(function () {
+      toast(next ? "已恢复短剧研究" : "已暂停短剧研究");
+      load();
+    }).catch(function (e) { toast("操作失败：" + e); });
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>

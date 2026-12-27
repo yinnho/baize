@@ -75,12 +75,12 @@ pub struct VoiceConfig {
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
-            mode: VoiceMode::Wake,
+            mode: VoiceMode::Ptt,
             wake_words: vec![DEFAULT_WAKE_WORD.to_string()],
             wake_aliases: DEFAULT_BAIZE_ALIASES.iter().map(|s| (*s).to_string()).collect(),
             awake_window_secs: DEFAULT_AWAKE_WINDOW_SECS,
             followup_window_secs: 0,
-            auto_speak: true,
+            auto_speak: false,
             asr_provider: "auto".to_string(),
             asr_url: String::new(),
             asr_model: String::new(),
@@ -145,8 +145,8 @@ impl VoiceConfig {
             .unwrap_or_default();
 
         let mode = match raw.mode.as_deref().map(str::trim) {
-            Some("ptt") | Some("manual") => VoiceMode::Ptt,
-            _ => VoiceMode::Wake,
+            Some("wake") | Some("handsfree") => VoiceMode::Wake,
+            _ => VoiceMode::Ptt,
         };
 
         let mut wake_words: Vec<String> = raw
@@ -891,10 +891,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("ui")).unwrap();
 
-        // 1. No voice.toml, theme.toml has custom persona_label -> falls back to persona_label
+        // 1. No voice.toml -> defaults to low-power Ptt (no continuous mic wake-word loop)
         fs::write(dir.join("ui/theme.toml"), "persona_label = \"小星\"\n").unwrap();
         let cfg = VoiceConfig::load(&dir);
-        assert_eq!(cfg.mode, VoiceMode::Wake);
+        assert_eq!(cfg.mode, VoiceMode::Ptt);
         assert_eq!(cfg.primary_wake_word(), "小星");
 
         // 2. Explicit voice.toml overrides mode, wake_words, aliases, awake_window_secs

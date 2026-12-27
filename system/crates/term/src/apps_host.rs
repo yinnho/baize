@@ -157,106 +157,194 @@ pub fn try_prepare_tui_app(
     }))
 }
 
-/// Discover all installed desktop apps under `<home_dir>/ui/apps/<id>/`, pinned core-first then newest-first.
-pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
-    let apps_dir = home_dir.join("ui/apps");
-    let Ok(rd) = std::fs::read_dir(&apps_dir) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<(SystemTime, String, Value)> = Vec::new();
-    for entry in rd.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
-            continue;
-        };
-        if !is_valid_app_id(&id) {
-            continue;
-        }
-        let meta_path = dir.join("app.json");
-        let meta: Value = std::fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Value::Null);
-        let author = meta
-            .get("author")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("");
-        let version = meta
-            .get("version")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
+/// Resolve mini-program entry `(entry_html, app_root)` across both:
+/// 1. `<home_dir>/ui/apps/<id>/index.html` (micro-apps & core apps)
+/// 2. `<home_dir>/workflows/<id>/ui/index.html` (D17 Flow mini-programs)
+pub fn resolve_app_entry(home_dir: &Path, app_id: &str) -> Option<(PathBuf, PathBuf)> {
+    if !is_valid_app_id(app_id) {
+        return None;
+    }
+    let ui_root = home_dir.join("ui/apps").join(app_id);
+    let ui_entry = ui_root.join("index.html");
+    if ui_entry.is_file() {
+        return Some((ui_entry, ui_root));
+    }
+    let wf_root = home_dir.join("workflows").join(app_id).join("ui");
+    let wf_entry = wf_root.join("index.html");
+    if wf_entry.is_file() {
+        return Some((wf_entry, wf_root));
+    }
+    None
+}
 
-        if let Some(spec) = parse_tui_app_spec(&id, &meta) {
-            let mtime = std::fs::metadata(&meta_path)
+/// Discover all installed desktop mini-programs under BOTH `<home_dir>/ui/apps/<id>/`
+/// and `<home_dir>/workflows/<id>/ui/index.html`, pinned core-first then newest-first.
+pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
+    let mut rows: Vec<(SystemTime, String, Value)> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    let apps_dir = home_dir.join("ui/apps");
+    if let Ok(rd) = std::fs::read_dir(&apps_dir) {
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if !is_valid_app_id(&id) {
+                continue;
+            }
+            let meta_path = dir.join("app.json");
+            let meta: Value = std::fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(Value::Null);
+            let author = meta
+                .get("author")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let version = meta
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+
+            if let Some(spec) = parse_tui_app_spec(&id, &meta) {
+                let mtime = std::fs::metadata(&meta_path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                seen_ids.insert(id.clone());
+                rows.push((
+                    mtime,
+                    id.clone(),
+                    json!({
+                        "id": id,
+                        "title": spec.title,
+                        "kind": "tui",
+                        "icon": spec.icon,
+                        "author": author,
+                        "version": version,
+                    }),
+                ));
+                continue;
+            }
+
+            let index = dir.join("index.html");
+            if !index.is_file() {
+                continue;
+            }
+            let mtime = std::fs::metadata(&index)
                 .and_then(|m| m.modified())
                 .unwrap_or(UNIX_EPOCH);
+            let title = meta
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| extract_html_title(&index))
+                .unwrap_or_else(|| id.clone());
+            let icon = meta
+                .get("icon")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id);
+            let kind = meta
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .filter(|&k| k == "flow")
+                .unwrap_or("web");
+            seen_ids.insert(id.clone());
             rows.push((
                 mtime,
                 id.clone(),
                 json!({
                     "id": id,
-                    "title": spec.title,
-                    "kind": "tui",
-                    "icon": spec.icon,
+                    "title": title,
+                    "kind": kind,
+                    "icon": icon,
                     "author": author,
                     "version": version,
+                    "system": crate::jianmu_host::is_protected_core_app(&id),
                 }),
             ));
-            continue;
         }
-
-        let index = dir.join("index.html");
-        if !index.is_file() {
-            continue;
-        }
-        let mtime = std::fs::metadata(&index)
-            .and_then(|m| m.modified())
-            .unwrap_or(UNIX_EPOCH);
-        let title = meta
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| extract_html_title(&index))
-            .unwrap_or_else(|| id.clone());
-        let icon = meta
-            .get("icon")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&id);
-        rows.push((
-            mtime,
-            id.clone(),
-            json!({
-                "id": id,
-                "title": title,
-                "kind": "web",
-                "icon": icon,
-                "author": author,
-                "version": version,
-                "system": crate::jianmu_host::is_protected_core_app(&id),
-            }),
-        ));
     }
+
+    // Also auto-discover D17 Flow mini-programs under `<home_dir>/workflows/<id>/ui/index.html`
+    let wf_dir = home_dir.join("workflows");
+    if let Ok(rd) = std::fs::read_dir(&wf_dir) {
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if !is_valid_app_id(&id) || seen_ids.contains(&id) {
+                continue;
+            }
+            let ui_dir = dir.join("ui");
+            let index = ui_dir.join("index.html");
+            if !index.is_file() {
+                continue;
+            }
+            let meta: Value = std::fs::read_to_string(ui_dir.join("app.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(Value::Null);
+            let mtime = std::fs::metadata(&index)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let title = meta
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| extract_html_title(&index))
+                .unwrap_or_else(|| id.clone());
+            let icon = meta
+                .get("icon")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id);
+            rows.push((
+                mtime,
+                id.clone(),
+                json!({
+                    "id": id,
+                    "title": title,
+                    "kind": "flow",
+                    "icon": icon,
+                    "author": "白泽 Flow",
+                    "version": "",
+                    "system": false,
+                }),
+            ));
+        }
+    }
+
     let core_rank = |id: &str| -> u8 {
         match id {
             "jianmu" => 0,
             "camera" => 1,
             "photos" => 2,
             "files" => 3,
-            "grok" => 4,
-            "claude" => 5,
-            "codex" => 6,
-            "terminal" => 7,
-            _ => 9,
+            "morning-report" => 4,
+            "duanju" => 5,
+            "grok" => 6,
+            "claude" => 7,
+            "codex" => 8,
+            "terminal" => 9,
+            _ => 12,
         }
     };
     rows.sort_by(|a, b| {
@@ -266,6 +354,105 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
             .then_with(|| a.1.cmp(&b.1))
     });
     rows.into_iter().map(|(_, _, v)| v).collect()
+}
+
+/// Read-only live status & output snapshot for built-in Flow mini-programs (`morning-report`, `duanju`).
+pub fn flow_snapshot(home_dir: &Path, flow_id: &str) -> Result<Value, String> {
+    match flow_id.trim() {
+        "morning-report" => {
+            let out_dir = home_dir.join("workflows/morning-report/output");
+            let mut items: Vec<(SystemTime, String, String)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&out_dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let mt = std::fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    let content = std::fs::read_to_string(&p).unwrap_or_default();
+                    let trimmed: String = content.chars().take(6000).collect();
+                    items.push((mt, name, trimmed));
+                }
+            }
+            items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            let reports: Vec<Value> = items
+                .into_iter()
+                .take(10)
+                .map(|(mt, name, content)| {
+                    let ts = mt.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    json!({ "name": name, "ts": ts, "content": content })
+                })
+                .collect();
+            Ok(json!({ "flow": "morning-report", "reports": reports }))
+        }
+        "duanju" => {
+            let dir = home_dir.join("research/duanju");
+            let active = dir.join("program.md").is_file();
+            let paused = dir.join("program.md.off").is_file();
+            let assets_count = std::fs::read_dir(dir.join("assets"))
+                .map(|rd| rd.flatten().count())
+                .unwrap_or(0);
+            let db_mb = std::fs::metadata(dir.join("duanju.db"))
+                .map(|m| m.len() / (1024 * 1024))
+                .unwrap_or(0);
+            let log_raw = std::fs::read_to_string(home_dir.join("research/logs/duanju.log"))
+                .unwrap_or_default();
+            let tail: Vec<&str> = log_raw
+                .lines()
+                .rev()
+                .take(24)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let program_excerpt: String = std::fs::read_to_string(if active {
+                dir.join("program.md")
+            } else {
+                dir.join("program.md.off")
+            })
+            .unwrap_or_default()
+            .chars()
+            .take(1200)
+            .collect();
+            Ok(json!({
+                "flow": "duanju",
+                "running": active,
+                "paused": !active && paused,
+                "assets_count": assets_count,
+                "db_mb": db_mb,
+                "recent_log": tail.join("\n"),
+                "program_excerpt": program_excerpt,
+            }))
+        }
+        other => Err(format!("未知 Flow: {other}")),
+    }
+}
+
+/// Safely pause or resume a `/home/research/<name>/` loop by renaming `program.md` <-> `program.md.off`.
+pub fn toggle_research(home_dir: &Path, name: &str, enabled: bool) -> Result<Value, String> {
+    if !is_valid_app_id(name) {
+        return Err("非法研究名".into());
+    }
+    let dir = home_dir.join("research").join(name);
+    if !dir.is_dir() {
+        return Err(format!("未找到研究目录: {name}"));
+    }
+    let on_p = dir.join("program.md");
+    let off_p = dir.join("program.md.off");
+    if enabled {
+        if !on_p.is_file() && off_p.is_file() {
+            std::fs::rename(&off_p, &on_p).map_err(|e| format!("启用失败: {e}"))?;
+        }
+    } else if on_p.is_file() {
+        std::fs::rename(&on_p, &off_p).map_err(|e| format!("停用失败: {e}"))?;
+    }
+    Ok(json!({ "ok": true, "name": name, "running": on_p.is_file() }))
 }
 
 /// Strictly jailed uninstall: ONLY deletes `<home_dir>/ui/apps/<id>` after verifying canonical

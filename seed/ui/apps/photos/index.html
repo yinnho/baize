@@ -25,7 +25,6 @@
   }
   .app { width: 100%; height: 100%; display: flex; flex-direction: column; background: var(--ph-bg); position: relative; }
 
-  /* Seamless Large Title Header below dividerless #FFFFFF status bar */
   .ph-head {
     padding: 8px 34px 20px;
     background: var(--ph-bg);
@@ -63,7 +62,7 @@
 
   .grid-scroll { flex: 1; min-height: 0; overflow-y: auto; background: var(--ph-bg); padding-bottom: 186px; }
   .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; background: var(--ph-bg); }
-  .tile { position: relative; width: 100%; height: 356px; overflow: hidden; background: var(--ph-surface); }
+  .tile { position: relative; width: 100%; height: 356px; overflow: hidden; background: #1c1c1e; }
   .tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .tile-src {
     position: absolute;
@@ -71,10 +70,25 @@
     bottom: 12px;
     padding: 4px 13px;
     border-radius: 999px;
-    background: rgba(17, 17, 20, 0.56);
+    background: rgba(17, 17, 20, 0.62);
     color: #ffffff;
     font-size: 20px;
     font-weight: 600;
+  }
+  .tile-play {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 84px;
+    height: 84px;
+    margin-left: -42px;
+    margin-top: -42px;
+    border-radius: 999px;
+    background: rgba(17, 17, 20, 0.62);
+    border: 2.5px solid rgba(255, 255, 255, 0.88);
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
   .empty {
     margin: 96px 36px;
@@ -103,16 +117,16 @@
     justify-content: center;
   }
 
-  /* Floating Bottom Pill Bar */
+  /* Floating Bottom Pill Bar (4 tabs: 图库 / 视频 / 相机 / 建木) */
   .float-bar {
     position: fixed;
-    left: 32px;
-    right: 32px;
+    left: 28px;
+    right: 28px;
     bottom: 32px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 18px;
+    gap: 16px;
     z-index: 40;
     pointer-events: none;
   }
@@ -126,7 +140,7 @@
     border: 1.5px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 12px 28px rgba(0, 0, 0, 0.08);
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 6px;
   }
   .f-tab {
@@ -137,23 +151,10 @@
     justify-content: center;
     gap: 4px;
     color: #2c2c2e;
-    font-size: 23px;
+    font-size: 22px;
     font-weight: 600;
   }
   .f-tab.on { background: rgba(0, 122, 255, 0.12); color: var(--ph-blue); }
-  .float-action {
-    pointer-events: auto;
-    width: 118px;
-    height: 118px;
-    border-radius: 999px;
-    background: rgba(248, 248, 251, 0.96);
-    border: 1.5px solid rgba(0, 0, 0, 0.08);
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.08);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
 
   /* Fullscreen Photo Viewer */
   .viewer { display: none; position: fixed; inset: 0; background: #000000; flex-direction: column; z-index: 60; }
@@ -210,7 +211,7 @@
   <div class="ph-head">
     <div class="ph-title-col">
       <div class="ph-title">图库</div>
-      <div class="ph-sub" id="subLine">正在加载照片…</div>
+      <div class="ph-sub" id="subLine">正在加载媒体…</div>
     </div>
     <div class="ph-head-acts">
       <div class="ph-circle" id="btnRefresh">
@@ -228,13 +229,9 @@
   <div class="float-bar">
     <div class="float-pill" id="filters">
       <div class="f-tab on" data-src="all" id="ftabAll"></div>
+      <div class="f-tab" data-src="视频" id="ftabVid"></div>
       <div class="f-tab" data-src="相机" id="ftabCam"></div>
       <div class="f-tab" data-src="建木" id="ftabJm"></div>
-    </div>
-    <div class="float-action" id="btnFloatJm">
-      <svg width="42" height="42" viewBox="0 0 24 24" fill="none">
-        <path d="M4 6.5 C4 5.1 5.1 4 6.5 4 L17.5 4 C18.9 4 20 5.1 20 6.5 L20 14.5 C20 15.9 18.9 17 17.5 17 L10.2 17 L6 20.2 L6 17 C4.9 17 4 15.9 4 14.5 Z" stroke="#1c1c1e" stroke-width="2" stroke-linejoin="round"/>
-      </svg>
     </div>
   </div>
 </div>
@@ -265,6 +262,12 @@
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
     return (n / (1024 * 1024)).toFixed(2) + " MB";
   }
+  function fmtDur(secs) {
+    var s = Math.max(0, Number(secs || 0));
+    var m = Math.floor(s / 60);
+    var r = Math.floor(s % 60);
+    return m + ":" + (r < 10 ? "0" : "") + r;
+  }
   function fmtDateFull(ts) {
     if (!ts) return "今天";
     var d = new Date((ts + 8 * 3600) * 1000);
@@ -293,19 +296,29 @@
   }
 
   function render() {
-    shownPhotos = allPhotos.filter(function (p) { return curFilter === "all" || p.source === curFilter; });
+    shownPhotos = allPhotos.filter(function (p) {
+      if (curFilter === "all") return true;
+      if (curFilter === "视频") return p.kind === "video";
+      return p.source === curFilter;
+    });
+    var vidCount = shownPhotos.filter(function (p) { return p.kind === "video"; }).length;
     var latestDate = (shownPhotos.length > 0 && shownPhotos[0].mtime) ? fmtDateFull(shownPhotos[0].mtime) : "本机相册";
-    document.getElementById("subLine").textContent = latestDate + " · 共 " + shownPhotos.length + " 张";
+    document.getElementById("subLine").textContent = vidCount > 0
+      ? (latestDate + " · " + shownPhotos.length + " 项（" + vidCount + " 个视频）")
+      : (latestDate + " · 共 " + shownPhotos.length + " 张");
     var box = document.getElementById("gridScroll");
     resetThumbQueue();
     if (shownPhotos.length === 0) {
-      box.innerHTML = '<div class="empty"><div class="empty-title">暂无照片</div><div class="empty-desc">用「相机」拍照，或在「建木」聊天图片上点「保存到相册」，照片就会整洁归档到这里。</div><div class="cta-btn" data-empty-act="camera">打开相机</div></div>';
+      box.innerHTML = '<div class="empty"><div class="empty-title">' + (curFilter === "视频" ? "暂无视频" : "暂无照片") + '</div><div class="empty-desc">用「相机」拍照、放入 MP4 视频，或在「建木」聊天图片上点「保存到相册」，内容就会整洁归档到这里。</div><div class="cta-btn" data-empty-act="camera">打开相机</div></div>';
       return;
     }
     var parts = ['<div class="grid">'];
     for (var i = 0; i < shownPhotos.length; i++) {
-      var p = shownPhotos[i], imgId = "ph_img_" + i;
-      parts.push('<div class="tile" data-idx="' + i + '"><img id="' + imgId + '" alt="' + esc(p.name) + '" />' + (p.source ? ('<div class="tile-src">' + esc(p.source) + '</div>') : '') + '</div>');
+      var p = shownPhotos[i], imgId = "ph_img_" + i, isVid = p.kind === "video";
+      var badge = isVid
+        ? ('<div class="tile-play"><svg width="34" height="34" viewBox="0 0 24 24" fill="none"><polygon points="8,5 20,12 8,19" fill="#ffffff"/></svg></div><div class="tile-src">' + esc(fmtDur(p.duration_secs)) + '</div>')
+        : (p.source ? ('<div class="tile-src">' + esc(p.source) + '</div>') : '');
+      parts.push('<div class="tile" data-idx="' + i + '"><img id="' + imgId + '" alt="' + esc(p.name) + '" />' + badge + '</div>');
       thumbQueue.push({ id: imgId, path: p.path });
     }
     parts.push('</div>');
@@ -322,7 +335,13 @@
     stage.innerHTML = '<img style="width:' + Math.max(1, Math.round(iw * scale)) + 'px;height:' + Math.max(1, Math.round(ih * scale)) + 'px;display:block" src="' + item.url + '" />';
   }
 
-  function openViewer(p) {
+  function openItem(p) {
+    if (p.kind === "video") {
+      if (window.baize && window.baize.playVideo) {
+        window.baize.playVideo(p.path, p.name).catch(function (e) { toast("播放失败：" + e); });
+      }
+      return;
+    }
     curPhoto = p; delArmed = false;
     document.getElementById("btnDelPhoto").textContent = "删除";
     document.getElementById("vName").textContent = p.name;
@@ -352,15 +371,18 @@
 
   function renderTabs() {
     var cAll = curFilter === "all" ? "#007aff" : "#2c2c2e";
+    var cVid = curFilter === "视频" ? "#007aff" : "#2c2c2e";
     var cCam = curFilter === "相机" ? "#007aff" : "#2c2c2e";
     var cJm = curFilter === "建木" ? "#007aff" : "#2c2c2e";
-    var eAll = document.getElementById("ftabAll"), eCam = document.getElementById("ftabCam"), eJm = document.getElementById("ftabJm");
+    var eAll = document.getElementById("ftabAll"), eVid = document.getElementById("ftabVid"), eCam = document.getElementById("ftabCam"), eJm = document.getElementById("ftabJm");
     eAll.className = curFilter === "all" ? "f-tab on" : "f-tab";
+    eVid.className = curFilter === "视频" ? "f-tab on" : "f-tab";
     eCam.className = curFilter === "相机" ? "f-tab on" : "f-tab";
     eJm.className = curFilter === "建木" ? "f-tab on" : "f-tab";
-    eAll.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><rect x="3" y="4.5" width="18" height="15" rx="3" stroke="' + cAll + '" stroke-width="2"/><circle cx="8.5" cy="9.5" r="1.6" fill="' + cAll + '"/><path d="M4 17 L9.5 12 L14 15.5 L16.8 13 L20 17" stroke="' + cAll + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>图库</span>';
-    eCam.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><rect x="3" y="6.5" width="18" height="13" rx="3" stroke="' + cCam + '" stroke-width="2"/><circle cx="12" cy="13" r="3.4" stroke="' + cCam + '" stroke-width="2"/><path d="M8.5 6.5 L10 4.2 L14 4.2 L15.5 6.5" stroke="' + cCam + '" stroke-width="1.9" stroke-linejoin="round"/></svg><span>相机</span>';
-    eJm.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><rect x="4" y="5" width="16" height="4" rx="1.8" stroke="' + cJm + '" stroke-width="1.9"/><rect x="4" y="10.5" width="16" height="9" rx="2.2" stroke="' + cJm + '" stroke-width="1.9"/></svg><span>建木存图</span>';
+    eAll.innerHTML = '<svg width="32" height="32" viewBox="0 0 24 24" fill="none"><rect x="3" y="4.5" width="18" height="15" rx="3" stroke="' + cAll + '" stroke-width="2"/><circle cx="8.5" cy="9.5" r="1.6" fill="' + cAll + '"/><path d="M4 17 L9.5 12 L14 15.5 L16.8 13 L20 17" stroke="' + cAll + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>图库</span>';
+    eVid.innerHTML = '<svg width="32" height="32" viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="3" stroke="' + cVid + '" stroke-width="2"/><polygon points="10,9 16,12 10,15" fill="' + cVid + '"/></svg><span>视频</span>';
+    eCam.innerHTML = '<svg width="32" height="32" viewBox="0 0 24 24" fill="none"><rect x="3" y="6.5" width="18" height="13" rx="3" stroke="' + cCam + '" stroke-width="2"/><circle cx="12" cy="13" r="3.4" stroke="' + cCam + '" stroke-width="2"/><path d="M8.5 6.5 L10 4.2 L14 4.2 L15.5 6.5" stroke="' + cCam + '" stroke-width="1.9" stroke-linejoin="round"/></svg><span>相机</span>';
+    eJm.innerHTML = '<svg width="32" height="32" viewBox="0 0 24 24" fill="none"><rect x="4" y="5" width="16" height="4" rx="1.8" stroke="' + cJm + '" stroke-width="1.9"/><rect x="4" y="10.5" width="16" height="9" rx="2.2" stroke="' + cJm + '" stroke-width="1.9"/></svg><span>建木</span>';
   }
 
   document.getElementById("gridScroll").addEventListener("click", function (e) {
@@ -369,7 +391,7 @@
     var tile = e.target && e.target.closest ? e.target.closest(".tile") : null;
     if (!tile) return;
     var idx = parseInt(tile.getAttribute("data-idx") || "-1", 10);
-    if (idx >= 0 && shownPhotos[idx]) openViewer(shownPhotos[idx]);
+    if (idx >= 0 && shownPhotos[idx]) openItem(shownPhotos[idx]);
   });
   document.getElementById("filters").addEventListener("click", function (e) {
     var tab = e.target && e.target.closest ? e.target.closest(".f-tab") : null;
@@ -379,7 +401,6 @@
   });
   document.getElementById("btnRefresh").addEventListener("click", refresh);
   document.getElementById("btnOpenCam").addEventListener("click", function () { if (window.baize) window.baize.openApp("camera", "相机"); });
-  document.getElementById("btnFloatJm").addEventListener("click", function () { if (window.baize) window.baize.openApp("jianmu", "建木"); });
   document.getElementById("btnCloseViewer").addEventListener("click", function () { document.getElementById("viewer").className = "viewer"; });
   document.getElementById("btnAskBaize").addEventListener("click", function () {
     if (!curPhoto || !window.baize) return;

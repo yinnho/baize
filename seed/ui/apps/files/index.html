@@ -12,6 +12,7 @@
     --fl-ink-2: #6e6e73;
     --fl-dim: #8e8e93;
     --fl-blue: #007aff;
+    --fl-green: #07c160;
     --fl-red: #ff3b30;
     --fl-hairline: #e5e5ea;
   }
@@ -26,7 +27,6 @@
   }
   .app { width: 100%; height: 100%; display: flex; flex-direction: column; background: var(--fl-bg); position: relative; }
 
-  /* Seamless Large Title Header (zero raw Unix paths, zero fake search bar) */
   .fl-head {
     padding: 8px 34px 22px;
     background: var(--fl-bg);
@@ -62,7 +62,36 @@
     justify-content: center;
   }
 
-  /* 3-Column Tactile Paper-Card Document Grid */
+  /* Inline Audio Now-Playing Bar */
+  .audio-bar {
+    display: none;
+    margin: 0 32px 14px;
+    padding: 18px 24px;
+    border-radius: 26px;
+    background: #14171f;
+    color: #ffffff;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-shrink: 0;
+  }
+  .audio-bar.show { display: flex; }
+  .audio-title { font-size: 26px; font-weight: 600; color: #ffffff; overflow: hidden; white-space: nowrap; flex: 1; }
+  .audio-btns { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+  .ab-btn {
+    height: 60px;
+    padding: 0 24px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    font-size: 24px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ab-btn.play { background: var(--fl-green); }
+
   .list-scroll { flex: 1; min-height: 0; overflow-y: auto; background: var(--fl-bg); padding: 14px 32px 190px; }
   .doc-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 42px 26px; align-items: start; }
   .doc-item { display: flex; flex-direction: column; align-items: center; width: 100%; }
@@ -95,6 +124,7 @@
   .paper-banner.sheet { background: #34c759; }
   .paper-banner.credential { background: #f59e0b; }
   .paper-banner.code { background: #6366f1; }
+  .paper-banner.media { background: #8b5cf6; }
   .paper-lines { display: flex; flex-direction: column; gap: 13px; padding: 8px 4px; }
   .pl { height: 9px; border-radius: 999px; background: #edeef2; width: 100%; }
   .pl.m { width: 80%; }
@@ -142,7 +172,6 @@
     justify-content: center;
   }
 
-  /* Floating Bottom Category Bar */
   .float-pill {
     position: fixed;
     left: 36px;
@@ -172,7 +201,6 @@
   }
   .f-tab.on { background: rgba(0, 122, 255, 0.12); color: var(--fl-blue); }
 
-  /* Preview & Agent Handoff Sheet */
   .modal { display: none; position: fixed; inset: 0; background: var(--fl-bg); flex-direction: column; z-index: 60; }
   .modal.open { display: flex; }
   .m-top {
@@ -211,6 +239,18 @@
     gap: 12px;
     flex-shrink: 0;
   }
+  .media-play-btn {
+    display: none;
+    height: 90px;
+    border-radius: 999px;
+    background: var(--fl-green);
+    color: #ffffff;
+    font-size: 30px;
+    font-weight: 700;
+    align-items: center;
+    justify-content: center;
+  }
+  .media-play-btn.show { display: flex; }
   .preset-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .p-btn {
     height: 84px;
@@ -257,6 +297,14 @@
     </div>
   </div>
 
+  <div class="audio-bar" id="audioBar">
+    <div class="audio-title" id="audioTitle">正在播放音频</div>
+    <div class="audio-btns">
+      <div class="ab-btn play" id="btnAudioToggle">暂停</div>
+      <div class="ab-btn" id="btnAudioStop">停止</div>
+    </div>
+  </div>
+
   <div class="list-scroll" id="listScroll"></div>
 
   <div class="float-pill" id="filters">
@@ -274,6 +322,7 @@
   </div>
   <div class="m-body" id="mBody">读取中…</div>
   <div class="m-foot">
+    <div class="media-play-btn" id="btnPlayMedia">播放媒体</div>
     <div class="preset-row">
       <div class="p-btn" id="btnConfigCred">交给白泽配置凭证</div>
       <div class="p-btn sub" id="btnAnalyzeFile">交给白泽分析总结</div>
@@ -288,6 +337,7 @@
 <script>
 (function () {
   var allFiles = [], shownFiles = [], curCat = "all", curFile = null, delArmed = false;
+  var audioPaused = false;
   var CAT_NAMES = { credential: "凭证", doc: "文档", code: "代码", image: "图片", archive: "归档", other: "文件" };
 
   function toast(m) { if (window.baize && window.baize.toast) window.baize.toast(m); }
@@ -296,13 +346,14 @@
     var dot = String(name || "").lastIndexOf(".");
     return (dot < 0 || dot >= name.length - 1) ? "FILE" : name.slice(dot + 1, dot + 5).toUpperCase();
   }
-  function iconClass(name, cat) {
-    var l = String(name || "").toLowerCase();
+  function iconClass(f) {
+    if (f.is_video || f.is_audio) return "media";
+    var l = String(f.name || "").toLowerCase();
     if (l.endsWith(".pdf")) return "pdf";
     if (l.endsWith(".xls") || l.endsWith(".xlsx") || l.endsWith(".csv")) return "sheet";
-    if (cat === "credential") return "credential";
-    if (cat === "doc") return "doc";
-    if (cat === "code") return "code";
+    if (f.category === "credential") return "credential";
+    if (f.category === "doc") return "doc";
+    if (f.category === "code") return "code";
     return "";
   }
   function fmtSize(n) {
@@ -317,24 +368,37 @@
     return (d.getUTCMonth() + 1) + "/" + d.getUTCDate();
   }
 
+  function renderAudioBar(st) {
+    var bar = document.getElementById("audioBar");
+    if (st && st.playing) {
+      audioPaused = !!st.paused;
+      document.getElementById("audioTitle").textContent = (audioPaused ? "已暂停 · " : "正在播放 · ") + (st.title || "音频");
+      document.getElementById("btnAudioToggle").textContent = audioPaused ? "继续" : "暂停";
+      bar.className = "audio-bar show";
+    } else {
+      bar.className = "audio-bar";
+    }
+  }
+
   function render() {
     shownFiles = allFiles.filter(function (f) { return curCat === "all" || f.category === curCat; });
     var catHint = curCat === "all" ? "全部归档" : (CAT_NAMES[curCat] || "文件");
     document.getElementById("subLine").textContent = catHint + " · 共 " + shownFiles.length + " 份";
     var box = document.getElementById("listScroll");
     if (shownFiles.length === 0) {
-      box.innerHTML = '<div class="empty"><div class="empty-title">暂无文件</div><div class="empty-desc">在「建木」聊天文件卡片上点「另存到文件」，重要文档与凭证就会整洁归档到这里。</div><div class="cta-btn" data-empty-act="jianmu">打开建木</div></div>';
+      box.innerHTML = '<div class="empty"><div class="empty-title">暂无文件</div><div class="empty-desc">在「建木」聊天文件卡片上点「另存到文件」，文档、音视频与凭证就会整洁归档到这里。</div><div class="cta-btn" data-empty-act="jianmu">打开建木</div></div>';
       return;
     }
     var parts = ['<div class="doc-grid">'];
     for (var i = 0; i < shownFiles.length; i++) {
-      var f = shownFiles[i], cls = iconClass(f.name, f.category), ext = extOf(f.name);
+      var f = shownFiles[i], cls = iconClass(f), ext = extOf(f.name);
+      var footCat = f.is_video ? "视频" : (f.is_audio ? "音频" : (CAT_NAMES[f.category] || "文件"));
       parts.push(
         '<div class="doc-item" data-idx="' + i + '">' +
           '<div class="paper-card">' +
             '<div class="paper-banner ' + cls + '">' + esc(ext) + '</div>' +
             '<div class="paper-lines"><div class="pl"></div><div class="pl m"></div><div class="pl"></div><div class="pl s"></div></div>' +
-            '<div class="paper-foot"><span>' + esc(CAT_NAMES[f.category] || "文件") + '</span><span>' + esc(fmtSize(f.size)) + '</span></div>' +
+            '<div class="paper-foot"><span>' + esc(footCat) + '</span><span>' + esc(fmtSize(f.size)) + '</span></div>' +
           '</div>' +
           '<div class="doc-name">' + esc(f.name) + '</div>' +
           '<div class="doc-meta">' + esc(fmtDateShort(f.mtime)) + '</div>' +
@@ -349,10 +413,24 @@
     curFile = f; delArmed = false;
     document.getElementById("btnDelFile").textContent = "删除";
     document.getElementById("mName").textContent = f.name;
-    document.getElementById("mMeta").textContent = (CAT_NAMES[f.category] || "文件") + " · " + fmtSize(f.size);
+    document.getElementById("mMeta").textContent = (f.is_video ? "视频" : (f.is_audio ? "音频" : (CAT_NAMES[f.category] || "文件"))) + " · " + fmtSize(f.size);
+    var playBtn = document.getElementById("btnPlayMedia");
+    if (f.is_video) {
+      playBtn.textContent = "全屏播放视频";
+      playBtn.className = "media-play-btn show";
+    } else if (f.is_audio) {
+      playBtn.textContent = "播放音频";
+      playBtn.className = "media-play-btn show";
+    } else {
+      playBtn.className = "media-play-btn";
+    }
     var body = document.getElementById("mBody");
     body.textContent = "正在读取文件内容…";
     document.getElementById("modal").className = "modal open";
+    if (f.is_video || f.is_audio) {
+      body.textContent = (f.is_video ? "MP4/MOV 视频文件：" : "本机音频文件：") + f.name + "\n大小：" + fmtSize(f.size) + "\n\n点下方绿色按钮即可原生流畅播放。";
+      return;
+    }
     window.baize.filePreview(f.path).then(function (r) {
       if (!r) return;
       if (r.kind === "image" && r.data_url) body.innerHTML = '<img src="' + r.data_url + '" />';
@@ -374,6 +452,9 @@
       allFiles = (r && Array.isArray(r.files)) ? r.files : [];
       render();
     }).catch(function () {});
+    if (window.baize.audioStatus) {
+      window.baize.audioStatus().then(renderAudioBar).catch(function () {});
+    }
   }
 
   function renderTabs() {
@@ -409,6 +490,25 @@
   document.getElementById("btnRefresh").addEventListener("click", refresh);
   document.getElementById("btnOpenJm").addEventListener("click", function () { if (window.baize) window.baize.openApp("jianmu", "建木"); });
   document.getElementById("btnCloseModal").addEventListener("click", function () { document.getElementById("modal").className = "modal"; });
+  document.getElementById("btnPlayMedia").addEventListener("click", function () {
+    if (!curFile || !window.baize) return;
+    if (curFile.is_video && window.baize.playVideo) {
+      window.baize.playVideo(curFile.path, curFile.name).catch(function (e) { toast("播放失败：" + e); });
+    } else if (curFile.is_audio && window.baize.audioPlay) {
+      window.baize.audioPlay(curFile.path, curFile.name).then(function (st) {
+        document.getElementById("modal").className = "modal";
+        renderAudioBar(st);
+      }).catch(function (e) { toast("音频播放失败：" + e); });
+    }
+  });
+  document.getElementById("btnAudioToggle").addEventListener("click", function () {
+    if (!window.baize || !window.baize.audioPause) return;
+    window.baize.audioPause(!audioPaused).then(renderAudioBar).catch(function () {});
+  });
+  document.getElementById("btnAudioStop").addEventListener("click", function () {
+    if (!window.baize || !window.baize.audioStop) return;
+    window.baize.audioStop().then(function () { renderAudioBar({ playing: false }); }).catch(function () {});
+  });
   document.getElementById("btnConfigCred").addEventListener("click", function () { sendToBaize("请检查这份凭证或配置文件，核实格式并帮我安全配置到对应工具中（勿泄露密钥内容）"); });
   document.getElementById("btnAnalyzeFile").addEventListener("click", function () { sendToBaize("请阅读并总结这份文件的核心内容与可用操作"); });
   document.getElementById("btnSendWx").addEventListener("click", function () {

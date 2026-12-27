@@ -1,17 +1,18 @@
 //! `baize` → `diting` UI Compositor Host (`docs/DITING-UI-CONTRACT.md` + M3 Web Desktop).
 //!
-//! `aginx-term` permanently retains DRM Master, `/dev/input/*`, the System Top Bar
-//! (`< 返回` / title / clock / net dot) for sandboxed mini-apps, and Safe Shell fallback.
+//! `aginx-term` permanently retains DRM Master, `/dev/input/*`, the WeChat-style Mini-Program
+//! Top Bar (`clock + net` on punch-hole-safe left, centered title for mini-programs, floating
+//! `• ● • | ◉` capsule on top-right) for sandboxed surfaces, and Safe Shell fallback.
 //!
 //! Two surface modes:
 //! - **Fullscreen Web Desktop (`session == "home"`)**: renders `/home/ui/home/index.html`
 //!   edge-to-edge (full panel, `bar_h = 0`, `app_root = /home/ui` so `../tokens.css` loads
 //!   inside the sandbox). `aginx-term` injects `window.baize` via `preload_js`, serves
-//!   controlled RPC calls (`sys`, `list_apps`, `open_app`, `delete_app`, `ask`, `voice_hold`,
-//!   `scan_install`, `open_safe_shell`, `storage_get/set`), and pushes `sys_update` /
-//!   `apps_changed` events on state change (0% idle CPU).
-//! - **Sandboxed Mini-App (`session == "app-<id>"`)**: renders `/home/ui/apps/<id>/index.html`
-//!   below the host-owned System Top Bar (`< 返回` always returns directly to Web Desktop).
+//!   controlled RPC calls, handles hardware-level horizontal page swipes (`swipe_page`), and
+//!   pushes `sys_update` / `apps_changed` events on state change (0% idle CPU).
+//! - **Sandboxed Mini-App / Flow (`session == "app-<id>"`)**: renders
+//!   `/home/ui/apps/<id>/index.html` or `/home/workflows/<id>/ui/index.html` below the
+//!   host-owned WeChat mini-program top bar (`◉` always closes cleanly back to Desktop).
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -24,7 +25,10 @@ use serde_json::{json, Map, Value};
 
 use baize_common::{is_valid_app_id, send_agent_prompt};
 
-use crate::apps_host::{delete_app_jailed, discover_apps, try_prepare_tui_app};
+use crate::apps_host::{
+    delete_app_jailed, discover_apps, flow_snapshot, resolve_app_entry, toggle_research,
+    try_prepare_tui_app,
+};
 use crate::fill_rect;
 use crate::phone_ui::{
     fill_circle_aa, fill_glass_rect, ui_measure, ui_text, ui_text_centered, PhoneShellRuntime,
@@ -90,7 +94,14 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     filesList: function(){ return h.call("files_list", {}); },
     mediaRead: function(path, maxDim, cropSquare){ return h.call("media_read", { path: String(path || ""), max_dim: Number(maxDim || 0), crop: Boolean(cropSquare) }); },
     filePreview: function(path){ return h.call("file_preview", { path: String(path || "") }); },
-    fileDelete: function(path){ return h.call("file_delete", { path: String(path || "") }); }
+    fileDelete: function(path){ return h.call("file_delete", { path: String(path || "") }); },
+    playVideo: function(path, title){ return h.call("play_video", { path: String(path || ""), title: title ? String(title) : "" }); },
+    audioPlay: function(path, title){ return h.call("audio_play", { path: String(path || ""), title: title ? String(title) : "" }); },
+    audioPause: function(paused){ return h.call("audio_pause", { paused: !!paused }); },
+    audioStop: function(){ return h.call("audio_stop", {}); },
+    audioStatus: function(){ return h.call("audio_status", {}); },
+    flowSnapshot: function(flow){ return h.call("flow_snapshot", { flow: String(flow || "") }); },
+    researchToggle: function(name, enabled){ return h.call("research_toggle", { name: String(name || ""), enabled: !!enabled }); }
   };
 })();"#;
 
@@ -119,6 +130,134 @@ pub fn is_seamless_core_session(session: &str) -> bool {
     )
 }
 
+/// Hit-test geometry for the WeChat Mini-Program top-right floating capsule (`• ● • | ◉`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CapsuleGeom {
+    #[allow(dead_code)]
+    pub rect: Rect,
+    pub menu_rect: Rect,
+    pub close_rect: Rect,
+}
+
+impl CapsuleGeom {
+    pub fn hit_menu(&self, x: usize, y: usize) -> bool {
+        let pad = 20usize;
+        self.menu_rect.w > 0
+            && x >= self.menu_rect.x.saturating_sub(pad)
+            && x <= self.menu_rect.x + self.menu_rect.w + 4
+            && y >= self.menu_rect.y.saturating_sub(pad)
+            && y <= self.menu_rect.y + self.menu_rect.h + pad
+    }
+
+    pub fn hit_close(&self, x: usize, y: usize) -> bool {
+        let pad = 20usize;
+        self.close_rect.w > 0
+            && x >= self.close_rect.x.saturating_sub(4)
+            && x <= self.close_rect.x + self.close_rect.w + pad
+            && y >= self.close_rect.y.saturating_sub(pad)
+            && y <= self.close_rect.y + self.close_rect.h + pad
+    }
+}
+
+/// Draw the WeChat Mini-Program floating top-right capsule (`• ● • | ◉`) matching the native
+/// rounded-pill proportions: left 3-dot rhythm menu (`• ● •`), center hairline divider, and
+/// right double-ring target close button (`◉`). Shared across mini-programs, core apps, and
+/// the native fullscreen video player.
+pub fn draw_mini_capsule(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    bar_h: usize,
+    sf: f32,
+    dark: bool,
+) -> CapsuleGeom {
+    let top_inset = (bar_h * 30 / 100).min(38);
+    let usable_h = bar_h.saturating_sub(top_inset);
+    let cap_h = (58.0 * sf).round().min(usable_h.saturating_sub(8).max(36) as f32) as usize;
+    let cap_w = (182.0 * sf).round() as usize;
+    let right_pad = (26.0 * sf).round() as usize;
+    let cap_x = w.saturating_sub(right_pad + cap_w);
+    let cap_y = top_inset + usable_h.saturating_sub(cap_h) / 2;
+    let rect = Rect {
+        x: cap_x,
+        y: cap_y,
+        w: cap_w,
+        h: cap_h,
+    };
+    let half_w = cap_w / 2;
+    let menu_rect = Rect {
+        x: cap_x,
+        y: cap_y,
+        w: half_w,
+        h: cap_h,
+    };
+    let close_rect = Rect {
+        x: cap_x + half_w,
+        y: cap_y,
+        w: cap_w.saturating_sub(half_w),
+        h: cap_h,
+    };
+
+    let (fill_bg, border_col, div_col, fg_ink, alpha) = if dark {
+        (0x001E_2128u32, 0x004A_4F5C, 0x004A_4F5C, 0x00FF_FFFF, 224u32)
+    } else {
+        (0x00FF_FFFFu32, 0x00D8_DCE3, 0x00D8_DCE3, 0x0019_1919, 242u32)
+    };
+
+    fill_glass_rect(
+        pix,
+        pitch,
+        w,
+        h,
+        rect,
+        cap_h / 2,
+        fill_bg,
+        fill_bg,
+        border_col,
+        border_col,
+        alpha,
+        None,
+    );
+
+    // Center vertical hairline divider
+    let div_h = ((cap_h as f32) * 0.50).round().max(16.0) as i32;
+    let div_y = (cap_y + (cap_h.saturating_sub(div_h as usize)) / 2) as i32;
+    let div_w = (1.8 * sf).round().max(1.0) as i32;
+    fill_rect(
+        pix,
+        pitch,
+        w,
+        h,
+        (cap_x + half_w) as i32,
+        div_y,
+        div_w,
+        div_h,
+        div_col,
+    );
+
+    let cy = cap_y as f32 + cap_h as f32 * 0.5;
+
+    // Left half: WeChat 3-dot rhythm `• ● •`
+    let left_cx = cap_x as f32 + half_w as f32 * 0.52;
+    let dot_gap = 13.5 * sf;
+    fill_circle_aa(pix, pitch, w, h, left_cx - dot_gap, cy, 3.2 * sf, fg_ink, 255);
+    fill_circle_aa(pix, pitch, w, h, left_cx, cy, 4.7 * sf, fg_ink, 255);
+    fill_circle_aa(pix, pitch, w, h, left_cx + dot_gap, cy, 3.2 * sf, fg_ink, 255);
+
+    // Right half: WeChat concentric target close icon `◉`
+    let right_cx = (cap_x + half_w) as f32 + (cap_w - half_w) as f32 * 0.48;
+    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 12.6 * sf, fg_ink, 255);
+    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 9.2 * sf, fill_bg, 255);
+    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 4.2 * sf, fg_ink, 255);
+
+    CapsuleGeom {
+        rect,
+        menu_rect,
+        close_rect,
+    }
+}
+
 /// Side-effect actions requested by the Web Desktop surface for `main.rs` to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
@@ -132,6 +271,11 @@ pub enum HostAction {
         exec: Vec<String>,
         cwd: String,
         env: Vec<(String, String)>,
+    },
+    OpenVideo {
+        path: PathBuf,
+        title: String,
+        return_app: Option<(String, String)>,
     },
 }
 
@@ -194,8 +338,15 @@ pub struct DitingHost {
     writer: Option<UnixStream>,
     shared: Arc<Mutex<SurfaceShared>>,
     async_replies: Arc<Mutex<Vec<AsyncHostReply>>>,
-    back_rect: Rect,
+    capsule: CapsuleGeom,
+    mini_menu_open: bool,
+    menu_reload_rect: Rect,
+    menu_close_rect: Rect,
+    menu_cancel_rect: Rect,
     touch_in_content: bool,
+    home_swipe_start: Option<(usize, usize)>,
+    home_swipe_cur: (usize, usize),
+    home_swipe_fired: bool,
     active_entry: Option<PathBuf>,
     active_entry_mtime: Option<SystemTime>,
     active_state_path: Option<PathBuf>,
@@ -226,8 +377,15 @@ impl DitingHost {
             writer: None,
             shared: Arc::new(Mutex::new(SurfaceShared::default())),
             async_replies: Arc::new(Mutex::new(Vec::new())),
-            back_rect: Rect { x: 24, y: 12, w: 132, h: 56 },
+            capsule: CapsuleGeom::default(),
+            mini_menu_open: false,
+            menu_reload_rect: Rect::default(),
+            menu_close_rect: Rect::default(),
+            menu_cancel_rect: Rect::default(),
             touch_in_content: false,
+            home_swipe_start: None,
+            home_swipe_cur: (0, 0),
+            home_swipe_fired: false,
             active_entry: None,
             active_entry_mtime: None,
             active_state_path: None,
@@ -1451,6 +1609,203 @@ impl DitingHost {
                 }
                 (false, None, false, false)
             }
+            "play_video" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅系统相册、文件与建木可打开视频播放器"),
+                    );
+                    return (false, None, false, false);
+                }
+                let raw_path = call
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match crate::media_host::resolve_jailed_file(home_dir, raw_path, true, true, true) {
+                    Ok(target) => {
+                        let name = target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "视频".into());
+                        if !crate::media_player::is_video_filename(&name) {
+                            let _ = self.send_host_reply(
+                                &call.session,
+                                &call.id,
+                                false,
+                                json!("仅支持播放 MP4 / M4V / MOV 视频"),
+                            );
+                            return (false, None, false, false);
+                        }
+                        let title = call
+                            .params
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or(name);
+                        let return_app = match call.session.as_str() {
+                            "app-photos" => Some(("photos".to_string(), "相册".to_string())),
+                            "app-files" => Some(("files".to_string(), "文件".to_string())),
+                            "app-jianmu" => Some(("jianmu".to_string(), "建木".to_string())),
+                            _ => None,
+                        };
+                        let _ = self.send_host_reply(
+                            &call.session,
+                            &call.id,
+                            true,
+                            json!({ "ok": true }),
+                        );
+                        self.home_html_dismissed = true;
+                        self.return_to_home_pending = false;
+                        self.close();
+                        (
+                            true,
+                            Some(HostAction::OpenVideo {
+                                path: target,
+                                title,
+                                return_app,
+                            }),
+                            true,
+                            false,
+                        )
+                    }
+                    Err(e) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                        (false, None, false, false)
+                    }
+                }
+            }
+            "audio_play" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅系统应用可播放音频"),
+                    );
+                    return (false, None, false, false);
+                }
+                let raw_path = call
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match crate::media_host::resolve_jailed_file(home_dir, raw_path, true, true, true) {
+                    Ok(target) => {
+                        let name = target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "音频".into());
+                        if !crate::media_player::is_audio_filename(&name)
+                            && !crate::media_player::is_video_filename(&name)
+                        {
+                            let _ = self.send_host_reply(
+                                &call.session,
+                                &call.id,
+                                false,
+                                json!("不支持的音频格式"),
+                            );
+                            return (false, None, false, false);
+                        }
+                        let title = call
+                            .params
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&name);
+                        let st = crate::media_player::bg_audio_play(&target, title);
+                        let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                        (true, None, false, false)
+                    }
+                    Err(e) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                        (false, None, false, false)
+                    }
+                }
+            }
+            "audio_pause" => {
+                let paused = call
+                    .params
+                    .get("paused")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let st = crate::media_player::bg_audio_pause(paused);
+                let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                (false, None, false, false)
+            }
+            "audio_stop" => {
+                crate::media_player::bg_audio_stop();
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "playing": false }));
+                (false, None, false, false)
+            }
+            "audio_status" => {
+                let st = crate::media_player::bg_audio_status();
+                let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                (false, None, false, false)
+            }
+            "flow_snapshot" => {
+                let flow = call
+                    .params
+                    .get("flow")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let allowed = call.session == "home" || call.session == format!("app-{flow}");
+                if !allowed {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：跨小程序禁止读取其他 Flow 数据"),
+                    );
+                    return (false, None, false, false);
+                }
+                match flow_snapshot(home_dir, flow) {
+                    Ok(v) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                    }
+                    Err(e) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                    }
+                }
+                (false, None, false, false)
+            }
+            "research_toggle" => {
+                let name = call
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let enabled = call
+                    .params
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if call.session != format!("app-{name}") {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅对应研究小程序可启停该任务"),
+                    );
+                    return (false, None, false, false);
+                }
+                match toggle_research(home_dir, name, enabled) {
+                    Ok(v) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                    }
+                    Err(e) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                    }
+                }
+                (true, None, false, false)
+            }
             other => {
                 let _ = self.send_host_reply(
                     &call.session,
@@ -1463,7 +1818,8 @@ impl DitingHost {
         }
     }
 
-    /// Launch an on-demand sandboxed mini-app from `/home/ui/apps/<app_id>/index.html`.
+    /// Launch an on-demand sandboxed mini-program from `/home/ui/apps/<app_id>/index.html`
+    /// or `/home/workflows/<app_id>/ui/index.html`.
     pub fn open_app(
         &mut self,
         app_id: &str,
@@ -1476,11 +1832,9 @@ impl DitingHost {
         if !is_valid_app_id(app_id) {
             return Err("invalid app id".into());
         }
-        let app_root = home_dir.join("ui/apps").join(app_id);
-        let entry = app_root.join("index.html");
-        if !entry.is_file() {
-            return Err(format!("未找到微应用入口: {}", entry.display()));
-        }
+        let Some((entry, app_root)) = resolve_app_entry(home_dir, app_id) else {
+            return Err(format!("未找到小程序入口: {app_id}"));
+        };
         let state_path = app_root.join("state.json");
         self.home_html_dismissed = false;
         self.open_surface(
@@ -1582,44 +1936,87 @@ impl DitingHost {
         Ok(())
     }
 
-    /// Forward touch event; returns `true` if handled (either `< 返回` button or forwarded to `diting`).
+    /// Forward touch event; handles WeChat mini-program top-right capsule (`• ● • | ◉`),
+    /// native mini-menu sheet, hardware-assisted horizontal page swipes on fullscreen Home,
+    /// and forwards normal content touches to `diting`.
     pub fn handle_touch(&mut self, phase: &str, x: usize, y: usize, screen_h: usize) -> bool {
         if !self.is_active() {
             self.touch_in_content = false;
+            self.home_swipe_start = None;
+            self.home_swipe_fired = false;
             return false;
         }
         let fullscreen = self.is_fullscreen();
         let bar_h = if fullscreen { 0 } else { top_bar_height(screen_h) };
+
+        // Native `• ● •` mini-menu bottom sheet intercepts touches while open
+        if self.mini_menu_open {
+            if phase == "down" {
+                self.touch_in_content = false;
+                if self.menu_reload_rect.contains(x, y) {
+                    self.mini_menu_open = false;
+                    self.send_reload();
+                    self.show_toast("已重新加载");
+                } else if self.menu_close_rect.contains(x, y) {
+                    self.mini_menu_open = false;
+                    self.close_current_app_to_home();
+                } else {
+                    self.mini_menu_open = false;
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.dirty = true;
+                    }
+                }
+            }
+            return true;
+        }
+
         match phase {
             "down" => {
                 if bar_h > 0 && y < bar_h + 24 {
                     self.touch_in_content = false;
-                    let pad = 32usize;
-                    let hit_back = x <= self.back_rect.x + self.back_rect.w + pad
-                        && y >= self.back_rect.y.saturating_sub(pad)
-                        && y <= self.back_rect.y + self.back_rect.h + pad;
-                    if hit_back {
-                        let was_app = self
-                            .shared
-                            .lock()
-                            .map(|s| s.session.starts_with("app-"))
-                            .unwrap_or(false);
-                        self.close();
-                        if was_app {
-                            // Returning from a mini-app goes seamlessly back to Web Desktop!
-                            self.home_html_dismissed = false;
-                            self.return_to_home_pending = true;
-                        } else {
-                            self.home_html_dismissed = true;
+                    if self.capsule.hit_close(x, y) {
+                        self.close_current_app_to_home();
+                    } else if self.capsule.hit_menu(x, y) {
+                        self.mini_menu_open = true;
+                        if let Ok(mut st) = self.shared.lock() {
+                            st.dirty = true;
                         }
                     }
                     return true;
                 }
                 self.touch_in_content = true;
+                if fullscreen {
+                    // Track horizontal swipes anywhere above the bottom Dock so Page 0 <-> Page 1
+                    // flipping is 100% deterministic at the input-host layer.
+                    let dock_guard = (screen_h * 11 / 100).clamp(180, 270);
+                    if y < screen_h.saturating_sub(dock_guard) {
+                        self.home_swipe_start = Some((x, y));
+                        self.home_swipe_cur = (x, y);
+                        self.home_swipe_fired = false;
+                    } else {
+                        self.home_swipe_start = None;
+                        self.home_swipe_fired = false;
+                    }
+                }
             }
             "move" => {
                 if !self.touch_in_content {
                     return true;
+                }
+                if fullscreen {
+                    self.home_swipe_cur = (x, y);
+                    if self.home_swipe_fired {
+                        return true;
+                    }
+                    if let Some((sx, sy)) = self.home_swipe_start {
+                        let dx = x as isize - sx as isize;
+                        let dy = y as isize - sy as isize;
+                        if dx.abs() >= 76 && dx.abs() * 2 > dy.abs() * 3 {
+                            self.home_swipe_fired = true;
+                            self.emit_home_swipe(if dx < 0 { 1 } else { -1 }, x, y);
+                            return true;
+                        }
+                    }
                 }
             }
             "up" | "cancel" => {
@@ -1628,6 +2025,24 @@ impl DitingHost {
                     return true;
                 }
                 self.touch_in_content = false;
+                if fullscreen {
+                    let start = self.home_swipe_start.take();
+                    let already = self.home_swipe_fired;
+                    self.home_swipe_fired = false;
+                    if already {
+                        return true;
+                    }
+                    if phase == "up" {
+                        if let Some((sx, sy)) = start {
+                            let dx = x as isize - sx as isize;
+                            let dy = y as isize - sy as isize;
+                            if dx.abs() >= 64 && dx.abs() * 4 > dy.abs() * 5 {
+                                self.emit_home_swipe(if dx < 0 { 1 } else { -1 }, x, y);
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1652,6 +2067,39 @@ impl DitingHost {
             self.close();
         }
         true
+    }
+
+    fn close_current_app_to_home(&mut self) {
+        let was_app = self
+            .shared
+            .lock()
+            .map(|s| s.session.starts_with("app-"))
+            .unwrap_or(false);
+        self.close();
+        if was_app {
+            // Returning from a mini-program goes seamlessly back to Web Desktop!
+            self.home_html_dismissed = false;
+            self.return_to_home_pending = true;
+        } else {
+            self.home_html_dismissed = true;
+        }
+    }
+
+    fn emit_home_swipe(&mut self, delta: i32, x: usize, y: usize) {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        // Cancel any in-flight tap inside `diting` before flipping desktop page
+        let _ = self.send_json(&json!({
+            "op": "touch",
+            "session": "home",
+            "phase": "cancel",
+            "x": x,
+            "y": y,
+            "ts_ms": ts_ms,
+        }));
+        self.send_host_event("home", "swipe_page", &json!({ "delta": delta }));
     }
 
     pub fn send_theme_update(&mut self, cfg: &PhoneUiConfig) {
@@ -1727,6 +2175,9 @@ impl DitingHost {
 
     pub fn close(&mut self) {
         self.touch_in_content = false;
+        self.mini_menu_open = false;
+        self.home_swipe_start = None;
+        self.home_swipe_fired = false;
         self.active_entry = None;
         self.active_entry_mtime = None;
         self.active_state_path = None;
@@ -1791,51 +2242,40 @@ impl DitingHost {
             })
             .unwrap_or_default();
 
-        // Adaptive seamless System Top Bar:
-        // - First-party core apps (`app-jianmu`, `app-camera`, `app-photos`, `app-files`):
-        //   seamless status bar matching the app header with NO divider line and NO duplicate
-        //   center app title, plus punch-hole-safe `‹ 桌面` pill on the left.
-        // - Third-party / generated Web apps (`app-racing`, `app-sudoku`, ...):
-        //   `‹ 返回` pill + centered app title + crisp 1px hairline divider.
+        // Unified WeChat Mini-Program Top Bar (NO left back button — instant top-right `• ● • | ◉`):
+        // - Left (punch-hole-safe `x >= 124*sf`): clean status clock + tiny online indicator dot.
+        // - Center: mini-program title for Web/Flow mini-programs; omitted on first-party seamless
+        //   apps (`app-jianmu`, `app-camera`, `app-photos`, `app-files`) that paint their own header.
+        // - Right: floating WeChat mini-program capsule (`• ● • | ◉`).
         let seamless_core = is_seamless_core_session(&session);
         let is_dark_app = session == "app-camera";
-        let (bar_bg, bar_div, pill_bg, pill_border, back_ink, title_ink, time_ink, net_dot) =
-            if is_dark_app {
-                (
-                    0x0000_0000u32,
-                    0x001C_1C1E,
-                    0x001C_1C1E,
-                    0x002C_2C2E,
-                    0x00F2_F2F7,
-                    0x00FF_FFFF,
-                    0x00AE_AEB2,
-                    if net { 0x0034_C759 } else { 0x00FF_453A },
-                )
-            } else if session == "app-jianmu" {
-                (
-                    0x00ED_EDED,
-                    0x00DC_DCDC,
-                    0x00E3_E3E3,
-                    0x00DC_DCDC,
-                    0x0019_1919,
-                    0x0019_1919,
-                    0x0057_5757,
-                    if net { 0x0007_C160 } else { 0x00FA_5151 },
-                )
-            } else {
-                (
-                    0x00FF_FFFF,
-                    0x00E5_E5EA,
-                    0x00F2_F2F7,
-                    0x00E8_E8ED,
-                    0x0000_7AFF,
-                    0x001C_1C1E,
-                    0x006E_6E73,
-                    if net { 0x0034_C759 } else { 0x00FF_3B30 },
-                )
-            };
+        let (bar_bg, bar_div, title_ink, time_ink, net_dot) = if is_dark_app {
+            (
+                0x0000_0000u32,
+                0x001C_1C1E,
+                0x00FF_FFFF,
+                0x00D1_D1D6,
+                if net { 0x0034_C759 } else { 0x00FF_453A },
+            )
+        } else if session == "app-jianmu" {
+            (
+                0x00ED_EDED,
+                0x00DC_DCDC,
+                0x0019_1919,
+                0x003A_3A3C,
+                if net { 0x0007_C160 } else { 0x00FA_5151 },
+            )
+        } else {
+            (
+                0x00FF_FFFF,
+                0x00E5_E5EA,
+                0x0019_1919,
+                0x003A_3A3C,
+                if net { 0x0034_C759 } else { 0x00FF_3B30 },
+            )
+        };
 
-        // 1. System Top Bar (only for sandboxed mini-apps; skipped in fullscreen Home!)
+        // 1. WeChat Mini-Program Top Bar (only for sandboxed apps; skipped in fullscreen Home!)
         if bar_h > 0 {
             fill_rect(pix, pitch, w, h, 0, 0, w as i32, bar_h as i32, bar_bg);
             if !seamless_core {
@@ -1852,54 +2292,44 @@ impl DitingHost {
                 );
             }
 
-            let top_inset = (bar_h * 34 / 100).min(42);
+            let top_inset = (bar_h * 30 / 100).min(38);
             let usable_h = bar_h.saturating_sub(top_inset);
-            // Clear Pixel 5 top-left camera punch hole (x≈39..109) on full-width OLED panels.
+            let row_cy = top_inset + usable_h / 2;
+
+            // Left: punch-hole-safe clock + subtle online dot (zero back button!)
             let left_x = if w >= 900 {
-                (124.0 * sf).round() as usize
+                (126.0 * sf).round() as usize
             } else {
-                (24.0 * sf).round() as usize
+                (26.0 * sf).round() as usize
             };
-            let back_w = (146.0 * sf).round() as usize;
-            let back_h = (52.0 * sf).round().min(usable_h.saturating_sub(10) as f32) as usize;
-            let back_rect = Rect {
-                x: left_x,
-                y: top_inset + usable_h.saturating_sub(back_h) / 2,
-                w: back_w,
-                h: back_h,
-            };
-            self.back_rect = back_rect;
-            fill_glass_rect(
-                pix,
-                pitch,
-                w,
-                h,
-                back_rect,
-                back_h / 2,
-                pill_bg,
-                pill_bg,
-                pill_border,
-                pill_border,
-                255,
-                None,
-            );
-            let back_label = if seamless_core { "< 桌面" } else { "< 返回" };
-            ui_text_centered(
+            ui_text(
                 pix,
                 pitch,
                 w,
                 h,
                 font,
-                (back_rect.x + back_rect.w / 2) as i32,
-                (back_rect.y as f32 + (back_h as f32 - 22.0 * sf) * 0.44) as i32,
-                back_label,
-                22.0 * sf,
+                left_x as i32,
+                (row_cy as f32 - 12.0 * sf) as i32,
+                time,
+                24.0 * sf,
                 0,
                 true,
-                back_ink,
+                time_ink,
+            );
+            let tw = ui_measure(time, 24.0 * sf, 0) as usize;
+            fill_circle_aa(
+                pix,
+                pitch,
+                w,
+                h,
+                (left_x + tw + (14.0 * sf) as usize) as f32,
+                row_cy as f32,
+                4.8 * sf,
+                net_dot,
+                255,
             );
 
-            let row_cy = top_inset + usable_h / 2;
+            // Center: mini-program title (suppressed on seamless core apps)
             if !seamless_core {
                 ui_text_centered(
                     pix,
@@ -1908,42 +2338,17 @@ impl DitingHost {
                     h,
                     font,
                     w as i32 / 2,
-                    (row_cy as f32 - 13.0 * sf) as i32,
+                    (row_cy as f32 - 13.5 * sf) as i32,
                     &title,
-                    26.0 * sf,
+                    27.0 * sf,
                     0,
                     true,
                     title_ink,
                 );
             }
 
-            let tw = ui_measure(time, 23.0 * sf, 0) as usize;
-            let right_pad = (34.0 * sf) as usize;
-            fill_circle_aa(
-                pix,
-                pitch,
-                w,
-                h,
-                (w.saturating_sub(right_pad + 7)) as f32,
-                row_cy as f32,
-                5.0 * sf,
-                net_dot,
-                255,
-            );
-            ui_text(
-                pix,
-                pitch,
-                w,
-                h,
-                font,
-                w.saturating_sub(right_pad + 24 + tw) as i32,
-                (row_cy as f32 - 11.5 * sf) as i32,
-                time,
-                23.0 * sf,
-                0,
-                true,
-                time_ink,
-            );
+            // Right: WeChat Mini-Program Capsule (`• ● • | ◉`)
+            self.capsule = draw_mini_capsule(pix, pitch, w, h, bar_h, sf, is_dark_app);
         }
 
         // 2. Blit `diting` XRGB8888 surface directly into rows `[bar_h .. h]` (zero conversion!)
@@ -1964,7 +2369,122 @@ impl DitingHost {
             }
         }
 
-        // 3. Optional floating toast overlay (clean iOS frosted dark pill)
+        // 3. Optional WeChat Mini-Program `• ● •` action sheet overlay
+        if self.mini_menu_open {
+            // Subtle dim scrim over content area
+            for row in bar_h..h {
+                let off = row * pitch;
+                for col in 0..w {
+                    if off + col < pix.len() {
+                        let p = pix[off + col];
+                        let r = ((p >> 16) & 0xFF) * 55 / 100;
+                        let g = ((p >> 8) & 0xFF) * 55 / 100;
+                        let b = (p & 0xFF) * 55 / 100;
+                        pix[off + col] = (r << 16) | (g << 8) | b;
+                    }
+                }
+            }
+            let pad_x = (36.0 * sf) as usize;
+            let btn_w = w.saturating_sub(pad_x * 2);
+            let btn_h = (92.0 * sf) as usize;
+            let gap = (16.0 * sf) as usize;
+            let sheet_h = btn_h * 3 + gap * 4 + (76.0 * sf) as usize;
+            let sheet_r = Rect {
+                x: (16.0 * sf) as usize,
+                y: h.saturating_sub(sheet_h + (24.0 * sf) as usize),
+                w: w.saturating_sub((32.0 * sf) as usize),
+                h: sheet_h,
+            };
+            fill_glass_rect(
+                pix,
+                pitch,
+                w,
+                h,
+                sheet_r,
+                (38.0 * sf) as usize,
+                0x00F6_F7FA,
+                0x00EE_F0F5,
+                0x00DF_E2EA,
+                0x00DF_E2EA,
+                250,
+                None,
+            );
+            let hdr_title = if title.is_empty() {
+                "小程序选项".to_string()
+            } else {
+                format!("{} · 小程序", title)
+            };
+            ui_text_centered(
+                pix,
+                pitch,
+                w,
+                h,
+                font,
+                w as i32 / 2,
+                (sheet_r.y + (26.0 * sf) as usize) as i32,
+                &hdr_title,
+                25.0 * sf,
+                0,
+                true,
+                0x006E_6E73,
+            );
+
+            let y1 = sheet_r.y + (76.0 * sf) as usize;
+            self.menu_reload_rect = Rect {
+                x: pad_x,
+                y: y1,
+                w: btn_w,
+                h: btn_h,
+            };
+            self.menu_close_rect = Rect {
+                x: pad_x,
+                y: y1 + btn_h + gap,
+                w: btn_w,
+                h: btn_h,
+            };
+            self.menu_cancel_rect = Rect {
+                x: pad_x,
+                y: y1 + (btn_h + gap) * 2 + gap / 2,
+                w: btn_w,
+                h: btn_h,
+            };
+            for (r, lbl, fg) in [
+                (self.menu_reload_rect, "重新进入小程序", 0x0019_1919u32),
+                (self.menu_close_rect, "关闭并返回桌面", 0x00FA_5151u32),
+                (self.menu_cancel_rect, "取消", 0x0057_5757u32),
+            ] {
+                fill_glass_rect(
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    r,
+                    (24.0 * sf) as usize,
+                    0x00FF_FFFF,
+                    0x00FF_FFFF,
+                    0x00E5_E7EB,
+                    0x00E5_E7EB,
+                    255,
+                    None,
+                );
+                ui_text_centered(
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    font,
+                    (r.x + r.w / 2) as i32,
+                    (r.y as f32 + (r.h as f32 - 28.0 * sf) * 0.44) as i32,
+                    lbl,
+                    28.0 * sf,
+                    0,
+                    true,
+                    fg,
+                );
+            }
+        }
+
+        // 4. Optional floating toast overlay (clean iOS frosted dark pill)
         if let Some(msg) = toast {
             let tw = ui_measure(&msg, 23.0 * sf, 0) as usize;
             let pw = (tw + (52.0 * sf) as usize).min(w.saturating_sub(48));
@@ -2287,7 +2807,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     #[test]
-    fn core_app_top_bar_is_seamless_and_clears_punch_hole() {
+    fn core_app_top_bar_is_seamless_and_draws_wechat_capsule_on_right() {
         let cfg = PhoneUiConfig::load(Path::new("/nonexistent-baize-cfg"));
         let font = [[0u8; 8]; 128];
         let (w, h) = (1080usize, 2340usize);
@@ -2295,7 +2815,7 @@ mod tests {
         assert!((100..=114).contains(&bar_h), "bar_h={bar_h}");
 
         // Positive: first-party core app (`app-jianmu`) has seamless `#EDEDED` bottom edge (no divider)
-        // and shifts `back_rect.x` right of Pixel 5's top-left camera punch hole (>= 120px).
+        // and places the WeChat `• ● • | ◉` capsule at top-right (well clear of Pixel 5's left camera).
         let mut host = DitingHost::new(PathBuf::from("/tmp/unused-test.sock"));
         if let Ok(mut st) = host.shared.lock() {
             st.active = true;
@@ -2305,17 +2825,33 @@ mod tests {
         }
         let mut pix = vec![0u32; w * h];
         host.composite(&mut pix, w, w, h, &font, &cfg, "15:11", true);
-        assert!(host.back_rect.x >= 120, "back_rect.x={} must clear punch hole", host.back_rect.x);
+        assert!(
+            host.capsule.rect.x > w / 2,
+            "capsule.x={} must sit on top-right",
+            host.capsule.rect.x
+        );
+        assert!(host.capsule.hit_menu(
+            host.capsule.menu_rect.x + host.capsule.menu_rect.w / 2,
+            host.capsule.menu_rect.y + host.capsule.menu_rect.h / 2
+        ));
+        assert!(host.capsule.hit_close(
+            host.capsule.close_rect.x + host.capsule.close_rect.w / 2,
+            host.capsule.close_rect.y + host.capsule.close_rect.h / 2
+        ));
+        assert!(
+            !host.capsule.hit_close(100, host.capsule.rect.y + 10),
+            "left corner must NOT trigger close"
+        );
         assert_eq!(pix[(bar_h - 1) * w + w / 2], 0x00ED_EDED, "seamless core bar must not draw a divider");
 
-        // Negative: third-party app (`app-sudoku`) keeps hairline divider at bottom of top bar
+        // Negative: third-party mini-program (`app-sudoku`) keeps hairline divider at bottom of top bar
         if let Ok(mut st) = host.shared.lock() {
             st.session = "app-sudoku".into();
             st.title = "数独".into();
         }
         pix.fill(0);
         host.composite(&mut pix, w, w, h, &font, &cfg, "15:11", true);
-        assert_eq!(pix[(bar_h - 1) * w + w / 2], 0x00E5_E5EA, "third-party bar must keep hairline divider");
+        assert_eq!(pix[(bar_h - 1) * w + w / 2], 0x00E5_E5EA, "mini-program bar must keep hairline divider");
     }
 
     /// Positive: real mock `diting` UDS server + XRGB8888 shm frame -> composite below top bar,
@@ -2443,8 +2979,16 @@ mod tests {
         // Positive: real tap (`down` + `up`) in content area
         assert!(host.handle_touch("down", 360, 400, h));
         assert!(host.handle_touch("up", 360, 400, h));
-        // Touch on `< 返回` pill closes mini-app
-        assert!(host.handle_touch("down", host.back_rect.x + 10, host.back_rect.y + 10, h));
+        // Negative: tapping empty left top bar does NOT close mini-program
+        assert!(host.handle_touch("down", 60, host.capsule.rect.y + 10, h));
+        assert!(host.is_active());
+        // Positive: tapping WeChat top-right close `◉` closes mini-program
+        assert!(host.handle_touch(
+            "down",
+            host.capsule.close_rect.x + host.capsule.close_rect.w / 2,
+            host.capsule.close_rect.y + host.capsule.close_rect.h / 2,
+            h
+        ));
         assert!(!host.is_active());
 
         srv.join().unwrap();
@@ -2998,6 +3542,130 @@ mod tests {
         host.close();
 
         srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: Hardware horizontal swipe on fullscreen Home emits `swipe_page`
+    /// (with `touch cancel`), while vertical drags and Dock touches do NOT trigger swipe.
+    #[test]
+    fn home_horizontal_swipe_emits_swipe_page_and_ignores_vertical_or_dock() {
+        let dir = std::env::temp_dir().join(format!("baize-diting-swipe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/home")).unwrap();
+        fs::write(dir.join("ui/home/index.html"), "<html><title>home</title></html>").unwrap();
+
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (w, h) = (1080usize, 2340usize);
+
+        let srv = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            let mut swipe_deltas = Vec::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if v.get("op").and_then(|o| o.as_str()) == Some("host_event")
+                        && v.get("type").and_then(|t| t.as_str()) == Some("swipe_page")
+                    {
+                        if let Some(d) = v["payload"]["delta"].as_i64() {
+                            swipe_deltas.push(d);
+                        }
+                    }
+                    if v.get("op").and_then(|o| o.as_str()) == Some("close") {
+                        break;
+                    }
+                }
+                line.clear();
+            }
+            swipe_deltas
+        });
+
+        let cfg = PhoneUiConfig::load(&dir);
+        let mut host = DitingHost::new(sock.clone());
+        assert!(host.poll(&dir, w, h, &cfg));
+        assert!(host.is_fullscreen());
+
+        // Positive 1: left swipe in center emits delta = +1
+        assert!(host.handle_touch("down", 800, 900, h));
+        assert!(host.handle_touch("move", 680, 910, h));
+        assert!(host.handle_touch("up", 650, 912, h));
+
+        // Positive 2: right swipe emits delta = -1
+        assert!(host.handle_touch("down", 240, 900, h));
+        assert!(host.handle_touch("move", 420, 905, h));
+        assert!(host.handle_touch("up", 460, 905, h));
+
+        // Negative 1: vertical drag must NOT emit swipe_page
+        assert!(host.handle_touch("down", 540, 800, h));
+        assert!(host.handle_touch("move", 550, 1100, h));
+        assert!(host.handle_touch("up", 552, 1120, h));
+
+        // Negative 2: horizontal drag inside bottom Dock (y = 2240) must NOT emit swipe_page
+        assert!(host.handle_touch("down", 800, 2240, h));
+        assert!(host.handle_touch("move", 400, 2240, h));
+        assert!(host.handle_touch("up", 380, 2240, h));
+
+        host.close();
+        let deltas = srv.join().unwrap();
+        assert_eq!(deltas, vec![1, -1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: Flow mini-programs under `workflows/<id>/ui/index.html` are discovered,
+    /// `flow_snapshot` reads real reports, and `toggle_research` safely renames `program.md` <-> `.off`.
+    #[test]
+    fn flow_mini_program_discovery_snapshot_and_research_toggle() {
+        let dir = std::env::temp_dir().join(format!("baize-flow-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("workflows/morning-report/ui")).unwrap();
+        fs::create_dir_all(dir.join("workflows/morning-report/output")).unwrap();
+        fs::create_dir_all(dir.join("research/duanju/assets")).unwrap();
+        fs::create_dir_all(dir.join("research/logs")).unwrap();
+
+        fs::write(
+            dir.join("workflows/morning-report/ui/index.html"),
+            "<html><title>晨报</title></html>",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("workflows/morning-report/output/晨报-2026年12月27日.md"),
+            "# 晨报\n今日机身状态正常。",
+        )
+        .unwrap();
+        fs::write(dir.join("research/duanju/program.md.off"), "# 短剧研究\n").unwrap();
+        fs::write(dir.join("research/logs/duanju.log"), "line1\nline2\n").unwrap();
+
+        // Positive: Flow discovered and resolvable by `resolve_app_entry`
+        let apps = discover_apps(&dir);
+        let mr = apps
+            .iter()
+            .find(|a| a["id"] == "morning-report")
+            .expect("morning-report flow discovered");
+        assert_eq!(mr["kind"], "flow");
+        assert_eq!(mr["title"], "晨报");
+        assert!(resolve_app_entry(&dir, "morning-report").is_some());
+
+        // Positive: flow_snapshot reads morning-report output and duanju paused state
+        let snap_mr = flow_snapshot(&dir, "morning-report").unwrap();
+        assert_eq!(snap_mr["reports"].as_array().unwrap().len(), 1);
+        let snap_dj = flow_snapshot(&dir, "duanju").unwrap();
+        assert_eq!(snap_dj["running"], false);
+        assert_eq!(snap_dj["paused"], true);
+
+        // Positive: toggle_research enables then pauses cleanly
+        let r_on = toggle_research(&dir, "duanju", true).unwrap();
+        assert_eq!(r_on["running"], true);
+        assert!(dir.join("research/duanju/program.md").is_file());
+        let r_off = toggle_research(&dir, "duanju", false).unwrap();
+        assert_eq!(r_off["running"], false);
+        assert!(dir.join("research/duanju/program.md.off").is_file());
+
+        // Negative: invalid flow / path-traversal research name rejected
+        assert!(flow_snapshot(&dir, "../etc").is_err());
+        assert!(toggle_research(&dir, "../etc", true).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
