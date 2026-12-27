@@ -351,8 +351,101 @@ impl StripLayout {
     }
 }
 
-/// Paint the complete modern glassmorphic keyboard (candidate/voice strip + optional TUI extra-keys
-/// row + 26-key QWERTY + floating iOS-style pressed key pop bubble).
+/// Clean WeChat Keyboard (微信输入法) palette:
+/// - Light mode for Web surfaces (建木/相册/文件/网页输入框): soft cool-gray tray `#E6E8EC`,
+///   crisp pure-white elevated keycaps `#FFFFFF`, subtle `#B6BCC6` bottom lip, WeChat green `#07C160`
+///   send key, first candidate, and voice pulse.
+/// - Dark mode for native TUI apps (Claude Code / Grok / Codex / 终端): sleek iOS dark slate
+///   `#1C1C1E` tray + `#3A3A3C` keys + same WeChat green `#07C160` accents.
+#[derive(Clone, Copy)]
+struct ImePalette {
+    deck_bg: u32,
+    strip_bg: u32,
+    divider: u32,
+    key_bg: u32,
+    key_pressed: u32,
+    key_shadow: u32,
+    func_bg: u32,
+    func_pressed: u32,
+    func_active_bg: u32,
+    pill_bg: u32,
+    pill_border: u32,
+    green: u32,
+    green_pressed: u32,
+    ink: u32,
+    ink_sub: u32,
+    ink_dim: u32,
+    warn: u32,
+    pop_bg: u32,
+    pop_border: u32,
+}
+
+impl ImePalette {
+    fn wechat_light() -> Self {
+        Self {
+            deck_bg: 0x00E6_E8EC,
+            strip_bg: 0x00F7_F8FA,
+            divider: 0x00D8_DCE3,
+            key_bg: 0x00FF_FFFF,
+            key_pressed: 0x00DC_E0E7,
+            key_shadow: 0x00B6_BCC6,
+            func_bg: 0x00CD_D2DB,
+            func_pressed: 0x00B4_BBC6,
+            func_active_bg: 0x00FF_FFFF,
+            pill_bg: 0x00ED_EFF2,
+            pill_border: 0x00E0_E3E8,
+            green: 0x0007_C160,
+            green_pressed: 0x0006_AD56,
+            ink: 0x0019_1919,
+            ink_sub: 0x004B_505A,
+            ink_dim: 0x008A_8F99,
+            warn: 0x00FA_5151,
+            pop_bg: 0x00FF_FFFF,
+            pop_border: 0x00C5_CBD6,
+        }
+    }
+
+    fn wechat_dark() -> Self {
+        Self {
+            deck_bg: 0x001C_1C1E,
+            strip_bg: 0x0024_2426,
+            divider: 0x0034_3438,
+            key_bg: 0x003A_3A3C,
+            key_pressed: 0x0054_5458,
+            key_shadow: 0x000F_0F11,
+            func_bg: 0x002C_2C2E,
+            func_pressed: 0x0044_4448,
+            func_active_bg: 0x0048_484A,
+            pill_bg: 0x0030_3034,
+            pill_border: 0x003E_3E42,
+            green: 0x0007_C160,
+            green_pressed: 0x0006_AD56,
+            ink: 0x00F2_F2F7,
+            ink_sub: 0x00C7_C7CC,
+            ink_dim: 0x008E_8E93,
+            warn: 0x00FF_453A,
+            pop_bg: 0x0048_484A,
+            pop_border: 0x0063_6366,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_solid_rr(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    r: Rect,
+    radius: usize,
+    fill: u32,
+    border: u32,
+) {
+    fill_glass_rect(pix, pitch, w, h, r, radius, fill, fill, border, border, 255, None);
+}
+
+/// Paint the WeChat-Keyboard-style 26-key mobile keyboard (clean top candidate/voice toolbar +
+/// optional TUI extra-keys row + elevated rounded keycaps + floating pressed key bubble).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_keyboard(
     pix: &mut [u32],
@@ -364,19 +457,17 @@ pub fn paint_keyboard(
     kb: &Kb,
     ime: &Ime,
     dictation: &DictationController,
-    cfg: &PhoneUiConfig,
+    _cfg: &PhoneUiConfig,
     mode: KeyboardMode,
 ) {
-    let pal = cfg.palette();
+    let pal = match mode {
+        KeyboardMode::Web { .. } => ImePalette::wechat_light(),
+        KeyboardMode::Tui => ImePalette::wechat_dark(),
+    };
     let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
     let strip_y = mode.strip_y(kg);
 
-    // 1. Frosted OLED full-width keyboard shell backdrop
-    let deck_bg = if pal.is_light {
-        blend_rgb(pal.bg, 0x00E2_E8F0, 180)
-    } else {
-        blend_rgb(pal.bg, 0x000A_1018, 220)
-    };
+    // 1. Top tool/candidate strip backdrop + main keyboard deck backdrop
     fill_rect(
         pix,
         pitch,
@@ -385,16 +476,38 @@ pub fn paint_keyboard(
         0,
         strip_y as i32,
         w as i32,
-        h.saturating_sub(strip_y) as i32,
-        deck_bg,
+        STRIP_H as i32,
+        pal.strip_bg,
     );
-    fill_rect(pix, pitch, w, h, 0, strip_y as i32, w as i32, 2, pal.border_hi);
+    fill_rect(
+        pix,
+        pitch,
+        w,
+        h,
+        0,
+        (strip_y + STRIP_H) as i32,
+        w as i32,
+        h.saturating_sub(strip_y + STRIP_H) as i32,
+        pal.deck_bg,
+    );
+    fill_rect(pix, pitch, w, h, 0, strip_y as i32, w as i32, 1, pal.divider);
+    fill_rect(
+        pix,
+        pitch,
+        w,
+        h,
+        0,
+        (strip_y + STRIP_H).saturating_sub(1) as i32,
+        w as i32,
+        1,
+        pal.divider,
+    );
 
-    // 2. Top Candidate & Voice Dictation Strip
+    // 2. Top Candidate & Voice Dictation Bar (WeChat Keyboard clean horizontal style)
     let strip = StripLayout::compute(w, strip_y, ime);
     let pad = (18.0 * sf) as usize;
     if ime.is_composing() {
-        // Segmented pinyin preview (e.g. `jin'tian'tian'qi`)
+        // Segmented pinyin preview in WeChat green (e.g. `ni'hao'bai'ze`)
         ui_text(
             pix,
             pitch,
@@ -407,23 +520,10 @@ pub fn paint_keyboard(
             23.0 * sf,
             0,
             true,
-            pal.accent,
+            pal.green,
         );
         if let Some(cr) = strip.clear_rect {
-            fill_glass_rect(
-                pix,
-                pitch,
-                w,
-                h,
-                cr,
-                cr.h / 2,
-                pal.pill_top,
-                pal.pill_bot,
-                pal.border_hi,
-                pal.border_lo,
-                220,
-                None,
-            );
+            fill_solid_rr(pix, pitch, w, h, cr, cr.h / 2, pal.pill_bg, pal.pill_border);
             ui_text_centered(
                 pix,
                 pitch,
@@ -436,40 +536,44 @@ pub fn paint_keyboard(
                 20.0 * sf,
                 0,
                 false,
-                pal.dim,
+                pal.ink_sub,
             );
         }
 
-        // Flowing variable-width word candidate pills
-        for &(abs_idx, r) in &strip.cand_rects {
+        // Borderless flowing WeChat candidate strip (first candidate WeChat green bold)
+        for (slot_i, &(abs_idx, r)) in strip.cand_rects.iter().enumerate() {
             let Some(cand) = ime.candidates().get(abs_idx) else {
                 continue;
             };
             let is_top = abs_idx == 0;
-            let top_c = if is_top {
-                blend_rgb(pal.card_top, pal.accent, 52)
-            } else {
-                pal.card_top
-            };
-            let bot_c = if is_top {
-                blend_rgb(pal.card_bot, pal.accent, 34)
-            } else {
-                pal.card_bot
-            };
-            fill_glass_rect(
-                pix,
-                pitch,
-                w,
-                h,
-                r,
-                (16.0 * sf).round() as usize,
-                top_c,
-                bot_c,
-                if is_top { pal.accent } else { pal.border_hi },
-                pal.border_lo,
-                238,
-                if is_top { Some(pal.accent) } else { None },
-            );
+            if slot_i > 0 {
+                let div_h = r.h.saturating_sub(28).max(20);
+                let div_y = r.y + (r.h.saturating_sub(div_h)) / 2;
+                fill_rect(
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    r.x.saturating_sub(6) as i32,
+                    div_y as i32,
+                    1,
+                    div_h as i32,
+                    pal.divider,
+                );
+            }
+            if is_top {
+                let hi_bg = blend_rgb(pal.strip_bg, pal.green, 28);
+                fill_solid_rr(
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    r,
+                    (14.0 * sf).round() as usize,
+                    hi_bg,
+                    hi_bg,
+                );
+            }
             ui_text_centered(
                 pix,
                 pitch,
@@ -477,29 +581,25 @@ pub fn paint_keyboard(
                 h,
                 font,
                 (r.x + r.w / 2) as i32,
-                (r.y as f32 + (r.h as f32 - 31.0 * sf) * 0.44) as i32,
+                (r.y as f32 + (r.h as f32 - 32.0 * sf) * 0.44) as i32,
                 &cand.text,
-                31.0 * sf,
+                32.0 * sf,
                 0,
                 is_top,
-                if is_top { pal.ink } else { pal.ink },
+                if is_top { pal.green } else { pal.ink },
             );
         }
 
         if let Some(nr) = strip.next_page_rect {
-            fill_glass_rect(
+            fill_solid_rr(
                 pix,
                 pitch,
                 w,
                 h,
                 nr,
-                (16.0 * sf).round() as usize,
-                pal.pill_top,
-                pal.pill_bot,
-                pal.border_hi,
-                pal.border_lo,
-                235,
-                None,
+                (14.0 * sf).round() as usize,
+                pal.pill_bg,
+                pal.pill_border,
             );
             ui_text_centered(
                 pix,
@@ -513,54 +613,38 @@ pub fn paint_keyboard(
                 32.0 * sf,
                 0,
                 true,
-                pal.accent,
+                pal.ink_sub,
             );
         }
     } else {
-        // Idle toolbar: Voice Dictation pill + Mode/Notice hint + Dismiss Keyboard pill
+        // Idle toolbar: WeChat-style clean Voice Input pill + subtle mode label + 收起 pill
         if let Some(vr) = strip.voice_rect {
-            let (top_c, bot_c, border_c, dot_c, label, text_c) = if dictation.is_listening() {
+            let (bg_c, border_c, dot_c, label, text_c) = if dictation.is_listening() {
                 (
-                    blend_rgb(pal.pill_top, pal.listen, 88),
-                    blend_rgb(pal.pill_bot, pal.listen, 58),
-                    pal.listen,
-                    pal.listen,
+                    pal.green,
+                    pal.green,
+                    0x00FF_FFFF,
                     "正在听写 · 点此完成",
-                    pal.ink,
+                    0x00FF_FFFF,
                 )
             } else if dictation.is_recognizing() {
                 (
-                    blend_rgb(pal.pill_top, pal.accent, 64),
-                    blend_rgb(pal.pill_bot, pal.accent, 42),
-                    pal.accent,
-                    pal.accent,
-                    "语音识别中…",
-                    pal.accent,
+                    blend_rgb(pal.strip_bg, pal.green, 42),
+                    pal.green,
+                    pal.green,
+                    "语音转文字中…",
+                    pal.green,
                 )
             } else {
                 (
-                    pal.pill_top,
-                    pal.pill_bot,
-                    pal.border_hi,
-                    pal.accent,
-                    "语音听写 · 点按说话",
+                    pal.pill_bg,
+                    pal.pill_border,
+                    pal.green,
+                    "语音输入 · 点按说话",
                     pal.ink,
                 )
             };
-            fill_glass_rect(
-                pix,
-                pitch,
-                w,
-                h,
-                vr,
-                vr.h / 2,
-                top_c,
-                bot_c,
-                border_c,
-                pal.border_lo,
-                242,
-                Some(dot_c),
-            );
+            fill_solid_rr(pix, pitch, w, h, vr, vr.h / 2, bg_c, border_c);
             let dot_r = (11.0 * sf).round() as i32;
             let dot_cx = (vr.x + (34.0 * sf) as usize) as i32;
             let dot_cy = (vr.y + vr.h / 2) as i32;
@@ -582,25 +666,24 @@ pub fn paint_keyboard(
                 h,
                 font,
                 dot_cx + dot_r + (16.0 * sf) as i32,
-                (vr.y as f32 + (vr.h as f32 - 25.0 * sf) * 0.44) as i32,
+                (vr.y as f32 + (vr.h as f32 - 26.0 * sf) * 0.44) as i32,
                 label,
-                25.0 * sf,
+                26.0 * sf,
                 0,
                 true,
                 text_c,
             );
         }
 
-        // Middle mode or error hint
         let mid_text = dictation.notice_text().unwrap_or(if kb.pinyin_on() {
-            "全拼整句"
+            "微信拼音"
         } else {
-            "英文直输"
+            "英文 26键"
         });
         let mid_c = if dictation.notice_text().is_some() {
             pal.warn
         } else {
-            pal.dim
+            pal.ink_dim
         };
         if let (Some(vr), Some(dr)) = (strip.voice_rect, strip.dismiss_rect) {
             let mid_cx = ((vr.x + vr.w + dr.x) / 2) as i32;
@@ -611,9 +694,9 @@ pub fn paint_keyboard(
                 h,
                 font,
                 mid_cx,
-                (strip_y as f32 + (STRIP_H as f32 - 22.0 * sf) * 0.44) as i32,
+                (strip_y as f32 + (STRIP_H as f32 - 23.0 * sf) * 0.44) as i32,
                 mid_text,
-                22.0 * sf,
+                23.0 * sf,
                 0,
                 false,
                 mid_c,
@@ -621,20 +704,7 @@ pub fn paint_keyboard(
         }
 
         if let Some(dr) = strip.dismiss_rect {
-            fill_glass_rect(
-                pix,
-                pitch,
-                w,
-                h,
-                dr,
-                dr.h / 2,
-                pal.pill_top,
-                pal.pill_bot,
-                pal.border_hi,
-                pal.border_lo,
-                235,
-                None,
-            );
+            fill_solid_rr(pix, pitch, w, h, dr, dr.h / 2, pal.pill_bg, pal.pill_border);
             ui_text_centered(
                 pix,
                 pitch,
@@ -647,27 +717,14 @@ pub fn paint_keyboard(
                 24.0 * sf,
                 0,
                 true,
-                pal.ink,
+                pal.ink_sub,
             );
         }
     }
 
-    // Subtle divider between strip and key rows
-    fill_rect(
-        pix,
-        pitch,
-        w,
-        h,
-        pad as i32,
-        (strip_y + STRIP_H).saturating_sub(1) as i32,
-        w.saturating_sub(2 * pad) as i32,
-        1,
-        pal.border_lo,
-    );
-
     let m = kg.x_off;
-    let gi = (kg.gap / 2).max(4);
-    let key_r = (14.0 * sf).round() as usize;
+    let gi = (kg.gap / 2).max(5);
+    let key_r = (13.0 * sf).round() as usize;
 
     // 3. Optional Termux extra-keys row (TUI mode only!)
     if mode.show_extra_row() {
@@ -704,7 +761,7 @@ pub fn paint_keyboard(
         }
     }
 
-    // Track pressed letter key for floating iOS-style preview bubble drawn last on top!
+    // Track pressed letter key for floating iOS/WeChat preview bubble drawn last on top
     let mut pop_bubble: Option<(Rect, String)> = None;
 
     // 4. Rows 0-1: 26-key letter / number / symbol grid
@@ -736,7 +793,7 @@ pub fn paint_keyboard(
                 r,
                 key_r,
                 &lbl,
-                34.0 * sf,
+                36.0 * sf,
                 KeyTone::Letter { pressed },
                 &pal,
             );
@@ -771,7 +828,7 @@ pub fn paint_keyboard(
                     if pressed {
                         pop_bubble = Some((r, s.clone()));
                     }
-                    (s, 34.0 * sf, KeyTone::Letter { pressed })
+                    (s, 36.0 * sf, KeyTone::Letter { pressed })
                 }
                 Act::Shift => (
                     if kb.shift_on() { "大写" } else { "Aa" }.to_string(),
@@ -793,19 +850,19 @@ pub fn paint_keyboard(
                     let label = if ime.is_composing() {
                         "空格 · 选首词"
                     } else if kb.pinyin_on() {
-                        "中文 · 空格"
+                        "中文"
                     } else {
                         "space"
                     };
                     (
                         label.to_string(),
                         24.0 * sf,
-                        KeyTone::Letter { pressed },
+                        KeyTone::Space { pressed },
                     )
                 }
                 Act::Period => (
                     if kb.pinyin_on() { "。" } else { "." }.to_string(),
-                    30.0 * sf,
+                    32.0 * sf,
                     KeyTone::Func {
                         active: false,
                         pressed,
@@ -825,7 +882,7 @@ pub fn paint_keyboard(
                         _ if ime.is_composing() => "英文",
                         _ => "换行",
                     };
-                    (label.to_string(), 26.0 * sf, KeyTone::Primary { pressed })
+                    (label.to_string(), 27.0 * sf, KeyTone::Primary { pressed })
                 }
                 Act::Text(_) => (kd.label.to_string(), 32.0 * sf, KeyTone::Letter { pressed }),
                 _ => (
@@ -841,10 +898,10 @@ pub fn paint_keyboard(
         }
     }
 
-    // 6. Floating iOS-style pressed key preview bubble above thumb
+    // 6. Floating WeChat/iOS elevated pressed key preview bubble above thumb
     if let Some((kr, label)) = pop_bubble {
         let bw = (kr.w + (26.0 * sf) as usize).min(w.saturating_sub(16));
-        let bh = (kr.h + (16.0 * sf) as usize).max(96);
+        let bh = (kr.h + (16.0 * sf) as usize).max(98);
         let bx = (kr.x + kr.w / 2)
             .saturating_sub(bw / 2)
             .min(w.saturating_sub(bw + 8));
@@ -855,20 +912,15 @@ pub fn paint_keyboard(
             w: bw,
             h: bh,
         };
-        fill_glass_rect(
-            pix,
-            pitch,
-            w,
-            h,
-            pop_r,
-            (20.0 * sf).round() as usize,
-            blend_rgb(pal.card_top, pal.accent, 75),
-            pal.card_top,
-            pal.accent,
-            pal.border_hi,
-            252,
-            Some(pal.accent),
-        );
+        let sh_r = Rect {
+            x: bx,
+            y: by + 3,
+            w: bw,
+            h: bh,
+        };
+        let pr = (18.0 * sf).round() as usize;
+        fill_solid_rr(pix, pitch, w, h, sh_r, pr, pal.key_shadow, pal.key_shadow);
+        fill_solid_rr(pix, pitch, w, h, pop_r, pr, pal.pop_bg, pal.pop_border);
         ui_text_centered(
             pix,
             pitch,
@@ -876,9 +928,9 @@ pub fn paint_keyboard(
             h,
             font,
             (pop_r.x + pop_r.w / 2) as i32,
-            (pop_r.y as f32 + (pop_r.h as f32 - 46.0 * sf) * 0.42) as i32,
+            (pop_r.y as f32 + (pop_r.h as f32 - 48.0 * sf) * 0.42) as i32,
             &label,
-            46.0 * sf,
+            48.0 * sf,
             0,
             true,
             pal.ink,
@@ -889,6 +941,7 @@ pub fn paint_keyboard(
 #[derive(Clone, Copy)]
 enum KeyTone {
     Letter { pressed: bool },
+    Space { pressed: bool },
     Func { active: bool, pressed: bool },
     Primary { pressed: bool },
 }
@@ -905,78 +958,47 @@ fn paint_keycap(
     label: &str,
     px: f32,
     tone: KeyTone,
-    pal: &crate::phone_ui::Palette,
+    pal: &ImePalette,
 ) {
-    let (top_c, bot_c, border_hi, border_lo, glow, ink) = match tone {
-        KeyTone::Letter { pressed } => {
-            if pressed {
-                (
-                    blend_rgb(pal.card_top, pal.accent, 95),
-                    blend_rgb(pal.card_bot, pal.accent, 65),
-                    pal.accent,
-                    pal.accent,
-                    Some(pal.accent),
-                    pal.ink,
-                )
-            } else {
-                (
-                    pal.card_top,
-                    pal.card_bot,
-                    pal.border_hi,
-                    pal.border_lo,
-                    None,
-                    pal.ink,
-                )
-            }
-        }
+    let (fill_c, ink_c, shadow_c) = match tone {
+        KeyTone::Letter { pressed } => (
+            if pressed { pal.key_pressed } else { pal.key_bg },
+            pal.ink,
+            pal.key_shadow,
+        ),
+        KeyTone::Space { pressed } => (
+            if pressed { pal.key_pressed } else { pal.key_bg },
+            pal.ink_dim,
+            pal.key_shadow,
+        ),
         KeyTone::Func { active, pressed } => {
-            if active || pressed {
-                (
-                    blend_rgb(pal.pill_top, pal.accent, 85),
-                    blend_rgb(pal.pill_bot, pal.accent, 55),
-                    pal.accent,
-                    pal.border_lo,
-                    Some(pal.accent),
-                    pal.accent,
-                )
+            if pressed {
+                (pal.func_pressed, pal.ink, pal.key_shadow)
+            } else if active {
+                (pal.func_active_bg, pal.green, pal.key_shadow)
             } else {
-                (
-                    pal.pill_top,
-                    pal.pill_bot,
-                    pal.border_hi,
-                    pal.border_lo,
-                    None,
-                    pal.dim,
-                )
+                (pal.func_bg, pal.ink_sub, pal.key_shadow)
             }
         }
-        KeyTone::Primary { pressed } => {
-            let mix = if pressed { 205 } else { 145 };
-            (
-                blend_rgb(pal.card_top, pal.accent, mix),
-                blend_rgb(pal.card_bot, pal.accent2, mix),
-                pal.accent,
-                pal.accent2,
-                Some(pal.accent),
-                0x00FF_FFFF,
-            )
-        }
+        KeyTone::Primary { pressed } => (
+            if pressed { pal.green_pressed } else { pal.green },
+            0x00FF_FFFF,
+            pal.green_pressed,
+        ),
     };
 
-    fill_glass_rect(
-        pix,
-        pitch,
-        w,
-        h,
-        r,
-        radius,
-        top_c,
-        bot_c,
-        border_hi,
-        border_lo,
-        245,
-        glow,
-    );
+    // Subtle 2px bottom keycap elevation shadow (signature iOS / WeChat Keyboard tactile feel)
+    if r.h > 8 {
+        let sh = Rect {
+            x: r.x,
+            y: r.y + 2,
+            w: r.w,
+            h: r.h,
+        };
+        fill_solid_rr(pix, pitch, w, h, sh, radius, shadow_c, shadow_c);
+    }
+    fill_solid_rr(pix, pitch, w, h, r, radius, fill_c, fill_c);
+
     if !label.is_empty() {
         let bold = matches!(tone, KeyTone::Primary { .. } | KeyTone::Func { active: true, .. });
         ui_text_centered(
@@ -991,7 +1013,7 @@ fn paint_keycap(
             px,
             0,
             bold,
-            ink,
+            ink_c,
         );
     }
 }

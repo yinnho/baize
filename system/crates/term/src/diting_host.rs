@@ -171,6 +171,9 @@ struct SurfaceShared {
     height: usize,
     stride: usize,
     pixels: Vec<u32>,
+    /// True once at least one `frame_ready` has populated `pixels` (prevents black-frame flash
+    /// between `open_surface`/`opened` and the first painted frame).
+    has_frame: bool,
     dirty: bool,
     toast: Option<(String, Instant)>,
     last_error: Option<String>,
@@ -277,11 +280,18 @@ impl DitingHost {
 
     /// Dismiss the overlaid system keyboard locally (e.g. user tapped `收起` / `ESC` or submitted).
     pub fn clear_ime(&mut self) {
+        let mut notify_sess: Option<String> = None;
         if let Ok(mut st) = self.shared.lock() {
             if st.ime_active {
                 st.ime_active = false;
                 st.dirty = true;
+                if st.active && !st.session.is_empty() {
+                    notify_sess = Some(st.session.clone());
+                }
             }
+        }
+        if let Some(sess) = notify_sess {
+            self.send_host_event(&sess, "ime_dismissed", &json!({}));
         }
     }
 
@@ -329,6 +339,12 @@ impl DitingHost {
     pub fn resume_home(&mut self) {
         self.home_html_dismissed = false;
         self.return_to_home_pending = true;
+    }
+
+    /// True only when `home` explicitly crashed or was dismissed into Safe Shell fallback —
+    /// prevents transient TUI-exit or boot ticks from flashing the legacy native shell.
+    pub fn is_fallback_shell(&self) -> bool {
+        self.home_html_dismissed
     }
 
     /// Show a floating host toast over the active surface (e.g. after background QR app install).
@@ -1473,7 +1489,8 @@ impl DitingHost {
             st.height = content_h;
             st.stride = screen_w * 4;
             st.pixels.clear();
-            st.dirty = true;
+            st.has_frame = false;
+            st.dirty = false;
             st.last_error = None;
             st.pending_calls.clear();
             st.app_closed_by_page = false;
@@ -1714,24 +1731,70 @@ impl DitingHost {
         w: usize,
         h: usize,
         font: &[[u8; 8]; 128],
-        cfg: &PhoneUiConfig,
+        _cfg: &PhoneUiConfig,
         time: &str,
         net: bool,
     ) {
-        let pal = cfg.palette();
         let fullscreen = self.is_fullscreen();
         let bar_h = if fullscreen { 0 } else { top_bar_height(h) };
         let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
 
-        let (title, toast) = self
+        let (session, title, toast) = self
             .shared
             .lock()
-            .map(|s| (s.title.clone(), s.toast.as_ref().map(|(m, _)| m.clone())))
+            .map(|s| {
+                (
+                    s.session.clone(),
+                    s.title.clone(),
+                    s.toast.as_ref().map(|(m, _)| m.clone()),
+                )
+            })
             .unwrap_or_default();
+
+        // Adaptive iOS 26 System Top Bar:
+        // - `app-camera`: sleek pure-black bar matching camera optics
+        // - `app-jianmu`: seamless WeChat `#EDEDED` light header bar
+        // - All other Light iOS 26 apps (`app-photos`, `app-files`, games): crisp `#FFFFFF` / `#F7F7F7`
+        let is_dark_app = session == "app-camera";
+        let (bar_bg, bar_div, pill_bg, pill_border, back_ink, title_ink, time_ink, net_dot) =
+            if is_dark_app {
+                (
+                    0x0000_0000u32,
+                    0x001C_1C1E,
+                    0x0024_2426,
+                    0x0038_383A,
+                    0x00FF_FFFF,
+                    0x00FF_FFFF,
+                    0x00AE_AEB2,
+                    if net { 0x0034_C759 } else { 0x00FF_453A },
+                )
+            } else if session == "app-jianmu" {
+                (
+                    0x00ED_EDED,
+                    0x00DC_DCDC,
+                    0x00E2_E2E2,
+                    0x00D4_D4D4,
+                    0x0019_1919,
+                    0x0019_1919,
+                    0x0066_6666,
+                    if net { 0x0007_C160 } else { 0x00FA_5151 },
+                )
+            } else {
+                (
+                    0x00FF_FFFF,
+                    0x00E5_E5EA,
+                    0x00F2_F2F7,
+                    0x00E5_E5EA,
+                    0x0000_7AFF,
+                    0x001C_1C1E,
+                    0x006E_6E73,
+                    if net { 0x0034_C759 } else { 0x00FF_3B30 },
+                )
+            };
 
         // 1. System Top Bar (only for sandboxed mini-apps; skipped in fullscreen Home!)
         if bar_h > 0 {
-            fill_rect(pix, pitch, w, h, 0, 0, w as i32, bar_h as i32, pal.bg);
+            fill_rect(pix, pitch, w, h, 0, 0, w as i32, bar_h as i32, bar_bg);
             fill_rect(
                 pix,
                 pitch,
@@ -1741,7 +1804,7 @@ impl DitingHost {
                 bar_h.saturating_sub(1) as i32,
                 w as i32,
                 1,
-                pal.border_lo,
+                bar_div,
             );
 
             let top_inset = (bar_h * 32 / 100).min(46);
@@ -1762,12 +1825,12 @@ impl DitingHost {
                 h,
                 back_rect,
                 back_h / 2,
-                pal.pill_top,
-                pal.pill_bot,
-                pal.border_hi,
-                pal.border_lo,
-                235,
-                Some(pal.accent),
+                pill_bg,
+                pill_bg,
+                pill_border,
+                pill_border,
+                255,
+                None,
             );
             ui_text_centered(
                 pix,
@@ -1781,7 +1844,7 @@ impl DitingHost {
                 24.0 * sf,
                 0,
                 true,
-                pal.ink,
+                back_ink,
             );
 
             let row_cy = top_inset + usable_h / 2;
@@ -1797,7 +1860,7 @@ impl DitingHost {
                 28.0 * sf,
                 0,
                 true,
-                pal.ink,
+                title_ink,
             );
 
             let tw = ui_measure(time, 24.0 * sf, 0) as usize;
@@ -1810,7 +1873,7 @@ impl DitingHost {
                 (w.saturating_sub(right_pad + 8)) as f32,
                 row_cy as f32,
                 5.5 * sf,
-                if net { pal.accent } else { pal.warn },
+                net_dot,
                 255,
             );
             ui_text(
@@ -1825,39 +1888,15 @@ impl DitingHost {
                 24.0 * sf,
                 0,
                 true,
-                pal.ink_sub,
+                time_ink,
             );
         }
 
         // 2. Blit `diting` XRGB8888 surface directly into rows `[bar_h .. h]` (zero conversion!)
+        // While `!st.has_frame` (transitioning between Home and an App), preserve the previous
+        // frame cleanly instead of flashing a black loading screen!
         if let Ok(st) = self.shared.lock() {
-            if st.pixels.is_empty() || st.width == 0 || st.height == 0 {
-                fill_rect(
-                    pix,
-                    pitch,
-                    w,
-                    h,
-                    0,
-                    bar_h as i32,
-                    w as i32,
-                    h.saturating_sub(bar_h) as i32,
-                    pal.bg,
-                );
-                ui_text_centered(
-                    pix,
-                    pitch,
-                    w,
-                    h,
-                    font,
-                    w as i32 / 2,
-                    (h / 2) as i32,
-                    "正在加载白泽桌面…",
-                    26.0 * sf,
-                    0,
-                    false,
-                    pal.dim,
-                );
-            } else {
+            if st.has_frame && !st.pixels.is_empty() && st.width > 0 && st.height > 0 {
                 let copy_h = st.height.min(h.saturating_sub(bar_h));
                 let copy_w = st.width.min(w);
                 for row in 0..copy_h {
@@ -1871,14 +1910,14 @@ impl DitingHost {
             }
         }
 
-        // 3. Optional floating toast overlay
+        // 3. Optional floating toast overlay (clean iOS frosted dark pill)
         if let Some(msg) = toast {
-            let tw = ui_measure(&msg, 22.0 * sf, 0) as usize;
-            let pw = (tw + (48.0 * sf) as usize).min(w.saturating_sub(48));
-            let ph = (52.0 * sf).round() as usize;
+            let tw = ui_measure(&msg, 23.0 * sf, 0) as usize;
+            let pw = (tw + (52.0 * sf) as usize).min(w.saturating_sub(48));
+            let ph = (58.0 * sf).round() as usize;
             let prect = Rect {
                 x: (w.saturating_sub(pw)) / 2,
-                y: h.saturating_sub(ph + (52.0 * sf) as usize),
+                y: h.saturating_sub(ph + (60.0 * sf) as usize),
                 w: pw,
                 h: ph,
             };
@@ -1889,12 +1928,12 @@ impl DitingHost {
                 h,
                 prect,
                 ph / 2,
-                pal.pill_top,
-                pal.pill_bot,
-                pal.accent,
-                pal.border_lo,
-                240,
-                Some(pal.accent),
+                0x001C_1C1E,
+                0x001C_1C1E,
+                0x0038_383A,
+                0x0038_383A,
+                238,
+                None,
             );
             ui_text_centered(
                 pix,
@@ -1903,12 +1942,12 @@ impl DitingHost {
                 h,
                 font,
                 w as i32 / 2,
-                (prect.y as f32 + (ph as f32 - 22.0 * sf) * 0.44) as i32,
+                (prect.y as f32 + (ph as f32 - 23.0 * sf) * 0.44) as i32,
                 &msg,
-                22.0 * sf,
+                23.0 * sf,
                 0,
                 false,
-                pal.ink,
+                0x00FF_FFFF,
             );
         }
     }
@@ -2536,6 +2575,8 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                         st.ime_active = false;
                         if session == "home" {
                             st.home_crashed = true;
+                        } else if session.starts_with("app-") {
+                            st.app_closed_by_page = true;
                         }
                         st.last_error = Some("diting 连接断开，已退回安全壳".into());
                         st.dirty = true;
@@ -2579,7 +2620,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                     st.height = rh;
                     st.stride = stride;
                     st.pixels = vec![0u32; rw * rh];
-                    st.dirty = true;
+                    st.has_frame = false;
                 }
             }
             "frame_ready" => {
@@ -2600,6 +2641,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                         )
                         .is_ok()
                         {
+                            st.has_frame = true;
                             st.dirty = true;
                         }
                     }
@@ -2677,6 +2719,12 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                     st.ime_active = false;
                     if session == "home" {
                         st.home_crashed = true;
+                    } else if session.starts_with("app-") {
+                        st.app_closed_by_page = true;
+                        st.toast = Some((
+                            "应用响应超时，已返回桌面".to_string(),
+                            Instant::now() + Duration::from_millis(2400),
+                        ));
                     }
                     st.last_error = Some(format!("diting 异常 ({code}): {msg}，已切回安全壳"));
                     st.dirty = true;

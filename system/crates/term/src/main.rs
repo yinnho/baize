@@ -1163,13 +1163,20 @@ impl<'a> Render<'a> {
         strip_h: usize,
         title: &str,
         kb_visible: bool,
-        cfg: &phone_ui::PhoneUiConfig,
+        _cfg: &phone_ui::PhoneUiConfig,
     ) {
         let (w, h) = (self.w, self.h);
-        let pal = cfg.palette();
         let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
 
-        fill_rect(pix, self.pitch, w, h, 0, 0, w as i32, strip_h as i32, pal.bg);
+        // Unified sleek dark iOS 26 slate toolbar matching WeChat dark TUI keyboard
+        let bar_bg = 0x001C_1C1Eu32;
+        let bar_div = 0x002C_2C2E;
+        let pill_bg = 0x002C_2C2E;
+        let pill_border = 0x003A_3A3C;
+        let green = 0x0007_C160;
+        let ink = 0x00F2_F2F7;
+
+        fill_rect(pix, self.pitch, w, h, 0, 0, w as i32, strip_h as i32, bar_bg);
         fill_rect(
             pix,
             self.pitch,
@@ -1179,7 +1186,7 @@ impl<'a> Render<'a> {
             strip_h.saturating_sub(1) as i32,
             w as i32,
             1,
-            pal.border_lo,
+            bar_div,
         );
 
         let top_inset = (strip_h * 34 / 100).min(52);
@@ -1203,12 +1210,12 @@ impl<'a> Render<'a> {
             h,
             back_rect,
             pill_h / 2,
-            pal.pill_top,
-            pal.pill_bot,
-            pal.border_hi,
-            pal.border_lo,
-            240,
-            Some(pal.accent),
+            pill_bg,
+            pill_bg,
+            pill_border,
+            pill_border,
+            255,
+            None,
         );
         phone_ui::ui_text_centered(
             pix,
@@ -1222,7 +1229,7 @@ impl<'a> Render<'a> {
             26.0 * sf,
             0,
             true,
-            pal.ink,
+            ink,
         );
 
         phone_ui::ui_text_centered(
@@ -1237,7 +1244,7 @@ impl<'a> Render<'a> {
             28.0 * sf,
             0,
             true,
-            pal.ink,
+            ink,
         );
 
         let kb_rect = phone_ui::Rect {
@@ -1246,6 +1253,11 @@ impl<'a> Render<'a> {
             w: kb_w,
             h: pill_h,
         };
+        let (kb_bg, kb_border, kb_ink) = if kb_visible {
+            (pill_bg, green, green)
+        } else {
+            (pill_bg, pill_border, ink)
+        };
         phone_ui::fill_glass_rect(
             pix,
             self.pitch,
@@ -1253,12 +1265,12 @@ impl<'a> Render<'a> {
             h,
             kb_rect,
             pill_h / 2,
-            pal.pill_top,
-            pal.pill_bot,
-            if kb_visible { pal.accent } else { pal.border_hi },
-            pal.border_lo,
-            240,
-            if kb_visible { Some(pal.accent) } else { None },
+            kb_bg,
+            kb_bg,
+            kb_border,
+            kb_border,
+            255,
+            None,
         );
         phone_ui::ui_text_centered(
             pix,
@@ -1272,7 +1284,7 @@ impl<'a> Render<'a> {
             26.0 * sf,
             0,
             true,
-            if kb_visible { pal.accent } else { pal.ink },
+            kb_ink,
         );
     }
 
@@ -2039,18 +2051,9 @@ fn main() {
         let buf = &mut canvas[..];
         match &mode {
             Mode::Desktop => {
-                phone_shell.render(
-                    buf,
-                    pitch,
-                    w,
-                    h,
-                    &font,
-                    &clock.time,
-                    boot_state_has_internet(),
-                    12,
-                    4,
-                    false,
-                );
+                // Calm misty ocean-teal boot backdrop matching iOS 26 Home wallpaper so the legacy
+                // Safe Shell never flashes before `diting` attaches its first frame (~50ms later).
+                fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x0049_7E94);
             }
             Mode::Eye => r.eye(buf, &voice, &lg),
             Mode::TuiApp(sess) => {
@@ -3326,7 +3329,7 @@ fn main() {
                                 kb_mode,
                             );
                         }
-                    } else {
+                    } else if diting.is_fallback_shell() {
                         phone_shell.render(
                             buf,
                             pitch,
@@ -3339,6 +3342,8 @@ fn main() {
                             breath_tick,
                             talk_holding,
                         );
+                    } else {
+                        fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x0049_7E94);
                     }
                 }
                 Mode::Eye => {
