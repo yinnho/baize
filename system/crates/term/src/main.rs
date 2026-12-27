@@ -2865,7 +2865,10 @@ fn main() {
                 power_off(&mut d, &font, &mut canvas, blanked);
             }
         }
-        if !blanked && last_input.elapsed() >= IDLE_BLANK && !matches!(mode, Mode::Desktop) {
+        if !blanked
+            && last_input.elapsed() >= IDLE_BLANK
+            && !matches!(mode, Mode::Desktop | Mode::VideoPlayer(_))
+        {
             blanked = true;
             d.dpms(false);
         }

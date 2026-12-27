@@ -324,6 +324,142 @@ impl Drop for AudioPlayer {
     }
 }
 
+/// Resolve playback volume (respects `/var/lib/aginx/voice/vol` when set; defaults to 56 to
+/// stay safely below Pixel 5 CS35L41 amp overdrive distortion at vol >= 75).
+fn resolve_media_vol(requested: u8) -> u8 {
+    let min_v = hwd::from_path(&hwd::default_path())
+        .ok()
+        .map(|d| d.audio.volume_min as u8)
+        .unwrap_or(20)
+        .clamp(10, 40);
+    if let Ok(raw) = std::fs::read_to_string("/var/lib/aginx/voice/vol") {
+        if let Ok(v) = raw.trim().parse::<u8>() {
+            return v.clamp(min_v, 72);
+        }
+    }
+    requested.clamp(min_v, 72)
+}
+
+/// Stateful continuous audio resampler + de-pop gain slewer across packet boundaries.
+struct PcmStreamAdapter {
+    dst_rate: u32,
+    dst_ch: usize,
+    phase: f64,
+    prev_l: f32,
+    prev_r: f32,
+    has_prev: bool,
+    gain: f32,
+    slew_step: f32,
+}
+
+impl PcmStreamAdapter {
+    fn new(dst_rate: u32, dst_ch: usize) -> Self {
+        let ramp_frames = (dst_rate as f32 * 0.015).max(1.0); // 15ms de-pop ramp
+        Self {
+            dst_rate: dst_rate.max(8_000),
+            dst_ch: dst_ch.max(1),
+            phase: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            has_prev: false,
+            gain: 0.0, // start at 0 -> smooth 15ms fade-in prevents speaker click
+            slew_step: 1.0 / ramp_frames,
+        }
+    }
+
+    fn push_frame(&mut self, l_in: f32, r_in: f32, target_gain: f32, out: &mut Vec<u8>) {
+        if self.gain < target_gain {
+            self.gain = (self.gain + self.slew_step).min(target_gain);
+        } else if self.gain > target_gain {
+            self.gain = (self.gain - self.slew_step).max(target_gain);
+        }
+        let l = (l_in * self.gain).clamp(-32768.0, 32767.0).round() as i16;
+        let r = (r_in * self.gain).clamp(-32768.0, 32767.0).round() as i16;
+        out.extend_from_slice(&l.to_le_bytes());
+        if self.dst_ch >= 2 {
+            out.extend_from_slice(&r.to_le_bytes());
+            for _ in 2..self.dst_ch {
+                out.extend_from_slice(&l.to_le_bytes());
+            }
+        }
+    }
+
+    /// Convert an interleaved `i16` decoded packet (`ch` channels, `in_rate` Hz) into
+    /// `dst_rate` Hz / `dst_ch` channels S16_LE bytes with seamless phase continuity.
+    /// Returns the number of output frames emitted.
+    fn process_packet(
+        &mut self,
+        samples: &[i16],
+        ch: usize,
+        in_rate: u32,
+        muted: bool,
+        out: &mut Vec<u8>,
+    ) -> usize {
+        let ch = ch.max(1);
+        let in_rate = in_rate.max(8_000);
+        let in_frames = samples.len() / ch;
+        if in_frames == 0 {
+            return 0;
+        }
+        let target_gain = if muted { 0.0 } else { 1.0 };
+        let r_off = if ch >= 2 { 1 } else { 0 };
+        let sample_lr = |idx: usize| -> (f32, f32) {
+            let base = idx * ch;
+            (samples[base] as f32, samples[base + r_off] as f32)
+        };
+
+        out.clear();
+        let mut emitted = 0usize;
+        if in_rate == self.dst_rate {
+            for i in 0..in_frames {
+                let (l, r) = sample_lr(i);
+                self.push_frame(l, r, target_gain, out);
+                emitted += 1;
+            }
+            let (last_l, last_r) = sample_lr(in_frames - 1);
+            self.prev_l = last_l;
+            self.prev_r = last_r;
+            self.has_prev = true;
+            self.phase = 0.0;
+            return emitted;
+        }
+
+        let step = in_rate as f64 / self.dst_rate as f64;
+        if !self.has_prev {
+            let (l0, r0) = sample_lr(0);
+            self.prev_l = l0;
+            self.prev_r = r0;
+            self.has_prev = true;
+        }
+        let limit = (in_frames - 1) as f64;
+        while self.phase <= limit {
+            let (l, r) = if self.phase < 0.0 {
+                let frac = (self.phase + 1.0) as f32;
+                let (n_l, n_r) = sample_lr(0);
+                (
+                    self.prev_l + (n_l - self.prev_l) * frac,
+                    self.prev_r + (n_r - self.prev_r) * frac,
+                )
+            } else {
+                let i0 = (self.phase as usize).min(in_frames - 1);
+                let i1 = (i0 + 1).min(in_frames - 1);
+                let frac = (self.phase - i0 as f64) as f32;
+                let (l0, r0) = sample_lr(i0);
+                let (l1, r1) = sample_lr(i1);
+                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+            };
+            self.push_frame(l, r, target_gain, out);
+            emitted += 1;
+            self.phase += step;
+        }
+        self.phase -= in_frames as f64;
+        let (last_l, last_r) = sample_lr(in_frames - 1);
+        self.prev_l = last_l;
+        self.prev_r = last_r;
+        emitted
+    }
+}
+
 /// Probe and stream decoded PCM to `/bin/snd-play <dev> - 48000 2 <vol>`.
 fn run_audio_thread(
     path: &Path,
@@ -354,28 +490,30 @@ fn run_audio_thread(
         &FormatOptions::default(),
         &MetadataOptions::default(),
     ) else {
+        eprintln!("aginx-term: audio probe failed for {}", path.display());
         finish();
         return;
     };
 
     let mut format = probed.format;
-    let Some(track) = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
-        .cloned()
-    else {
+    let mut selected = None;
+    for t in format.tracks() {
+        if t.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_NULL {
+            continue;
+        }
+        if let Ok(dec) =
+            symphonia::default::get_codecs().make(&t.codec_params, &DecoderOptions::default())
+        {
+            selected = Some((t.clone(), dec));
+            break;
+        }
+    }
+    let Some((track, mut decoder)) = selected else {
+        eprintln!("aginx-term: no decodable audio track in {}", path.display());
         finish();
         return;
     };
     let track_id = track.id;
-    let src_rate = track.codec_params.sample_rate.unwrap_or(48_000).max(8_000);
-    let src_ch = track
-        .codec_params
-        .channels
-        .map(|c| c.count())
-        .unwrap_or(2)
-        .max(1);
     if let (Some(n_frames), Some(tb)) = (track.codec_params.n_frames, track.codec_params.time_base) {
         let secs = tb.calc_time(n_frames);
         let dur_ms = secs.seconds * 1000 + (secs.frac * 1000.0) as u64;
@@ -383,13 +521,6 @@ fn run_audio_thread(
             st.dur_ms = dur_ms;
         }
     }
-
-    let Ok(mut decoder) =
-        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
-    else {
-        finish();
-        return;
-    };
 
     // Resolve ALSA playback params from D14 device.toml (no-op on macOS host)
     let (pcm_dev, dst_rate, dst_ch, has_snd_play) = if Path::new("/bin/snd-play").is_file() {
@@ -408,41 +539,89 @@ fn run_audio_thread(
     } else {
         (String::new(), 48_000, 2, false)
     };
+    let safe_vol = resolve_media_vol(vol_pct);
 
+    // Spawn `/bin/snd-play` with EBUSY teardown retry (matches `aginx-voice` hardware receipt)
     let spawn_snd = || -> Option<Child> {
         if !has_snd_play {
             return None;
         }
-        Command::new("/bin/snd-play")
-            .args([
-                pcm_dev.as_str(),
-                "-",
-                &dst_rate.to_string(),
-                &dst_ch.to_string(),
-                &vol_pct.clamp(10, 95).to_string(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()
+        for attempt in 0..5 {
+            let mut c = match Command::new("/bin/snd-play")
+                .args([
+                    pcm_dev.as_str(),
+                    "-",
+                    &dst_rate.to_string(),
+                    &dst_ch.to_string(),
+                    &safe_vol.to_string(),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("aginx-term: snd-play spawn failed: {e}");
+                    return None;
+                }
+            };
+            // Wait 35ms to ensure open/HW_PARAMS didn't bounce immediately with EBUSY
+            std::thread::sleep(Duration::from_millis(35));
+            match c.try_wait() {
+                Ok(None) => return Some(c),
+                Ok(Some(st)) => {
+                    eprintln!(
+                        "aginx-term: snd-play exited early ({st}) on attempt {}, retrying",
+                        attempt + 1
+                    );
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Err(_) => return Some(c),
+            }
+        }
+        None
     };
 
     let mut child = spawn_snd();
+    let mut adapter = PcmStreamAdapter::new(dst_rate, dst_ch);
     let mut pcm_bytes = Vec::with_capacity(32 * 1024);
     let mut out_frames_total = 0u64;
+    let silence_chunk = vec![0u8; (dst_rate as usize / 50) * dst_ch * 2]; // 20ms silence
+    let mut paused_since: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if paused_flag.load(Ordering::Relaxed) {
-            if let Some(mut c) = child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+            let since = *paused_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(4) {
+                // Release ALSA device cleanly after 4s paused to save speaker amp power
+                if let Some(mut c) = child.take() {
+                    drop(c.stdin.take());
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            } else if let Some(ref mut c) = child {
+                // Feed silent frames briefly so quick pause/resume never drops buffered audio or pops
+                if let Some(ref mut stdin) = c.stdin {
+                    if stdin.write_all(&silence_chunk).is_err() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        child = None;
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(35));
             }
-            std::thread::sleep(Duration::from_millis(35));
             continue;
+        }
+        if paused_since.take().is_some() {
+            // Smooth 15ms fade-in back from pause
+            adapter.gain = 0.0;
         }
         if has_snd_play && child.is_none() {
             child = spawn_snd();
+            adapter.gain = 0.0;
         }
 
         let packet = match format.next_packet() {
@@ -459,45 +638,42 @@ fn run_audio_thread(
         };
 
         let spec = *decoded.spec();
-        let ch = spec.channels.count().max(1).max(src_ch.min(2));
-        let in_rate = spec.rate.max(8_000).max(src_rate.min(8_000));
+        let ch = spec.channels.count().max(1);
+        let in_rate = spec.rate.max(8_000);
         let mut sbuf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
         sbuf.copy_interleaved_ref(decoded);
-        let samples = sbuf.samples();
-        let in_frames = samples.len() / ch;
-        if in_frames == 0 {
+        let out_frames = adapter.process_packet(
+            sbuf.samples(),
+            ch,
+            in_rate,
+            muted_flag.load(Ordering::Relaxed),
+            &mut pcm_bytes,
+        );
+        if out_frames == 0 {
             continue;
         }
 
-        let out_frames = ((in_frames as u64) * (dst_rate as u64) / (in_rate as u64)).max(1) as usize;
-        pcm_bytes.clear();
-        let muted = muted_flag.load(Ordering::Relaxed);
-        for of in 0..out_frames {
-            let pos = (of as f64) * (in_frames as f64) / (out_frames as f64);
-            let i0 = (pos as usize).min(in_frames - 1);
-            let i1 = (i0 + 1).min(in_frames - 1);
-            let frac = (pos - i0 as f64) as f32;
-            let l0 = samples[i0 * ch] as f32;
-            let l1 = samples[i1 * ch] as f32;
-            let r0 = samples[i0 * ch + (1.min(ch - 1))] as f32;
-            let r1 = samples[i1 * ch + (1.min(ch - 1))] as f32;
-            let l = if muted { 0i16 } else { (l0 + (l1 - l0) * frac).clamp(-32768.0, 32767.0) as i16 };
-            let r = if muted { 0i16 } else { (r0 + (r1 - r0) * frac).clamp(-32768.0, 32767.0) as i16 };
-            pcm_bytes.extend_from_slice(&l.to_le_bytes());
-            if dst_ch >= 2 {
-                pcm_bytes.extend_from_slice(&r.to_le_bytes());
-                for _ in 2..dst_ch {
-                    pcm_bytes.extend_from_slice(&l.to_le_bytes());
-                }
-            }
-        }
-
         if let Some(ref mut c) = child {
+            let mut write_failed = false;
             if let Some(ref mut stdin) = c.stdin {
                 if stdin.write_all(&pcm_bytes).is_err() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                    child = None;
+                    write_failed = true;
+                }
+            }
+            if write_failed {
+                let _ = c.kill();
+                let _ = c.wait();
+                child = spawn_snd();
+                if let Some(ref mut c2) = child {
+                    if let Some(ref mut stdin) = c2.stdin {
+                        if stdin.write_all(&pcm_bytes).is_err() {
+                            let _ = c2.kill();
+                            let _ = c2.wait();
+                            child = None;
+                            break;
+                        }
+                    }
+                } else {
                     break;
                 }
             }
@@ -526,7 +702,7 @@ static BG_AUDIO: Mutex<Option<AudioPlayer>> = Mutex::new(None);
 
 pub fn bg_audio_play(path: &Path, title: &str) -> serde_json::Value {
     bg_audio_stop();
-    let player = AudioPlayer::start(path, title, 65);
+    let player = AudioPlayer::start(path, title, 56);
     let st = player.status_json();
     if let Ok(mut guard) = BG_AUDIO.lock() {
         *guard = Some(player);
@@ -636,7 +812,7 @@ impl VideoSession {
             })
             .map_err(|e| format!("启动视频解码线程失败：{e}"))?;
 
-        let audio = Some(AudioPlayer::start(&path, &title, 68));
+        let audio = Some(AudioPlayer::start(&path, &title, 56));
 
         Ok(Self {
             path,
@@ -686,7 +862,7 @@ impl VideoSession {
         if let Some(mut old) = self.audio.take() {
             old.stop();
         }
-        self.audio = Some(AudioPlayer::start(&self.path, &self.title, 68));
+        self.audio = Some(AudioPlayer::start(&self.path, &self.title, 56));
         self.restart_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut st) = self.state.lock() {
             st.ended = false;
@@ -1211,5 +1387,139 @@ mod tests {
         assert_eq!(w, 360);
         assert_eq!(h, 360);
         assert!(dur >= 5);
+
+        // Probe & decode audio track with symphonia and print exact diagnostics
+        let file = File::open(path).unwrap();
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension("mp4");
+        let probed = symphonia::default::get_probe()
+            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .expect("symphonia probe");
+        for t in probed.format.tracks() {
+            eprintln!(
+                "TRACK id={} codec={:?} sr={:?} ch={:?} frames={:?}",
+                t.id, t.codec_params.codec, t.codec_params.sample_rate, t.codec_params.channels, t.codec_params.n_frames
+            );
+        }
+        let mut format = probed.format;
+        let track = format
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
+            .cloned()
+            .expect("audio track");
+        let tid = track.id;
+        let mut dec = symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())
+            .expect("audio decoder");
+        let mut pkts = 0usize;
+        let mut errs = 0usize;
+        let mut total_samps = 0usize;
+        let mut max_abs = 0i32;
+        let mut sum_sq = 0.0f64;
+        let mut raw_out: Vec<u8> = Vec::new();
+        while let Ok(pkt) = format.next_packet() {
+            if pkt.track_id() != tid {
+                continue;
+            }
+            match dec.decode(&pkt) {
+                Ok(decoded) => {
+                    let spec = *decoded.spec();
+                    if pkts == 0 {
+                        eprintln!(
+                            "FIRST DECODED: rate={} ch={} cap={} frames={}",
+                            spec.rate,
+                            spec.channels.count(),
+                            decoded.capacity(),
+                            decoded.frames()
+                        );
+                    }
+                    let mut sbuf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+                    sbuf.copy_interleaved_ref(decoded);
+                    for &s in sbuf.samples() {
+                        max_abs = max_abs.max((s as i32).abs());
+                        sum_sq += (s as f64) * (s as f64);
+                        raw_out.extend_from_slice(&s.to_le_bytes());
+                    }
+                    total_samps += sbuf.samples().len();
+                    pkts += 1;
+                }
+                Err(e) => {
+                    if errs < 5 {
+                        eprintln!("DECODE ERR #{errs}: {e}");
+                    }
+                    errs += 1;
+                }
+            }
+        }
+        let rms = if total_samps > 0 { (sum_sq / total_samps as f64).sqrt() } else { 0.0 };
+        eprintln!(
+            "SYMPHONIA DONE: pkts={pkts} errs={errs} total_samps={total_samps} ({:.2}s @48k st) max_abs={max_abs} rms={rms:.1}",
+            total_samps as f64 / (48000.0 * 2.0)
+        );
+        if let Ok(out_p) = std::env::var("BAIZE_TEST_OUT_PCM") {
+            std::fs::write(out_p, &raw_out).unwrap();
+        }
+        assert!(pkts > 100, "decoded AAC packets");
+    }
+
+    #[test]
+    fn pcm_stream_adapter_handles_mono_upsample_and_44k1_continuously_without_clicks() {
+        // Positive 1: 24 kHz mono sine across 6 packets -> 48 kHz stereo (exact 2x frames, L==R, zero jumps)
+        let mut ad = PcmStreamAdapter::new(48_000, 2);
+        let mut all_l = Vec::new();
+        let mut buf = Vec::new();
+        for pkt in 0..6 {
+            let mut mono = Vec::with_capacity(512);
+            for i in 0..512 {
+                let t = (pkt * 512 + i) as f64 / 24_000.0;
+                mono.push((16000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16);
+            }
+            let n = ad.process_packet(&mono, 1, 24_000, false, &mut buf);
+            assert!(n >= 1023 && n <= 1025, "expected ~1024 frames, got {n}");
+            for frame in buf.chunks_exact(4) {
+                let l = i16::from_le_bytes([frame[0], frame[1]]);
+                let r = i16::from_le_bytes([frame[2], frame[3]]);
+                assert_eq!(l, r, "mono input must duplicate L==R cleanly");
+                all_l.push(l);
+            }
+        }
+        // After 15ms (720 frames) fade-in, max adjacent sample delta for 440Hz @48kHz is ~920; verify zero spikes!
+        let max_step = all_l[1000..]
+            .windows(2)
+            .map(|w| (w[1] as i32 - w[0] as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(max_step < 1400, "unexpected discontinuity spike: {max_step}");
+
+        // Positive 2: 44.1 kHz stereo across 10 packets -> smooth 48 kHz stereo
+        let mut ad2 = PcmStreamAdapter::new(48_000, 2);
+        let mut emitted_total = 0usize;
+        for pkt in 0..10 {
+            let mut st = Vec::with_capacity(1024 * 2);
+            for i in 0..1024 {
+                let t = (pkt * 1024 + i) as f64 / 44_100.0;
+                let v = (12000.0 * (2.0 * std::f64::consts::PI * 660.0 * t).sin()) as i16;
+                st.push(v);
+                st.push(-v);
+            }
+            emitted_total += ad2.process_packet(&st, 2, 44_100, false, &mut buf);
+        }
+        let expected = (10_240.0 * 48_000.0 / 44_100.0) as usize;
+        assert!(
+            emitted_total.abs_diff(expected) <= 4,
+            "44.1k->48k frame count drift: got {emitted_total}, expected ~{expected}"
+        );
+
+        // Negative: muting smoothly ramps output all the way to digital zero
+        let loud = vec![20_000i16; 2048 * 2];
+        ad2.process_packet(&loud, 2, 48_000, true, &mut buf);
+        let tail_max = buf[buf.len() - 400..]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).abs())
+            .max()
+            .unwrap_or(1);
+        assert_eq!(tail_max, 0, "muted tail must settle to exact silence");
     }
 }
