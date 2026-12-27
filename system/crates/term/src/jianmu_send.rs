@@ -16,6 +16,11 @@ use serde_json::{json, Value};
 use crate::media_host::{is_image_filename, resolve_jailed_file};
 use crate::media_player::is_video_filename;
 
+/// Build CLI arguments for `/var/bin/agc` (`agc --wait-secs 45 <agent://uri> -- <text>`).
+pub(crate) fn build_agc_send_args<'a>(uri: &'a str, text: &'a str) -> [&'a str; 5] {
+    ["--wait-secs", "45", uri, "--", text]
+}
+
 /// Send a message or media attachment over `self:baize`, `weixin:<uid>`, or `agent:<peer_id>`.
 /// Intended to run on a background worker thread so the UI never blocks.
 pub fn jianmu_send_blocking(
@@ -311,7 +316,11 @@ pub fn jianmu_send_blocking(
         // Attempt `agc` delivery when installed; otherwise keep honest local record ready for peer relay.
         let agc_bin = Path::new("/var/bin/agc");
         if agc_bin.is_file() && !text.is_empty() {
-            match Command::new(agc_bin).args(["send", &peer.uri, text]).output() {
+            match Command::new(agc_bin)
+                .env("HOME", home)
+                .args(build_agc_send_args(&peer.uri, text))
+                .output()
+            {
                 Ok(out) if out.status.success() => {
                     let rep = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if !rep.is_empty() {
@@ -421,5 +430,31 @@ pub fn draft_reply_blocking(
         |_| {},
     )?;
     Ok(json!({ "ok": true, "draft": done.reply.trim() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_agc_send_args;
+
+    #[test]
+    fn agc_send_args_use_positional_uri_and_double_dash_guard() {
+        // Positive: `agc` takes positional `<URL> -- <MESSAGE>` (never a bogus `send` subcommand)
+        let args = build_agc_send_args("agent://pantherx2.relay.aginx.net/system", "你好猎豹2");
+        assert_eq!(
+            args,
+            [
+                "--wait-secs",
+                "45",
+                "agent://pantherx2.relay.aginx.net/system",
+                "--",
+                "你好猎豹2"
+            ]
+        );
+        // Negative: message starting with `-` is safely isolated after `--` and never parsed as a flag
+        let dash_args = build_agc_send_args("agent://pantherx2.relay.aginx.net/system", "-test");
+        assert_eq!(dash_args[3], "--");
+        assert_eq!(dash_args[4], "-test");
+        assert_ne!(dash_args[0], "send");
+    }
 }
 
