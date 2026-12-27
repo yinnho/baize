@@ -186,6 +186,43 @@ pub fn encode_jpeg_thumb(bytes: &[u8], max_w: u32, max_h: u32, quality: i32) -> 
     encode_jpeg_thumb_sized(bytes, max_w, max_h, quality, false).map(|t| t.bytes)
 }
 
+/// Encode an XRGB8888 (`0x00RRGGBB`) framebuffer slice directly to JPEG using NEON libjpeg-turbo.
+/// Handles row `pitch >= w` safely (zero-copy when `pitch == w`).
+pub fn encode_xrgb_jpeg(
+    pix: &[u32],
+    w: u32,
+    h: u32,
+    pitch: usize,
+    quality: i32,
+) -> Option<Vec<u8>> {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || pitch < wu {
+        return None;
+    }
+    let needed = (hu - 1).checked_mul(pitch)?.checked_add(wu)?;
+    if pix.len() < needed {
+        return None;
+    }
+    let packed: Vec<u32>;
+    let ptr = if pitch == wu {
+        pix.as_ptr()
+    } else {
+        packed = (0..hu)
+            .flat_map(|y| pix[y * pitch..y * pitch + wu].iter().copied())
+            .collect();
+        packed.as_ptr()
+    };
+    let mut out_len: c_ulong = 0;
+    let p = unsafe { aginx_img_encode_jpeg(ptr, w, h, quality.clamp(30, 95), &mut out_len) };
+    if p.is_null() || out_len == 0 {
+        return None;
+    }
+    let out = unsafe { std::slice::from_raw_parts(p, out_len as usize) }.to_vec();
+    unsafe { free(p.cast()) };
+    Some(out)
+}
+
 /// PNG 路径（纯 Rust png crate）：全尺寸解码 → 与 JPEG 路同合同（不超箱、
 /// 保比、可小于箱由调用方居中）。引擎全尺寸截图进同尺寸面板 = n=1 原样，
 /// 缩放只为兜底。
@@ -364,5 +401,26 @@ mod tests {
         let png = encode_png(120, 160, &vec![0x80; 120 * 160 * 4]);
         let fit = encode_jpeg_thumb_sized(&png, 100, 160, 82, false).expect("fit thumb");
         assert_eq!((fit.w, fit.h), (100, 133));
+    }
+
+    #[test]
+    fn encode_xrgb_jpeg_roundtrip_and_bounds() {
+        // Positive: padded pitch (w=16, h=12, pitch=20) encodes and decodes back to 16x12
+        let (w, h, pitch) = (16usize, 12usize, 20usize);
+        let mut fb = vec![0x0011_2233u32; pitch * h];
+        for y in 0..h {
+            for x in 0..w {
+                fb[y * pitch + x] = 0x0020_80D0;
+            }
+        }
+        let jpg = encode_xrgb_jpeg(&fb, w as u32, h as u32, pitch, 88).expect("encode xrgb");
+        assert!(jpg.starts_with(&[0xFF, 0xD8]));
+        let dec = decode_scaled(&jpg, 64, 64).expect("decode xrgb");
+        assert_eq!((dec.w, dec.h), (16, 12));
+
+        // Negative: invalid dimensions, pitch < w, or truncated slice must return None
+        assert!(encode_xrgb_jpeg(&fb, 0, 12, 20, 88).is_none());
+        assert!(encode_xrgb_jpeg(&fb, 16, 12, 12, 88).is_none());
+        assert!(encode_xrgb_jpeg(&fb[..10], 16, 12, 16, 88).is_none());
     }
 }
