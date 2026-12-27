@@ -42,11 +42,53 @@ pub const DEFAULT_DITING_UI_SOCKET: &str = "/run/diting-ui.sock";
 pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
   if (!window.__ditingHost || window.baize) return;
   var h = window.__ditingHost;
+  var _evListeners = [];
+  var _preEl = null;
+  var _preText = "";
+  function _applyImeComposition(p) {
+    var el = document.activeElement;
+    if (!el || (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA")) {
+      _preEl = null;
+      _preText = "";
+      return;
+    }
+    if (_preEl !== el) {
+      _preEl = el;
+      _preText = "";
+    }
+    var v = String(el.value || "");
+    if (_preText && v.length >= _preText.length && v.slice(v.length - _preText.length) === _preText) {
+      v = v.slice(0, v.length - _preText.length);
+    }
+    var commit = (p && typeof p.commit === "string") ? p.commit : "";
+    var pre = (p && typeof p.preedit === "string") ? p.preedit : "";
+    var next = v + commit + pre;
+    el.value = next;
+    _preText = pre;
+    if (el.setSelectionRange) {
+      try { el.setSelectionRange(next.length, next.length); } catch (e) {}
+    }
+    try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) {}
+  }
+  if (h.onEvent) {
+    h.onEvent(function(type, payload) {
+      if (type === "ime_composition") {
+        _applyImeComposition(payload);
+        return;
+      }
+      if (type === "ime_dismissed" && _preText) {
+        _applyImeComposition({ commit: "", preedit: "" });
+      }
+      for (var i = 0; i < _evListeners.length; i++) {
+        try { _evListeners[i](type, payload); } catch (e) {}
+      }
+    });
+  }
   window.baize = {
     theme: h.theme,
     toast: function(m){ if (h.toast) h.toast(String(m)); },
     close: function(){ if (h.close) h.close(); },
-    onEvent: function(cb){ if (h.onEvent) h.onEvent(cb); },
+    onEvent: function(cb){ if (typeof cb === "function") _evListeners.push(cb); },
     sys: function(){ return h.call("sys", {}); },
     listApps: function(){ return h.call("list_apps", {}); },
     openApp: function(id, title){ return h.call("open_app", { id: String(id || ""), title: title ? String(title) : "" }); },
@@ -332,6 +374,7 @@ struct SurfaceShared {
     /// True while a `<input>` / `<textarea>` inside the active `diting` surface holds focus.
     ime_active: bool,
     ime_value: String,
+    ime_preedit: String,
     ime_input_type: String,
 }
 
@@ -442,8 +485,39 @@ impl DitingHost {
     pub fn ime_has_text(&self) -> bool {
         self.shared
             .lock()
-            .map(|s| s.active && s.ime_active && !s.ime_value.trim().is_empty())
+            .map(|s| {
+                s.active
+                    && s.ime_active
+                    && (!s.ime_value.trim().is_empty() || !s.ime_preedit.is_empty())
+            })
             .unwrap_or(false)
+    }
+
+    /// Atomically commit composed Chinese text and/or update inline pinyin preedit inside the
+    /// currently focused Web `<input>`/`<textarea>` (iOS WeChat inline marked-text UX).
+    pub fn send_ime_composition(&mut self, commit: &str, preedit: &str) {
+        if !self.is_active() {
+            return;
+        }
+        let sess = self
+            .shared
+            .lock()
+            .ok()
+            .filter(|s| s.active && !s.session.is_empty())
+            .map(|mut s| {
+                if !commit.is_empty() {
+                    s.ime_value.push_str(commit);
+                }
+                s.ime_preedit = preedit.to_string();
+                s.session.clone()
+            });
+        if let Some(sess) = sess {
+            self.send_host_event(
+                &sess,
+                "ime_composition",
+                &json!({ "commit": commit, "preedit": preedit }),
+            );
+        }
     }
 
     /// Notify the active web surface of the exact overlaid keyboard height so its composer bar
@@ -467,6 +541,7 @@ impl DitingHost {
             if st.ime_active {
                 st.ime_active = false;
                 st.ime_value.clear();
+                st.ime_preedit.clear();
                 st.dirty = true;
                 if st.active && !st.session.is_empty() {
                     notify_sess = Some(st.session.clone());
@@ -1939,6 +2014,7 @@ impl DitingHost {
             st.home_crashed = false;
             st.ime_active = false;
             st.ime_value.clear();
+            st.ime_preedit.clear();
             st.ime_input_type.clear();
         }
         self.writer = Some(stream);
@@ -2726,6 +2802,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                         .and_then(|s| s.as_str())
                         .unwrap_or("")
                         .to_string();
+                    st.ime_preedit.clear();
                     st.ime_input_type = v
                         .get("input_type")
                         .and_then(|s| s.as_str())
@@ -2737,6 +2814,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
             "ime_blur" => {
                 if let Ok(mut st) = shared.lock() {
                     st.ime_active = false;
+                    st.ime_preedit.clear();
                     st.dirty = true;
                 }
             }

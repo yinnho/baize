@@ -213,6 +213,16 @@ impl DictationController {
     }
 }
 
+/// Format active pinyin preedit for inline display inside Web `<input>`/`<textarea>`
+/// (iOS WeChat convention: space-separated syllables such as `"ni hao"` / `"shu ru"`).
+pub fn inline_preedit(ime: &Ime) -> String {
+    if ime.is_composing() {
+        ime.preedit().replace('\'', " ")
+    } else {
+        String::new()
+    }
+}
+
 /// Interactive hit result for the unified top predictive & candidate strip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StripHit {
@@ -235,39 +245,52 @@ pub struct StripLayout {
 }
 
 impl StripLayout {
-    pub fn compute(w: usize, strip_y: usize, kb: &Kb, ime: &Ime) -> Self {
+    /// Compute top strip hit-rects.
+    /// - `inline_preedit = true` (Web mode): pinyin preedit lives inside the `<input>` box
+    ///   (iOS WeChat style), so the entire strip height is ONE clean single row of big candidates!
+    /// - `inline_preedit = false` (TUI mode): terminal PTY has no inline composition buffer, so a
+    ///   compact preedit + `✕` row sits above the candidates.
+    pub fn compute(w: usize, strip_y: usize, kb: &Kb, ime: &Ime, inline_preedit: bool) -> Self {
         let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
-        let pad = (20.0 * sf) as usize;
-        let gap = (10.0 * sf) as usize;
+        let pad = (22.0 * sf) as usize;
+        let gap = (12.0 * sf) as usize;
         let right_w = (112.0 * sf).round() as usize;
         let divider_x = w.saturating_sub(right_w);
 
         if ime.is_composing() {
-            // Composing mode:
-            // Top micro-row (38px): segmented pinyin preview on left + `✕` clear button on right
-            // Main candidate row (78px): borderless horizontal candidates + `>` next page or `∨`
-            let top_h = 38usize;
-            let clear_rect = Some(Rect {
-                x: divider_x,
-                y: strip_y + 4,
-                w: right_w,
-                h: top_h.saturating_sub(2),
-            });
+            let (clear_rect, row_y, row_h, text_px) = if inline_preedit {
+                (
+                    None,
+                    strip_y + 12,
+                    STRIP_H.saturating_sub(20),
+                    50.0 * sf,
+                )
+            } else {
+                let top_h = 36usize;
+                (
+                    Some(Rect {
+                        x: divider_x,
+                        y: strip_y + 4,
+                        w: right_w,
+                        h: top_h.saturating_sub(2),
+                    }),
+                    strip_y + top_h + 4,
+                    STRIP_H.saturating_sub(top_h + 10),
+                    42.0 * sf,
+                )
+            };
 
             let cands = ime.candidates();
             let start = ime.page_start().min(cands.len());
-            let row_y = strip_y + top_h + 4;
-            let row_h = STRIP_H.saturating_sub(top_h + 10);
             let max_x = divider_x.saturating_sub(gap);
 
             let mut x = pad;
             let mut cand_rects = Vec::new();
-            let text_px = 36.0 * sf;
             for (offset, cand) in cands[start..].iter().enumerate() {
                 let abs_idx = start + offset;
-                let tw = ui_measure(&cand.text, text_px, 0).max(34) as usize;
-                let pill_w = (tw + (44.0 * sf) as usize)
-                    .max((82.0 * sf) as usize)
+                let tw = ui_measure(&cand.text, text_px, 0).max(40) as usize;
+                let pill_w = (tw + (48.0 * sf) as usize)
+                    .max((96.0 * sf) as usize)
                     .min(max_x.saturating_sub(pad));
                 if !cand_rects.is_empty() && x + pill_w > max_x {
                     break;
@@ -1096,35 +1119,40 @@ pub fn paint_keyboard(
     );
 
     // 2. Seamless Top Predictive / Candidate Strip
-    let strip = StripLayout::compute(w, strip_y, kb, ime);
+    let is_inline = matches!(mode, KeyboardMode::Web { .. });
+    let icon_sf = sf * 1.12;
+    let strip = StripLayout::compute(w, strip_y, kb, ime, is_inline);
     let pad = (32.0 * sf) as usize;
     if ime.is_composing() {
-        // Segmented pinyin preview in WeChat green (e.g. `ni'hao'bai'ze`)
-        ui_text(
-            pix,
-            pitch,
-            w,
-            h,
-            font,
-            pad as i32,
-            (strip_y + 11) as i32,
-            ime.preedit(),
-            23.0 * sf,
-            0,
-            true,
-            pal.green,
-        );
-        if let Some(cr) = strip.clear_rect {
-            draw_icon_clear_x(
+        let cand_px = if is_inline { 50.0 * sf } else { 42.0 * sf };
+        // Only show preedit micro-row inside the keyboard for TUI (Web shows preedit inline in <input>!)
+        if !is_inline {
+            ui_text(
                 pix,
                 pitch,
                 w,
                 h,
-                (cr.x + cr.w / 2) as f32,
-                (cr.y + cr.h / 2) as f32,
-                sf,
-                pal.ink_dim,
+                font,
+                pad as i32,
+                (strip_y + 10) as i32,
+                ime.preedit(),
+                24.0 * sf,
+                0,
+                true,
+                pal.green,
             );
+            if let Some(cr) = strip.clear_rect {
+                draw_icon_clear_x(
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    (cr.x + cr.w / 2) as f32,
+                    (cr.y + cr.h / 2) as f32,
+                    sf,
+                    pal.ink_dim,
+                );
+            }
         }
 
         // Borderless flowing candidates directly on the unified tray
@@ -1134,6 +1162,7 @@ pub fn paint_keyboard(
             };
             let is_top = abs_idx == 0;
             if is_top {
+                let py_pad = if is_inline { 10 } else { 4 };
                 fill_solid_rr(
                     pix,
                     pitch,
@@ -1141,11 +1170,11 @@ pub fn paint_keyboard(
                     h,
                     Rect {
                         x: r.x,
-                        y: r.y + 4,
+                        y: r.y + py_pad,
                         w: r.w,
-                        h: r.h.saturating_sub(8),
+                        h: r.h.saturating_sub(py_pad * 2),
                     },
-                    (16.0 * sf).round() as usize,
+                    (18.0 * sf).round() as usize,
                     pal.cand_hi_bg,
                     pal.cand_hi_bg,
                 );
@@ -1157,9 +1186,9 @@ pub fn paint_keyboard(
                 h,
                 font,
                 (r.x + r.w / 2) as i32,
-                (r.y as f32 + (r.h as f32 - 36.0 * sf) * 0.45) as i32,
+                (r.y as f32 + (r.h as f32 - cand_px) * 0.43) as i32,
                 &cand.text,
-                36.0 * sf,
+                cand_px,
                 0,
                 is_top,
                 if is_top { pal.green } else { pal.ink },
@@ -1167,8 +1196,12 @@ pub fn paint_keyboard(
         }
 
         // Subtle vertical hairline + right chevron (`>` paging or `∨` collapse)
-        let div_h = (44.0 * sf).round() as usize;
-        let div_y = strip_y + 42 + (STRIP_H.saturating_sub(42 + div_h)) / 2;
+        let div_h = (54.0 * sf).round() as usize;
+        let div_y = if is_inline {
+            strip_y + (STRIP_H.saturating_sub(div_h)) / 2
+        } else {
+            strip_y + 40 + (STRIP_H.saturating_sub(40 + div_h)) / 2
+        };
         fill_rect(
             pix,
             pitch,
@@ -1188,7 +1221,7 @@ pub fn paint_keyboard(
                 h,
                 (nr.x + nr.w / 2) as f32,
                 (nr.y + nr.h / 2) as f32,
-                sf,
+                icon_sf,
                 pal.ink_sub,
             );
         } else if let Some(dr) = strip.dismiss_rect {
@@ -1198,13 +1231,14 @@ pub fn paint_keyboard(
                 w,
                 h,
                 (dr.x + dr.w / 2) as f32,
-                (dr.y + dr.h / 2) as f32,
-                sf,
+                (dr.y + dr.h / 2) as f32 + 2.0 * sf,
+                icon_sf,
                 pal.ink_sub,
             );
         }
     } else {
-        // Idle predictive bar: `我  好  你  是  在  不  有  这  |  ∨`
+        // Idle predictive bar: `我  好  你  是  在  不  有  这  |  ∨` (matches iOS 47px CJK height)
+        let idle_px = 50.0 * sf;
         for &(word, r) in &strip.quick_rects {
             ui_text_centered(
                 pix,
@@ -1213,9 +1247,9 @@ pub fn paint_keyboard(
                 h,
                 font,
                 (r.x + r.w / 2) as i32,
-                (r.y as f32 + (r.h as f32 - 38.0 * sf) * 0.44) as i32,
+                (r.y as f32 + (r.h as f32 - idle_px) * 0.42) as i32,
                 word,
-                38.0 * sf,
+                idle_px,
                 0,
                 false,
                 pal.ink,
@@ -1223,7 +1257,7 @@ pub fn paint_keyboard(
         }
 
         // Subtle vertical hairline before `∨` collapse chevron
-        let div_h = (52.0 * sf).round() as usize;
+        let div_h = (54.0 * sf).round() as usize;
         let div_y = strip_y + (STRIP_H.saturating_sub(div_h)) / 2;
         fill_rect(
             pix,
@@ -1244,7 +1278,7 @@ pub fn paint_keyboard(
                 h,
                 (dr.x + dr.w / 2) as f32,
                 (dr.y + dr.h / 2) as f32 + 2.0 * sf,
-                sf,
+                icon_sf,
                 pal.ink_sub,
             );
         }
@@ -1284,7 +1318,7 @@ pub fn paint_keyboard(
                 r,
                 ex_r,
                 lbl,
-                if i >= 3 { 28.0 * sf } else { 22.0 * sf },
+                if i >= 3 { 34.0 * sf } else { 26.0 * sf },
                 KeyTone::Func { active, pressed },
                 &pal,
             );
@@ -1313,6 +1347,11 @@ pub fn paint_keyboard(
                 h: kg.cell_h.saturating_sub(vpad * 2),
             };
             let pressed = kb.is_pressed(kb::AREA_PANEL, row as u8, col as u8);
+            let grid_px = if kb.page() == Page::Letters {
+                62.0 * sf
+            } else {
+                54.0 * sf
+            };
             paint_keycap(
                 pix,
                 pitch,
@@ -1322,7 +1361,7 @@ pub fn paint_keyboard(
                 r,
                 key_r,
                 &lbl,
-                46.0 * sf,
+                grid_px,
                 KeyTone::Letter { pressed },
                 &pal,
             );
@@ -1370,7 +1409,7 @@ pub fn paint_keyboard(
                         pop_bubble = Some((r, s.clone()));
                     }
                     paint_keycap(
-                        pix, pitch, w, h, font, r, key_r, &s, 46.0 * sf,
+                        pix, pitch, w, h, font, r, key_r, &s, 62.0 * sf,
                         KeyTone::Letter { pressed }, &pal,
                     );
                 }
@@ -1386,7 +1425,7 @@ pub fn paint_keyboard(
                         h,
                         (r.x + r.w / 2) as f32,
                         (r.y + r.h / 2) as f32,
-                        sf,
+                        icon_sf,
                         kb.shift_on(),
                         if kb.shift_on() { pal.green } else { pal.ink },
                     );
@@ -1403,7 +1442,7 @@ pub fn paint_keyboard(
                         h,
                         (r.x + r.w / 2) as f32,
                         (r.y + r.h / 2) as f32,
-                        sf,
+                        icon_sf,
                         pal.ink,
                     );
                 }
@@ -1414,6 +1453,7 @@ pub fn paint_keyboard(
                         KeyTone::Space { pressed }, &pal,
                     );
                     if ime.is_composing() {
+                        let sp_px = 32.0 * sf;
                         ui_text_centered(
                             pix,
                             pitch,
@@ -1421,16 +1461,17 @@ pub fn paint_keyboard(
                             h,
                             font,
                             (r.x + r.w / 2) as i32,
-                            (r.y as f32 + (r.h as f32 - 26.0 * sf) * 0.45) as i32,
+                            (r.y as f32 + (r.h as f32 - sp_px) * 0.44) as i32,
                             "选首词",
-                            26.0 * sf,
+                            sp_px,
                             0,
                             false,
                             pal.ink_dim,
                         );
                     } else if kb.pinyin_on() {
                         let tag = "拼";
-                        let tw = ui_measure(tag, 24.0 * sf, 0).max(20) as usize;
+                        let tag_px = 28.0 * sf;
+                        let tw = ui_measure(tag, tag_px, 0).max(24) as usize;
                         ui_text(
                             pix,
                             pitch,
@@ -1438,14 +1479,15 @@ pub fn paint_keyboard(
                             h,
                             font,
                             r.x.saturating_add(r.w).saturating_sub(tw + (18.0 * sf) as usize) as i32,
-                            r.y.saturating_add(r.h).saturating_sub((34.0 * sf) as usize) as i32,
+                            r.y.saturating_add(r.h).saturating_sub((38.0 * sf) as usize) as i32,
                             tag,
-                            24.0 * sf,
+                            tag_px,
                             0,
                             false,
                             pal.ink_dim,
                         );
                     } else {
+                        let sp_px = 32.0 * sf;
                         ui_text_centered(
                             pix,
                             pitch,
@@ -1453,9 +1495,9 @@ pub fn paint_keyboard(
                             h,
                             font,
                             (r.x + r.w / 2) as i32,
-                            (r.y as f32 + (r.h as f32 - 26.0 * sf) * 0.45) as i32,
+                            (r.y as f32 + (r.h as f32 - sp_px) * 0.42) as i32,
                             "space",
-                            26.0 * sf,
+                            sp_px,
                             0,
                             false,
                             pal.ink_dim,
@@ -1468,11 +1510,11 @@ pub fn paint_keyboard(
                         KeyTone::Func { active: false, pressed }, &pal,
                     );
                     let (lbl, ox, oy) = if kb.pinyin_on() {
-                        ("，", 10.0 * sf, -6.0 * sf)
+                        ("，", 12.0 * sf, -8.0 * sf)
                     } else {
-                        (",", 0.0, -4.0 * sf)
+                        (",", 0.0, -5.0 * sf)
                     };
-                    let px = 42.0 * sf;
+                    let px = 54.0 * sf;
                     ui_text_centered(
                         pix, pitch, w, h, font,
                         ((r.x + r.w / 2) as f32 + ox) as i32,
@@ -1486,11 +1528,11 @@ pub fn paint_keyboard(
                         KeyTone::Func { active: false, pressed }, &pal,
                     );
                     let (lbl, ox, oy) = if kb.pinyin_on() {
-                        ("。", 10.0 * sf, -6.0 * sf)
+                        ("。", 12.0 * sf, -8.0 * sf)
                     } else {
-                        (".", 0.0, -4.0 * sf)
+                        (".", 0.0, -5.0 * sf)
                     };
-                    let px = 42.0 * sf;
+                    let px = 54.0 * sf;
                     ui_text_centered(
                         pix, pitch, w, h, font,
                         ((r.x + r.w / 2) as f32 + ox) as i32,
@@ -1503,12 +1545,12 @@ pub fn paint_keyboard(
                         KeyboardMode::Web { single_line: true, has_text } => {
                             if ime.is_composing() {
                                 paint_keycap(
-                                    pix, pitch, w, h, font, r, key_r, "英文", 30.0 * sf,
+                                    pix, pitch, w, h, font, r, key_r, "英文", 40.0 * sf,
                                     KeyTone::Primary { pressed }, &pal,
                                 );
                             } else if has_text {
                                 paint_keycap(
-                                    pix, pitch, w, h, font, r, key_r, "发送", 32.0 * sf,
+                                    pix, pitch, w, h, font, r, key_r, "发送", 42.0 * sf,
                                     KeyTone::Primary { pressed }, &pal,
                                 );
                             } else {
@@ -1524,7 +1566,7 @@ pub fn paint_keyboard(
                                     h,
                                     (r.x + r.w / 2) as f32,
                                     (r.y + r.h / 2) as f32,
-                                    sf,
+                                    icon_sf,
                                     pal.send_idle_ink,
                                 );
                             }
@@ -1532,7 +1574,7 @@ pub fn paint_keyboard(
                         _ => {
                             let label = if ime.is_composing() { "英文" } else { "换行" };
                             paint_keycap(
-                                pix, pitch, w, h, font, r, key_r, label, 30.0 * sf,
+                                pix, pitch, w, h, font, r, key_r, label, 40.0 * sf,
                                 KeyTone::Primary { pressed }, &pal,
                             );
                         }
@@ -1540,13 +1582,13 @@ pub fn paint_keyboard(
                 }
                 Act::Text(_) => {
                     paint_keycap(
-                        pix, pitch, w, h, font, r, key_r, kd.label, 38.0 * sf,
+                        pix, pitch, w, h, font, r, key_r, kd.label, 52.0 * sf,
                         KeyTone::Letter { pressed }, &pal,
                     );
                 }
                 _ => {
                     paint_keycap(
-                        pix, pitch, w, h, font, r, key_r, kd.label, 34.0 * sf,
+                        pix, pitch, w, h, font, r, key_r, kd.label, 46.0 * sf,
                         KeyTone::Func { active: false, pressed }, &pal,
                     );
                 }
@@ -1560,17 +1602,17 @@ pub fn paint_keyboard(
 
     // Bottom-left: crisp vector 🌐 Globe + subtle micro language tag (`中` / `EN`)
     let globe_cx = (m + (76.0 * sf) as usize) as f32;
-    draw_icon_globe(pix, pitch, w, h, globe_cx, dock_cy, sf, pal.ink_sub);
+    draw_icon_globe(pix, pitch, w, h, globe_cx, dock_cy, icon_sf, pal.ink_sub);
     ui_text(
         pix,
         pitch,
         w,
         h,
         font,
-        (globe_cx + 36.0 * sf) as i32,
-        (dock_cy - 12.0 * sf) as i32,
+        (globe_cx + 39.0 * sf) as i32,
+        (dock_cy - 14.0 * sf) as i32,
         if kb.pinyin_on() { "中" } else { "EN" },
-        22.0 * sf,
+        26.0 * sf,
         0,
         false,
         pal.ink_dim,
@@ -1619,8 +1661,8 @@ pub fn paint_keyboard(
     // Bottom-right: crisp vector 🎤 Microphone (glows WeChat green circle when listening!)
     let mic_cx = (w.saturating_sub(m + (76.0 * sf) as usize)) as f32;
     if dictation.is_listening() {
-        fill_circle_aa(pix, pitch, w, h, mic_cx, dock_cy, 40.0 * sf, pal.green, 255);
-        draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, sf, true, 0x00FF_FFFF);
+        fill_circle_aa(pix, pitch, w, h, mic_cx, dock_cy, 44.0 * sf, pal.green, 255);
+        draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, icon_sf, true, 0x00FF_FFFF);
     } else if dictation.is_recognizing() {
         fill_circle_aa(
             pix,
@@ -1629,14 +1671,14 @@ pub fn paint_keyboard(
             h,
             mic_cx,
             dock_cy,
-            40.0 * sf,
+            44.0 * sf,
             blend_rgb(pal.tray_bg, pal.green, 56),
             255,
         );
-        draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, sf, true, pal.green);
+        draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, icon_sf, true, pal.green);
     } else {
         let _ = dock.mic_rect;
-        draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, sf, false, pal.ink_sub);
+        draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, icon_sf, false, pal.ink_sub);
     }
 
     // 7. Floating WeChat/iOS elevated pressed key preview bubble above thumb
@@ -1662,6 +1704,7 @@ pub fn paint_keyboard(
         let pr = (22.0 * sf).round() as usize;
         fill_solid_rr(pix, pitch, w, h, sh_r, pr, pal.key_shadow, pal.key_shadow);
         fill_solid_rr(pix, pitch, w, h, pop_r, pr, pal.pop_bg, pal.pop_border);
+        let pop_px = 68.0 * sf;
         ui_text_centered(
             pix,
             pitch,
@@ -1669,9 +1712,9 @@ pub fn paint_keyboard(
             h,
             font,
             (pop_r.x + pop_r.w / 2) as i32,
-            (pop_r.y as f32 + (pop_r.h as f32 - 54.0 * sf) * 0.42) as i32,
+            (pop_r.y as f32 + (pop_r.h as f32 - pop_px) * 0.36) as i32,
             &label,
-            54.0 * sf,
+            pop_px,
             0,
             true,
             pal.ink,
@@ -1786,7 +1829,7 @@ mod tests {
         let mut ime = Ime::new();
 
         // Idle strip exposes quick Chinese predictive words + right collapse chevron `∨`
-        let idle = StripLayout::compute(w, strip_y, &kb, &ime);
+        let idle = StripLayout::compute(w, strip_y, &kb, &ime, true);
         assert_eq!(idle.quick_rects.len(), IDLE_QUICK_ZH.len());
         let (w0, r0) = idle.quick_rects[0];
         assert_eq!(w0, "我");
@@ -1813,24 +1856,29 @@ mod tests {
         let dock_active = DockLayout::compute(w, &kg, true);
         assert_eq!(dock_active.hit(w / 2, kg.dock_y + kg.dock_h / 2), Some(DockHit::VoiceMic));
 
-        // Composing multi-word sentence exposes flowing candidates + clear `✕` + next page `>`
+        // Composing in Web mode (`inline_preedit = true`): single-row candidates, NO in-strip preedit/clear
         for ch in "jintiantianqi".chars() {
             ime.feed(&InputEvent::Text(ch.to_string()));
         }
-        let comp = StripLayout::compute(w, strip_y, &kb, &ime);
-        assert!(comp.cand_rects.len() >= 2);
-        let (idx0, cr0) = comp.cand_rects[0];
+        assert_eq!(inline_preedit(&ime), "jin tian tian qi");
+        let comp_web = StripLayout::compute(w, strip_y, &kb, &ime, true);
+        assert!(comp_web.clear_rect.is_none(), "Web inline mode omits duplicate preedit/clear bar");
+        assert!(comp_web.cand_rects.len() >= 2);
+        let (idx0, cr0) = comp_web.cand_rects[0];
         assert_eq!(idx0, 0);
-        assert_eq!(comp.hit(cr0.x + 16, cr0.y + 16), Some(StripHit::Candidate(0)));
+        assert_eq!(comp_web.hit(cr0.x + 16, cr0.y + 16), Some(StripHit::Candidate(0)));
         // Positive: tapping the small gap right after candidate 0 falls back cleanly (no dead gap)
-        assert!(matches!(comp.hit(cr0.x + cr0.w + 4, cr0.y + 16), Some(StripHit::Candidate(_))));
-        let cr = comp.clear_rect.expect("clear button present");
-        assert_eq!(comp.hit(cr.x + 10, cr.y + 10), Some(StripHit::ClearIme));
+        assert!(matches!(comp_web.hit(cr0.x + cr0.w + 4, cr0.y + 16), Some(StripHit::Candidate(_))));
         // Negative: tapping right of divider_x hits paging/dismiss, never a candidate
         assert_ne!(
-            comp.hit(comp.divider_x + 20, cr0.y + 16),
+            comp_web.hit(comp_web.divider_x + 20, cr0.y + 16),
             Some(StripHit::Candidate(0))
         );
+
+        // Composing in TUI mode (`inline_preedit = false`): keeps clear button above candidates
+        let comp_tui = StripLayout::compute(w, strip_y, &kb, &ime, false);
+        let cr = comp_tui.clear_rect.expect("TUI mode retains clear button");
+        assert_eq!(comp_tui.hit(cr.x + 10, cr.y + 10), Some(StripHit::ClearIme));
     }
 
     #[test]

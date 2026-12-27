@@ -33,7 +33,9 @@ mod recorder;
 mod term;
 
 use drm::Drm;
-use ime_ui::{DictationController, DockHit, DockLayout, KeyboardMode, StripHit, StripLayout};
+use ime_ui::{
+    inline_preedit, DictationController, DockHit, DockLayout, KeyboardMode, StripHit, StripLayout,
+};
 use input::InputEvent;
 use kb::{Kb, KeyReader, Touch, TouchReader, KEY_POWER};
 use pty::{
@@ -2280,23 +2282,28 @@ fn main() {
                                                         kb_mode.strip_y(&kg),
                                                         &kb,
                                                         &ime,
+                                                        true,
                                                     );
                                                     match strip.hit(x, y) {
                                                         Some(StripHit::Candidate(idx)) => {
                                                             if let Some(txt) =
                                                                 ime.take_candidate_at(idx)
                                                             {
-                                                                diting.send_text_input(&txt, false);
+                                                                let rem = inline_preedit(&ime);
+                                                                diting.send_ime_composition(&txt, &rem);
                                                             }
                                                         }
                                                         Some(StripHit::QuickWord(txt)) => {
-                                                            diting.send_text_input(&txt, false);
+                                                            diting.send_ime_composition(&txt, "");
                                                         }
                                                         Some(StripHit::NextPage(vis)) => {
                                                             ime.next_page_by(vis);
                                                         }
                                                         Some(StripHit::ClearIme) => {
-                                                            ime.clear();
+                                                            if ime.is_composing() {
+                                                                ime.clear();
+                                                                diting.send_ime_composition("", "");
+                                                            }
                                                         }
                                                         Some(StripHit::DismissKb) => {
                                                             ime.clear();
@@ -2314,7 +2321,10 @@ fn main() {
                                                     match dock.hit(x, y) {
                                                         Some(DockHit::ToggleLang) => {
                                                             kb.toggle_pinyin();
-                                                            ime.clear();
+                                                            if ime.is_composing() {
+                                                                ime.clear();
+                                                                diting.send_ime_composition("", "");
+                                                            }
                                                         }
                                                         Some(DockHit::VoiceMic) => {
                                                             dictation.on_mic_down();
@@ -2323,35 +2333,52 @@ fn main() {
                                                     }
                                                 } else {
                                                     let py_was = kb.pinyin_on();
+                                                    let page_was = kb.page();
                                                     if let Some(key_ev) = kb.key_at(&kg, x, y) {
-                                                        match if py_was {
-                                                            ime.feed(&key_ev)
-                                                        } else {
-                                                            pinyin::Outcome::Pass
-                                                        } {
-                                                            pinyin::Outcome::Commit(s) => {
-                                                                diting.send_text_input(&s, false);
+                                                        // Switching to 123/Sym page while composing commits top candidate first (iOS behavior)
+                                                        if ime.is_composing() && kb.page() != page_was {
+                                                            if let Some(txt) = ime.take_candidate_at(0) {
+                                                                ime.clear();
+                                                                diting.send_ime_composition(&txt, "");
+                                                            } else {
+                                                                ime.clear();
+                                                                diting.send_ime_composition("", "");
                                                             }
-                                                            pinyin::Outcome::Consumed => {}
-                                                            pinyin::Outcome::Pass => {
-                                                                dispatch_diting_ime_event(
-                                                                    &mut diting,
-                                                                    &mut ime,
-                                                                    &key_ev,
-                                                                );
-                                                                if input::repeatable(&key_ev) {
-                                                                    held = Some((
-                                                                        key_ev,
-                                                                        Instant::now()
-                                                                            + Duration::from_millis(
-                                                                                400,
-                                                                            ),
-                                                                    ));
+                                                        } else {
+                                                            match if py_was {
+                                                                ime.feed(&key_ev)
+                                                            } else {
+                                                                pinyin::Outcome::Pass
+                                                            } {
+                                                                pinyin::Outcome::Commit(s) => {
+                                                                    let rem = inline_preedit(&ime);
+                                                                    diting.send_ime_composition(&s, &rem);
+                                                                }
+                                                                pinyin::Outcome::Consumed => {
+                                                                    let pre = inline_preedit(&ime);
+                                                                    diting.send_ime_composition("", &pre);
+                                                                }
+                                                                pinyin::Outcome::Pass => {
+                                                                    dispatch_diting_ime_event(
+                                                                        &mut diting,
+                                                                        &mut ime,
+                                                                        &key_ev,
+                                                                    );
+                                                                    if input::repeatable(&key_ev) {
+                                                                        held = Some((
+                                                                            key_ev,
+                                                                            Instant::now()
+                                                                                + Duration::from_millis(
+                                                                                    400,
+                                                                                ),
+                                                                        ));
+                                                                    }
                                                                 }
                                                             }
                                                         }
-                                                        if py_was != kb.pinyin_on() {
+                                                        if py_was != kb.pinyin_on() && ime.is_composing() {
                                                             ime.clear();
+                                                            diting.send_ime_composition("", "");
                                                         }
                                                     }
                                                     kb.press_locate(&kg, x, y);
@@ -2453,7 +2480,7 @@ fn main() {
                                             let kb_mode = KeyboardMode::Tui;
                                             let strip_top = kb_mode.top_y(&kg);
                                             if kb_visible && y >= strip_top && y < kg.extra_y {
-                                                let strip = StripLayout::compute(w, strip_top, &kb, &ime);
+                                                let strip = StripLayout::compute(w, strip_top, &kb, &ime, false);
                                                 match strip.hit(x, y) {
                                                     Some(StripHit::Candidate(idx)) => {
                                                         if let Some(txt) = ime.take_candidate_at(idx)
@@ -2966,7 +2993,10 @@ fn main() {
         if let Some(text) = dict_text {
             match &mut mode {
                 Mode::Desktop if diting.is_active() && diting.ime_active() => {
-                    diting.send_text_input(&text, false);
+                    if ime.is_composing() {
+                        ime.clear();
+                    }
+                    diting.send_ime_composition(&text, "");
                 }
                 Mode::TuiApp(sess) => {
                     inject_child(
