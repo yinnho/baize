@@ -29,9 +29,12 @@ mod tui_render;
 mod ime_icons;
 mod ime_ui;
 mod input;
+mod jianmu_channels;
 mod jianmu_host;
+mod jianmu_send;
 mod kb;
 mod launch;
+mod media_audio;
 mod media_host;
 mod media_player;
 mod phone_ui;
@@ -104,13 +107,11 @@ pub(crate) fn read_clock(tz: &str) -> Clock {
         let mut it = s.split_whitespace();
         if let (Some(h), Some(mi), Some(mo), Some(d), Some(w)) =
             (it.next(), it.next(), it.next(), it.next(), it.next())
-        {
-            if let (Ok(h), Ok(mi), Ok(mo), Ok(d), Ok(w)) =
+            && let (Ok(h), Ok(mi), Ok(mo), Ok(d), Ok(w)) =
                 (h.parse(), mi.parse(), mo.parse(), d.parse(), w.parse())
             {
                 return clock_from_parts(h, mi, mo, d, w);
             }
-        }
     }
     Clock {
         time: "--:--".into(),
@@ -238,11 +239,10 @@ fn proc_holds_drm_card(proc_dir: &std::path::Path) -> bool {
         return false;
     };
     for entry in rd.flatten() {
-        if let Ok(target) = std::fs::read_link(entry.path()) {
-            if target.to_string_lossy().contains("/dev/dri/card") {
+        if let Ok(target) = std::fs::read_link(entry.path())
+            && target.to_string_lossy().contains("/dev/dri/card") {
                 return true;
             }
-        }
     }
     false
 }
@@ -1148,11 +1148,10 @@ fn main() {
         }
 
         // 3. Power hold shutdown & non-Desktop idle blank
-        if let Some(t) = power_down {
-            if t.elapsed() >= POWER_HOLD {
+        if let Some(t) = power_down
+            && t.elapsed() >= POWER_HOLD {
                 power_off(&mut d, &font, &mut canvas, blanked);
             }
-        }
         if !blanked
             && last_input.elapsed() >= IDLE_BLANK
             && !matches!(mode, Mode::Desktop | Mode::VideoPlayer(_))
@@ -1162,8 +1161,8 @@ fn main() {
         }
 
         // 4. Key hold-to-repeat (both TUI PTY & Web IME)
-        if let Some((ev, next)) = &mut held {
-            if Instant::now() >= *next {
+        if let Some((ev, next)) = &mut held
+            && Instant::now() >= *next {
                 match &mut mode {
                     Mode::Desktop if diting.is_active() && diting.ime_active() => {
                         dispatch_diting_ime_event(&mut diting, &mut ime, ev);
@@ -1176,7 +1175,6 @@ fn main() {
                 *next = Instant::now() + Duration::from_millis(60);
                 redraw = true;
             }
-        }
 
         // 4b. Poll keyboard-integrated voice dictation result
         let (dict_changed, dict_text) = dictation.poll();
@@ -1658,11 +1656,10 @@ fn main() {
             }
         }
 
-        if let Mode::VideoPlayer(ref vid) = mode {
-            if vid.take_dirty() {
+        if let Mode::VideoPlayer(ref vid) = mode
+            && vid.take_dirty() {
                 redraw = true;
             }
-        }
         let web_ime_now = matches!(mode, Mode::Desktop) && diting.is_active() && diting.ime_active();
         if web_ime_now && !web_ime_was_active {
             // Default Web inputs to full-sentence Chinese Pinyin (user can tap 🌐 anytime)

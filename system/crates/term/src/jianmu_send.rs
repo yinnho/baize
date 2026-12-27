@@ -1,0 +1,425 @@
+//! Outbound message/media dispatch across all 建木 transports (`self:baize`, WeChat iLink,
+//! Feishu/DingTalk/WeCom, `agent://` peers) plus local `aginx-agent` AI reply drafting.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use baize_common::jianmu::{
+    self, JianmuMessage, THREAD_SELF_BAIZE, TRANSPORT_AGENT_URI, TRANSPORT_LOCAL_AGENT,
+    TRANSPORT_WEIXIN_ILINK,
+};
+use baize_common::send_agent_prompt;
+use serde_json::{json, Value};
+
+use crate::media_host::{is_image_filename, resolve_jailed_file};
+use crate::media_player::is_video_filename;
+
+/// Send a message or media attachment over `self:baize`, `weixin:<uid>`, or `agent:<peer_id>`.
+/// Intended to run on a background worker thread so the UI never blocks.
+pub fn jianmu_send_blocking(
+    home: &Path,
+    agent_sock: &Path,
+    thread_id: &str,
+    text: &str,
+    media_path: Option<&str>,
+    kind_hint: Option<&str>,
+) -> Result<Value, String> {
+    let text = text.trim();
+    let media_checked = match media_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(mp) => Some(resolve_jailed_file(home, mp, true, true, true)?),
+        None => None,
+    };
+    if text.is_empty() && media_checked.is_none() {
+        return Err("发送内容不能为空".into());
+    }
+
+    let (msg_kind, fname, fsize, saved_str) = if let Some(ref p) = media_checked {
+        let orig_name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let size = fs::metadata(p).ok().map(|m| m.len());
+        let k = match kind_hint {
+            Some("image") => "image",
+            Some("video") => "video",
+            Some("file") => "file",
+            _ if is_image_filename(&orig_name) => "image",
+            _ if is_video_filename(&orig_name) => "video",
+            _ => "file",
+        };
+        // Archive an isolated copy inside this chat's `{Image,Video,File}/YYYY-MM/` if sending from
+        // `/home/photos`, `/home/files`, or another chat so this chat's "聊天图片与文件" stays
+        // self-contained and clearing chat never touches `/home/photos` or `/home/files`.
+        let chat_root = jianmu::chat_dir(home, thread_id);
+        let already_in_chat = fs::canonicalize(&chat_root)
+            .map(|c| p.starts_with(&c))
+            .unwrap_or(false);
+        let (archived_path, archived_name) = if already_in_chat {
+            (p.clone(), orig_name)
+        } else if let Ok(bytes) = fs::read(p) {
+            if k == "image" {
+                jianmu::save_chat_image(home, thread_id, "sent", &bytes)
+                    .unwrap_or_else(|_| (p.clone(), orig_name.clone()))
+            } else if k == "video" {
+                jianmu::save_chat_video(home, thread_id, "sent", &bytes)
+                    .unwrap_or_else(|_| (p.clone(), orig_name.clone()))
+            } else {
+                jianmu::save_chat_file(home, thread_id, &orig_name, &bytes)
+                    .unwrap_or_else(|_| (p.clone(), orig_name.clone()))
+            }
+        } else {
+            (p.clone(), orig_name)
+        };
+        (
+            k.to_string(),
+            Some(archived_name),
+            size,
+            Some(archived_path.to_string_lossy().to_string()),
+        )
+    } else {
+        ("text".to_string(), None, None, None)
+    };
+
+    if thread_id == THREAD_SELF_BAIZE {
+        let out_msg = JianmuMessage {
+            id: jianmu::new_msg_id(),
+            thread_id: THREAD_SELF_BAIZE.into(),
+            transport: TRANSPORT_LOCAL_AGENT.into(),
+            peer_uri: "local://baize".into(),
+            direction: "out".into(),
+            sender: "我".into(),
+            ts: jianmu::now_unix_secs(),
+            kind: msg_kind.clone(),
+            text: text.to_string(),
+            saved_path: saved_str.clone(),
+            filename: fname.clone(),
+            size: fsize,
+        };
+        let _ = jianmu::append_message(home, &out_msg);
+
+        let agent_prompt = if let Some(ref sp) = saved_str {
+            let tag = match msg_kind.as_str() {
+                "image" => "照片",
+                "video" => "视频",
+                _ => "文件",
+            };
+            if text.is_empty() {
+                format!("用户在建木中向你发送了本地{tag}：{sp}。请结合路径与文件信息进行查看、分析或询问下一步需要如何处理。")
+            } else {
+                format!("[用户在建木中附加了本地{tag}：{sp}]\n{text}")
+            }
+        } else {
+            text.to_string()
+        };
+
+        let reply_res = send_agent_prompt(
+            agent_sock,
+            "system",
+            "jianmu-self",
+            &agent_prompt,
+            Duration::from_secs(150),
+            |_| {},
+        );
+        match reply_res {
+            Ok(done) => {
+                let rep_msg = JianmuMessage {
+                    id: jianmu::new_msg_id(),
+                    thread_id: THREAD_SELF_BAIZE.into(),
+                    transport: TRANSPORT_LOCAL_AGENT.into(),
+                    peer_uri: "local://baize".into(),
+                    direction: "in".into(),
+                    sender: "白泽".into(),
+                    ts: jianmu::now_unix_secs(),
+                    kind: "text".into(),
+                    text: done.reply.clone(),
+                    saved_path: None,
+                    filename: None,
+                    size: None,
+                };
+                let _ = jianmu::append_message(home, &rep_msg);
+                Ok(json!({ "ok": true, "reply": done.reply, "ui_reloaded": done.ui_reloaded }))
+            }
+            Err(e) => {
+                let err_msg = JianmuMessage {
+                    id: jianmu::new_msg_id(),
+                    thread_id: THREAD_SELF_BAIZE.into(),
+                    transport: TRANSPORT_LOCAL_AGENT.into(),
+                    peer_uri: "local://baize".into(),
+                    direction: "in".into(),
+                    sender: "白泽".into(),
+                    ts: jianmu::now_unix_secs(),
+                    kind: "text".into(),
+                    text: format!("（本机内核暂未响应：{e}）"),
+                    saved_path: None,
+                    filename: None,
+                    size: None,
+                };
+                let _ = jianmu::append_message(home, &err_msg);
+                Err(e)
+            }
+        }
+    } else if let Some(uid) = thread_id.strip_prefix("weixin:") {
+        if uid.is_empty() || uid == "unbound" {
+            return Err("微信 iLink 尚未绑定，请先扫码绑定".into());
+        }
+        if let Some(ref p) = media_checked {
+            let flag = match msg_kind.as_str() {
+                "image" => "--image",
+                "video" => "--video",
+                _ => "--file",
+            };
+            let out = Command::new("/var/bin/aginx-channels")
+                .args(["send", "weixin", uid, flag, &p.to_string_lossy()])
+                .output()
+                .map_err(|e| format!("调用 aginx-channels 失败：{e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    "微信媒体发送失败".into()
+                } else {
+                    err
+                });
+            }
+            let _ = jianmu::append_message(
+                home,
+                &JianmuMessage {
+                    id: jianmu::new_msg_id(),
+                    thread_id: thread_id.to_string(),
+                    transport: TRANSPORT_WEIXIN_ILINK.into(),
+                    peer_uri: format!("weixin://{uid}"),
+                    direction: "out".into(),
+                    sender: "我 (本机)".into(),
+                    ts: jianmu::now_unix_secs(),
+                    kind: msg_kind,
+                    text: String::new(),
+                    saved_path: saved_str,
+                    filename: fname,
+                    size: fsize,
+                },
+            );
+        }
+        if !text.is_empty() {
+            let out = Command::new("/var/bin/aginx-channels")
+                .args(["send", "weixin", uid, text])
+                .output()
+                .map_err(|e| format!("调用 aginx-channels 失败：{e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    "微信消息发送失败".into()
+                } else {
+                    err
+                });
+            }
+            let _ = jianmu::append_message(
+                home,
+                &JianmuMessage {
+                    id: jianmu::new_msg_id(),
+                    thread_id: thread_id.to_string(),
+                    transport: TRANSPORT_WEIXIN_ILINK.into(),
+                    peer_uri: format!("weixin://{uid}"),
+                    direction: "out".into(),
+                    sender: "我 (本机)".into(),
+                    ts: jianmu::now_unix_secs(),
+                    kind: "text".into(),
+                    text: text.to_string(),
+                    saved_path: None,
+                    filename: None,
+                    size: None,
+                },
+            );
+        }
+        Ok(json!({ "ok": true }))
+    } else if let Some((chan_id, uid)) = thread_id
+        .split_once(':')
+        .filter(|(c, u)| matches!(*c, "wecom" | "feishu" | "dingtalk") && !u.trim().is_empty())
+    {
+        if text.is_empty() {
+            return Err(format!("{chan_id} 暂仅支持发送文字回复"));
+        }
+        let meta = jianmu::read_chat_meta(home, thread_id);
+        let peer_uri = if meta.peer_uri.trim().is_empty() {
+            format!("{chan_id}://{uid}")
+        } else {
+            meta.peer_uri.clone()
+        };
+        let bot_id = peer_uri
+            .strip_prefix(&format!("{chan_id}://"))
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(b, _)| b.to_string())
+            .filter(|b| !b.is_empty());
+
+        let mut cmd = Command::new("/var/bin/aginx-channels");
+        cmd.args(["send", chan_id, uid]);
+        if let Some(ref bid) = bot_id {
+            cmd.args(["--bot", bid]);
+        }
+        cmd.arg(text);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("调用 aginx-channels 失败：{e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("{chan_id} 消息发送失败")
+            } else {
+                err
+            });
+        }
+        let _ = jianmu::append_message(
+            home,
+            &JianmuMessage {
+                id: jianmu::new_msg_id(),
+                thread_id: thread_id.to_string(),
+                transport: chan_id.to_string(),
+                peer_uri,
+                direction: "out".into(),
+                sender: "我 (本机)".into(),
+                ts: jianmu::now_unix_secs(),
+                kind: "text".into(),
+                text: text.to_string(),
+                saved_path: None,
+                filename: None,
+                size: None,
+            },
+        );
+        Ok(json!({ "ok": true }))
+    } else if let Some(peer_id) = thread_id.strip_prefix("agent:") {
+        let peer = jianmu::list_peers(home)
+            .into_iter()
+            .find(|p| p.id == peer_id)
+            .ok_or_else(|| format!("未找到 agent:// 联系人：{peer_id}"))?;
+        let _ = jianmu::append_message(
+            home,
+            &JianmuMessage {
+                id: jianmu::new_msg_id(),
+                thread_id: thread_id.to_string(),
+                transport: TRANSPORT_AGENT_URI.into(),
+                peer_uri: peer.uri.clone(),
+                direction: "out".into(),
+                sender: "我".into(),
+                ts: jianmu::now_unix_secs(),
+                kind: msg_kind,
+                text: text.to_string(),
+                saved_path: saved_str,
+                filename: fname,
+                size: fsize,
+            },
+        );
+        // Attempt `agc` delivery when installed; otherwise keep honest local record ready for peer relay.
+        let agc_bin = Path::new("/var/bin/agc");
+        if agc_bin.is_file() && !text.is_empty() {
+            match Command::new(agc_bin).args(["send", &peer.uri, text]).output() {
+                Ok(out) if out.status.success() => {
+                    let rep = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !rep.is_empty() {
+                        let _ = jianmu::append_message(
+                            home,
+                            &JianmuMessage {
+                                id: jianmu::new_msg_id(),
+                                thread_id: thread_id.to_string(),
+                                transport: TRANSPORT_AGENT_URI.into(),
+                                peer_uri: peer.uri.clone(),
+                                direction: "in".into(),
+                                sender: peer.name,
+                                ts: jianmu::now_unix_secs(),
+                                kind: "text".into(),
+                                text: rep.clone(),
+                                saved_path: None,
+                                filename: None,
+                                size: None,
+                            },
+                        );
+                    }
+                    return Ok(json!({ "ok": true, "delivered": true }));
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let _ = jianmu::append_message(
+                        home,
+                        &JianmuMessage {
+                            id: jianmu::new_msg_id(),
+                            thread_id: thread_id.to_string(),
+                            transport: TRANSPORT_AGENT_URI.into(),
+                            peer_uri: peer.uri.clone(),
+                            direction: "in".into(),
+                            sender: "建木系统".into(),
+                            ts: jianmu::now_unix_secs(),
+                            kind: "text".into(),
+                            text: format!("（agent:// 投递未达：{}）", if err.is_empty() { "对端离线或未鉴权" } else { &err }),
+                            saved_path: None,
+                            filename: None,
+                            size: None,
+                        },
+                    );
+                    return Ok(json!({ "ok": true, "delivered": false }));
+                }
+                Err(_) => {}
+            }
+        }
+        let _ = jianmu::append_message(
+            home,
+            &JianmuMessage {
+                id: jianmu::new_msg_id(),
+                thread_id: thread_id.to_string(),
+                transport: TRANSPORT_AGENT_URI.into(),
+                peer_uri: peer.uri,
+                direction: "in".into(),
+                sender: "建木系统".into(),
+                ts: jianmu::now_unix_secs(),
+                kind: "text".into(),
+                text: "（已记入建木账本；配置对端 relay 信任后将通过 agent:// 自动直达对方白泽）".into(),
+                saved_path: None,
+                filename: None,
+                size: None,
+            },
+        );
+        Ok(json!({ "ok": true, "delivered": false }))
+    } else {
+        Err(format!("未知会话：{thread_id}"))
+    }
+}
+
+/// Ask local `aginx-agent` to draft ONE concise, natural reply based on recent chat messages
+/// for the human to review/edit in the composer (never auto-sent).
+pub fn draft_reply_blocking(
+    home: &Path,
+    agent_sock: &Path,
+    thread_id: &str,
+) -> Result<Value, String> {
+    let recent = jianmu::read_chat_messages(home, thread_id, 8);
+    if recent.is_empty() {
+        return Err("当前会话暂无聊天记录，无法拟稿".into());
+    }
+    let mut transcript = String::new();
+    for m in &recent {
+        let who = if m.direction == "out" {
+            "我"
+        } else {
+            m.sender.as_str()
+        };
+        let body = if !m.text.trim().is_empty() {
+            m.text.trim().to_string()
+        } else if let Some(ref f) = m.filename {
+            format!("[{} {}]", m.kind, f)
+        } else {
+            format!("[{}]", m.kind)
+        };
+        transcript.push_str(&format!("{who}: {body}\n"));
+    }
+    let prompt = format!(
+        "以下是用户和微信/建木好友最近的对话，请帮用户拟一条简短、自然、得体的回复草稿。要求：只输出回复正文，不要解释、不要引号、不要前缀。\n\n{transcript}"
+    );
+    let done = send_agent_prompt(
+        agent_sock,
+        "system",
+        "jianmu-draft",
+        &prompt,
+        Duration::from_secs(60),
+        |_| {},
+    )?;
+    Ok(json!({ "ok": true, "draft": done.reply.trim() }))
+}
+
