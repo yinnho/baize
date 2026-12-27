@@ -25,7 +25,7 @@ const fn iowr<T>(nr: u32) -> u32 {
         | nr
 }
 const fn io(nr: u32) -> u32 {
-    (0u32 << 30) | (0u32 << 16) | (DRM_IOCTL_BASE << 8) | nr
+    (DRM_IOCTL_BASE << 8) | nr
 }
 
 #[repr(C)]

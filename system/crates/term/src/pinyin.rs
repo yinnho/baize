@@ -780,15 +780,15 @@ impl Ime {
     pub fn feed(&mut self, ev: &InputEvent) -> Outcome {
         match ev {
             InputEvent::Text(s) => {
-                if s.len() == 1 {
-                    let ch = s.chars().next().unwrap();
-                    if (ch.is_ascii_lowercase() || (ch == '\'' && !self.buf.is_empty() && !self.buf.ends_with('\'')))
-                        && self.buf.len() < MAX_BUF
-                    {
-                        self.buf.push(ch);
-                        self.recompute();
-                        return Outcome::Consumed;
-                    }
+                if s.len() == 1
+                    && let Some(ch) = s.chars().next()
+                    && (ch.is_ascii_lowercase()
+                        || (ch == '\'' && !self.buf.is_empty() && !self.buf.ends_with('\'')))
+                    && self.buf.len() < MAX_BUF
+                {
+                    self.buf.push(ch);
+                    self.recompute();
+                    return Outcome::Consumed;
                 }
                 if !self.buf.is_empty() {
                     match s.as_str() {

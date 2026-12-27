@@ -16,6 +16,8 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -382,12 +384,213 @@ struct SurfaceShared {
     ime_input_type: String,
 }
 
+/// Non-blocking Unix self-pipe used by `reader_loop` and async RPC worker threads
+/// to wake `aginx-term`'s main `libc::poll()` loop in <1ms instead of waiting for
+/// the idle poll timeout.
+struct WakePipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl WakePipe {
+    fn new() -> Option<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        for &fd in &fds {
+            unsafe {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+                let fdfl = libc::fcntl(fd, libc::F_GETFD);
+                if fdfl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, fdfl | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Some(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+
+    fn notify(&self) {
+        let byte: u8 = 1;
+        let _ = unsafe {
+            libc::write(
+                self.write_fd,
+                &byte as *const u8 as *const libc::c_void,
+                1,
+            )
+        };
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.read_fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+fn notify_wake(wake: &Option<Arc<WakePipe>>) {
+    if let Some(w) = wake {
+        w.notify();
+    }
+}
+
+/// Persistent read-only `mmap` over `diting`'s XRGB8888 SHM file.
+/// Eliminates per-frame `open()` + up to 4,418 `seek()`/`read()` syscalls and heap allocations.
+struct ShmMapping {
+    path: PathBuf,
+    ino: u64,
+    ptr: *const u8,
+    len: usize,
+}
+
+impl ShmMapping {
+    fn open(path: &Path, min_bytes: usize) -> std::io::Result<Self> {
+        if min_bytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty shm mapping",
+            ));
+        }
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        let len = usize::try_from(meta.len()).unwrap_or(0);
+        if len < min_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("shm too small: {len} < {min_bytes}"),
+            ));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            ino: meta.ino(),
+            ptr: ptr as *const u8,
+            len,
+        })
+    }
+
+    fn matches(&self, path: &Path, min_bytes: usize) -> bool {
+        if self.path != path || self.len < min_bytes {
+            return false;
+        }
+        std::fs::metadata(path)
+            .map(|m| m.ino() == self.ino && (m.len() as usize) >= min_bytes)
+            .unwrap_or(false)
+    }
+
+    fn copy_rects_into(
+        &self,
+        width: usize,
+        height: usize,
+        stride: usize,
+        dirty_rects: &[(usize, usize, usize, usize)],
+        dst: &mut [u32],
+    ) -> std::io::Result<()> {
+        let min_bytes = height
+            .checked_mul(stride)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "size overflow"))?;
+        if self.len < min_bytes || dst.len() < width.saturating_mul(height) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "shm mapping or dst buffer too small",
+            ));
+        }
+        let raw_all = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
+        let full = [(0, 0, width, height)];
+        let rects: &[(usize, usize, usize, usize)] = if dirty_rects.is_empty() {
+            &full
+        } else {
+            dirty_rects
+        };
+        for &(dx, dy, dw, dh) in rects {
+            let x0 = dx.min(width);
+            let y0 = dy.min(height);
+            let x1 = dx.saturating_add(dw).min(width);
+            let y1 = dy.saturating_add(dh).min(height);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let row_px = x1 - x0;
+            let row_bytes = row_px * 4;
+            for y in y0..y1 {
+                let src_off = y * stride + x0 * 4;
+                if src_off + row_bytes > raw_all.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "shm row out of bounds",
+                    ));
+                }
+                let src_row = &raw_all[src_off..src_off + row_bytes];
+                let dst_off = y * width + x0;
+                let dst_slice = &mut dst[dst_off..dst_off + row_px];
+                let (chunks, _) = src_row.as_chunks::<4>();
+                for (d, c) in dst_slice.iter_mut().zip(chunks.iter()) {
+                    *d = u32::from_le_bytes(*c) & 0x00FF_FFFF;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ShmMapping {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
 /// Non-blocking UDS + XRGB8888 shm compositor client embedded in `aginx-term`.
 pub struct DitingHost {
     socket_path: PathBuf,
     writer: Option<UnixStream>,
     shared: Arc<Mutex<SurfaceShared>>,
     async_replies: Arc<Mutex<Vec<AsyncHostReply>>>,
+    wake: Option<Arc<WakePipe>>,
     capsule: CapsuleGeom,
     mini_menu_open: bool,
     menu_reload_rect: Rect,
@@ -427,6 +630,7 @@ impl DitingHost {
             writer: None,
             shared: Arc::new(Mutex::new(SurfaceShared::default())),
             async_replies: Arc::new(Mutex::new(Vec::new())),
+            wake: WakePipe::new().map(Arc::new),
             capsule: CapsuleGeom::default(),
             mini_menu_open: false,
             menu_reload_rect: Rect::default(),
@@ -462,6 +666,26 @@ impl DitingHost {
 
     pub fn take_inbound_alert(&mut self) -> Option<InboundAlert> {
         self.pending_alert.take()
+    }
+
+    /// Non-blocking wakeup pipe fd signalled whenever `diting` delivers a frame, RPC, or async reply.
+    pub fn wake_fd(&self) -> Option<RawFd> {
+        self.wake.as_ref().map(|w| w.read_fd())
+    }
+
+    /// Drain pending wakeup bytes after `poll()` reports `wake_fd()` readable.
+    pub fn drain_wake(&self) {
+        if let Some(ref w) = self.wake {
+            w.drain();
+        }
+    }
+
+    pub fn is_mini_menu_open(&self) -> bool {
+        self.mini_menu_open
+    }
+
+    pub fn has_toast(&self) -> bool {
+        self.shared.lock().map(|s| s.toast.is_some()).unwrap_or(false)
     }
 
     pub fn is_active(&self) -> bool {
@@ -1152,6 +1376,7 @@ impl DitingHost {
                         .map(|ps| ps.socket_path.clone())
                         .unwrap_or_else(|| PathBuf::from("/run/aginx-agent.sock"));
                     let replies = Arc::clone(&self.async_replies);
+                    let wake = self.wake.clone();
                     let sess = call.session.clone();
                     let req_id = call.id.clone();
                     std::thread::spawn(move || {
@@ -1180,6 +1405,7 @@ impl DitingHost {
                         if let Ok(mut q) = replies.lock() {
                             q.push(rep);
                         }
+                        notify_wake(&wake);
                     });
                     (false, None, false, false)
                 }
@@ -1404,6 +1630,7 @@ impl DitingHost {
                             .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
                         let home_owned = home_dir.to_path_buf();
                         let replies = Arc::clone(&self.async_replies);
+                        let wake = self.wake.clone();
                         let sess = call.session.clone();
                         let req_id = call.id.clone();
                         std::thread::spawn(move || {
@@ -1432,6 +1659,7 @@ impl DitingHost {
                             if let Ok(mut q) = replies.lock() {
                                 q.push(rep);
                             }
+                            notify_wake(&wake);
                         });
                     }
                     "jianmu_weixin_login" => {
@@ -1522,6 +1750,7 @@ impl DitingHost {
                             .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
                         let home_owned = home_dir.to_path_buf();
                         let replies = Arc::clone(&self.async_replies);
+                        let wake = self.wake.clone();
                         let sess = call.session.clone();
                         let req_id = call.id.clone();
                         std::thread::spawn(move || {
@@ -1543,6 +1772,7 @@ impl DitingHost {
                             if let Ok(mut q) = replies.lock() {
                                 q.push(rep);
                             }
+                            notify_wake(&wake);
                         });
                     }
                     "jianmu_add_peer" => {
@@ -2057,8 +2287,9 @@ impl DitingHost {
 
         let shared = Arc::clone(&self.shared);
         let sess_owned = session.to_string();
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
-            reader_loop(read_stream, shared, sess_owned);
+            reader_loop(read_stream, shared, sess_owned, wake);
         });
         Ok(())
     }
@@ -2327,6 +2558,12 @@ impl DitingHost {
         if self.writer.is_some() && !session.is_empty() {
             let _ = self.send_json(&json!({ "op": "close", "session": session }));
         }
+        // Explicitly shut down both halves of the UDS so the peer receives EOF cleanly AND
+        // our own cloned `reader_loop` wakes immediately, exits, and unmaps its `ShmMapping`
+        // instead of leaking a blocked thread + socket FD + 10MB deleted tmpfs mapping per switch!
+        if let Some(ref w) = self.writer {
+            let _ = w.shutdown(std::net::Shutdown::Both);
+        }
         self.writer = None;
     }
 
@@ -2341,8 +2578,26 @@ impl DitingHost {
     }
 
     /// Composite optional System Top Bar (`bar_h = 0` for fullscreen Home) + `diting` XRGB8888 surface.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn composite(
+        &mut self,
+        pix: &mut [u32],
+        pitch: usize,
+        w: usize,
+        h: usize,
+        font: &[[u8; 8]; 128],
+        cfg: &PhoneUiConfig,
+        time: &str,
+        net: bool,
+    ) {
+        self.composite_clipped(pix, pitch, w, h, font, cfg, time, net, None);
+    }
+
+    /// Like [`Self::composite`], optionally skipping surface blit rows at or below `clip_bottom`
+    /// (e.g. when the opaque IME keyboard covers the bottom ~43% of the display).
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_clipped(
         &mut self,
         pix: &mut [u32],
         pitch: usize,
@@ -2352,22 +2607,47 @@ impl DitingHost {
         _cfg: &PhoneUiConfig,
         time: &str,
         net: bool,
+        clip_bottom: Option<usize>,
     ) {
-        let fullscreen = self.is_fullscreen();
-        let bar_h = if fullscreen { 0 } else { top_bar_height(h) };
         let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
 
-        let (session, title, toast) = self
-            .shared
-            .lock()
-            .map(|s| {
-                (
-                    s.session.clone(),
-                    s.title.clone(),
-                    s.toast.as_ref().map(|(m, _)| m.clone()),
-                )
-            })
-            .unwrap_or_default();
+        // Single lock acquisition: read surface metadata AND blit XRGB8888 surface into rows
+        // `[bar_h .. blit_limit]` (completely disjoint from the top bar `[0 .. bar_h]`).
+        // While `!st.has_frame`, preserve the previous frame cleanly instead of flashing black.
+        let (bar_h, session, title, toast) = if let Ok(st) = self.shared.lock() {
+            let fullscreen = st.active && st.fullscreen;
+            let bar_h = if fullscreen { 0 } else { top_bar_height(h) };
+            let blit_limit = clip_bottom.map(|c| c.min(h)).unwrap_or(h);
+            if st.has_frame && !st.pixels.is_empty() && st.width > 0 && st.height > 0 && blit_limit > bar_h {
+                let copy_h = st.height.min(blit_limit - bar_h);
+                let copy_w = st.width.min(w);
+                if pitch == w && st.width == w && copy_w == w {
+                    let dst_start = bar_h * pitch;
+                    let total_px = copy_h * w;
+                    if total_px <= st.pixels.len() && dst_start + total_px <= pix.len() {
+                        pix[dst_start..dst_start + total_px]
+                            .copy_from_slice(&st.pixels[..total_px]);
+                    }
+                } else {
+                    for row in 0..copy_h {
+                        let src_off = row * st.width;
+                        let dst_off = (bar_h + row) * pitch;
+                        if src_off + copy_w <= st.pixels.len() && dst_off + copy_w <= pix.len() {
+                            pix[dst_off..dst_off + copy_w]
+                                .copy_from_slice(&st.pixels[src_off..src_off + copy_w]);
+                        }
+                    }
+                }
+            }
+            (
+                bar_h,
+                st.session.clone(),
+                st.title.clone(),
+                st.toast.as_ref().map(|(m, _)| m.clone()),
+            )
+        } else {
+            (top_bar_height(h), String::new(), String::new(), None)
+        };
 
         // Unified WeChat Mini-Program Top Bar (NO left back button — instant top-right `• ● • | ◉`):
         // - Left (punch-hole-safe `x >= 124*sf`): clean status clock + tiny online indicator dot.
@@ -2476,24 +2756,6 @@ impl DitingHost {
 
             // Right: WeChat Mini-Program Capsule (`• ● • | ◉`)
             self.capsule = draw_mini_capsule(pix, pitch, w, h, bar_h, sf, is_dark_app);
-        }
-
-        // 2. Blit `diting` XRGB8888 surface directly into rows `[bar_h .. h]` (zero conversion!)
-        // While `!st.has_frame` (transitioning between Home and an App), preserve the previous
-        // frame cleanly instead of flashing a black loading screen!
-        if let Ok(st) = self.shared.lock() {
-            if st.has_frame && !st.pixels.is_empty() && st.width > 0 && st.height > 0 {
-                let copy_h = st.height.min(h.saturating_sub(bar_h));
-                let copy_w = st.width.min(w);
-                for row in 0..copy_h {
-                    let src_off = row * st.width;
-                    let dst_off = (bar_h + row) * pitch;
-                    if src_off + copy_w <= st.pixels.len() && dst_off + copy_w <= pix.len() {
-                        pix[dst_off..dst_off + copy_w]
-                            .copy_from_slice(&st.pixels[src_off..src_off + copy_w]);
-                    }
-                }
-            }
         }
 
         // 3. Optional WeChat Mini-Program `• ● •` action sheet overlay
@@ -2684,9 +2946,16 @@ fn theme_payload(cfg: &PhoneUiConfig) -> Value {
     })
 }
 
-fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: String) {
+fn reader_loop(
+    stream: UnixStream,
+    shared: Arc<Mutex<SurfaceShared>>,
+    session: String,
+    wake: Option<Arc<WakePipe>>,
+) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
+    let mut local_shm: Option<(PathBuf, usize, usize, usize)> = None;
+    let mut shm_map: Option<ShmMapping> = None;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -2705,6 +2974,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                         st.dirty = true;
                     }
                 }
+                notify_wake(&wake);
                 break;
             }
             Ok(_) => {}
@@ -2735,8 +3005,14 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                         st.last_error = Some("diting opened 参数无效，已退回安全壳".into());
                         st.dirty = true;
                     }
+                    notify_wake(&wake);
                     break;
                 }
+                let shm_path = shm.clone().unwrap();
+                local_shm = Some((shm_path.clone(), rw, rh, stride));
+                shm_map = rh
+                    .checked_mul(stride)
+                    .and_then(|min_bytes| ShmMapping::open(&shm_path, min_bytes).ok());
                 if let Ok(mut st) = shared.lock() {
                     st.shm_path = shm;
                     st.width = rw;
@@ -2748,25 +3024,39 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
             }
             "frame_ready" => {
                 let dirty_rects = parse_dirty_rects(&v);
-                let snapshot = shared
-                    .lock()
-                    .ok()
-                    .and_then(|s| Some((s.shm_path.clone()?, s.width, s.height, s.stride)));
-                if let Some((shm_path, rw, rh, stride)) = snapshot {
+                if let Some((ref shm_path, rw, rh, stride)) = local_shm {
+                    let min_bytes = rh.saturating_mul(stride);
+                    // Ensure read-only mmap OUTSIDE `shared.lock()` so file open/mmap never stalls UI.
+                    let map_valid = shm_map
+                        .as_ref()
+                        .is_some_and(|m| m.matches(shm_path, min_bytes));
+                    if !map_valid {
+                        shm_map = ShmMapping::open(shm_path, min_bytes).ok();
+                    }
+                    let mut updated = false;
                     if let Ok(mut st) = shared.lock() {
-                        if read_shm_rects_into(
-                            &shm_path,
-                            rw,
-                            rh,
-                            stride,
-                            &dirty_rects,
-                            &mut st.pixels,
-                        )
-                        .is_ok()
-                        {
+                        let ok = if let Some(ref map) = shm_map {
+                            map.copy_rects_into(rw, rh, stride, &dirty_rects, &mut st.pixels)
+                                .is_ok()
+                        } else {
+                            read_shm_rects_into(
+                                shm_path,
+                                rw,
+                                rh,
+                                stride,
+                                &dirty_rects,
+                                &mut st.pixels,
+                            )
+                            .is_ok()
+                        };
+                        if ok {
                             st.has_frame = true;
                             st.dirty = true;
+                            updated = true;
                         }
+                    }
+                    if updated {
+                        notify_wake(&wake);
                     }
                 }
             }
@@ -2788,6 +3078,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                         });
                         st.dirty = true;
                     }
+                    notify_wake(&wake);
                 }
             }
             "toast" => {
@@ -2796,6 +3087,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                         st.toast = Some((msg.to_string(), Instant::now() + Duration::from_millis(2800)));
                         st.dirty = true;
                     }
+                    notify_wake(&wake);
                 }
             }
             "ime_focus" => {
@@ -2814,6 +3106,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                         .to_string();
                     st.dirty = true;
                 }
+                notify_wake(&wake);
             }
             "ime_blur" => {
                 if let Ok(mut st) = shared.lock() {
@@ -2821,6 +3114,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                     st.ime_preedit.clear();
                     st.dirty = true;
                 }
+                notify_wake(&wake);
             }
             "close_request" => {
                 if let Ok(mut st) = shared.lock() {
@@ -2832,6 +3126,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                     }
                     st.dirty = true;
                 }
+                notify_wake(&wake);
                 break;
             }
             "error" => {
@@ -2854,6 +3149,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<Mutex<SurfaceShared>>, session: S
                     st.last_error = Some(format!("diting 异常 ({code}): {msg}，已切回安全壳"));
                     st.dirty = true;
                 }
+                notify_wake(&wake);
                 break;
             }
             _ => {}
@@ -2919,9 +3215,9 @@ fn read_shm_rects_into(
             f.seek(SeekFrom::Start(off))?;
             f.read_exact(&mut raw)?;
             let dst_row = y * width + x0;
-            for (i, chunk) in raw.chunks_exact(4).enumerate() {
-                dst[dst_row + i] =
-                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x00FF_FFFF;
+            let (chunks, _) = raw.as_chunks::<4>();
+            for (d, c) in dst[dst_row..dst_row + chunks.len()].iter_mut().zip(chunks.iter()) {
+                *d = u32::from_le_bytes(*c) & 0x00FF_FFFF;
             }
         }
     }
@@ -3452,7 +3748,64 @@ mod tests {
         });
         assert_eq!(parse_dirty_rects(&legacy_msg), vec![(0, 0, 4, 4)]);
 
+        // Positive: persistent read-only mmap path matches dirty_rects identically
+        let mut dst_mmap = vec![bg_col; w * h];
+        let map = ShmMapping::open(&shm, w * h * 4).expect("mmap shm");
+        assert!(map.matches(&shm, w * h * 4));
+        map.copy_rects_into(w, h, w * 4, &rects, &mut dst_mmap)
+            .expect("mmap copy");
+        assert_eq!(dst_mmap, dst);
+
+        // Negative: undersized SHM file rejected safely by ShmMapping::open (no SIGBUS/UB)
+        assert!(ShmMapping::open(&shm, w * h * 4 + 4096).is_err());
+        assert!(ShmMapping::open(&dir.join("nonexistent.raw"), 64).is_err());
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: WakePipe signals poll() immediately & drains cleanly;
+    /// composite_clipped skips rows >= clip_bottom (IME occlusion fast path).
+    #[test]
+    fn wake_pipe_and_composite_clipped_behave_accurately() {
+        let wp = WakePipe::new().expect("pipe");
+        let mut pfd = libc::pollfd {
+            fd: wp.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Negative: idle pipe is not readable
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+        // Positive: notify makes pipe immediately readable, drain clears it
+        wp.notify();
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 50) }, 1);
+        wp.drain();
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+
+        // Positive: composite_clipped blits above clip_bottom and leaves rows at/below untouched
+        let (w, h) = (120usize, 200usize);
+        let mut host = DitingHost::new(PathBuf::from("/nonexistent.sock"));
+        let bar_h = top_bar_height(h);
+        let content_h = h - bar_h;
+        {
+            let mut st = host.shared.lock().unwrap();
+            st.active = true;
+            st.fullscreen = false;
+            st.session = "app-jianmu".into();
+            st.width = w;
+            st.height = content_h;
+            st.stride = w * 4;
+            st.pixels = vec![0x0011_AA55; w * content_h];
+            st.has_frame = true;
+        }
+        let sentinel = 0x00DE_ADBE;
+        let mut pix = vec![sentinel; w * h];
+        let font = [[0u8; 8]; 128];
+        let cfg = PhoneUiConfig::load(Path::new("/nonexistent-baize-test"));
+        let clip_y = bar_h + 40;
+        host.composite_clipped(&mut pix, w, w, h, &font, &cfg, "12:00", true, Some(clip_y));
+        assert_eq!(pix[(bar_h + 10) * w + 10], 0x0011_AA55);
+        assert_eq!(pix[clip_y * w + 10], sentinel);
+        assert_eq!(pix[(h - 1) * w + 10], sentinel);
     }
 
     /// Positive + Negative: Unified `web` + `tui` desktop apps discover, launch via `HostAction::OpenTuiApp`,

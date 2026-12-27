@@ -716,7 +716,7 @@ enum Mode {
     Desktop,
     TuiApp(TuiSession),
     Eye,
-    VideoPlayer(media_player::VideoSession),
+    VideoPlayer(Box<media_player::VideoSession>),
 }
 
 // ---------------- voice face & raw 565 viewfinder ----------------
@@ -1384,34 +1384,33 @@ impl<'a> Render<'a> {
                 fill_rect(pix, self.pitch, w, h, x as i32, y as i32, wcells as i32, stride as i32, bg);
 
                 if cell.ch != ' ' {
-                    if !is_wide
+                    let drawn = (!is_wide
                         && draw_tui_special_glyph(
                             pix, self.pitch, w, h, x as i32, y as i32, cell_w, cell_h, stride,
                             cell.ch, fg, bg,
-                        )
-                    {
-                    } else if cjk::draw_mono_cell(
-                        pix,
-                        self.pitch,
-                        w,
-                        h,
-                        x as i32,
-                        y as i32,
-                        wcells,
-                        stride,
-                        if is_wide { wide_px } else { narrow_px },
-                        cell.ch,
-                        bold,
-                        fg,
-                    ) {
-                    } else {
+                        ))
+                        || cjk::draw_mono_cell(
+                            pix,
+                            self.pitch,
+                            w,
+                            h,
+                            x as i32,
+                            y as i32,
+                            wcells,
+                            stride,
+                            if is_wide { wide_px } else { narrow_px },
+                            cell.ch,
+                            bold,
+                            fg,
+                        );
+                    if !drawn {
                         let g = glyph(self.font, cell.ch);
                         let bmp_sc = (cell_w / 6).max(1).min(scale.max(1));
                         let bx = x + cell_w.saturating_sub(5 * bmp_sc) / 2;
                         let by = y + stride.saturating_sub(8 * bmp_sc) / 2;
-                        for r in 0..8 {
+                        for (r, &row_bits) in g.iter().enumerate() {
                             for col in 0..5 {
-                                if g[r] & (0x10 >> col) != 0 {
+                                if row_bits & (0x10 >> col) != 0 {
                                     fill_rect(
                                         pix,
                                         self.pitch,
@@ -2191,32 +2190,58 @@ fn main() {
             }
         }
 
-        // 2. Poll input + PTY + camera inotify
+        // 2. Poll input + PTY + camera inotify + diting wakeup pipe
         let mut fds = [libc::pollfd {
             fd: -1,
             events: libc::POLLIN,
             revents: 0,
-        }; 5];
+        }; 6];
         let mut nfds = 0usize;
         if ino_fd >= 0 && ino_wd < 0 {
             ino_wd = ino_rearm(ino_fd);
         }
-        if let Some(t) = touch.as_ref() {
+        let touch_idx = if let Some(t) = touch.as_ref() {
+            let idx = nfds;
             fds[nfds].fd = t.raw_fd();
             nfds += 1;
-        }
-        if let Some(p) = pwr.as_ref() {
+            Some(idx)
+        } else {
+            None
+        };
+        let pwr_idx = if let Some(p) = pwr.as_ref() {
+            let idx = nfds;
             fds[nfds].fd = p.raw_fd();
             nfds += 1;
-        }
-        if let Mode::TuiApp(sess) = &mode {
+            Some(idx)
+        } else {
+            None
+        };
+        let tui_idx = if let Mode::TuiApp(sess) = &mode {
+            let idx = nfds;
             fds[nfds].fd = sess.child.master.as_raw_fd();
             nfds += 1;
-        }
-        if ino_wd >= 0 && matches!(mode, Mode::Eye) {
+            Some(idx)
+        } else {
+            None
+        };
+        let ino_idx = if ino_wd >= 0 && matches!(mode, Mode::Eye) {
+            let idx = nfds;
             fds[nfds].fd = ino_fd;
             nfds += 1;
-        }
+            Some(idx)
+        } else {
+            None
+        };
+        let wake_idx = if matches!(mode, Mode::Desktop)
+            && let Some(wfd) = diting.wake_fd()
+        {
+            let idx = nfds;
+            fds[nfds].fd = wfd;
+            nfds += 1;
+            Some(idx)
+        } else {
+            None
+        };
 
         let mut timeout: libc::c_int = if matches!(mode, Mode::TuiApp(_)) && term.sync_output {
             10
@@ -2236,8 +2261,11 @@ fn main() {
             } else {
                 30
             }
-        } else if talk_holding || matches!(mode, Mode::Desktop) {
+        } else if talk_holding {
             125
+        } else if matches!(mode, Mode::Desktop) {
+            // `diting` surfaces wake poll() instantly via `wake_fd`; only Safe Shell needs 125ms breath ticks.
+            if diting.is_active() { 500 } else { 125 }
         } else {
             400
         };
@@ -2247,10 +2275,10 @@ fn main() {
 
         let nready = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, timeout) };
         if nready > 0 {
-            let mut i = 0;
-            if touch.is_some() {
-                if fds[i].revents & libc::POLLIN != 0 {
-                    let ev = touch.as_mut().unwrap().poll();
+            if let (Some(idx), Some(t_dev)) = (touch_idx, touch.as_mut())
+                && fds[idx].revents & libc::POLLIN != 0
+            {
+                let ev = t_dev.poll();
                     last_input = Instant::now();
                     if blanked {
                         blanked = false;
@@ -2917,39 +2945,42 @@ fn main() {
                             Touch::None => {}
                         }
                     }
-                }
-                i += 1;
             }
-            if pwr.is_some() {
-                if fds[i].revents & libc::POLLIN != 0 {
-                    for (code, down) in pwr.as_mut().unwrap().poll() {
-                        last_input = Instant::now();
-                        if code != KEY_POWER {
-                            continue;
-                        }
-                        if down {
-                            power_down = Some(Instant::now());
-                        } else if let Some(t) = power_down.take() {
-                            if t.elapsed() < POWER_HOLD {
-                                blanked = !blanked;
-                                d.dpms(!blanked);
-                                if !blanked {
-                                    redraw = true;
-                                }
-                            }
+            if let (Some(idx), Some(p_dev)) = (pwr_idx, pwr.as_mut())
+                && fds[idx].revents & libc::POLLIN != 0
+            {
+                for (code, down) in p_dev.poll() {
+                    last_input = Instant::now();
+                    if code != KEY_POWER {
+                        continue;
+                    }
+                    if down {
+                        power_down = Some(Instant::now());
+                    } else if let Some(t) = power_down.take()
+                        && t.elapsed() < POWER_HOLD
+                    {
+                        blanked = !blanked;
+                        d.dpms(!blanked);
+                        if !blanked {
+                            redraw = true;
                         }
                     }
                 }
-                i += 1;
             }
-            if matches!(mode, Mode::TuiApp(_)) {
-                if i < nfds && fds[i].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-                    redraw = true;
-                }
-                i += 1;
+            if let Some(idx) = tui_idx
+                && fds[idx].revents & (libc::POLLIN | libc::POLLHUP) != 0
+            {
+                redraw = true;
             }
-            if ino_wd >= 0 && matches!(mode, Mode::Eye) && i < nfds && fds[i].revents & libc::POLLIN != 0 {
+            if let Some(idx) = ino_idx
+                && fds[idx].revents & libc::POLLIN != 0
+            {
                 ino_drain(ino_fd);
+            }
+            if let Some(idx) = wake_idx
+                && fds[idx].revents & libc::POLLIN != 0
+            {
+                diting.drain_wake();
             }
         }
 
@@ -3389,7 +3420,7 @@ fn main() {
                         diting.close();
                         match media_player::VideoSession::open(path, title, return_app.clone()) {
                             Ok(vid) => {
-                                mode = Mode::VideoPlayer(vid);
+                                mode = Mode::VideoPlayer(Box::new(vid));
                                 redraw = true;
                             }
                             Err(e) => {
@@ -3509,7 +3540,20 @@ fn main() {
                         32 - breath_tick
                     };
                     if diting.is_active() {
-                        diting.composite(
+                        let ime_on = diting.ime_active();
+                        let kb_mode = KeyboardMode::Web {
+                            single_line: diting.ime_input_type() != "textarea",
+                            has_text: diting.ime_has_text(),
+                        };
+                        let clip_bottom = if ime_on
+                            && !diting.is_mini_menu_open()
+                            && !diting.has_toast()
+                        {
+                            Some(kb_mode.top_y(&kg))
+                        } else {
+                            None
+                        };
+                        diting.composite_clipped(
                             buf,
                             pitch,
                             w,
@@ -3521,12 +3565,9 @@ fn main() {
                                 boot_state_has_internet(),
                                 &phone_shell.net_warn_path,
                             ),
+                            clip_bottom,
                         );
-                        if diting.ime_active() {
-                            let kb_mode = KeyboardMode::Web {
-                                single_line: diting.ime_input_type() != "textarea",
-                                has_text: diting.ime_has_text(),
-                            };
+                        if ime_on {
                             ime_ui::paint_keyboard(
                                 buf,
                                 pitch,

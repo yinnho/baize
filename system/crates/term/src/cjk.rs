@@ -16,7 +16,7 @@
 // it without bound.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ab_glyph::{Font, FontArc, Glyph, Point, PxScale, ScaleFont};
 
@@ -146,16 +146,19 @@ fn font() -> Option<&'static FontArc> {
         .as_ref()
 }
 
-#[derive(Clone)]
 struct Raster {
     w: usize,
     h: usize,
     cov: Vec<u8>,
 }
 
-static CACHE: OnceLock<Mutex<HashMap<(char, u32), Raster>>> = OnceLock::new();
+static CACHE: OnceLock<Mutex<HashMap<(char, u32), Arc<Raster>>>> = OnceLock::new();
 
-fn raster(ch: char, px: f32) -> Option<Raster> {
+fn lock_cache<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn raster(ch: char, px: f32) -> Option<Arc<Raster>> {
     let font = font()?;
     let gid = font.glyph_id(ch);
     if gid == ab_glyph::GlyphId(0) {
@@ -163,8 +166,8 @@ fn raster(ch: char, px: f32) -> Option<Raster> {
     }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (ch, px.to_bits());
-    if let Some(r) = cache.lock().unwrap().get(&key) {
-        return Some(r.clone());
+    if let Some(r) = lock_cache(cache).get(&key) {
+        return Some(Arc::clone(r));
     }
     // ab_glyph's PxScale is pixels of LINE HEIGHT (ascent+descent+gap), not
     // per-em (see Font::pt_to_px_scale). This font's line is 1.448 em tall, so
@@ -191,12 +194,12 @@ fn raster(ch: char, px: f32) -> Option<Raster> {
             cov[y as usize * rw + x as usize] = (c.clamp(0.0, 1.0) * 255.0) as u8;
         }
     });
-    let r = Raster { w: rw, h: rh, cov };
-    let mut cache = cache.lock().unwrap();
-    if cache.len() >= CACHE_CAP {
-        cache.clear(); // simple bound; glyph mixes are small and re-rasterize cheap
+    let r = Arc::new(Raster { w: rw, h: rh, cov });
+    let mut guard = lock_cache(cache);
+    if guard.len() >= CACHE_CAP {
+        guard.clear(); // simple bound; glyph mixes are small and re-rasterize cheap
     }
-    cache.insert(key, r.clone());
+    guard.insert(key, Arc::clone(&r));
     Some(r)
 }
 
@@ -243,7 +246,7 @@ pub fn draw(
             // signed: the boot faces draw glyphs over the IDLE_BG cast
             // (r=0x02) with an r=0x00 foreground — unsigned f-b underflows
             let mix = |f: u32, b: u32| ((b as i32 + ((f as i32 - b as i32) * a as i32) / 255) as u32) & 0xFF;
-            pix[idx] = 0x0000_0000 | (mix(fr, pr) << 16) | (mix(fg, pg) << 8) | mix(fb, pb);
+            pix[idx] = (mix(fr, pr) << 16) | (mix(fg, pg) << 8) | mix(fb, pb);
         }
     }
     true
@@ -251,7 +254,6 @@ pub fn draw(
 
 // ---------------- Proportional anti-aliased UI typography (Phone Shell v2) ----------------
 
-#[derive(Clone)]
 struct PropGlyph {
     w: usize,
     h: usize,
@@ -261,18 +263,18 @@ struct PropGlyph {
     cov: Vec<u8>,
 }
 
-static PROP_CACHE: OnceLock<Mutex<HashMap<(char, u32), PropGlyph>>> = OnceLock::new();
+static PROP_CACHE: OnceLock<Mutex<HashMap<(char, u32), Arc<PropGlyph>>>> = OnceLock::new();
 
 pub fn has_font() -> bool {
     font().is_some()
 }
 
-fn raster_prop(ch: char, px: f32) -> Option<PropGlyph> {
+fn raster_prop(ch: char, px: f32) -> Option<Arc<PropGlyph>> {
     let f = font()?;
     let key = (ch, px.to_bits());
     let cache = PROP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(g) = cache.lock().unwrap().get(&key) {
-        return Some(g.clone());
+    if let Some(g) = lock_cache(cache).get(&key) {
+        return Some(Arc::clone(g));
     }
 
     let upem = f.units_per_em().unwrap_or(1000.0);
@@ -299,7 +301,7 @@ fn raster_prop(ch: char, px: f32) -> Option<PropGlyph> {
         position: Point { x: 0.0, y: ascent },
     };
 
-    let res = if let Some(og) = f.outline_glyph(glyph) {
+    let res = Arc::new(if let Some(og) = f.outline_glyph(glyph) {
         let b = og.px_bounds();
         let rw = b.width().ceil().max(0.0) as usize;
         let rh = b.height().ceil().max(0.0) as usize;
@@ -333,13 +335,13 @@ fn raster_prop(ch: char, px: f32) -> Option<PropGlyph> {
             adv,
             cov: Vec::new(),
         }
-    };
+    });
 
-    let mut guard = cache.lock().unwrap();
+    let mut guard = lock_cache(cache);
     if guard.len() >= CACHE_CAP {
         guard.clear();
     }
-    guard.insert(key, res.clone());
+    guard.insert(key, Arc::clone(&res));
     Some(res)
 }
 
@@ -356,15 +358,29 @@ pub fn measure_prop(s: &str, px: f32, tracking: i32) -> i32 {
             .saturating_sub(tracking)
             .max(0);
     }
+    let px_bits = px.to_bits();
+    let cache = PROP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut total = 0i32;
     let mut count = 0i32;
-    for ch in s.chars() {
-        let adv = raster_prop(ch, px)
-            .or_else(|| raster_prop('?', px))
-            .map(|g| g.adv)
-            .unwrap_or((px * 0.55) as i32);
-        total += adv;
-        count += 1;
+    // Fast path: check cached advances under a single lock with zero Vec/Arc clones;
+    // only drop the lock to rasterize on a cold cache miss.
+    {
+        let mut guard = Some(lock_cache(cache));
+        for ch in s.chars() {
+            let adv = if let Some(g) = guard.as_ref().and_then(|m| m.get(&(ch, px_bits))) {
+                g.adv
+            } else {
+                drop(guard.take());
+                let a = raster_prop(ch, px)
+                    .or_else(|| raster_prop('?', px))
+                    .map(|g| g.adv)
+                    .unwrap_or((px * 0.55) as i32);
+                guard = Some(lock_cache(cache));
+                a
+            };
+            total += adv;
+            count += 1;
+        }
     }
     if count > 1 {
         total += tracking * (count - 1);
