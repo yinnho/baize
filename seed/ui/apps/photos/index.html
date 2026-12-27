@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>相册</title>
+<style>
+  :root {
+    --ph-bg: #ffffff;
+    --ph-surface: #f3f4f6;
+    --ph-ink: #111114;
+    --ph-ink-2: #6e6e73;
+    --ph-dim: #8e8e93;
+    --ph-blue: #007aff;
+    --ph-red: #ff3b30;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--ph-bg);
+    color: var(--ph-ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .app { width: 100%; height: 100%; display: flex; flex-direction: column; background: var(--ph-bg); position: relative; }
+
+  /* Seamless Large Title Header below dividerless #FFFFFF status bar */
+  .ph-head {
+    padding: 8px 34px 20px;
+    background: var(--ph-bg);
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 18px;
+    flex-shrink: 0;
+  }
+  .ph-title-col { display: flex; flex-direction: column; gap: 6px; }
+  .ph-title { font-size: 56px; font-weight: 800; color: var(--ph-ink); line-height: 1.08; letter-spacing: -1px; }
+  .ph-sub { font-size: 27px; font-weight: 500; color: var(--ph-ink-2); }
+  .ph-head-acts { display: flex; align-items: center; gap: 14px; }
+  .ph-circle {
+    width: 76px;
+    height: 76px;
+    border-radius: 999px;
+    background: var(--ph-surface);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ph-pill-btn {
+    height: 76px;
+    padding: 0 30px;
+    border-radius: 999px;
+    background: var(--ph-surface);
+    color: var(--ph-ink);
+    font-size: 28px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .grid-scroll { flex: 1; min-height: 0; overflow-y: auto; background: var(--ph-bg); padding-bottom: 186px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; background: var(--ph-bg); }
+  .tile { position: relative; width: 100%; height: 356px; overflow: hidden; background: var(--ph-surface); }
+  .tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile-src {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    padding: 4px 13px;
+    border-radius: 999px;
+    background: rgba(17, 17, 20, 0.56);
+    color: #ffffff;
+    font-size: 20px;
+    font-weight: 600;
+  }
+  .empty {
+    margin: 96px 36px;
+    padding: 52px 36px;
+    border-radius: 28px;
+    background: var(--ph-surface);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    text-align: center;
+  }
+  .empty-title { font-size: 38px; font-weight: 700; color: var(--ph-ink); }
+  .empty-desc { font-size: 28px; line-height: 1.56; color: var(--ph-ink-2); }
+  .cta-btn {
+    margin-top: 8px;
+    height: 82px;
+    padding: 0 44px;
+    border-radius: 999px;
+    background: var(--ph-blue);
+    color: #ffffff;
+    font-size: 30px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Floating Bottom Pill Bar */
+  .float-bar {
+    position: fixed;
+    left: 32px;
+    right: 32px;
+    bottom: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    z-index: 40;
+    pointer-events: none;
+  }
+  .float-pill {
+    pointer-events: auto;
+    flex: 1;
+    height: 118px;
+    padding: 9px;
+    border-radius: 999px;
+    background: rgba(248, 248, 251, 0.96);
+    border: 1.5px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.08);
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .f-tab {
+    border-radius: 999px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    color: #2c2c2e;
+    font-size: 23px;
+    font-weight: 600;
+  }
+  .f-tab.on { background: rgba(0, 122, 255, 0.12); color: var(--ph-blue); }
+  .float-action {
+    pointer-events: auto;
+    width: 118px;
+    height: 118px;
+    border-radius: 999px;
+    background: rgba(248, 248, 251, 0.96);
+    border: 1.5px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* Fullscreen Photo Viewer */
+  .viewer { display: none; position: fixed; inset: 0; background: #000000; flex-direction: column; z-index: 60; }
+  .viewer.open { display: flex; }
+  .v-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 22px 30px;
+    background: rgba(20, 20, 22, 0.94);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    flex-shrink: 0;
+  }
+  .v-name { font-size: 32px; font-weight: 600; color: #ffffff; overflow: hidden; white-space: nowrap; }
+  .v-meta { font-size: 24px; color: #a1a1a6; margin-top: 4px; }
+  .v-close {
+    padding: 13px 28px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    font-size: 28px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .v-stage { flex: 1; min-height: 0; width: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #000000; }
+  .v-stage img { display: block; }
+  .v-acts {
+    display: grid;
+    grid-template-columns: 1fr 1fr 0.85fr;
+    gap: 14px;
+    padding: 20px 26px 32px;
+    background: rgba(20, 20, 22, 0.96);
+    border-top: 1px solid rgba(255, 255, 255, 0.10);
+    flex-shrink: 0;
+  }
+  .v-btn {
+    height: 86px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    font-size: 29px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .v-btn.accent { background: var(--ph-blue); }
+  .v-btn.danger { background: rgba(255, 59, 48, 0.22); color: #ff6961; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="ph-head">
+    <div class="ph-title-col">
+      <div class="ph-title">图库</div>
+      <div class="ph-sub" id="subLine">正在加载照片…</div>
+    </div>
+    <div class="ph-head-acts">
+      <div class="ph-circle" id="btnRefresh">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+          <path d="M4 12 C4 7.6 7.6 4 12 4 C15.2 4 17.9 5.8 19.2 8.5 M20 4.5 L19.4 8.8 L15.1 8.2" stroke="#1c1c1e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M20 12 C20 16.4 16.4 20 12 20 C8.8 20 6.1 18.2 4.8 15.5 M4 19.5 L4.6 15.2 L8.9 15.8" stroke="#1c1c1e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="ph-pill-btn" id="btnOpenCam">拍摄</div>
+    </div>
+  </div>
+
+  <div class="grid-scroll" id="gridScroll"></div>
+
+  <div class="float-bar">
+    <div class="float-pill" id="filters">
+      <div class="f-tab on" data-src="all" id="ftabAll"></div>
+      <div class="f-tab" data-src="相机" id="ftabCam"></div>
+      <div class="f-tab" data-src="建木" id="ftabJm"></div>
+    </div>
+    <div class="float-action" id="btnFloatJm">
+      <svg width="42" height="42" viewBox="0 0 24 24" fill="none">
+        <path d="M4 6.5 C4 5.1 5.1 4 6.5 4 L17.5 4 C18.9 4 20 5.1 20 6.5 L20 14.5 C20 15.9 18.9 17 17.5 17 L10.2 17 L6 20.2 L6 17 C4.9 17 4 15.9 4 14.5 Z" stroke="#1c1c1e" stroke-width="2" stroke-linejoin="round"/>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<div class="viewer" id="viewer">
+  <div class="v-top">
+    <div style="min-width:0;flex:1"><div class="v-name" id="vName">照片</div><div class="v-meta" id="vMeta"></div></div>
+    <div class="v-close" id="btnCloseViewer">完成</div>
+  </div>
+  <div class="v-stage" id="vStage"></div>
+  <div class="v-acts">
+    <div class="v-btn accent" id="btnAskBaize">问白泽</div>
+    <div class="v-btn" id="btnSendWx">发给微信</div>
+    <div class="v-btn danger" id="btnDelPhoto">删除</div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var allPhotos = [], shownPhotos = [], curFilter = "all", curPhoto = null, delArmed = false;
+  var imgCache = {}, thumbQueue = [], thumbGen = 0;
+
+  function esc(s) { return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+  function toast(m) { if (window.baize && window.baize.toast) window.baize.toast(m); }
+  function fmtSize(n) {
+    if (!n) return "0 B";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+  function fmtDateFull(ts) {
+    if (!ts) return "今天";
+    var d = new Date((ts + 8 * 3600) * 1000);
+    return d.getUTCFullYear() + "年" + (d.getUTCMonth() + 1) + "月" + d.getUTCDate() + "日";
+  }
+  function fmtTime(ts) {
+    if (!ts) return "";
+    var d = new Date((ts + 8 * 3600) * 1000);
+    return (d.getUTCMonth() + 1) + "月" + d.getUTCDate() + "日 " + String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0");
+  }
+
+  function resetThumbQueue() { thumbGen++; thumbQueue = []; }
+  function drainThumbQueue(gen) {
+    if (gen !== thumbGen || thumbQueue.length === 0) return;
+    var job = thumbQueue.shift();
+    var el = document.getElementById(job.id);
+    if (!el) { setTimeout(function () { drainThumbQueue(gen); }, 10); return; }
+    var ck = job.path + "@360sq";
+    if (imgCache[ck]) { el.src = imgCache[ck].url; setTimeout(function () { drainThumbQueue(gen); }, 30); return; }
+    window.baize.mediaRead(job.path, 360, true).then(function (r) {
+      if (gen !== thumbGen) return;
+      var t = document.getElementById(job.id);
+      if (r && r.data_url && t) { imgCache[ck] = { url: r.data_url, w: r.width || 360, h: r.height || 360 }; t.src = r.data_url; }
+      setTimeout(function () { drainThumbQueue(gen); }, 65);
+    }).catch(function () { if (gen === thumbGen) setTimeout(function () { drainThumbQueue(gen); }, 65); });
+  }
+
+  function render() {
+    shownPhotos = allPhotos.filter(function (p) { return curFilter === "all" || p.source === curFilter; });
+    var latestDate = (shownPhotos.length > 0 && shownPhotos[0].mtime) ? fmtDateFull(shownPhotos[0].mtime) : "本机相册";
+    document.getElementById("subLine").textContent = latestDate + " · 共 " + shownPhotos.length + " 张";
+    var box = document.getElementById("gridScroll");
+    resetThumbQueue();
+    if (shownPhotos.length === 0) {
+      box.innerHTML = '<div class="empty"><div class="empty-title">暂无照片</div><div class="empty-desc">用「相机」拍照，或在「建木」聊天图片上点「保存到相册」，照片就会整洁归档到这里。</div><div class="cta-btn" data-empty-act="camera">打开相机</div></div>';
+      return;
+    }
+    var parts = ['<div class="grid">'];
+    for (var i = 0; i < shownPhotos.length; i++) {
+      var p = shownPhotos[i], imgId = "ph_img_" + i;
+      parts.push('<div class="tile" data-idx="' + i + '"><img id="' + imgId + '" alt="' + esc(p.name) + '" />' + (p.source ? ('<div class="tile-src">' + esc(p.source) + '</div>') : '') + '</div>');
+      thumbQueue.push({ id: imgId, path: p.path });
+    }
+    parts.push('</div>');
+    box.innerHTML = parts.join("");
+    setTimeout(function () { drainThumbQueue(thumbGen); }, 40);
+  }
+
+  function renderStageImage(stage, item) {
+    var sw = 1080, sh = 1880;
+    var rect = stage.getBoundingClientRect ? stage.getBoundingClientRect() : null;
+    if (rect && rect.width > 100 && rect.height > 100) { sw = Math.floor(rect.width); sh = Math.floor(rect.height); }
+    var iw = item.w > 0 ? item.w : 1080, ih = item.h > 0 ? item.h : 1440;
+    var scale = Math.min(sw / iw, sh / ih);
+    stage.innerHTML = '<img style="width:' + Math.max(1, Math.round(iw * scale)) + 'px;height:' + Math.max(1, Math.round(ih * scale)) + 'px;display:block" src="' + item.url + '" />';
+  }
+
+  function openViewer(p) {
+    curPhoto = p; delArmed = false;
+    document.getElementById("btnDelPhoto").textContent = "删除";
+    document.getElementById("vName").textContent = p.name;
+    document.getElementById("vMeta").textContent = (p.source || "本机") + " · " + fmtSize(p.size) + " · " + fmtTime(p.mtime);
+    var stage = document.getElementById("vStage"), fullKey = p.path + "@1080";
+    document.getElementById("viewer").className = "viewer open";
+    if (imgCache[fullKey]) {
+      renderStageImage(stage, imgCache[fullKey]);
+    } else {
+      stage.innerHTML = '<div style="color:#8e8e93;font-size:30px">加载高清原图中…</div>';
+      window.baize.mediaRead(p.path, 1080, false).then(function (r) {
+        if (r && r.data_url) {
+          imgCache[fullKey] = { url: r.data_url, w: r.width || 1080, h: r.height || 1440 };
+          if (curPhoto && curPhoto.path === p.path) renderStageImage(stage, imgCache[fullKey]);
+        }
+      }).catch(function () {});
+    }
+  }
+
+  function refresh() {
+    if (!window.baize) return;
+    window.baize.photosList().then(function (r) {
+      allPhotos = (r && Array.isArray(r.photos)) ? r.photos : [];
+      render();
+    }).catch(function () {});
+  }
+
+  function renderTabs() {
+    var cAll = curFilter === "all" ? "#007aff" : "#2c2c2e";
+    var cCam = curFilter === "相机" ? "#007aff" : "#2c2c2e";
+    var cJm = curFilter === "建木" ? "#007aff" : "#2c2c2e";
+    var eAll = document.getElementById("ftabAll"), eCam = document.getElementById("ftabCam"), eJm = document.getElementById("ftabJm");
+    eAll.className = curFilter === "all" ? "f-tab on" : "f-tab";
+    eCam.className = curFilter === "相机" ? "f-tab on" : "f-tab";
+    eJm.className = curFilter === "建木" ? "f-tab on" : "f-tab";
+    eAll.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><rect x="3" y="4.5" width="18" height="15" rx="3" stroke="' + cAll + '" stroke-width="2"/><circle cx="8.5" cy="9.5" r="1.6" fill="' + cAll + '"/><path d="M4 17 L9.5 12 L14 15.5 L16.8 13 L20 17" stroke="' + cAll + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>图库</span>';
+    eCam.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><rect x="3" y="6.5" width="18" height="13" rx="3" stroke="' + cCam + '" stroke-width="2"/><circle cx="12" cy="13" r="3.4" stroke="' + cCam + '" stroke-width="2"/><path d="M8.5 6.5 L10 4.2 L14 4.2 L15.5 6.5" stroke="' + cCam + '" stroke-width="1.9" stroke-linejoin="round"/></svg><span>相机</span>';
+    eJm.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><rect x="4" y="5" width="16" height="4" rx="1.8" stroke="' + cJm + '" stroke-width="1.9"/><rect x="4" y="10.5" width="16" height="9" rx="2.2" stroke="' + cJm + '" stroke-width="1.9"/></svg><span>建木存图</span>';
+  }
+
+  document.getElementById("gridScroll").addEventListener("click", function (e) {
+    var cta = e.target && e.target.closest ? e.target.closest("[data-empty-act]") : null;
+    if (cta) { if (window.baize) window.baize.openApp("camera", "相机"); return; }
+    var tile = e.target && e.target.closest ? e.target.closest(".tile") : null;
+    if (!tile) return;
+    var idx = parseInt(tile.getAttribute("data-idx") || "-1", 10);
+    if (idx >= 0 && shownPhotos[idx]) openViewer(shownPhotos[idx]);
+  });
+  document.getElementById("filters").addEventListener("click", function (e) {
+    var tab = e.target && e.target.closest ? e.target.closest(".f-tab") : null;
+    if (!tab) return;
+    curFilter = tab.getAttribute("data-src") || "all";
+    renderTabs(); render();
+  });
+  document.getElementById("btnRefresh").addEventListener("click", refresh);
+  document.getElementById("btnOpenCam").addEventListener("click", function () { if (window.baize) window.baize.openApp("camera", "相机"); });
+  document.getElementById("btnFloatJm").addEventListener("click", function () { if (window.baize) window.baize.openApp("jianmu", "建木"); });
+  document.getElementById("btnCloseViewer").addEventListener("click", function () { document.getElementById("viewer").className = "viewer"; });
+  document.getElementById("btnAskBaize").addEventListener("click", function () {
+    if (!curPhoto || !window.baize) return;
+    toast("已发送给白泽…");
+    window.baize.jianmuSend("self:baize", "请查看并分析这张照片的内容与关键信息", curPhoto.path, "image").catch(function () {});
+    setTimeout(function () { window.baize.openApp("jianmu", "建木"); }, 180);
+  });
+  document.getElementById("btnSendWx").addEventListener("click", function () {
+    if (!curPhoto || !window.baize) return;
+    var p = curPhoto.path;
+    window.baize.jianmuOverview().then(function (ov) {
+      var accs = (ov && ov.weixin_accounts) || [], active = null;
+      for (var i = 0; i < accs.length; i++) if (accs[i].connected) { active = accs[i]; break; }
+      if (!active) { toast("请先在建木扫码绑定微信"); return; }
+      toast("正在发往微信…");
+      return window.baize.jianmuSend("weixin:" + active.uid, "", p, "image").then(function () { toast("已发回微信"); });
+    }).catch(function (e) { toast("发送失败：" + e); });
+  });
+  document.getElementById("btnDelPhoto").addEventListener("click", function () {
+    if (!curPhoto || !window.baize) return;
+    if (!delArmed) { delArmed = true; this.textContent = "确认删除"; return; }
+    var target = curPhoto;
+    window.baize.fileDelete(target.path).then(function () {
+      delete imgCache[target.path + "@360sq"]; delete imgCache[target.path + "@1080"];
+      document.getElementById("viewer").className = "viewer";
+      toast("已删除 " + target.name);
+      refresh();
+    }).catch(function (e) { toast("删除失败：" + e); });
+  });
+
+  if (window.baize && window.baize.onEvent) window.baize.onEvent(function (type) { if (type === "vault_updated") refresh(); });
+  renderTabs();
+  refresh();
+})();
+</script>
+</body>
+</html>

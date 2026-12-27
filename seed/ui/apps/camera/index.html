@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>相机</title>
+<style>
+  :root {
+    --cam-bg: #000000;
+    --cam-pill: rgba(38, 38, 42, 0.92);
+    --cam-pill-on: rgba(99, 99, 102, 0.56);
+    --cam-yellow: #ffd60a;
+    --cam-green: #34c759;
+    --cam-ink: #ffffff;
+    --cam-dim: rgba(255, 255, 255, 0.68);
+    --cam-blue: #007aff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--cam-bg);
+    color: var(--cam-ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .app { width: 100%; height: 100%; display: flex; flex-direction: column; background: var(--cam-bg); }
+
+  /* Seamless Pure-Black Top Controls below black status bar */
+  .cam-top {
+    height: 92px;
+    padding: 0 30px;
+    background: var(--cam-bg);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .af-pill {
+    height: 62px;
+    padding: 0 22px;
+    border-radius: 999px;
+    background: rgba(28, 28, 30, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 24px;
+    font-weight: 600;
+    color: var(--cam-dim);
+  }
+  .af-dot { width: 11px; height: 11px; border-radius: 999px; background: var(--cam-dim); flex-shrink: 0; }
+  .af-pill.locked { color: #ffffff; border-color: rgba(255, 214, 10, 0.42); }
+  .af-pill.locked .af-dot { background: var(--cam-yellow); }
+  .af-pill.scan .af-dot { background: var(--cam-green); }
+
+  .top-pill {
+    height: 68px;
+    padding: 0 24px;
+    border-radius: 999px;
+    background: var(--cam-pill);
+    display: flex;
+    align-items: center;
+    gap: 28px;
+  }
+  .tp-btn { display: flex; align-items: center; justify-content: center; color: #ffffff; }
+
+  /* Framed Pro Viewfinder */
+  .vf-wrap {
+    flex: 1;
+    min-height: 0;
+    margin: 0 12px;
+    border-radius: 28px;
+    background: #0c0c0e;
+    overflow: hidden;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vf-img { width: 1056px; height: 1408px; display: none; }
+  .vf-img.live { display: block; }
+  .vf-status {
+    padding: 20px 36px;
+    border-radius: 999px;
+    background: rgba(28, 28, 30, 0.90);
+    font-size: 28px;
+    color: rgba(255, 255, 255, 0.84);
+    text-align: center;
+  }
+  .lens-float {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
+    z-index: 10;
+  }
+  .lens-dot {
+    width: 74px;
+    height: 74px;
+    border-radius: 999px;
+    background: rgba(20, 20, 22, 0.72);
+    border: 1.5px solid rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    font-size: 26px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .lens-dot.on {
+    width: 88px;
+    height: 88px;
+    background: rgba(44, 44, 48, 0.90);
+    border-color: rgba(255, 214, 10, 0.65);
+    color: var(--cam-yellow);
+    font-size: 29px;
+  }
+  .focus-box {
+    display: none;
+    position: absolute;
+    width: 140px;
+    height: 140px;
+    border: 3px solid var(--cam-yellow);
+    border-radius: 14px;
+    pointer-events: none;
+    z-index: 12;
+  }
+  .focus-box.show { display: block; }
+
+  /* Pro Camera Bottom Deck */
+  .cam-deck {
+    height: 396px;
+    padding: 32px 46px 44px;
+    background: var(--cam-bg);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .shutter-ring {
+    width: 170px;
+    height: 170px;
+    border-radius: 999px;
+    border: 7px solid #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .shutter-core { width: 140px; height: 140px; border-radius: 999px; background: #ffffff; }
+  .shutter-ring.busy .shutter-core { background: var(--cam-yellow); }
+
+  .deck-row { width: 100%; display: flex; align-items: center; justify-content: space-between; }
+  .thumb-circle {
+    width: 114px;
+    height: 114px;
+    border-radius: 999px;
+    background: #1c1c1e;
+    border: 2.5px solid rgba(255, 255, 255, 0.24);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .thumb-circle img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .mode-pill {
+    height: 96px;
+    padding: 7px;
+    border-radius: 999px;
+    background: var(--cam-pill);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .m-seg {
+    height: 82px;
+    padding: 0 36px;
+    border-radius: 999px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 30px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.88);
+  }
+  .m-seg.on { background: var(--cam-pill-on); color: var(--cam-yellow); font-weight: 700; }
+  .flip-circle {
+    width: 114px;
+    height: 114px;
+    border-radius: 999px;
+    background: var(--cam-pill);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* Post-Capture Review Sheet */
+  .review { display: none; position: fixed; inset: 0; background: #000000; flex-direction: column; z-index: 60; }
+  .review.open { display: flex; }
+  .r-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 22px 30px;
+    background: rgba(20, 20, 22, 0.94);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    flex-shrink: 0;
+  }
+  .r-title { font-size: 32px; font-weight: 700; color: #ffffff; }
+  .r-sub { font-size: 24px; color: var(--cam-yellow); margin-top: 4px; }
+  .r-cont { padding: 13px 28px; border-radius: 999px; background: rgba(255, 255, 255, 0.16); color: #ffffff; font-size: 28px; font-weight: 600; }
+  .r-stage { flex: 1; min-height: 0; width: 100%; background: #000000; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .r-stage img { display: block; }
+  .r-acts {
+    display: grid;
+    grid-template-columns: 1.1fr 1fr 0.9fr;
+    gap: 14px;
+    padding: 20px 26px 32px;
+    background: rgba(20, 20, 22, 0.96);
+    border-top: 1px solid rgba(255, 255, 255, 0.10);
+    flex-shrink: 0;
+  }
+  .r-btn {
+    height: 86px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    font-size: 29px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .r-btn.accent { background: var(--cam-blue); }
+  .r-btn.green { background: var(--cam-green); }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="cam-top">
+    <div class="af-pill" id="afPill"><span class="af-dot"></span><span id="camHint">主摄 1× · 准备中</span></div>
+    <div class="top-pill">
+      <div class="tp-btn" id="btnTopScan">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+          <path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16 M5 12 L19 12" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="tp-btn" id="btnTopPhotos">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="4.5" width="18" height="15" rx="3" stroke="#ffffff" stroke-width="2"/>
+          <circle cx="8.5" cy="9.5" r="1.6" fill="#ffffff"/>
+          <path d="M4 17 L9.5 12 L14 15.5 L16.8 13 L20 17" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+    </div>
+  </div>
+
+  <div class="vf-wrap" id="vfWrap">
+    <img id="vfImg" class="vf-img" alt="取景画面" />
+    <div id="vfStatus" class="vf-status">正在启动摄像头取景…</div>
+    <div id="focusBox" class="focus-box"></div>
+    <div class="lens-float" id="lensFloat">
+      <div class="lens-dot" id="lensUw">0.5</div>
+      <div class="lens-dot on" id="lensRear">1×</div>
+    </div>
+  </div>
+
+  <div class="cam-deck">
+    <div class="shutter-ring" id="btnShutter"><div class="shutter-core"></div></div>
+    <div class="deck-row">
+      <div class="thumb-circle" id="btnGoPhotos">
+        <svg width="42" height="42" viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="4.5" width="18" height="15" rx="3" stroke="#8e8e93" stroke-width="2"/>
+          <circle cx="8.5" cy="9.5" r="1.6" fill="#8e8e93"/>
+          <path d="M4 17 L9.5 12 L14 15.5 L16.8 13 L20 17" stroke="#8e8e93" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="mode-pill">
+        <div class="m-seg" id="tabScan">扫一扫</div>
+        <div class="m-seg on" id="tabPhoto">照片</div>
+      </div>
+      <div class="flip-circle" id="btnFlipLens">
+        <svg width="46" height="46" viewBox="0 0 24 24" fill="none">
+          <path d="M17.5 8.5 C16.3 6.3 14.2 5 11.8 5 C8.4 5 5.6 7.6 5.2 10.9 M4 9.2 L5.2 11.4 L7.4 10" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M6.5 15.5 C7.7 17.7 9.8 19 12.2 19 C15.6 19 18.4 16.4 18.8 13.1 M20 14.8 L18.8 12.6 L16.6 14" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="review" id="reviewModal">
+  <div class="r-top">
+    <div><div class="r-title">已存入相册</div><div class="r-sub" id="revMeta"></div></div>
+    <div class="r-cont" id="btnContinue">继续拍</div>
+  </div>
+  <div class="r-stage" id="revStage"></div>
+  <div class="r-acts">
+    <div class="r-btn accent" id="btnRevAsk">问白泽</div>
+    <div class="r-btn green" id="btnRevWx">发微信</div>
+    <div class="r-btn" id="btnRevPhotos">去相册</div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var curLens = "rear", lastRearLens = "rear", lastTs = 0;
+  var pollTimer = null, focusTimer = null, inFlight = false, capturing = false, lastShot = null, lastAfState = "";
+
+  function toast(m) { if (window.baize && window.baize.toast) window.baize.toast(m); }
+  function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+
+  function loadLatestThumb() {
+    if (!window.baize || !window.baize.photosList) return;
+    window.baize.photosList().then(function (r) {
+      var list = (r && Array.isArray(r.photos)) ? r.photos : [];
+      if (list.length === 0) return;
+      window.baize.mediaRead(list[0].path, 160, true).then(function (m) {
+        if (m && m.data_url) document.getElementById("btnGoPhotos").innerHTML = '<img src="' + m.data_url + '" alt="最新照片" />';
+      }).catch(function () {});
+    }).catch(function () {});
+  }
+
+  function updateHint() {
+    var base = curLens === "front" ? "前置自拍" : (curLens === "uw" ? "超广角 0.5×" : "主摄 1×");
+    var tail = "定焦就绪";
+    var pill = document.getElementById("afPill");
+    pill.className = "af-pill";
+    if (curLens === "rear") {
+      if (lastAfState.indexOf("focus") === 0) { tail = "已对焦"; pill.className = "af-pill locked"; }
+      else if (lastAfState === "scan") { tail = "对焦中…"; pill.className = "af-pill scan"; }
+      else { tail = "自动对焦"; }
+    }
+    document.getElementById("camHint").textContent = base + " · " + tail;
+  }
+
+  function updateLensUi() {
+    var rearEl = document.getElementById("lensRear"), uwEl = document.getElementById("lensUw");
+    document.getElementById("lensFloat").style.display = curLens === "front" ? "none" : "flex";
+    rearEl.className = curLens === "rear" ? "lens-dot on" : "lens-dot";
+    uwEl.className = curLens === "uw" ? "lens-dot on" : "lens-dot";
+    rearEl.textContent = curLens === "rear" ? "1×" : "1";
+    uwEl.textContent = curLens === "uw" ? "0.5×" : "0.5";
+    updateHint();
+  }
+
+  function startCamera(lens) {
+    curLens = lens || "rear";
+    if (curLens === "rear" || curLens === "uw") lastRearLens = curLens;
+    lastTs = 0; lastAfState = "";
+    stopPolling();
+    updateLensUi();
+    document.getElementById("vfImg").className = "vf-img";
+    document.getElementById("vfStatus").style.display = "block";
+    document.getElementById("vfStatus").textContent = "正在启动" + (curLens === "front" ? "前置自拍" : (curLens === "uw" ? "超广角" : "主摄")) + "取景…";
+    if (!window.baize || !window.baize.cameraStart) return;
+    window.baize.cameraStart(curLens).then(function () {
+      pollTimer = setInterval(function () {
+        if (inFlight || capturing || document.getElementById("reviewModal").className.indexOf("open") >= 0) return;
+        inFlight = true;
+        window.baize.cameraFrame(lastTs).then(function (r) {
+          inFlight = false;
+          if (r && typeof r.af_state === "string" && r.af_state !== lastAfState) { lastAfState = r.af_state; updateHint(); }
+          if (r && r.changed && r.data_url) {
+            lastTs = r.ts_ms || lastTs;
+            var img = document.getElementById("vfImg");
+            img.src = r.data_url;
+            img.className = "vf-img live";
+            document.getElementById("vfStatus").style.display = "none";
+          }
+        }).catch(function () { inFlight = false; });
+      }, 200);
+    }).catch(function (e) { document.getElementById("vfStatus").textContent = "启动相机失败：" + e; });
+  }
+
+  function launchQrScan() {
+    stopPolling();
+    if (!window.baize) return;
+    window.baize.cameraStop().catch(function () {}).then(function () { window.baize.scanQr(); });
+  }
+  function goPhotos() { stopPolling(); if (window.baize) window.baize.openApp("photos", "相册"); }
+
+  document.getElementById("lensRear").addEventListener("click", function (e) { e.stopPropagation(); if (curLens !== "rear") startCamera("rear"); });
+  document.getElementById("lensUw").addEventListener("click", function (e) { e.stopPropagation(); if (curLens !== "uw") startCamera("uw"); });
+  document.getElementById("btnFlipLens").addEventListener("click", function () { startCamera(curLens === "front" ? lastRearLens : "front"); });
+  document.getElementById("vfWrap").addEventListener("click", function (e) {
+    if (curLens !== "rear" || !window.baize || !window.baize.cameraFocus) return;
+    var vf = document.getElementById("vfWrap"), img = document.getElementById("vfImg"), fb = document.getElementById("focusBox");
+    var vrect = vf.getBoundingClientRect ? vf.getBoundingClientRect() : null;
+    var rw = (vrect && vrect.width > 100) ? vrect.width : 1056, rh = (vrect && vrect.height > 100) ? vrect.height : 1680;
+    var rleft = (vrect && typeof vrect.left === "number") ? vrect.left : 12, rtop = (vrect && typeof vrect.top === "number") ? vrect.top : 92;
+    var x = Math.max(90, Math.min(rw - 90, (e && typeof e.clientX === "number") ? (e.clientX - rleft) : rw / 2));
+    var y = Math.max(90, Math.min(rh - 180, (e && typeof e.clientY === "number") ? (e.clientY - rtop) : rh / 2));
+    fb.style.left = (x - 70) + "px"; fb.style.top = (y - 70) + "px"; fb.className = "focus-box show";
+    if (focusTimer) clearTimeout(focusTimer);
+    focusTimer = setTimeout(function () { fb.className = "focus-box"; }, 2200);
+    var irect = (img && img.getBoundingClientRect) ? img.getBoundingClientRect() : null;
+    var nx = Math.max(0.15, Math.min(0.85, (irect && irect.width > 100 && e && typeof e.clientX === "number") ? ((e.clientX - irect.left) / irect.width) : (x / rw)));
+    var ny = Math.max(0.15, Math.min(0.85, (irect && irect.height > 100 && e && typeof e.clientY === "number") ? ((e.clientY - irect.top) / irect.height) : (y / rh)));
+    lastAfState = "scan"; updateHint();
+    window.baize.cameraFocus(nx, ny).catch(function () {});
+  });
+  document.getElementById("tabScan").addEventListener("click", launchQrScan);
+  document.getElementById("btnTopScan").addEventListener("click", launchQrScan);
+  document.getElementById("btnGoPhotos").addEventListener("click", goPhotos);
+  document.getElementById("btnTopPhotos").addEventListener("click", goPhotos);
+
+  document.getElementById("btnShutter").addEventListener("click", function () {
+    if (capturing || !window.baize || !window.baize.cameraCapture) return;
+    capturing = true;
+    document.getElementById("btnShutter").className = "shutter-ring busy";
+    window.baize.cameraCapture().then(function (r) {
+      capturing = false;
+      document.getElementById("btnShutter").className = "shutter-ring";
+      if (r && r.ok) {
+        lastShot = r;
+        var src = r.data_url || document.getElementById("vfImg").src || "";
+        var iw = r.width || 1080, ih = r.height || 1440, scale = Math.min(1080 / iw, 1860 / ih);
+        document.getElementById("revMeta").textContent = r.name + " · " + Math.round((r.size || 0) / 1024) + " KB";
+        document.getElementById("revStage").innerHTML = src ? ('<img style="width:' + Math.max(1, Math.round(iw * scale)) + 'px;height:' + Math.max(1, Math.round(ih * scale)) + 'px;display:block" src="' + src + '" />') : '';
+        document.getElementById("reviewModal").className = "review open";
+        if (r.thumb_data_url) setTimeout(function () { document.getElementById("btnGoPhotos").innerHTML = '<img src="' + r.thumb_data_url + '" alt="最新照片" />'; }, 90);
+      }
+    }).catch(function (e) {
+      capturing = false;
+      document.getElementById("btnShutter").className = "shutter-ring";
+      toast("拍照失败：" + e);
+    });
+  });
+
+  document.getElementById("btnContinue").addEventListener("click", function () { document.getElementById("reviewModal").className = "review"; });
+  document.getElementById("btnRevPhotos").addEventListener("click", goPhotos);
+  document.getElementById("btnRevAsk").addEventListener("click", function () {
+    if (!lastShot || !window.baize) return;
+    stopPolling();
+    toast("已发给白泽，正在打开建木…");
+    window.baize.jianmuSend("self:baize", "请查看并分析我刚拍的这张照片的内容与关键信息", lastShot.path, "image").catch(function () {});
+    setTimeout(function () { window.baize.openApp("jianmu", "建木"); }, 180);
+  });
+  document.getElementById("btnRevWx").addEventListener("click", function () {
+    if (!lastShot || !window.baize) return;
+    window.baize.jianmuOverview().then(function (ov) {
+      var accs = (ov && ov.weixin_accounts) || [], active = null;
+      for (var i = 0; i < accs.length; i++) if (accs[i].connected) { active = accs[i]; break; }
+      if (!active) { toast("请先在建木扫码绑定微信"); return; }
+      toast("正在发往「" + (active.alias || "微信") + "」…");
+      return window.baize.jianmuSend("weixin:" + active.uid, "", lastShot.path, "image").then(function () { toast("已发送给「" + (active.alias || "微信") + "」"); });
+    }).catch(function (e) { toast("发送失败：" + e); });
+  });
+
+  loadLatestThumb();
+  startCamera("rear");
+})();
+</script>
+</body>
+</html>

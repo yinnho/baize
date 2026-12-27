@@ -1,0 +1,535 @@
+//! Desktop App Discovery, Native TUI Launch Specs, Jailed Uninstall, and QR Scan-to-Install.
+//!
+//! Extracted from `diting_host.rs` so `diting_host.rs` stays focused on IPC/SHM compositing.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use baize_common::jianmu::{base64_decode, percent_decode_query};
+use baize_common::{extract_html_title, is_valid_app_id};
+use serde_json::{json, Value};
+
+use crate::diting_host::HostAction;
+
+/// Parsed manifest for an installed native CLI/TUI application (`/home/ui/apps/<id>/app.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiAppSpec {
+    pub id: String,
+    pub title: String,
+    pub exec: Vec<String>,
+    pub cwd: String,
+    pub icon: String,
+    pub env: Vec<(String, String)>,
+}
+
+/// Parse an optional native TUI app manifest from `/home/ui/apps/<id>/app.json`.
+///
+/// Expected JSON shape:
+/// `{"name":"Claude Code","kind":"tui","exec":["/var/bin/claude"],"cwd":"/home","icon":"claude"}`
+pub fn parse_tui_app_spec(id: &str, meta: &Value) -> Option<TuiAppSpec> {
+    if meta.get("kind").and_then(|v| v.as_str()) != Some("tui") {
+        return None;
+    }
+    let exec_arr = meta.get("exec").and_then(|v| v.as_array())?;
+    let mut exec = Vec::with_capacity(exec_arr.len());
+    for item in exec_arr {
+        let s = item.as_str()?.trim();
+        if s.is_empty() || s.contains('\0') {
+            return None;
+        }
+        exec.push(s.to_string());
+    }
+    if exec.is_empty() {
+        return None;
+    }
+    let title = meta
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    let cwd = meta
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .unwrap_or("/home")
+        .to_string();
+    let icon = meta
+        .get("icon")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    let mut env = Vec::new();
+    if let Some(obj) = meta.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let kt = k.trim();
+            if kt.is_empty() || kt.contains('\0') || kt.contains('=') {
+                continue;
+            }
+            if let Some(vs) = v.as_str() {
+                if !vs.contains('\0') {
+                    env.push((kt.to_string(), vs.to_string()));
+                }
+            }
+        }
+    }
+    Some(TuiAppSpec {
+        id: id.to_string(),
+        title,
+        exec,
+        cwd,
+        icon,
+        env,
+    })
+}
+
+/// Resolve a TUI binary either from an absolute path or from standard on-device bin dirs
+/// (`/home/apps/bin`, `/var/bin`, `/usr/bin`, `/bin`).
+pub fn resolve_tui_binary(bin: &str, home_dir: &Path) -> Result<String, String> {
+    let b = bin.trim();
+    if b.is_empty() || b.contains("..") || b.contains('\0') {
+        return Err(format!("非法程序路径: {bin}"));
+    }
+    if b.contains('/') {
+        if !b.starts_with('/') {
+            return Err(format!("程序路径必须为绝对路径或裸命令名: {bin}"));
+        }
+        if Path::new(b).is_file() {
+            return Ok(b.to_string());
+        }
+        return Err(format!("未找到程序文件: {b}（可对白泽说「安装 {b}」）"));
+    }
+    let search_dirs = [
+        home_dir.join("apps/bin"),
+        PathBuf::from("/var/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    for dir in search_dirs {
+        let cand = dir.join(b);
+        if cand.is_file() {
+            return Ok(cand.to_string_lossy().into_owned());
+        }
+    }
+    Err(format!("未找到程序「{b}」，可对白泽说「安装 {b}」"))
+}
+
+/// Check whether `<home_dir>/ui/apps/<id>/app.json` declares a native `kind = "tui"` app.
+/// Returns `None` for normal Web micro-apps (so caller launches them via `diting`).
+pub fn try_prepare_tui_app(
+    app_id: &str,
+    title_override: &str,
+    home_dir: &Path,
+) -> Option<Result<HostAction, String>> {
+    if !is_valid_app_id(app_id) {
+        return None;
+    }
+    let meta_path = home_dir.join("ui/apps").join(app_id).join("app.json");
+    let raw = std::fs::read_to_string(&meta_path).ok()?;
+    let meta: Value = serde_json::from_str(&raw).ok()?;
+    if meta.get("kind").and_then(|v| v.as_str()) != Some("tui") {
+        return None;
+    }
+    let Some(mut spec) = parse_tui_app_spec(app_id, &meta) else {
+        return Some(Err(format!("终端应用配置无效: {app_id}/app.json")));
+    };
+    let resolved_bin = match resolve_tui_binary(&spec.exec[0], home_dir) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    spec.exec[0] = resolved_bin;
+    let final_title = if !title_override.is_empty() && title_override != app_id {
+        title_override.to_string()
+    } else {
+        spec.title
+    };
+    Some(Ok(HostAction::OpenTuiApp {
+        id: spec.id,
+        title: final_title,
+        exec: spec.exec,
+        cwd: spec.cwd,
+        env: spec.env,
+    }))
+}
+
+/// Discover all installed desktop apps under `<home_dir>/ui/apps/<id>/`, pinned core-first then newest-first.
+pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
+    let apps_dir = home_dir.join("ui/apps");
+    let Ok(rd) = std::fs::read_dir(&apps_dir) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(SystemTime, String, Value)> = Vec::new();
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if !is_valid_app_id(&id) {
+            continue;
+        }
+        let meta_path = dir.join("app.json");
+        let meta: Value = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        let author = meta
+            .get("author")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let version = meta
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+
+        if let Some(spec) = parse_tui_app_spec(&id, &meta) {
+            let mtime = std::fs::metadata(&meta_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            rows.push((
+                mtime,
+                id.clone(),
+                json!({
+                    "id": id,
+                    "title": spec.title,
+                    "kind": "tui",
+                    "icon": spec.icon,
+                    "author": author,
+                    "version": version,
+                }),
+            ));
+            continue;
+        }
+
+        let index = dir.join("index.html");
+        if !index.is_file() {
+            continue;
+        }
+        let mtime = std::fs::metadata(&index)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        let title = meta
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| extract_html_title(&index))
+            .unwrap_or_else(|| id.clone());
+        let icon = meta
+            .get("icon")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id);
+        rows.push((
+            mtime,
+            id.clone(),
+            json!({
+                "id": id,
+                "title": title,
+                "kind": "web",
+                "icon": icon,
+                "author": author,
+                "version": version,
+                "system": crate::jianmu_host::is_protected_core_app(&id),
+            }),
+        ));
+    }
+    let core_rank = |id: &str| -> u8 {
+        match id {
+            "jianmu" => 0,
+            "camera" => 1,
+            "photos" => 2,
+            "files" => 3,
+            "grok" => 4,
+            "claude" => 5,
+            "codex" => 6,
+            "terminal" => 7,
+            _ => 9,
+        }
+    };
+    rows.sort_by(|a, b| {
+        core_rank(&a.1)
+            .cmp(&core_rank(&b.1))
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    rows.into_iter().map(|(_, _, v)| v).collect()
+}
+
+/// Strictly jailed uninstall: ONLY deletes `<home_dir>/ui/apps/<id>` after verifying canonical
+/// parent == canonical `<home_dir>/ui/apps`. If `app.json` declares a `managed_bin` file whose
+/// canonical parent is strictly `<home_dir>/apps/bin`, also removes that user-installed binary.
+pub fn delete_app_jailed(home_dir: &Path, id: &str) -> Result<Vec<Value>, String> {
+    if !is_valid_app_id(id) {
+        return Err(format!("非法应用 ID: {id}"));
+    }
+    if crate::jianmu_host::is_protected_core_app(id) {
+        return Err(format!("「{id}」为系统核心应用，不可删除"));
+    }
+    let apps_root = home_dir.join("ui/apps");
+    let apps_canon = std::fs::canonicalize(&apps_root)
+        .map_err(|e| format!("apps 目录不可访问: {e}"))?;
+    let target = apps_root.join(id);
+    if !target.exists() {
+        return Err(format!("未找到应用: {id}"));
+    }
+    let target_canon = std::fs::canonicalize(&target)
+        .map_err(|e| format!("目标路径解析失败: {e}"))?;
+    if target_canon.parent() != Some(apps_canon.as_path()) {
+        return Err("安全拦截：禁止删除 /home/ui/apps 之外的路径".into());
+    }
+
+    if let Some(managed_bin) = std::fs::read_to_string(target_canon.join("app.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("managed_bin").and_then(|b| b.as_str()).map(str::to_string))
+    {
+        let bin_dir = home_dir.join("apps/bin");
+        if let (Ok(bin_dir_canon), Ok(bin_canon)) = (
+            std::fs::canonicalize(&bin_dir),
+            std::fs::canonicalize(&managed_bin),
+        ) {
+            if bin_canon.parent() == Some(bin_dir_canon.as_path()) && bin_canon.is_file() {
+                let _ = std::fs::remove_file(&bin_canon);
+            }
+        }
+    }
+
+    std::fs::remove_dir_all(&target_canon)
+        .map_err(|e| format!("删除应用失败: {e}"))?;
+    prune_action_entry(&home_dir.join("ui/actions.toml"), id);
+    Ok(discover_apps(home_dir))
+}
+
+fn prune_action_entry(actions_path: &Path, app_id: &str) {
+    let Ok(raw) = std::fs::read_to_string(actions_path) else {
+        return;
+    };
+    let Ok(mut doc) = toml::from_str::<toml::Value>(&raw) else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(arr) = doc.get_mut("action").and_then(|v| v.as_array_mut()) {
+        let before = arr.len();
+        arr.retain(|item| item.get("app").and_then(|v| v.as_str()) != Some(app_id));
+        if arr.len() != before {
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(out) = toml::to_string_pretty(&doc) {
+            let _ = std::fs::write(actions_path, out);
+        }
+    }
+}
+
+/// Returns true when a scanned QR payload represents a shareable `baize` mini-app.
+pub fn is_app_install_qr(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with("BAIZEAPP1:")
+        || t.starts_with("baize://install")
+        || t.starts_with("http://")
+        || t.starts_with("https://")
+}
+
+/// Validate & install a mini-app from a scanned QR payload into `<home_dir>/ui/apps/<id>/`.
+pub fn install_app_from_qr(home_dir: &Path, raw: &str) -> Result<(String, String), String> {
+    let t = raw.trim();
+    let (id, title, author, source, html_bytes) = if let Some(rest) = t.strip_prefix("BAIZEAPP1:") {
+        let mut parts = rest.splitn(3, ':');
+        let id = parts.next().unwrap_or("").trim().to_string();
+        let title = parts.next().unwrap_or("").trim().to_string();
+        let b64 = parts.next().unwrap_or("").trim();
+        if !is_valid_app_id(&id) {
+            return Err("分享码应用 ID 非法".into());
+        }
+        let bytes = base64_decode(b64).ok_or_else(|| "分享码内容解码失败".to_string())?;
+        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+            return Err("应用包体积超限".into());
+        }
+        let final_title = if title.is_empty() { id.clone() } else { title };
+        (id, final_title, "二维码分享".to_string(), "qr-inline".to_string(), bytes)
+    } else if t.starts_with("baize://install") || t.starts_with("http://") || t.starts_with("https://")
+    {
+        let (url, id_hint, name_hint, author_hint) = parse_install_url(t)?;
+        let bytes = fetch_url_bytes(&url)?;
+        let derived_id = sanitize_app_id(
+            id_hint
+                .as_deref()
+                .unwrap_or_else(|| derive_id_from_url(&url)),
+        );
+        if !is_valid_app_id(&derived_id) {
+            return Err("无法解析合法应用 ID".into());
+        }
+        let author = author_hint.unwrap_or_else(|| "扫码分享".into());
+        let title = name_hint.unwrap_or_else(|| derived_id.clone());
+        (derived_id, title, author, url, bytes)
+    } else {
+        return Err("不是白泽微应用安装码".into());
+    };
+
+    let stage_dir = std::env::temp_dir().join(format!(
+        "baize-qr-install-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
+    let stage_index = stage_dir.join("index.html");
+    std::fs::write(&stage_index, &html_bytes).map_err(|e| format!("写入暂存页失败: {e}"))?;
+
+    if let Err(err) = run_diting_ui_check(&stage_index, &stage_dir) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    let final_title = if title == id {
+        extract_html_title(&stage_index).unwrap_or(title)
+    } else {
+        title
+    };
+
+    let dest_dir = home_dir.join("ui/apps").join(&id);
+    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建应用目录失败: {e}"))?;
+    std::fs::write(dest_dir.join("index.html"), &html_bytes)
+        .map_err(|e| format!("安装应用失败: {e}"))?;
+    let meta = json!({
+        "name": final_title,
+        "author": author,
+        "version": "1.0.0",
+        "source": source,
+    });
+    let _ = std::fs::write(
+        dest_dir.join("app.json"),
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    );
+    let _ = std::fs::remove_dir_all(&stage_dir);
+
+    let _ = std::fs::write(
+        home_dir.join("ui/.open_app"),
+        json!({
+            "refresh_apps": true,
+            "toast": format!("已扫码安装「{final_title}」"),
+        })
+        .to_string(),
+    );
+    Ok((id, final_title))
+}
+
+fn run_diting_ui_check(entry: &Path, app_root: &Path) -> Result<(), String> {
+    let (w, h) = hwd::from_path(&hwd::default_path())
+        .ok()
+        .map(|d| (d.panel.width as usize, d.panel.height as usize))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((720, 1280));
+    baize_common::run_diting_ui_check(entry, app_root, w, h, Duration::from_secs(12))
+}
+
+fn parse_install_url(
+    raw: &str,
+) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return Ok((raw.to_string(), None, None, None));
+    }
+    let q = raw
+        .split_once('?')
+        .map(|(_, q)| q)
+        .ok_or_else(|| "缺少安装参数".to_string())?;
+    let mut url = None;
+    let mut id = None;
+    let mut name = None;
+    let mut author = None;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let val = percent_decode_query(v);
+            match k {
+                "url" => url = Some(val),
+                "id" => id = Some(val),
+                "name" | "title" => name = Some(val),
+                "author" => author = Some(val),
+                _ => {}
+            }
+        }
+    }
+    let u = url.ok_or_else(|| "分享码缺少 url 字段".to_string())?;
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("仅支持 http/https 应用源".into());
+    }
+    Ok((u, id, name, author))
+}
+
+/// Download a remote single-file HTML app using rustls-backed `aginx-download`
+/// (BusyBox `/bin/wget` crashes on HTTPS on Pixel 5 musl).
+fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let tmp = std::env::temp_dir().join(format!("baize-fetch-{}.html", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let dl_bin = ["/usr/bin/aginx-download", "/var/bin/aginx-download"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file());
+    let status = if let Some(bin) = dl_bin {
+        Command::new(bin)
+            .arg(url)
+            .arg(&tmp)
+            .status()
+            .map_err(|e| format!("下载工具不可用: {e}"))?
+    } else {
+        Command::new("curl")
+            .args(["-fsSL", "--max-time", "12", "-o"])
+            .arg(&tmp)
+            .arg(url)
+            .status()
+            .map_err(|e| format!("下载工具不可用: {e}"))?
+    };
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("下载微应用失败，请检查网络或链接".into());
+    }
+    let bytes = std::fs::read(&tmp).map_err(|e| format!("读取下载文件失败: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        return Err("下载文件为空或超过 2MB 上限".into());
+    }
+    Ok(bytes)
+}
+
+fn derive_id_from_url(url: &str) -> &str {
+    let clean = url.split('?').next().unwrap_or(url).trim_end_matches('/');
+    let seg = clean.rsplit('/').next().unwrap_or("shared-app");
+    seg.strip_suffix(".html")
+        .or_else(|| seg.strip_suffix(".htm"))
+        .unwrap_or(seg)
+}
+
+fn sanitize_app_id(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        "shared-app".to_string()
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}

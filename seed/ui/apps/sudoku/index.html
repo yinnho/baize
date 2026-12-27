@@ -209,8 +209,8 @@
       if (i === selected) cls += " selected";
       if (bad) cls += " conflict";
       cell.className = cls;
-      cell.dataset.idx = String(i);
-      cell.dataset.fixed = PUZZLE[i] > 0 ? "1" : "0";
+      cell.setAttribute("data-idx", String(i));
+      cell.setAttribute("data-fixed", PUZZLE[i] > 0 ? "1" : "0");
       cell.textContent = v > 0 ? String(v) : "";
       boardEl.appendChild(cell);
     }
@@ -233,7 +233,7 @@
       var btn = document.createElement("button");
       btn.type = "button";
       btn.className = "pad-btn";
-      btn.dataset.num = String(n);
+      btn.setAttribute("data-num", String(n));
       btn.textContent = String(n);
       padEl.appendChild(btn);
     }
@@ -241,19 +241,21 @@
 
   boardEl.addEventListener("click", function (e) {
     var cell = e.target && e.target.closest ? e.target.closest(".cell") : e.target;
-    if (!cell || cell.dataset.idx === undefined) return;
-    selected = parseInt(cell.dataset.idx, 10);
+    var idxAttr = cell ? cell.getAttribute("data-idx") : null;
+    if (!cell || idxAttr === null) return;
+    selected = parseInt(idxAttr, 10);
     renderBoard();
   });
 
   padEl.addEventListener("click", function (e) {
     var btn = e.target && e.target.closest ? e.target.closest(".pad-btn") : e.target;
-    if (!btn || btn.dataset.num === undefined) return;
+    var numAttr = btn ? btn.getAttribute("data-num") : null;
+    if (!btn || numAttr === null) return;
     if (selected < 0 || PUZZLE[selected] > 0) {
       hintEl.textContent = "请先点击一个空白格";
       return;
     }
-    grid[selected] = parseInt(btn.dataset.num, 10);
+    grid[selected] = parseInt(numAttr, 10);
     saveState();
     renderBoard();
   });

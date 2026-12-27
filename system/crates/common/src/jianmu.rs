@@ -1282,7 +1282,7 @@ fn percent_encode_query(s: &str) -> String {
     out
 }
 
-fn percent_decode_query(s: &str) -> String {
+pub fn percent_decode_query(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1447,6 +1447,40 @@ pub fn base64_encode(input: &[u8]) -> String {
         out.push('=');
     }
     out
+}
+
+/// Standard + URL-safe RFC 4648 base64 decoder (ignores ASCII whitespace and `=`).
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    let mut i = 0;
+    while i + 1 < vals.len() {
+        let a = vals[i];
+        let b = vals[i + 1];
+        out.push((a << 2) | (b >> 4));
+        if i + 2 < vals.len() {
+            let c = vals[i + 2];
+            out.push((b << 4) | (c >> 2));
+            if i + 3 < vals.len() {
+                let d = vals[i + 3];
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1616,6 +1650,10 @@ mod tests {
         assert_eq!(classify_file_category("auth.json"), "credential");
         assert_eq!(classify_file_category("plan.pdf"), "doc");
         assert_eq!(base64_encode(b"baize"), "YmFpemU=");
+        assert_eq!(base64_decode("YmFpemU=").as_deref(), Some(b"baize".as_slice()));
+        assert_eq!(base64_decode("YWJjZA").as_deref(), Some(b"abcd".as_slice()));
+        assert!(base64_decode("bad!char").is_none());
+        assert_eq!(percent_decode_query("hello+%E7%99%BD%E6%B3%BD"), "hello 白泽");
         let _ = fs::remove_dir_all(&h);
     }
 }

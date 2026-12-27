@@ -17,14 +17,14 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use baize_common::{extract_html_title, is_valid_app_id, send_agent_prompt};
+use baize_common::{is_valid_app_id, send_agent_prompt};
 
+use crate::apps_host::{delete_app_jailed, discover_apps, try_prepare_tui_app};
 use crate::fill_rect;
 use crate::phone_ui::{
     fill_circle_aa, fill_glass_rect, ui_measure, ui_text, ui_text_centered, PhoneShellRuntime,
@@ -104,10 +104,19 @@ pub fn resolve_diting_socket() -> PathBuf {
 }
 
 /// System top bar height owned exclusively by `aginx-term` while compositing a mini-app surface.
-/// Includes Pixel 5 punch-hole / rounded-corner top safe inset (~44px) so `< 返回` sits comfortably
-/// in the thumb-reachable band rather than under the bezel.
+/// Compact native status-bar proportion (~112px on 2340px OLED) aligned with Pixel 5's top-left
+/// front camera cutout so built-in apps flow seamlessly below it without double headers.
 pub fn top_bar_height(screen_h: usize) -> usize {
-    (screen_h * 58 / 1000).clamp(96, 140)
+    (screen_h * 48 / 1000).clamp(86, 114)
+}
+
+/// First-party OS apps that own their own header directly beneath the seamless system status bar
+/// (no duplicate center title and no hard horizontal divider line).
+pub fn is_seamless_core_session(session: &str) -> bool {
+    matches!(
+        session,
+        "app-jianmu" | "app-camera" | "app-photos" | "app-files"
+    )
 }
 
 /// Side-effect actions requested by the Web Desktop surface for `main.rs` to perform.
@@ -133,17 +142,6 @@ pub struct InboundAlert {
     pub preview: String,
     pub play_sound: bool,
     pub show_toast: bool,
-}
-
-/// Parsed manifest for an installed native CLI/TUI application (`/home/ui/apps/<id>/app.json`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TuiAppSpec {
-    pub id: String,
-    pub title: String,
-    pub exec: Vec<String>,
-    pub cwd: String,
-    pub icon: String,
-    pub env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1153,7 +1151,7 @@ impl DitingHost {
                         });
                     }
                     "jianmu_weixin_login" => {
-                        match crate::jianmu_host::start_weixin_qr_login() {
+                        match crate::jianmu_host::start_channel_qr_login("weixin") {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
@@ -1347,7 +1345,7 @@ impl DitingHost {
                     }
                     "camera_start" => {
                         let lens = call.params.get("lens").and_then(|v| v.as_str()).unwrap_or("rear");
-                        match crate::jianmu_host::camera_start(lens) {
+                        match crate::camera_host::camera_start(lens) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
@@ -1358,13 +1356,13 @@ impl DitingHost {
                     }
                     "camera_frame" => {
                         let since = call.params.get("since_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let v = crate::jianmu_host::camera_frame(since);
+                        let v = crate::camera_host::camera_frame(since);
                         let _ = self.send_host_reply(&call.session, &call.id, true, v);
                     }
                     "camera_focus" => {
                         let nx = call.params.get("x").and_then(|v| v.as_f64());
                         let ny = call.params.get("y").and_then(|v| v.as_f64());
-                        match crate::jianmu_host::camera_focus(nx, ny) {
+                        match crate::camera_host::camera_focus(nx, ny) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
@@ -1374,7 +1372,7 @@ impl DitingHost {
                         }
                     }
                     "camera_capture" => {
-                        match crate::jianmu_host::camera_capture(home_dir) {
+                        match crate::camera_host::camera_capture(home_dir) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
@@ -1384,11 +1382,11 @@ impl DitingHost {
                         }
                     }
                     "camera_stop" => {
-                        crate::jianmu_host::camera_stop();
+                        crate::camera_host::camera_stop();
                         let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
                     }
                     "photos_list" => {
-                        let photos = crate::jianmu_host::list_photos(home_dir);
+                        let photos = crate::media_host::list_photos(home_dir);
                         let _ = self.send_host_reply(
                             &call.session,
                             &call.id,
@@ -1397,7 +1395,7 @@ impl DitingHost {
                         );
                     }
                     "files_list" => {
-                        let files = crate::jianmu_host::list_files(home_dir);
+                        let files = crate::media_host::list_files(home_dir);
                         let _ = self.send_host_reply(
                             &call.session,
                             &call.id,
@@ -1418,7 +1416,7 @@ impl DitingHost {
                             .get("crop")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        match crate::jianmu_host::read_media_data_url(home_dir, p, max_dim, crop) {
+                        match crate::media_host::read_media_data_url(home_dir, p, max_dim, crop) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
@@ -1429,7 +1427,7 @@ impl DitingHost {
                     }
                     "file_preview" => {
                         let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::jianmu_host::preview_file(home_dir, p) {
+                        match crate::media_host::preview_file(home_dir, p) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
@@ -1440,7 +1438,7 @@ impl DitingHost {
                     }
                     "file_delete" => {
                         let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::jianmu_host::delete_jailed_file(home_dir, p) {
+                        match crate::media_host::delete_jailed_file(home_dir, p) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
@@ -1596,9 +1594,8 @@ impl DitingHost {
             "down" => {
                 if bar_h > 0 && y < bar_h + 24 {
                     self.touch_in_content = false;
-                    let pad = 28usize;
-                    let hit_back = x >= self.back_rect.x.saturating_sub(pad)
-                        && x <= self.back_rect.x + self.back_rect.w + pad
+                    let pad = 32usize;
+                    let hit_back = x <= self.back_rect.x + self.back_rect.w + pad
                         && y >= self.back_rect.y.saturating_sub(pad)
                         && y <= self.back_rect.y + self.back_rect.h + pad;
                     if hit_back {
@@ -1747,7 +1744,7 @@ impl DitingHost {
             })
             .unwrap_or_default();
         if session == "app-camera" {
-            crate::jianmu_host::camera_stop();
+            crate::camera_host::camera_stop();
         }
         if self.writer.is_some() && !session.is_empty() {
             let _ = self.send_json(&json!({ "op": "close", "session": session }));
@@ -1794,19 +1791,22 @@ impl DitingHost {
             })
             .unwrap_or_default();
 
-        // Adaptive iOS 26 System Top Bar:
-        // - `app-camera`: sleek pure-black bar matching camera optics
-        // - `app-jianmu`: seamless WeChat `#EDEDED` light header bar
-        // - All other Light iOS 26 apps (`app-photos`, `app-files`, games): crisp `#FFFFFF` / `#F7F7F7`
+        // Adaptive seamless System Top Bar:
+        // - First-party core apps (`app-jianmu`, `app-camera`, `app-photos`, `app-files`):
+        //   seamless status bar matching the app header with NO divider line and NO duplicate
+        //   center app title, plus punch-hole-safe `‹ 桌面` pill on the left.
+        // - Third-party / generated Web apps (`app-racing`, `app-sudoku`, ...):
+        //   `‹ 返回` pill + centered app title + crisp 1px hairline divider.
+        let seamless_core = is_seamless_core_session(&session);
         let is_dark_app = session == "app-camera";
         let (bar_bg, bar_div, pill_bg, pill_border, back_ink, title_ink, time_ink, net_dot) =
             if is_dark_app {
                 (
                     0x0000_0000u32,
                     0x001C_1C1E,
-                    0x0024_2426,
-                    0x0038_383A,
-                    0x00FF_FFFF,
+                    0x001C_1C1E,
+                    0x002C_2C2E,
+                    0x00F2_F2F7,
                     0x00FF_FFFF,
                     0x00AE_AEB2,
                     if net { 0x0034_C759 } else { 0x00FF_453A },
@@ -1815,11 +1815,11 @@ impl DitingHost {
                 (
                     0x00ED_EDED,
                     0x00DC_DCDC,
-                    0x00E2_E2E2,
-                    0x00D4_D4D4,
+                    0x00E3_E3E3,
+                    0x00DC_DCDC,
                     0x0019_1919,
                     0x0019_1919,
-                    0x0066_6666,
+                    0x0057_5757,
                     if net { 0x0007_C160 } else { 0x00FA_5151 },
                 )
             } else {
@@ -1827,7 +1827,7 @@ impl DitingHost {
                     0x00FF_FFFF,
                     0x00E5_E5EA,
                     0x00F2_F2F7,
-                    0x00E5_E5EA,
+                    0x00E8_E8ED,
                     0x0000_7AFF,
                     0x001C_1C1E,
                     0x006E_6E73,
@@ -1838,24 +1838,32 @@ impl DitingHost {
         // 1. System Top Bar (only for sandboxed mini-apps; skipped in fullscreen Home!)
         if bar_h > 0 {
             fill_rect(pix, pitch, w, h, 0, 0, w as i32, bar_h as i32, bar_bg);
-            fill_rect(
-                pix,
-                pitch,
-                w,
-                h,
-                0,
-                bar_h.saturating_sub(1) as i32,
-                w as i32,
-                1,
-                bar_div,
-            );
+            if !seamless_core {
+                fill_rect(
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    0,
+                    bar_h.saturating_sub(1) as i32,
+                    w as i32,
+                    1,
+                    bar_div,
+                );
+            }
 
-            let top_inset = (bar_h * 32 / 100).min(46);
+            let top_inset = (bar_h * 34 / 100).min(42);
             let usable_h = bar_h.saturating_sub(top_inset);
-            let back_w = (168.0 * sf).round() as usize;
-            let back_h = (64.0 * sf).round().min(usable_h.saturating_sub(10) as f32) as usize;
+            // Clear Pixel 5 top-left camera punch hole (x≈39..109) on full-width OLED panels.
+            let left_x = if w >= 900 {
+                (124.0 * sf).round() as usize
+            } else {
+                (24.0 * sf).round() as usize
+            };
+            let back_w = (146.0 * sf).round() as usize;
+            let back_h = (52.0 * sf).round().min(usable_h.saturating_sub(10) as f32) as usize;
             let back_rect = Rect {
-                x: (28.0 * sf) as usize,
+                x: left_x,
                 y: top_inset + usable_h.saturating_sub(back_h) / 2,
                 w: back_w,
                 h: back_h,
@@ -1875,6 +1883,7 @@ impl DitingHost {
                 255,
                 None,
             );
+            let back_label = if seamless_core { "< 桌面" } else { "< 返回" };
             ui_text_centered(
                 pix,
                 pitch,
@@ -1882,40 +1891,42 @@ impl DitingHost {
                 h,
                 font,
                 (back_rect.x + back_rect.w / 2) as i32,
-                (back_rect.y as f32 + (back_h as f32 - 24.0 * sf) * 0.44) as i32,
-                "< 返回",
-                24.0 * sf,
+                (back_rect.y as f32 + (back_h as f32 - 22.0 * sf) * 0.44) as i32,
+                back_label,
+                22.0 * sf,
                 0,
                 true,
                 back_ink,
             );
 
             let row_cy = top_inset + usable_h / 2;
-            ui_text_centered(
-                pix,
-                pitch,
-                w,
-                h,
-                font,
-                w as i32 / 2,
-                (row_cy as f32 - 14.0 * sf) as i32,
-                &title,
-                28.0 * sf,
-                0,
-                true,
-                title_ink,
-            );
+            if !seamless_core {
+                ui_text_centered(
+                    pix,
+                    pitch,
+                    w,
+                    h,
+                    font,
+                    w as i32 / 2,
+                    (row_cy as f32 - 13.0 * sf) as i32,
+                    &title,
+                    26.0 * sf,
+                    0,
+                    true,
+                    title_ink,
+                );
+            }
 
-            let tw = ui_measure(time, 24.0 * sf, 0) as usize;
-            let right_pad = (28.0 * sf) as usize;
+            let tw = ui_measure(time, 23.0 * sf, 0) as usize;
+            let right_pad = (34.0 * sf) as usize;
             fill_circle_aa(
                 pix,
                 pitch,
                 w,
                 h,
-                (w.saturating_sub(right_pad + 8)) as f32,
+                (w.saturating_sub(right_pad + 7)) as f32,
                 row_cy as f32,
-                5.5 * sf,
+                5.0 * sf,
                 net_dot,
                 255,
             );
@@ -1925,10 +1936,10 @@ impl DitingHost {
                 w,
                 h,
                 font,
-                w.saturating_sub(right_pad + 26 + tw) as i32,
-                (row_cy as f32 - 12.0 * sf) as i32,
+                w.saturating_sub(right_pad + 24 + tw) as i32,
+                (row_cy as f32 - 11.5 * sf) as i32,
                 time,
-                24.0 * sf,
+                23.0 * sf,
                 0,
                 true,
                 time_ink,
@@ -1994,584 +2005,6 @@ impl DitingHost {
             );
         }
     }
-}
-
-/// Parse an optional native TUI app manifest from `/home/ui/apps/<id>/app.json`.
-///
-/// Expected JSON shape:
-/// `{"name":"Claude Code","kind":"tui","exec":["/var/bin/claude"],"cwd":"/home","icon":"claude"}`
-pub fn parse_tui_app_spec(id: &str, meta: &Value) -> Option<TuiAppSpec> {
-    if meta.get("kind").and_then(|v| v.as_str()) != Some("tui") {
-        return None;
-    }
-    let exec_arr = meta.get("exec").and_then(|v| v.as_array())?;
-    let mut exec = Vec::with_capacity(exec_arr.len());
-    for item in exec_arr {
-        let s = item.as_str()?.trim();
-        if s.is_empty() || s.contains('\0') {
-            return None;
-        }
-        exec.push(s.to_string());
-    }
-    if exec.is_empty() {
-        return None;
-    }
-    let title = meta
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(id)
-        .to_string();
-    let cwd = meta
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('\0'))
-        .unwrap_or("/home")
-        .to_string();
-    let icon = meta
-        .get("icon")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(id)
-        .to_string();
-    let mut env = Vec::new();
-    if let Some(obj) = meta.get("env").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            let kt = k.trim();
-            if kt.is_empty() || kt.contains('\0') || kt.contains('=') {
-                continue;
-            }
-            if let Some(vs) = v.as_str() {
-                if !vs.contains('\0') {
-                    env.push((kt.to_string(), vs.to_string()));
-                }
-            }
-        }
-    }
-    Some(TuiAppSpec {
-        id: id.to_string(),
-        title,
-        exec,
-        cwd,
-        icon,
-        env,
-    })
-}
-
-/// Resolve a TUI binary either from an absolute path or from standard on-device bin dirs
-/// (`/home/apps/bin`, `/var/bin`, `/usr/bin`, `/bin`).
-pub fn resolve_tui_binary(bin: &str, home_dir: &Path) -> Result<String, String> {
-    let b = bin.trim();
-    if b.is_empty() || b.contains("..") || b.contains('\0') {
-        return Err(format!("非法程序路径: {bin}"));
-    }
-    if b.contains('/') {
-        if !b.starts_with('/') {
-            return Err(format!("程序路径必须为绝对路径或裸命令名: {bin}"));
-        }
-        if Path::new(b).is_file() {
-            return Ok(b.to_string());
-        }
-        return Err(format!("未找到程序文件: {b}（可对白泽说「安装 {b}」）"));
-    }
-    let search_dirs = [
-        home_dir.join("apps/bin"),
-        PathBuf::from("/var/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ];
-    for dir in search_dirs {
-        let cand = dir.join(b);
-        if cand.is_file() {
-            return Ok(cand.to_string_lossy().into_owned());
-        }
-    }
-    Err(format!("未找到程序「{b}」，可对白泽说「安装 {b}」"))
-}
-
-/// Check whether `<home_dir>/ui/apps/<id>/app.json` declares a native `kind = "tui"` app.
-/// Returns `None` for normal Web micro-apps (so caller launches them via `diting`).
-pub fn try_prepare_tui_app(
-    app_id: &str,
-    title_override: &str,
-    home_dir: &Path,
-) -> Option<Result<HostAction, String>> {
-    if !is_valid_app_id(app_id) {
-        return None;
-    }
-    let meta_path = home_dir.join("ui/apps").join(app_id).join("app.json");
-    let raw = std::fs::read_to_string(&meta_path).ok()?;
-    let meta: Value = serde_json::from_str(&raw).ok()?;
-    if meta.get("kind").and_then(|v| v.as_str()) != Some("tui") {
-        return None;
-    }
-    let Some(mut spec) = parse_tui_app_spec(app_id, &meta) else {
-        return Some(Err(format!("终端应用配置无效: {app_id}/app.json")));
-    };
-    let resolved_bin = match resolve_tui_binary(&spec.exec[0], home_dir) {
-        Ok(p) => p,
-        Err(e) => return Some(Err(e)),
-    };
-    spec.exec[0] = resolved_bin;
-    let final_title = if !title_override.is_empty() && title_override != app_id {
-        title_override.to_string()
-    } else {
-        spec.title
-    };
-    Some(Ok(HostAction::OpenTuiApp {
-        id: spec.id,
-        title: final_title,
-        exec: spec.exec,
-        cwd: spec.cwd,
-        env: spec.env,
-    }))
-}
-
-/// Discover all installed desktop apps under `<home_dir>/ui/apps/<id>/`, newest-first.
-/// Unifies both:
-/// - **Web micro-apps** (`index.html`, `kind = "web"`)
-/// - **Native ARM64-musl CLI/TUI apps** (`app.json` with `"kind": "tui"` & `"exec"`, `kind = "tui"`)
-pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
-    let apps_dir = home_dir.join("ui/apps");
-    let Ok(rd) = std::fs::read_dir(&apps_dir) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<(SystemTime, String, Value)> = Vec::new();
-    for entry in rd.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
-            continue;
-        };
-        if !is_valid_app_id(&id) {
-            continue;
-        }
-        let meta_path = dir.join("app.json");
-        let meta: Value = std::fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Value::Null);
-        let author = meta
-            .get("author")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("");
-        let version = meta
-            .get("version")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-
-        if let Some(spec) = parse_tui_app_spec(&id, &meta) {
-            let mtime = std::fs::metadata(&meta_path)
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
-            rows.push((
-                mtime,
-                id.clone(),
-                json!({
-                    "id": id,
-                    "title": spec.title,
-                    "kind": "tui",
-                    "icon": spec.icon,
-                    "author": author,
-                    "version": version,
-                }),
-            ));
-            continue;
-        }
-
-        let index = dir.join("index.html");
-        if !index.is_file() {
-            continue;
-        }
-        let mtime = std::fs::metadata(&index)
-            .and_then(|m| m.modified())
-            .unwrap_or(UNIX_EPOCH);
-        let title = meta
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| extract_html_title(&index))
-            .unwrap_or_else(|| id.clone());
-        let icon = meta
-            .get("icon")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&id);
-        rows.push((
-            mtime,
-            id.clone(),
-            json!({
-                "id": id,
-                "title": title,
-                "kind": "web",
-                "icon": icon,
-                "author": author,
-                "version": version,
-                "system": crate::jianmu_host::is_protected_core_app(&id),
-            }),
-        ));
-    }
-    // Pin built-in core OS apps (`jianmu`, `photos`, `files`) at the front of the desktop,
-    // followed by the remaining apps sorted newest-first.
-    let core_rank = |id: &str| -> u8 {
-        match id {
-            "jianmu" => 0,
-            "camera" => 1,
-            "photos" => 2,
-            "files" => 3,
-            "grok" => 4,
-            "claude" => 5,
-            "codex" => 6,
-            "terminal" => 7,
-            _ => 9,
-        }
-    };
-    rows.sort_by(|a, b| {
-        core_rank(&a.1)
-            .cmp(&core_rank(&b.1))
-            .then_with(|| b.0.cmp(&a.0))
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    rows.into_iter().map(|(_, _, v)| v).collect()
-}
-
-/// Strictly jailed uninstall: ONLY deletes `<home_dir>/ui/apps/<id>` after verifying canonical
-/// parent == canonical `<home_dir>/ui/apps`. If `app.json` declares a `managed_bin` file whose
-/// canonical parent is strictly `<home_dir>/apps/bin`, also removes that user-installed binary.
-/// Never touches `/var/bin`, knowledge, sessions, or home shell.
-pub fn delete_app_jailed(home_dir: &Path, id: &str) -> Result<Vec<Value>, String> {
-    if !is_valid_app_id(id) {
-        return Err(format!("非法应用 ID: {id}"));
-    }
-    if crate::jianmu_host::is_protected_core_app(id) {
-        return Err(format!("「{id}」为系统核心应用，不可删除"));
-    }
-    let apps_root = home_dir.join("ui/apps");
-    let apps_canon = std::fs::canonicalize(&apps_root)
-        .map_err(|e| format!("apps 目录不可访问: {e}"))?;
-    let target = apps_root.join(id);
-    if !target.exists() {
-        return Err(format!("未找到应用: {id}"));
-    }
-    let target_canon = std::fs::canonicalize(&target)
-        .map_err(|e| format!("目标路径解析失败: {e}"))?;
-    if target_canon.parent() != Some(apps_canon.as_path()) {
-        return Err("安全拦截：禁止删除 /home/ui/apps 之外的路径".into());
-    }
-
-    // Optional jailed cleanup of user-installed external musl binary strictly inside `<home>/apps/bin/`
-    if let Some(managed_bin) = std::fs::read_to_string(target_canon.join("app.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("managed_bin").and_then(|b| b.as_str()).map(str::to_string))
-    {
-        let bin_dir = home_dir.join("apps/bin");
-        if let (Ok(bin_dir_canon), Ok(bin_canon)) = (
-            std::fs::canonicalize(&bin_dir),
-            std::fs::canonicalize(&managed_bin),
-        ) {
-            if bin_canon.parent() == Some(bin_dir_canon.as_path()) && bin_canon.is_file() {
-                let _ = std::fs::remove_file(&bin_canon);
-            }
-        }
-    }
-
-    std::fs::remove_dir_all(&target_canon)
-        .map_err(|e| format!("删除应用失败: {e}"))?;
-    prune_action_entry(&home_dir.join("ui/actions.toml"), id);
-    Ok(discover_apps(home_dir))
-}
-
-fn prune_action_entry(actions_path: &Path, app_id: &str) {
-    let Ok(raw) = std::fs::read_to_string(actions_path) else {
-        return;
-    };
-    let Ok(mut doc) = toml::from_str::<toml::Value>(&raw) else {
-        return;
-    };
-    let mut changed = false;
-    if let Some(arr) = doc.get_mut("action").and_then(|v| v.as_array_mut()) {
-        let before = arr.len();
-        arr.retain(|item| item.get("app").and_then(|v| v.as_str()) != Some(app_id));
-        if arr.len() != before {
-            changed = true;
-        }
-    }
-    if changed {
-        if let Ok(out) = toml::to_string_pretty(&doc) {
-            let _ = std::fs::write(actions_path, out);
-        }
-    }
-}
-
-// ============================================================================
-// QR Share / Scan-to-Install Mini-App Installer (`BAIZEAPP1:` / `baize://install` / HTTP)
-// ============================================================================
-
-/// Returns true when a scanned QR payload represents a shareable `baize` mini-app.
-pub fn is_app_install_qr(raw: &str) -> bool {
-    let t = raw.trim();
-    t.starts_with("BAIZEAPP1:")
-        || t.starts_with("baize://install")
-        || t.starts_with("http://")
-        || t.starts_with("https://")
-}
-
-/// Validate & install a mini-app from a scanned QR payload into `<home_dir>/ui/apps/<id>/`.
-///
-/// Supported formats:
-/// - `BAIZEAPP1:<id>:<title>:<base64_html>` (offline QR share, zero network needed)
-/// - `baize://install?url=<http(s)>&id=<id>&name=<title>&author=<author>`
-/// - `https://.../myapp.html` (direct single-file HTML app link)
-///
-/// Every untrusted app is staged in a temp dir and checked by `diting ui-check --sandbox`
-/// before entering `/home/ui/apps/<id>/`. On success writes `/home/ui/.open_app` with a toast
-/// and `refresh_apps: true` so Web Desktop updates immediately!
-pub fn install_app_from_qr(home_dir: &Path, raw: &str) -> Result<(String, String), String> {
-    let t = raw.trim();
-    let (id, title, author, source, html_bytes) = if let Some(rest) = t.strip_prefix("BAIZEAPP1:") {
-        let mut parts = rest.splitn(3, ':');
-        let id = parts.next().unwrap_or("").trim().to_string();
-        let title = parts.next().unwrap_or("").trim().to_string();
-        let b64 = parts.next().unwrap_or("").trim();
-        if !is_valid_app_id(&id) {
-            return Err("分享码应用 ID 非法".into());
-        }
-        let bytes = decode_base64(b64).ok_or_else(|| "分享码内容解码失败".to_string())?;
-        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
-            return Err("应用包体积超限".into());
-        }
-        let final_title = if title.is_empty() { id.clone() } else { title };
-        (id, final_title, "二维码分享".to_string(), "qr-inline".to_string(), bytes)
-    } else if t.starts_with("baize://install") || t.starts_with("http://") || t.starts_with("https://")
-    {
-        let (url, id_hint, name_hint, author_hint) = parse_install_url(t)?;
-        let bytes = fetch_url_bytes(&url)?;
-        let derived_id = sanitize_app_id(
-            id_hint
-                .as_deref()
-                .unwrap_or_else(|| derive_id_from_url(&url)),
-        );
-        if !is_valid_app_id(&derived_id) {
-            return Err("无法解析合法应用 ID".into());
-        }
-        let author = author_hint.unwrap_or_else(|| "扫码分享".into());
-        let title = name_hint.unwrap_or_else(|| derived_id.clone());
-        (derived_id, title, author, url, bytes)
-    } else {
-        return Err("不是白泽微应用安装码".into());
-    };
-
-    // Stage in isolated temp dir and run mandatory `diting ui-check --sandbox`
-    let stage_dir = std::env::temp_dir().join(format!(
-        "baize-qr-install-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
-    let stage_index = stage_dir.join("index.html");
-    std::fs::write(&stage_index, &html_bytes).map_err(|e| format!("写入暂存页失败: {e}"))?;
-
-    let check_res = run_diting_ui_check(&stage_index, &stage_dir);
-    if let Err(err) = check_res {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return Err(err);
-    }
-
-    let final_title = if title == id {
-        extract_html_title(&stage_index).unwrap_or(title)
-    } else {
-        title
-    };
-
-    let dest_dir = home_dir.join("ui/apps").join(&id);
-    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建应用目录失败: {e}"))?;
-    std::fs::write(dest_dir.join("index.html"), &html_bytes)
-        .map_err(|e| format!("安装应用失败: {e}"))?;
-    let meta = json!({
-        "name": final_title,
-        "author": author,
-        "version": "1.0.0",
-        "source": source,
-    });
-    let _ = std::fs::write(
-        dest_dir.join("app.json"),
-        serde_json::to_string_pretty(&meta).unwrap_or_default(),
-    );
-    let _ = std::fs::remove_dir_all(&stage_dir);
-
-    // Signal Web Desktop to refresh apps & show toast (without hijacking if user prefers desktop)
-    let _ = std::fs::write(
-        home_dir.join("ui/.open_app"),
-        json!({
-            "refresh_apps": true,
-            "toast": format!("已扫码安装「{final_title}」"),
-        })
-        .to_string(),
-    );
-    Ok((id, final_title))
-}
-
-fn run_diting_ui_check(entry: &Path, app_root: &Path) -> Result<(), String> {
-    let (w, h) = hwd::from_path(&hwd::default_path())
-        .ok()
-        .map(|d| (d.panel.width as usize, d.panel.height as usize))
-        .filter(|&(w, h)| w > 0 && h > 0)
-        .unwrap_or((720, 1280));
-    baize_common::run_diting_ui_check(entry, app_root, w, h, Duration::from_secs(12))
-}
-
-fn parse_install_url(
-    raw: &str,
-) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
-    if raw.starts_with("http://") || raw.starts_with("https://") {
-        return Ok((raw.to_string(), None, None, None));
-    }
-    let q = raw
-        .split_once('?')
-        .map(|(_, q)| q)
-        .ok_or_else(|| "缺少安装参数".to_string())?;
-    let mut url = None;
-    let mut id = None;
-    let mut name = None;
-    let mut author = None;
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            let val = url_decode(v);
-            match k {
-                "url" => url = Some(val),
-                "id" => id = Some(val),
-                "name" | "title" => name = Some(val),
-                "author" => author = Some(val),
-                _ => {}
-            }
-        }
-    }
-    let u = url.ok_or_else(|| "分享码缺少 url 字段".to_string())?;
-    if !(u.starts_with("http://") || u.starts_with("https://")) {
-        return Err("仅支持 http/https 应用源".into());
-    }
-    Ok((u, id, name, author))
-}
-
-fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let tmp = std::env::temp_dir().join(format!("baize-fetch-{}.html", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let status = Command::new("/bin/wget")
-        .args(["-q", "-T", "12", "-O"])
-        .arg(&tmp)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("下载工具不可用: {e}"))?;
-    if !status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("下载微应用失败，请检查网络或链接".into());
-    }
-    let bytes = std::fs::read(&tmp).map_err(|e| format!("读取下载文件失败: {e}"))?;
-    let _ = std::fs::remove_file(&tmp);
-    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
-        return Err("下载文件为空或超过 2MB 上限".into());
-    }
-    Ok(bytes)
-}
-
-fn derive_id_from_url(url: &str) -> &str {
-    let clean = url.split('?').next().unwrap_or(url).trim_end_matches('/');
-    let seg = clean.rsplit('/').next().unwrap_or("shared-app");
-    seg.strip_suffix(".html")
-        .or_else(|| seg.strip_suffix(".htm"))
-        .unwrap_or(seg)
-}
-
-fn sanitize_app_id(raw: &str) -> String {
-    let out: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
-    if trimmed.is_empty() {
-        "shared-app".to_string()
-    } else {
-        trimmed.chars().take(40).collect()
-    }
-}
-
-fn url_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    for b in input.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    let mut i = 0;
-    while i + 1 < vals.len() {
-        let a = vals[i];
-        let b = vals[i + 1];
-        out.push((a << 2) | (b >> 4));
-        if i + 2 < vals.len() {
-            let c = vals[i + 2];
-            out.push((b << 4) | (c >> 2));
-            if i + 3 < vals.len() {
-                let d = vals[i + 3];
-                out.push((c << 6) | d);
-            }
-        }
-        i += 4;
-    }
-    Some(out)
 }
 
 fn read_state_map(path: &Path) -> Map<String, Value> {
@@ -2849,8 +2282,41 @@ fn read_shm_rects_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apps_host::{install_app_from_qr, is_app_install_qr};
     use std::fs;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn core_app_top_bar_is_seamless_and_clears_punch_hole() {
+        let cfg = PhoneUiConfig::load(Path::new("/nonexistent-baize-cfg"));
+        let font = [[0u8; 8]; 128];
+        let (w, h) = (1080usize, 2340usize);
+        let bar_h = top_bar_height(h);
+        assert!((100..=114).contains(&bar_h), "bar_h={bar_h}");
+
+        // Positive: first-party core app (`app-jianmu`) has seamless `#EDEDED` bottom edge (no divider)
+        // and shifts `back_rect.x` right of Pixel 5's top-left camera punch hole (>= 120px).
+        let mut host = DitingHost::new(PathBuf::from("/tmp/unused-test.sock"));
+        if let Ok(mut st) = host.shared.lock() {
+            st.active = true;
+            st.fullscreen = false;
+            st.session = "app-jianmu".into();
+            st.title = "建木".into();
+        }
+        let mut pix = vec![0u32; w * h];
+        host.composite(&mut pix, w, w, h, &font, &cfg, "15:11", true);
+        assert!(host.back_rect.x >= 120, "back_rect.x={} must clear punch hole", host.back_rect.x);
+        assert_eq!(pix[(bar_h - 1) * w + w / 2], 0x00ED_EDED, "seamless core bar must not draw a divider");
+
+        // Negative: third-party app (`app-sudoku`) keeps hairline divider at bottom of top bar
+        if let Ok(mut st) = host.shared.lock() {
+            st.session = "app-sudoku".into();
+            st.title = "数独".into();
+        }
+        pix.fill(0);
+        host.composite(&mut pix, w, w, h, &font, &cfg, "15:11", true);
+        assert_eq!(pix[(bar_h - 1) * w + w / 2], 0x00E5_E5EA, "third-party bar must keep hairline divider");
+    }
 
     /// Positive: real mock `diting` UDS server + XRGB8888 shm frame -> composite below top bar,
     /// translate touch coordinates `(x, y - top_bar_h)`, inject `preload_js`, and close on `< 返回`.

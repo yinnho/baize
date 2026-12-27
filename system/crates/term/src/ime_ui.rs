@@ -298,7 +298,7 @@ impl StripLayout {
             // Idle toolbar: [ 🎤 语音听写 ] (left wide pill) | status | [ 收起 ] (right pill)
             let pill_h = (82.0 * sf).round().min((STRIP_H - 20) as f32) as usize;
             let pill_y = strip_y + (STRIP_H.saturating_sub(pill_h)) / 2;
-            let voice_w = (w * 46 / 100).clamp(280, 500);
+            let voice_w = (w * 36 / 100).clamp(260, 392);
             let dismiss_w = (164.0 * sf).round() as usize;
             Self {
                 cand_rects: Vec::new(),
@@ -640,7 +640,7 @@ pub fn paint_keyboard(
                     pal.pill_bg,
                     pal.pill_border,
                     pal.green,
-                    "语音输入 · 点按说话",
+                    "语音听写",
                     pal.ink,
                 )
             };
@@ -676,7 +676,7 @@ pub fn paint_keyboard(
         }
 
         let mid_text = dictation.notice_text().unwrap_or(if kb.pinyin_on() {
-            "微信拼音"
+            "白泽拼音"
         } else {
             "英文 26键"
         });

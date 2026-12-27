@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>文件</title>
+<style>
+  :root {
+    --fl-bg: #ffffff;
+    --fl-surface: #f3f4f6;
+    --fl-ink: #111114;
+    --fl-ink-2: #6e6e73;
+    --fl-dim: #8e8e93;
+    --fl-blue: #007aff;
+    --fl-red: #ff3b30;
+    --fl-hairline: #e5e5ea;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--fl-bg);
+    color: var(--fl-ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .app { width: 100%; height: 100%; display: flex; flex-direction: column; background: var(--fl-bg); position: relative; }
+
+  /* Seamless Large Title Header (zero raw Unix paths, zero fake search bar) */
+  .fl-head {
+    padding: 8px 34px 22px;
+    background: var(--fl-bg);
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 18px;
+    flex-shrink: 0;
+  }
+  .fl-title-col { display: flex; flex-direction: column; gap: 6px; }
+  .fl-title { font-size: 56px; font-weight: 800; color: var(--fl-ink); letter-spacing: -1px; line-height: 1.08; }
+  .fl-sub { font-size: 27px; font-weight: 500; color: var(--fl-ink-2); }
+  .fl-acts { display: flex; align-items: center; gap: 14px; }
+  .fl-circle {
+    width: 76px;
+    height: 76px;
+    border-radius: 999px;
+    background: var(--fl-surface);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .fl-pill-btn {
+    height: 76px;
+    padding: 0 30px;
+    border-radius: 999px;
+    background: var(--fl-surface);
+    color: var(--fl-ink);
+    font-size: 28px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 3-Column Tactile Paper-Card Document Grid */
+  .list-scroll { flex: 1; min-height: 0; overflow-y: auto; background: var(--fl-bg); padding: 14px 32px 190px; }
+  .doc-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 42px 26px; align-items: start; }
+  .doc-item { display: flex; flex-direction: column; align-items: center; width: 100%; }
+  .paper-card {
+    width: 242px;
+    height: 298px;
+    border-radius: 20px;
+    background: #ffffff;
+    border: 1.5px solid #e6e7ec;
+    box-shadow: 0 6px 18px rgba(17, 17, 20, 0.05);
+    padding: 20px 18px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .paper-banner {
+    height: 54px;
+    border-radius: 11px;
+    background: #8e8e93;
+    color: #ffffff;
+    font-size: 25px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .paper-banner.pdf { background: #e5484d; }
+  .paper-banner.doc { background: #007aff; }
+  .paper-banner.sheet { background: #34c759; }
+  .paper-banner.credential { background: #f59e0b; }
+  .paper-banner.code { background: #6366f1; }
+  .paper-lines { display: flex; flex-direction: column; gap: 13px; padding: 8px 4px; }
+  .pl { height: 9px; border-radius: 999px; background: #edeef2; width: 100%; }
+  .pl.m { width: 80%; }
+  .pl.s { width: 58%; }
+  .paper-foot { display: flex; align-items: center; justify-content: space-between; font-size: 20px; color: #a1a1aa; font-weight: 600; }
+
+  .doc-name {
+    width: 100%;
+    margin-top: 16px;
+    text-align: center;
+    font-size: 28px;
+    font-weight: 500;
+    color: var(--fl-ink);
+    line-height: 1.32;
+    max-height: 76px;
+    overflow: hidden;
+    word-break: break-all;
+  }
+  .doc-meta { margin-top: 6px; font-size: 23px; color: var(--fl-dim); text-align: center; }
+
+  .empty {
+    margin: 92px 8px;
+    padding: 52px 36px;
+    border-radius: 28px;
+    background: var(--fl-surface);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    text-align: center;
+  }
+  .empty-title { font-size: 38px; font-weight: 700; color: var(--fl-ink); }
+  .empty-desc { font-size: 28px; line-height: 1.56; color: var(--fl-ink-2); }
+  .cta-btn {
+    margin-top: 8px;
+    height: 82px;
+    padding: 0 44px;
+    border-radius: 999px;
+    background: var(--fl-blue);
+    color: #ffffff;
+    font-size: 30px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Floating Bottom Category Bar */
+  .float-pill {
+    position: fixed;
+    left: 36px;
+    right: 36px;
+    bottom: 32px;
+    height: 118px;
+    padding: 9px;
+    border-radius: 999px;
+    background: rgba(248, 248, 251, 0.96);
+    border: 1.5px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.08);
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    z-index: 40;
+  }
+  .f-tab {
+    border-radius: 999px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    color: #2c2c2e;
+    font-size: 23px;
+    font-weight: 600;
+  }
+  .f-tab.on { background: rgba(0, 122, 255, 0.12); color: var(--fl-blue); }
+
+  /* Preview & Agent Handoff Sheet */
+  .modal { display: none; position: fixed; inset: 0; background: var(--fl-bg); flex-direction: column; z-index: 60; }
+  .modal.open { display: flex; }
+  .m-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 22px 30px;
+    background: #ffffff;
+    border-bottom: 1px solid var(--fl-hairline);
+    flex-shrink: 0;
+  }
+  .m-name { font-size: 32px; font-weight: 700; color: var(--fl-ink); word-break: break-all; }
+  .m-meta { font-size: 24px; color: var(--fl-dim); margin-top: 4px; }
+  .m-close { padding: 13px 28px; border-radius: 999px; background: var(--fl-surface); color: var(--fl-ink); font-size: 28px; font-weight: 600; flex-shrink: 0; }
+  .m-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 28px;
+    font-size: 29px;
+    line-height: 1.62;
+    color: #1c1c1e;
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+    background: #f9f9fb;
+  }
+  .m-body img { width: 100%; max-height: 100%; object-fit: contain; display: block; border-radius: 16px; }
+  .m-foot {
+    padding: 18px 26px 32px;
+    background: #ffffff;
+    border-top: 1px solid var(--fl-hairline);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .preset-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .p-btn {
+    height: 84px;
+    border-radius: 999px;
+    background: var(--fl-blue);
+    color: #ffffff;
+    font-size: 28px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .p-btn.sub { background: var(--fl-surface); color: var(--fl-ink); }
+  .m-acts { display: grid; grid-template-columns: 1.3fr 0.9fr; gap: 12px; }
+  .v-btn {
+    height: 84px;
+    border-radius: 999px;
+    background: var(--fl-surface);
+    color: var(--fl-ink);
+    font-size: 28px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .v-btn.danger { background: rgba(255, 59, 48, 0.14); color: var(--fl-red); }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="fl-head">
+    <div class="fl-title-col">
+      <div class="fl-title">文件</div>
+      <div class="fl-sub" id="subLine">正在读取文件库…</div>
+    </div>
+    <div class="fl-acts">
+      <div class="fl-circle" id="btnRefresh">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+          <path d="M4 12 C4 7.6 7.6 4 12 4 C15.2 4 17.9 5.8 19.2 8.5 M20 4.5 L19.4 8.8 L15.1 8.2" stroke="#1c1c1e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M20 12 C20 16.4 16.4 20 12 20 C8.8 20 6.1 18.2 4.8 15.5 M4 19.5 L4.6 15.2 L8.9 15.8" stroke="#1c1c1e" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="fl-pill-btn" id="btnOpenJm">去建木</div>
+    </div>
+  </div>
+
+  <div class="list-scroll" id="listScroll"></div>
+
+  <div class="float-pill" id="filters">
+    <div class="f-tab on" data-cat="all" id="ftAll"></div>
+    <div class="f-tab" data-cat="credential" id="ftCred"></div>
+    <div class="f-tab" data-cat="doc" id="ftDoc"></div>
+    <div class="f-tab" data-cat="code" id="ftCode"></div>
+  </div>
+</div>
+
+<div class="modal" id="modal">
+  <div class="m-top">
+    <div style="min-width:0;flex:1"><div class="m-name" id="mName">文件</div><div class="m-meta" id="mMeta"></div></div>
+    <div class="m-close" id="btnCloseModal">完成</div>
+  </div>
+  <div class="m-body" id="mBody">读取中…</div>
+  <div class="m-foot">
+    <div class="preset-row">
+      <div class="p-btn" id="btnConfigCred">交给白泽配置凭证</div>
+      <div class="p-btn sub" id="btnAnalyzeFile">交给白泽分析总结</div>
+    </div>
+    <div class="m-acts">
+      <div class="v-btn" id="btnSendWx">发给微信</div>
+      <div class="v-btn danger" id="btnDelFile">删除</div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var allFiles = [], shownFiles = [], curCat = "all", curFile = null, delArmed = false;
+  var CAT_NAMES = { credential: "凭证", doc: "文档", code: "代码", image: "图片", archive: "归档", other: "文件" };
+
+  function toast(m) { if (window.baize && window.baize.toast) window.baize.toast(m); }
+  function esc(s) { return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+  function extOf(name) {
+    var dot = String(name || "").lastIndexOf(".");
+    return (dot < 0 || dot >= name.length - 1) ? "FILE" : name.slice(dot + 1, dot + 5).toUpperCase();
+  }
+  function iconClass(name, cat) {
+    var l = String(name || "").toLowerCase();
+    if (l.endsWith(".pdf")) return "pdf";
+    if (l.endsWith(".xls") || l.endsWith(".xlsx") || l.endsWith(".csv")) return "sheet";
+    if (cat === "credential") return "credential";
+    if (cat === "doc") return "doc";
+    if (cat === "code") return "code";
+    return "";
+  }
+  function fmtSize(n) {
+    if (!n) return "0 B";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+  function fmtDateShort(ts) {
+    if (!ts) return "";
+    var d = new Date((ts + 8 * 3600) * 1000);
+    return (d.getUTCMonth() + 1) + "/" + d.getUTCDate();
+  }
+
+  function render() {
+    shownFiles = allFiles.filter(function (f) { return curCat === "all" || f.category === curCat; });
+    var catHint = curCat === "all" ? "全部归档" : (CAT_NAMES[curCat] || "文件");
+    document.getElementById("subLine").textContent = catHint + " · 共 " + shownFiles.length + " 份";
+    var box = document.getElementById("listScroll");
+    if (shownFiles.length === 0) {
+      box.innerHTML = '<div class="empty"><div class="empty-title">暂无文件</div><div class="empty-desc">在「建木」聊天文件卡片上点「另存到文件」，重要文档与凭证就会整洁归档到这里。</div><div class="cta-btn" data-empty-act="jianmu">打开建木</div></div>';
+      return;
+    }
+    var parts = ['<div class="doc-grid">'];
+    for (var i = 0; i < shownFiles.length; i++) {
+      var f = shownFiles[i], cls = iconClass(f.name, f.category), ext = extOf(f.name);
+      parts.push(
+        '<div class="doc-item" data-idx="' + i + '">' +
+          '<div class="paper-card">' +
+            '<div class="paper-banner ' + cls + '">' + esc(ext) + '</div>' +
+            '<div class="paper-lines"><div class="pl"></div><div class="pl m"></div><div class="pl"></div><div class="pl s"></div></div>' +
+            '<div class="paper-foot"><span>' + esc(CAT_NAMES[f.category] || "文件") + '</span><span>' + esc(fmtSize(f.size)) + '</span></div>' +
+          '</div>' +
+          '<div class="doc-name">' + esc(f.name) + '</div>' +
+          '<div class="doc-meta">' + esc(fmtDateShort(f.mtime)) + '</div>' +
+        '</div>'
+      );
+    }
+    parts.push('</div>');
+    box.innerHTML = parts.join("");
+  }
+
+  function openPreview(f) {
+    curFile = f; delArmed = false;
+    document.getElementById("btnDelFile").textContent = "删除";
+    document.getElementById("mName").textContent = f.name;
+    document.getElementById("mMeta").textContent = (CAT_NAMES[f.category] || "文件") + " · " + fmtSize(f.size);
+    var body = document.getElementById("mBody");
+    body.textContent = "正在读取文件内容…";
+    document.getElementById("modal").className = "modal open";
+    window.baize.filePreview(f.path).then(function (r) {
+      if (!r) return;
+      if (r.kind === "image" && r.data_url) body.innerHTML = '<img src="' + r.data_url + '" />';
+      else if (r.kind === "binary") body.textContent = "文件：" + r.name + "\n大小：" + fmtSize(r.size) + "\n\n二进制文件暂不支持文本预览，可点下方交给白泽分析处理。";
+      else body.textContent = (r.text || "（空文件）") + (r.truncated ? "\n\n…（仅展示前 16 KB）" : "");
+    }).catch(function (e) { body.textContent = "预览失败：" + e; });
+  }
+
+  function sendToBaize(prompt) {
+    if (!curFile || !window.baize) return;
+    toast("已交给白泽…");
+    window.baize.jianmuSend("self:baize", prompt, curFile.path, curFile.is_image ? "image" : "file").catch(function () {});
+    setTimeout(function () { window.baize.openApp("jianmu", "建木"); }, 180);
+  }
+
+  function refresh() {
+    if (!window.baize) return;
+    window.baize.filesList().then(function (r) {
+      allFiles = (r && Array.isArray(r.files)) ? r.files : [];
+      render();
+    }).catch(function () {});
+  }
+
+  function renderTabs() {
+    var cAll = curCat === "all" ? "#007aff" : "#2c2c2e";
+    var cCred = curCat === "credential" ? "#007aff" : "#2c2c2e";
+    var cDoc = curCat === "doc" ? "#007aff" : "#2c2c2e";
+    var cCode = curCat === "code" ? "#007aff" : "#2c2c2e";
+    var eAll = document.getElementById("ftAll"), eCred = document.getElementById("ftCred"), eDoc = document.getElementById("ftDoc"), eCode = document.getElementById("ftCode");
+    eAll.className = curCat === "all" ? "f-tab on" : "f-tab";
+    eCred.className = curCat === "credential" ? "f-tab on" : "f-tab";
+    eDoc.className = curCat === "doc" ? "f-tab on" : "f-tab";
+    eCode.className = curCat === "code" ? "f-tab on" : "f-tab";
+    eAll.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="' + cAll + '" stroke-width="2"/><path d="M12 7.5 L12 12.2 L15.2 14" stroke="' + cAll + '" stroke-width="2" stroke-linecap="round"/></svg><span>全部</span>';
+    eCred.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><path d="M12 3.5 L19 6.5 L19 12 C19 16.2 16 19.4 12 20.8 C8 19.4 5 16.2 5 12 L5 6.5 Z" stroke="' + cCred + '" stroke-width="2" stroke-linejoin="round"/></svg><span>凭证</span>';
+    eDoc.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><path d="M6 4 L14 4 L18 8 L18 20 L6 20 Z" stroke="' + cDoc + '" stroke-width="2" stroke-linejoin="round"/><path d="M9 12 L15 12 M9 15.5 L13.5 15.5" stroke="' + cDoc + '" stroke-width="1.9" stroke-linecap="round"/></svg><span>文档</span>';
+    eCode.innerHTML = '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><path d="M4 7 C4 5.9 4.9 5 6 5 L10 5 L12 7.5 L18 7.5 C19.1 7.5 20 8.4 20 9.5 L20 17.5 C20 18.6 19.1 19.5 18 19.5 L6 19.5 C4.9 19.5 4 18.6 4 17.5 Z" stroke="' + cCode + '" stroke-width="2" stroke-linejoin="round"/></svg><span>代码</span>';
+  }
+
+  document.getElementById("listScroll").addEventListener("click", function (e) {
+    var cta = e.target && e.target.closest ? e.target.closest("[data-empty-act]") : null;
+    if (cta) { if (window.baize) window.baize.openApp("jianmu", "建木"); return; }
+    var item = e.target && e.target.closest ? e.target.closest(".doc-item") : null;
+    if (!item) return;
+    var idx = parseInt(item.getAttribute("data-idx") || "-1", 10);
+    if (idx >= 0 && shownFiles[idx]) openPreview(shownFiles[idx]);
+  });
+  document.getElementById("filters").addEventListener("click", function (e) {
+    var tab = e.target && e.target.closest ? e.target.closest(".f-tab") : null;
+    if (!tab) return;
+    curCat = tab.getAttribute("data-cat") || "all";
+    renderTabs(); render();
+  });
+  document.getElementById("btnRefresh").addEventListener("click", refresh);
+  document.getElementById("btnOpenJm").addEventListener("click", function () { if (window.baize) window.baize.openApp("jianmu", "建木"); });
+  document.getElementById("btnCloseModal").addEventListener("click", function () { document.getElementById("modal").className = "modal"; });
+  document.getElementById("btnConfigCred").addEventListener("click", function () { sendToBaize("请检查这份凭证或配置文件，核实格式并帮我安全配置到对应工具中（勿泄露密钥内容）"); });
+  document.getElementById("btnAnalyzeFile").addEventListener("click", function () { sendToBaize("请阅读并总结这份文件的核心内容与可用操作"); });
+  document.getElementById("btnSendWx").addEventListener("click", function () {
+    if (!curFile || !window.baize) return;
+    var p = curFile.path, kind = curFile.is_image ? "image" : "file";
+    window.baize.jianmuOverview().then(function (ov) {
+      var accs = (ov && ov.weixin_accounts) || [], active = null;
+      for (var i = 0; i < accs.length; i++) if (accs[i].connected) { active = accs[i]; break; }
+      if (!active) { toast("请先在建木扫码绑定微信"); return; }
+      toast("正在发往微信…");
+      return window.baize.jianmuSend("weixin:" + active.uid, "", p, kind).then(function () { toast("已发回微信"); });
+    }).catch(function (e) { toast("发送失败：" + e); });
+  });
+  document.getElementById("btnDelFile").addEventListener("click", function () {
+    if (!curFile || !window.baize) return;
+    if (!delArmed) { delArmed = true; this.textContent = "确认删除"; return; }
+    var target = curFile;
+    window.baize.fileDelete(target.path).then(function () {
+      document.getElementById("modal").className = "modal";
+      toast("已删除 " + target.name);
+      refresh();
+    }).catch(function (e) { toast("删除失败：" + e); });
+  });
+
+  if (window.baize && window.baize.onEvent) window.baize.onEvent(function (type) { if (type === "vault_updated") refresh(); });
+  renderTabs();
+  refresh();
+})();
+</script>
+</body>
+</html>

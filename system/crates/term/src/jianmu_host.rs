@@ -1,21 +1,12 @@
-//! Jailed OS-level host RPC handlers for the built-in core apps:
-//! - **建木 (`app-jianmu`)**: independent `/home/jianmu/` per-chat hub (`self:baize` + `weixin_ilink` + `agent://`)
-//! - **相机 (`app-camera`)**: live viewfinder shutter -> `/home/photos/`
-//! - **相册 (`app-photos`)**: `/home/photos/` gallery (camera shots + explicit "保存到相册" exports)
-//! - **文件 (`app-files`)**: `/home/files/` document vault (explicit "另存到文件" exports + local files)
+//! Jailed OS-level host RPC handlers for 建木 (`app-jianmu`) and built-in session security.
 //!
-//! Security boundary:
-//! - Only trusted built-in sessions (`home`, `app-jianmu`, `app-camera`, `app-photos`, `app-files`)
-//!   may invoke these RPC methods; third-party sandboxed micro-apps are unconditionally rejected.
-//! - Every file read/preview/export canonicalizes paths and enforces strict confinement inside
-//!   `/home/photos/`, `/home/files/`, or `/home/jianmu/chats/` (never exposing `/home/knowledge`,
-//!   `/etc`, or `/home/.grok`). File deletion is further restricted to `/home/photos/` & `/home/files/`.
+//! Camera hardware lives in `camera_host.rs`; Photos/Files media vault lives in `media_host.rs`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use baize_common::jianmu::{
     self, JianmuMessage, THREAD_SELF_BAIZE, TRANSPORT_AGENT_URI, TRANSPORT_LOCAL_AGENT,
@@ -24,17 +15,11 @@ use baize_common::jianmu::{
 use baize_common::send_agent_prompt;
 use serde_json::{json, Value};
 
+use crate::media_host::{is_image_filename, list_files, list_photos, resolve_jailed_file};
+
 pub const JIANMU_QR_STATE_PATH: &str = "/run/aginx-channels/login.json";
-pub const CAMERA_PREVIEW_JPG: &str = "/run/aginx-camera/preview.jpg";
-pub const CAMERA_CAPTURE_JPG: &str = "/run/aginx-camera/capture.jpg";
-pub const CAMERA_AF_STATE: &str = "/run/aginx-camera/af.state";
-pub const CAMERA_AF_ROI: &str = "/run/aginx-camera/af.roi";
-pub const CAMERA_LOG_PATH: &str = "/run/aginx-camera/cam.log";
-const MAX_MEDIA_READ_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 
 static LOGIN_CHILD: Mutex<Option<Child>> = Mutex::new(None);
-static CAMERA_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
 /// Only built-in OS shell & core apps may access local media, files, and channels.
 pub fn is_system_session(session: &str) -> bool {
@@ -47,69 +32,6 @@ pub fn is_system_session(session: &str) -> bool {
 /// Core system app IDs protected from accidental long-press uninstall.
 pub fn is_protected_core_app(id: &str) -> bool {
     matches!(id, "jianmu" | "camera" | "photos" | "files")
-}
-
-/// Canonicalize `raw_path` and verify it lives strictly inside allowed user media/file/chat roots.
-pub fn resolve_jailed_file(
-    home: &Path,
-    raw_path: &str,
-    allow_photos: bool,
-    allow_files: bool,
-    allow_jianmu_chats: bool,
-) -> Result<PathBuf, String> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err("无效文件路径".into());
-    }
-    let target = fs::canonicalize(trimmed).map_err(|_| format!("文件不存在：{trimmed}"))?;
-    if !target.is_file() {
-        return Err("仅支持常规文件".into());
-    }
-    let mut allowed = Vec::new();
-    if allow_photos {
-        let p = jianmu::photos_dir(home);
-        let _ = fs::create_dir_all(&p);
-        if let Ok(c) = fs::canonicalize(&p) {
-            allowed.push(c);
-        }
-    }
-    if allow_files {
-        let f = jianmu::files_dir(home);
-        let _ = fs::create_dir_all(&f);
-        if let Ok(c) = fs::canonicalize(&f) {
-            allowed.push(c);
-        }
-    }
-    if allow_jianmu_chats {
-        let jc = jianmu::chats_root(home);
-        let _ = fs::create_dir_all(&jc);
-        if let Ok(c) = fs::canonicalize(&jc) {
-            allowed.push(c);
-        }
-    }
-    if allowed.iter().any(|root| target.starts_with(root)) {
-        Ok(target)
-    } else {
-        Err("安全拦截：禁止访问建木/相册/文件目录之外的路径".into())
-    }
-}
-
-fn file_mtime_secs(p: &Path) -> u64 {
-    fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn is_image_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".png")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".gif")
 }
 
 /// Read bound WeChat iLink sender sessions directly from `/home/channels/weixin/senders/*/session.json`.
@@ -191,10 +113,6 @@ fn read_login_state_for(channel_id: &str) -> Value {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .unwrap_or(Value::Null)
-}
-
-fn read_login_state() -> Value {
-    read_login_state_for("weixin")
 }
 
 /// Probe compiled-in channel legs from `/var/bin/aginx-channels capabilities` once per process,
@@ -923,7 +841,7 @@ pub fn jianmu_channel_code(
 
 /// On-demand WeChat iLink QR login state (including SVG) polled only while QR modal is open.
 pub fn jianmu_qr_state() -> Value {
-    read_login_state()
+    read_login_state_for("weixin")
 }
 
 /// Fast unread count & latest external inbound message check for Home badge + wake/chime.
@@ -1084,11 +1002,6 @@ pub fn start_channel_qr_login(channel_id: &str) -> Result<Value, String> {
         *guard = Some(child);
     }
     Ok(json!({ "ok": true, "channel_id": cid, "status": "starting" }))
-}
-
-/// Start WeChat iLink QR login in the background, publishing live SVG QR state to `JIANMU_QR_STATE_PATH`.
-pub fn start_weixin_qr_login() -> Result<Value, String> {
-    start_channel_qr_login("weixin")
 }
 
 /// Send a message or media attachment over `self:baize`, `weixin:<uid>`, or `agent:<peer_id>`.
@@ -1607,450 +1520,12 @@ pub fn draft_reply_blocking(
     Ok(json!({ "ok": true, "draft": done.reply.trim() }))
 }
 
-pub fn list_photos(home: &Path) -> Vec<Value> {
-    let dir = jianmu::photos_dir(home);
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<(u64, String, Value)> = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || !is_image_filename(&name) {
-            continue;
-        }
-        let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        let mtime = file_mtime_secs(&p);
-        let source = if name.starts_with("cam_") || name.starts_with("IMG_") {
-            "相机"
-        } else if name.starts_with("wx_") || name.starts_with("jm_") || name.starts_with("sent_") {
-            "建木"
-        } else {
-            "本机"
-        };
-        rows.push((
-            mtime,
-            name.clone(),
-            json!({
-                "name": name,
-                "path": p.to_string_lossy(),
-                "size": size,
-                "mtime": mtime,
-                "source": source,
-            }),
-        ));
-    }
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    rows.into_iter().map(|(_, _, v)| v).collect()
-}
-
-pub fn list_files(home: &Path) -> Vec<Value> {
-    let dir = jianmu::files_dir(home);
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<(u64, String, Value)> = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        let mtime = file_mtime_secs(&p);
-        let category = jianmu::classify_file_category(&name);
-        rows.push((
-            mtime,
-            name.clone(),
-            json!({
-                "name": name,
-                "path": p.to_string_lossy(),
-                "size": size,
-                "mtime": mtime,
-                "category": category,
-                "is_image": is_image_filename(&name),
-            }),
-        ));
-    }
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    rows.into_iter().map(|(_, _, v)| v).collect()
-}
-
-pub fn read_media_data_url(
-    home: &Path,
-    raw_path: &str,
-    max_dim: Option<u32>,
-    crop_square: bool,
-) -> Result<Value, String> {
-    let target = resolve_jailed_file(home, raw_path, true, true, true)?;
-    let md = fs::metadata(&target).map_err(|e| format!("读取元数据失败：{e}"))?;
-    if md.len() > MAX_MEDIA_READ_BYTES {
-        return Err(format!("图片过大（超过 {} MB）", MAX_MEDIA_READ_BYTES / 1024 / 1024));
-    }
-    let orig_bytes = fs::read(&target).map_err(|e| format!("读取图片失败：{e}"))?;
-    let cap_dim = max_dim.filter(|&d| d >= 64).unwrap_or(960).clamp(120, 1440);
-    // For fullscreen viewer requests (cap_dim >= 960, non-square), fit into the 1080x1800
-    // portrait display box so 3:4 phone photos keep full 1080px screen width instead of
-    // shrinking to 710x946 inside a 1080x1080 square box.
-    let (max_w, max_h) = if crop_square {
-        (cap_dim, cap_dim)
-    } else if cap_dim >= 960 {
-        (cap_dim.min(1080), 1800)
-    } else {
-        (cap_dim, cap_dim)
-    };
-    let (bytes, mime, img_w, img_h) = if crop_square || orig_bytes.len() > 24 * 1024 {
-        let q = if cap_dim <= 520 { 78 } else { 85 };
-        match aginx_img::encode_jpeg_thumb_sized(&orig_bytes, max_w, max_h, q, crop_square) {
-            Some(t) if !t.bytes.is_empty() && (crop_square || t.bytes.len() <= orig_bytes.len()) => {
-                (t.bytes, "image/jpeg", t.w, t.h)
-            }
-            Some(t) => {
-                let ext = jianmu::detect_image_ext(&orig_bytes);
-                let m = match ext {
-                    "png" => "image/png",
-                    "webp" => "image/webp",
-                    "gif" => "image/gif",
-                    _ => "image/jpeg",
-                };
-                (orig_bytes, m, t.w, t.h)
-            }
-            None => {
-                let ext = jianmu::detect_image_ext(&orig_bytes);
-                let m = match ext {
-                    "png" => "image/png",
-                    "webp" => "image/webp",
-                    "gif" => "image/gif",
-                    _ => "image/jpeg",
-                };
-                (orig_bytes, m, 0, 0)
-            }
-        }
-    } else {
-        let (dw, dh) = aginx_img::decode_scaled(&orig_bytes, 4096, 4096)
-            .map(|b| (b.w, b.h))
-            .unwrap_or((0, 0));
-        let ext = jianmu::detect_image_ext(&orig_bytes);
-        let m = match ext {
-            "png" => "image/png",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            _ => "image/jpeg",
-        };
-        (orig_bytes, m, dw, dh)
-    };
-    let b64 = jianmu::base64_encode(&bytes);
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    Ok(json!({
-        "name": name,
-        "path": target.to_string_lossy(),
-        "mime": mime,
-        "size": bytes.len(),
-        "width": img_w,
-        "height": img_h,
-        "data_url": format!("data:{mime};base64,{b64}"),
-    }))
-}
-
-pub fn preview_file(home: &Path, raw_path: &str) -> Result<Value, String> {
-    let target = resolve_jailed_file(home, raw_path, true, true, true)?;
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let size = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-    if is_image_filename(&name) {
-        let img = read_media_data_url(home, raw_path, Some(1080), false)?;
-        return Ok(json!({
-            "kind": "image",
-            "name": name,
-            "path": target.to_string_lossy(),
-            "size": size,
-            "width": img["width"],
-            "height": img["height"],
-            "data_url": img["data_url"],
-        }));
-    }
-    let bytes = fs::read(&target).map_err(|e| format!("读取文件失败：{e}"))?;
-    let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-    let slice = &bytes[..bytes.len().min(MAX_PREVIEW_BYTES)];
-    let is_binary = slice.iter().take(512).filter(|&&b| b == 0).count() > 0;
-    if is_binary {
-        return Ok(json!({
-            "kind": "binary",
-            "name": name,
-            "path": target.to_string_lossy(),
-            "size": size,
-            "category": jianmu::classify_file_category(&name),
-            "text": "",
-            "truncated": false,
-        }));
-    }
-    let text = String::from_utf8_lossy(slice).to_string();
-    Ok(json!({
-        "kind": "text",
-        "name": name,
-        "path": target.to_string_lossy(),
-        "size": size,
-        "category": jianmu::classify_file_category(&name),
-        "text": text,
-        "truncated": truncated,
-    }))
-}
-
-pub fn delete_jailed_file(home: &Path, raw_path: &str) -> Result<Value, String> {
-    let target = resolve_jailed_file(home, raw_path, true, true, false)?;
-    fs::remove_file(&target).map_err(|e| format!("删除失败：{e}"))?;
-    Ok(json!({ "ok": true, "deleted": target.to_string_lossy() }))
-}
-
-/// Stop any active in-app camera stream cleanly (`SIGTERM` + grace) so camera hardware
-/// is unconditionally released when leaving `app-camera`.
-pub fn camera_stop() {
-    if let Ok(mut guard) = CAMERA_CHILD.lock() {
-        if let Some(mut child) = guard.take() {
-            let pid = child.id() as i32;
-            if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
-                let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-                while std::time::Instant::now() < deadline {
-                    match child.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) => std::thread::sleep(Duration::from_millis(60)),
-                        Err(_) => break,
-                    }
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-    let _ = fs::remove_file(CAMERA_PREVIEW_JPG);
-    let _ = fs::remove_file(CAMERA_CAPTURE_JPG);
-    let _ = fs::remove_file(CAMERA_AF_STATE);
-    let _ = fs::remove_file(CAMERA_AF_ROI);
-}
-
-/// Build the per-lens argv for `/usr/bin/aginx-cam-shot` in the built-in Camera app.
-/// - `"rear"`: slot 0 IMX363 `--slowrear` (true 30fps, 1.5x brighter CIT, 0 congestion) + CAF/tap-AF
-/// - `"uw"`: slot 1 IMX481 fixed-focus ultrawide (NO `--af-scan`, 0 CCI NACKs)
-/// - `"front"`: slot 2 IMX355 selfie (`--rot 270 --mirror`, NO `--af-scan`)
-pub(crate) fn camera_spawn_args(lens: &str) -> (&'static str, Vec<&'static str>) {
-    let norm = match lens.trim() {
-        "uw" => "uw",
-        "front" => "front",
-        _ => "rear",
-    };
-    let mut args = vec!["--stream"];
-    match norm {
-        "uw" => {
-            args.extend_from_slice(&["--uw", "--rot", "90"]);
-        }
-        "front" => {
-            args.extend_from_slice(&["--front", "--rot", "270", "--mirror"]);
-        }
-        _ => {
-            args.extend_from_slice(&[
-                "--rear",
-                "--slowrear",
-                "--rot",
-                "90",
-                "--af-scan",
-                "--af-grace",
-                "6",
-                "--af-state",
-                CAMERA_AF_STATE,
-                "--af-roi",
-                CAMERA_AF_ROI,
-            ]);
-        }
-    }
-    args.extend_from_slice(&[
-        "--forever",
-        "--aec",
-        "--jpeg",
-        "--jpeg-every-ms",
-        "180",
-        "--preview",
-        "720",
-        "--vf-window",
-        "4",
-        "--nr",
-        "3:3:2:2",
-        "--aspect",
-        "1080:1440",
-        "--jpeg-out",
-        CAMERA_PREVIEW_JPG,
-        "--capture-out",
-        CAMERA_CAPTURE_JPG,
-        "--quiet",
-    ]);
-    (norm, args)
-}
-
-/// Start live camera preview stream (`lens`: `"rear"`, `"uw"`, or `"front"`) via `/usr/bin/aginx-cam-shot`.
-pub fn camera_start(lens: &str) -> Result<Value, String> {
-    camera_stop();
-    let (norm, args) = camera_spawn_args(lens);
-    let preview_p = Path::new(CAMERA_PREVIEW_JPG);
-    if let Some(parent) = preview_p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if norm != "rear" {
-        let _ = fs::write(CAMERA_AF_STATE, "fixed\n");
-    }
-    let log_file = fs::File::create(CAMERA_LOG_PATH).ok();
-    let stdout_cfg = log_file
-        .as_ref()
-        .and_then(|f| f.try_clone().ok())
-        .map_or_else(Stdio::null, Stdio::from);
-    let stderr_cfg = log_file.map_or_else(Stdio::null, Stdio::from);
-
-    let mut cmd = Command::new("/usr/bin/aginx-cam-shot");
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(stdout_cfg)
-        .stderr(stderr_cfg);
-    let child = cmd.spawn().map_err(|e| format!("启动相机失败：{e}"))?;
-    if let Ok(mut guard) = CAMERA_CHILD.lock() {
-        *guard = Some(child);
-    }
-    Ok(json!({ "ok": true, "lens": norm }))
-}
-
-/// Trigger instant tap-to-focus (`SIGUSR1`) on the active camera process (rear main AF).
-/// Optional `(nx, ny)` in `[0..1]` writes a normalized portrait screen ROI to `CAMERA_AF_ROI`.
-pub fn camera_focus(nx: Option<f64>, ny: Option<f64>) -> Result<Value, String> {
-    if let (Some(x), Some(y)) = (nx, ny) {
-        if x.is_finite() && y.is_finite() {
-            let cx = x.clamp(0.1, 0.9);
-            let cy = y.clamp(0.1, 0.9);
-            let _ = fs::write(CAMERA_AF_ROI, format!("{cx:.3} {cy:.3}\n"));
-        }
-    } else {
-        let _ = fs::remove_file(CAMERA_AF_ROI);
-    }
-    if let Ok(guard) = CAMERA_CHILD.lock() {
-        if let Some(child) = guard.as_ref() {
-            let pid = child.id() as i32;
-            unsafe {
-                libc::kill(pid, libc::SIGUSR1);
-            }
-            return Ok(json!({ "ok": true }));
-        }
-    }
-    Err("相机未运行".into())
-}
-
-fn file_mtime_ms(p: &Path) -> u64 {
-    fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// Read the latest preview JPEG frame if newer than `since_ms`, plus live AF status.
-pub fn camera_frame(since_ms: u64) -> Value {
-    let af_state = fs::read_to_string(CAMERA_AF_STATE)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let p = Path::new(CAMERA_PREVIEW_JPG);
-    let mtime_ms = file_mtime_ms(p);
-    if mtime_ms == 0 || mtime_ms <= since_ms {
-        return json!({ "changed": false, "ts_ms": mtime_ms, "af_state": af_state });
-    }
-    let Ok(bytes) = fs::read(p) else {
-        return json!({ "changed": false, "ts_ms": since_ms, "af_state": af_state });
-    };
-    if bytes.len() < 1024 || !bytes.starts_with(&[0xFF, 0xD8]) {
-        return json!({ "changed": false, "ts_ms": since_ms, "af_state": af_state });
-    }
-    let b64 = jianmu::base64_encode(&bytes);
-    json!({
-        "changed": true,
-        "ts_ms": mtime_ms,
-        "af_state": af_state,
-        "data_url": format!("data:image/jpeg;base64,{b64}"),
-    })
-}
-
-/// Capture a full-resolution denoised q92 still via `SIGUSR2` -> `/run/aginx-camera/capture.jpg`
-/// (with graceful fallback to the live preview JPEG) and save into `/home/photos/cam_<ts>_<seq>.jpg`.
-pub fn camera_capture(home: &Path) -> Result<Value, String> {
-    let cap_p = Path::new(CAMERA_CAPTURE_JPG);
-    let _ = fs::remove_file(cap_p);
-    let mut signaled = false;
-    if let Ok(guard) = CAMERA_CHILD.lock() {
-        if let Some(child) = guard.as_ref() {
-            let pid = child.id() as i32;
-            if unsafe { libc::kill(pid, libc::SIGUSR2) } == 0 {
-                signaled = true;
-            }
-        }
-    }
-    let mut hq_bytes: Option<Vec<u8>> = None;
-    if signaled {
-        let deadline = std::time::Instant::now() + Duration::from_millis(1400);
-        while std::time::Instant::now() < deadline {
-            if let Ok(b) = fs::read(cap_p) {
-                if b.len() >= 1024 && b.starts_with(&[0xFF, 0xD8]) {
-                    hq_bytes = Some(b);
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(35));
-        }
-    }
-    let full_res = hq_bytes.is_some();
-    let bytes = match hq_bytes {
-        Some(b) => b,
-        None => {
-            let p = Path::new(CAMERA_PREVIEW_JPG);
-            let b = fs::read(p).map_err(|_| "相机尚未出图，请稍候一秒再拍".to_string())?;
-            if b.len() < 1024 || !b.starts_with(&[0xFF, 0xD8]) {
-                return Err("当前帧尚未就绪，请重试".into());
-            }
-            b
-        }
-    };
-    let (saved_path, filename) = jianmu::save_system_photo(home, "cam", &bytes)?;
-    // Keep 100% untouched full-resolution q92 JPEG on disk; emit a crisp portrait-screen
-    // preview (<= 1080x1600, q82) + tiny 160x160 square thumbnail so V8 stays well inside
-    // its synchronous decode budget when opening the post-capture review sheet.
-    let (ui_bytes, ui_w, ui_h) = match aginx_img::encode_jpeg_thumb_sized(&bytes, 1080, 1600, 82, false) {
-        Some(t) if !t.bytes.is_empty() => (t.bytes, t.w, t.h),
-        _ => (bytes.clone(), 1080, 1440),
-    };
-    let thumb_url = aginx_img::encode_jpeg_thumb_sized(&bytes, 160, 160, 76, true)
-        .map(|t| format!("data:image/jpeg;base64,{}", jianmu::base64_encode(&t.bytes)))
-        .unwrap_or_default();
-    let b64 = jianmu::base64_encode(&ui_bytes);
-    Ok(json!({
-        "ok": true,
-        "full_res": full_res,
-        "name": filename,
-        "path": saved_path.to_string_lossy(),
-        "size": bytes.len(),
-        "width": ui_w,
-        "height": ui_h,
-        "data_url": format!("data:image/jpeg;base64,{b64}"),
-        "thumb_data_url": thumb_url,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_host::{
+        delete_jailed_file, list_files, list_photos, preview_file, read_media_data_url,
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2079,27 +1554,6 @@ mod tests {
         assert!(!is_system_session("app-racing"));
         assert!(is_protected_core_app("jianmu"));
         assert!(!is_protected_core_app("sudoku"));
-    }
-
-    #[test]
-    fn camera_spawn_args_isolates_af_to_rear_and_enables_front_mirror() {
-        let (r_lens, r_args) = camera_spawn_args("rear");
-        assert_eq!(r_lens, "rear");
-        assert!(r_args.contains(&"--slowrear"));
-        assert!(r_args.contains(&"--af-scan"));
-        assert!(r_args.contains(&"--capture-out"));
-
-        let (u_lens, u_args) = camera_spawn_args("uw");
-        assert_eq!(u_lens, "uw");
-        assert!(u_args.contains(&"--uw"));
-        assert!(!u_args.contains(&"--af-scan"), "UW is fixed-focus and must never run AF");
-
-        let (f_lens, f_args) = camera_spawn_args("front");
-        assert_eq!(f_lens, "front");
-        assert!(f_args.contains(&"--front"));
-        assert!(f_args.contains(&"--mirror"));
-        assert!(f_args.contains(&"270"));
-        assert!(!f_args.contains(&"--af-scan"), "Front is fixed-focus and must never run AF");
     }
 
     #[test]

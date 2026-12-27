@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use baize_common::{
-    extract_html_title, send_agent_prompt as common_send_agent_prompt, AgentStreamEvent as ShellStreamEvent,
-    AgentTurnReply,
+    extract_html_title, send_agent_prompt as common_send_agent_prompt,
+    AgentStreamEvent as ShellStreamEvent,
 };
 pub use baize_common::DEFAULT_AGENT_SOCKET;
 use serde::{Deserialize, Serialize};
@@ -3567,7 +3567,13 @@ impl PhoneShellRuntime {
         );
         std::thread::spawn(move || {
             let mut acc = String::new();
-            let res = send_agent_prompt(&sock, "system", "phone", &prompt, |ev| {
+            let res = common_send_agent_prompt(
+                &sock,
+                "system",
+                "phone",
+                &prompt,
+                Duration::from_secs(120),
+                |ev| {
                 if let Ok(mut st) = shared.lock() {
                     match ev {
                         ShellStreamEvent::Chunk(t) => {
@@ -3586,7 +3592,8 @@ impl PhoneShellRuntime {
                         }
                     }
                 }
-            });
+            },
+            );
             let mut tts_text: Option<String> = None;
             let mut jianmu_reply: Option<String> = None;
             if let Ok(mut st) = shared.lock() {
@@ -3710,27 +3717,6 @@ impl PhoneShellRuntime {
         );
         self.last_layout = Some(layout);
     }
-}
-
-/// Synchronous UDS bridge from `aginx-term` to `aginx-agent serve` (delegates to `baize-common`).
-pub fn send_agent_prompt<F>(
-    socket_path: &Path,
-    agent: &str,
-    conv: &str,
-    message: &str,
-    on_event: F,
-) -> Result<AgentTurnReply, String>
-where
-    F: FnMut(ShellStreamEvent),
-{
-    common_send_agent_prompt(
-        socket_path,
-        agent,
-        conv,
-        message,
-        Duration::from_secs(120),
-        on_event,
-    )
 }
 
 #[derive(Clone, Copy, Debug)]
