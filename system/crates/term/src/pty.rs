@@ -11,6 +11,7 @@ use baize_common::{
     DEFAULT_NO_PROXY, DEFAULT_SOCKS_PROXY_ADDR, DEFAULT_SOCKS_PROXY_URL, local_socks_proxy_open,
 };
 
+use crate::chrome;
 use crate::diting_host;
 use crate::input::{self, Dir, InputEvent, KeyEvent};
 use crate::pinyin;
@@ -30,7 +31,7 @@ pub enum TuiToolbarBtn {
 /// Top bar height for native TUI mini-programs (`Claude Code`, `Grok`, `Codex`, `终端`).
 /// Matches the WeChat mini-program header height cleanly below Pixel 5's top-left camera hole.
 pub fn tui_toolbar_height(screen_h: usize) -> usize {
-    diting_host::top_bar_height(screen_h)
+    chrome::top_bar_height(screen_h)
 }
 
 /// Hit zones for the unified WeChat-style TUI top bar:
@@ -42,8 +43,8 @@ pub fn tui_toolbar_hit(x: usize, y: usize, w: usize, strip_h: usize) -> Option<T
         return None;
     }
     let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
-    let cap_w = (diting_host::MINI_CAPSULE_BASE_W * sf).round() as usize;
-    let right_pad = (diting_host::MINI_CAPSULE_RIGHT_PAD * sf).round() as usize;
+    let cap_w = (chrome::MINI_CAPSULE_BASE_W * sf).round() as usize;
+    let right_pad = (chrome::MINI_CAPSULE_RIGHT_PAD * sf).round() as usize;
     let cap_x = w.saturating_sub(right_pad + cap_w);
     let cap_mid = cap_x + cap_w / 2;
     if x >= cap_mid.saturating_sub(4) {
@@ -167,34 +168,22 @@ pub fn spawn_shell_in(
             }
             let empty: libc::sigset_t = std::mem::zeroed();
             libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            libc::setenv(c"TERM".as_ptr(), c"xterm-256color".as_ptr(), 1);
+            libc::setenv(c"COLORTERM".as_ptr(), c"truecolor".as_ptr(), 1);
+            libc::setenv(c"HOME".as_ptr(), c"/home".as_ptr(), 1);
             libc::setenv(
-                b"TERM\0".as_ptr() as *const _,
-                b"xterm-256color\0".as_ptr() as *const _,
-                1,
-            );
-            libc::setenv(
-                b"COLORTERM\0".as_ptr() as *const _,
-                b"truecolor\0".as_ptr() as *const _,
-                1,
-            );
-            libc::setenv(
-                b"HOME\0".as_ptr() as *const _,
-                b"/home\0".as_ptr() as *const _,
-                1,
-            );
-            libc::setenv(
-                b"PATH\0".as_ptr() as *const _,
-                b"/home/apps/bin:/var/bin:/usr/bin:/bin\0".as_ptr() as *const _,
+                c"PATH".as_ptr(),
+                c"/home/apps/bin:/var/bin:/usr/bin:/bin".as_ptr(),
                 1,
             );
             for (k, v) in &child_env_c {
                 libc::setenv(k.as_ptr(), v.as_ptr(), 1);
             }
             let target_dir = cwd.unwrap_or("/home");
-            if let Ok(cdir) = std::ffi::CString::new(target_dir) {
-                if libc::chdir(cdir.as_ptr()) != 0 {
-                    let _ = libc::chdir(b"/home\0".as_ptr() as *const _);
-                }
+            if let Ok(cdir) = std::ffi::CString::new(target_dir)
+                && libc::chdir(cdir.as_ptr()) != 0
+            {
+                let _ = libc::chdir(c"/home".as_ptr());
             }
             let prog = std::ffi::CString::new(argv[0]).unwrap();
             let owned: Vec<std::ffi::CString> = argv

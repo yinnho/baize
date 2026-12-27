@@ -1,312 +1,30 @@
 //! `baize` → `diting` UI Compositor Host (`docs/DITING-UI-CONTRACT.md` + M3 Web Desktop).
 //!
-//! `aginx-term` permanently retains DRM Master, `/dev/input/*`, the WeChat-style Mini-Program
-//! Top Bar (`clock + net` on punch-hole-safe left, centered title for mini-programs, floating
-//! `• ● • | ◉` capsule on top-right) for sandboxed surfaces, and Safe Shell fallback.
-//!
-//! Two surface modes:
-//! - **Fullscreen Web Desktop (`session == "home"`)**: renders `/home/ui/home/index.html`
-//!   edge-to-edge (full panel, `bar_h = 0`, `app_root = /home/ui` so `../tokens.css` loads
-//!   inside the sandbox). `aginx-term` injects `window.baize` via `preload_js`, serves
-//!   controlled RPC calls, handles hardware-level horizontal page swipes (`swipe_page`), and
-//!   pushes `sys_update` / `apps_changed` events on state change (0% idle CPU).
-//! - **Sandboxed Mini-App / Flow (`session == "app-<id>"`)**: renders
-//!   `/home/ui/apps/<id>/index.html` or `/home/workflows/<id>/ui/index.html` below the
-//!   host-owned WeChat mini-program top bar (`◉` always closes cleanly back to Desktop).
+//! Cohesive surface lifecycle, touch routing, live event polling, and compositor coordination:
+//! - UDS NDJSON IPC, `ShmMapping` read-only `mmap`, `WakePipe`, and `BAIZE_PRELOAD_JS` live in [`crate::diting_ipc`].
+//! - WeChat Mini-Program Top Bar, `• ● • | ◉` capsule, action sheet, and toasts live in [`crate::chrome`].
+//! - Domain-partitioned `window.baize` host RPC handlers live in [`crate::diting_rpc`].
 
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::MetadataExt;
+use std::io::Write;
+use std::os::fd::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Map, Value};
+use baize_common::is_valid_app_id;
+use serde_json::{json, Value};
 
-use baize_common::{is_valid_app_id, send_agent_prompt};
-
-use crate::apps_host::{
-    delete_app_jailed, discover_apps, flow_snapshot, resolve_app_entry, toggle_research,
-    try_prepare_tui_app,
+use crate::apps_host::{discover_apps, resolve_app_entry, try_prepare_tui_app};
+use crate::chrome::{paint_mini_menu, paint_toast, paint_top_bar, CapsuleGeom, MiniMenuRects};
+use crate::diting_ipc::{
+    reader_loop, theme_payload, AsyncHostReply, SurfaceShared, WakePipe, BAIZE_PRELOAD_JS,
 };
-use crate::fill_rect;
-use crate::phone_ui::{
-    fill_circle_aa, fill_glass_rect, ui_measure, ui_text, ui_text_centered, PhoneShellRuntime,
-    PhoneUiConfig, Rect,
-};
+use crate::phone_ui::PhoneShellRuntime;
+use crate::ui_config::PhoneUiConfig;
 
-pub const DEFAULT_DITING_UI_SOCKET: &str = "/run/diting-ui.sock";
-
-/// Injected via `open.preload_js` before page scripts run; wraps `diting`'s generic
-/// `window.__ditingHost` bridge into `baize`'s ergonomic `window.baize` API.
-pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
-  if (!window.__ditingHost || window.baize) return;
-  var h = window.__ditingHost;
-  var _evListeners = [];
-  var _preEl = null;
-  var _preText = "";
-  function _applyImeComposition(p) {
-    var el = document.activeElement;
-    if (!el || (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA")) {
-      _preEl = null;
-      _preText = "";
-      return;
-    }
-    if (_preEl !== el) {
-      _preEl = el;
-      _preText = "";
-    }
-    var v = String(el.value || "");
-    if (_preText && v.length >= _preText.length && v.slice(v.length - _preText.length) === _preText) {
-      v = v.slice(0, v.length - _preText.length);
-    }
-    var commit = (p && typeof p.commit === "string") ? p.commit : "";
-    var pre = (p && typeof p.preedit === "string") ? p.preedit : "";
-    var next = v + commit + pre;
-    el.value = next;
-    _preText = pre;
-    if (el.setSelectionRange) {
-      try { el.setSelectionRange(next.length, next.length); } catch (e) {}
-    }
-    try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) {}
-  }
-  if (h.onEvent) {
-    h.onEvent(function(type, payload) {
-      if (type === "ime_composition") {
-        _applyImeComposition(payload);
-        return;
-      }
-      if (type === "ime_dismissed" && _preText) {
-        _applyImeComposition({ commit: "", preedit: "" });
-      }
-      for (var i = 0; i < _evListeners.length; i++) {
-        try { _evListeners[i](type, payload); } catch (e) {}
-      }
-    });
-  }
-  window.baize = {
-    theme: h.theme,
-    toast: function(m){ if (h.toast) h.toast(String(m)); },
-    close: function(){ if (h.close) h.close(); },
-    onEvent: function(cb){ if (typeof cb === "function") _evListeners.push(cb); },
-    sys: function(){ return h.call("sys", {}); },
-    listApps: function(){ return h.call("list_apps", {}); },
-    openApp: function(id, title){ return h.call("open_app", { id: String(id || ""), title: title ? String(title) : "" }); },
-    deleteApp: function(id){ return h.call("delete_app", { id: String(id || "") }); },
-    ask: function(prompt){ return h.call("ask", { prompt: String(prompt || "") }); },
-    dismissReply: function(){ return h.call("dismiss_reply", {}); },
-    voiceHold: function(active){ return h.call("voice_hold", { active: !!active }); },
-    toggleDictation: function(){ return h.call("toggle_dictation", {}); },
-    dismissIme: function(){ return h.call("dismiss_ime", {}); },
-    scanInstall: function(){ return h.call("scan_install", {}); },
-    openSafeShell: function(){ return h.call("open_safe_shell", {}); },
-    storage: {
-      get: function(k){ return h.call("storage_get", { key: String(k || "") }).then(function(r){ return r ? r.value : null; }); },
-      set: function(k, v){ return h.call("storage_set", { key: String(k || ""), value: v }); }
-    },
-    jianmuOverview: function(){ return h.call("jianmu_overview", {}); },
-    jianmuMyCard: function(){ return h.call("jianmu_my_card", {}); },
-    jianmuQrState: function(){ return h.call("jianmu_qr_state", {}); },
-    jianmuChannelCode: function(channelId, startLogin){ return h.call("jianmu_channel_code", { channel_id: String(channelId || "weixin"), start_login: !!startLogin }); },
-    jianmuSetPeerMode: function(id, mode){ return h.call("jianmu_set_peer_mode", { id: String(id || ""), mode: String(mode || "agent_proxy") }); },
-    jianmuMessages: function(threadId, limit){ return h.call("jianmu_messages", { thread_id: String(threadId || ""), limit: limit || 80 }); },
-    jianmuSend: function(threadId, text, mediaPath, kind){ return h.call("jianmu_send", { thread_id: String(threadId || ""), text: String(text || ""), media_path: mediaPath ? String(mediaPath) : "", kind: kind ? String(kind) : "" }); },
-    jianmuWeixinLogin: function(){ return h.call("jianmu_weixin_login", {}); },
-    jianmuSetAutoReply: function(enabled){ return h.call("jianmu_set_auto_reply", { enabled: !!enabled }); },
-    jianmuSetContact: function(uid, alias, mode, note, channelId){ return h.call("jianmu_set_contact", { uid: String(uid || ""), alias: String(alias || ""), mode: String(mode || "direct"), note: String(note || ""), channel_id: String(channelId || "weixin") }); },
-    jianmuRemoveContact: function(uid, channelId){ return h.call("jianmu_remove_contact", { uid: String(uid || ""), channel_id: String(channelId || "weixin") }); },
-    jianmuMarkRead: function(threadId){ return h.call("jianmu_mark_read", { thread_id: String(threadId || "") }); },
-    jianmuSetProfile: function(nickname, notifySound){ return h.call("jianmu_set_profile", { nickname: nickname === undefined ? null : String(nickname), notify_sound: notifySound === undefined ? null : !!notifySound }); },
-    jianmuDraftReply: function(threadId){ return h.call("jianmu_draft_reply", { thread_id: String(threadId || "") }); },
-    jianmuAddPeer: function(name, uri, mode, note){ return h.call("jianmu_add_peer", { name: String(name || ""), uri: String(uri || ""), mode: String(mode || "direct"), note: String(note || "") }); },
-    jianmuDeletePeer: function(id){ return h.call("jianmu_delete_peer", { id: String(id || "") }); },
-    jianmuSaveToPhotos: function(path){ return h.call("jianmu_save_to_photos", { path: String(path || "") }); },
-    jianmuSaveToFiles: function(path){ return h.call("jianmu_save_to_files", { path: String(path || "") }); },
-    jianmuChatMedia: function(threadId){ return h.call("jianmu_chat_media", { thread_id: String(threadId || "") }); },
-    jianmuClearChat: function(threadId){ return h.call("jianmu_clear_chat", { thread_id: String(threadId || "") }); },
-    scanQr: function(){ return h.call("scan_install", {}); },
-    cameraStart: function(lens){ return h.call("camera_start", { lens: String(lens || "rear") }); },
-    cameraFrame: function(sinceMs){ return h.call("camera_frame", { since_ms: Number(sinceMs || 0) }); },
-    cameraFocus: function(x, y){
-      var p = {};
-      if (typeof x === "number" && typeof y === "number") { p.x = x; p.y = y; }
-      return h.call("camera_focus", p);
-    },
-    cameraCapture: function(){ return h.call("camera_capture", {}); },
-    cameraStop: function(){ return h.call("camera_stop", {}); },
-    photosList: function(){ return h.call("photos_list", {}); },
-    filesList: function(){ return h.call("files_list", {}); },
-    mediaRead: function(path, maxDim, cropSquare){ return h.call("media_read", { path: String(path || ""), max_dim: Number(maxDim || 0), crop: Boolean(cropSquare) }); },
-    filePreview: function(path){ return h.call("file_preview", { path: String(path || "") }); },
-    fileDelete: function(path){ return h.call("file_delete", { path: String(path || "") }); },
-    playVideo: function(path, title){ return h.call("play_video", { path: String(path || ""), title: title ? String(title) : "" }); },
-    audioPlay: function(path, title){ return h.call("audio_play", { path: String(path || ""), title: title ? String(title) : "" }); },
-    audioPause: function(paused){ return h.call("audio_pause", { paused: !!paused }); },
-    audioStop: function(){ return h.call("audio_stop", {}); },
-    audioStatus: function(){ return h.call("audio_status", {}); },
-    flowSnapshot: function(flow){ return h.call("flow_snapshot", { flow: String(flow || "") }); },
-    researchToggle: function(name, enabled){ return h.call("research_toggle", { name: String(name || ""), enabled: !!enabled }); }
-  };
-})();"#;
-
-pub fn resolve_diting_socket() -> PathBuf {
-    if let Ok(v) = std::env::var("DITING_UI_SOCKET") {
-        if !v.trim().is_empty() {
-            return PathBuf::from(v);
-        }
-    }
-    PathBuf::from(DEFAULT_DITING_UI_SOCKET)
-}
-
-/// System top bar height owned exclusively by `aginx-term` while compositing a mini-app surface.
-/// Houses Pixel 5's top-left punch-hole cutout cleanly while giving the WeChat-style `236×82`
-/// top-right capsule (`• ● • | ◉`) full 1:1 native height and easy thumb reachability.
-pub fn top_bar_height(screen_h: usize) -> usize {
-    (screen_h * 56 / 1000).clamp(100, 132)
-}
-
-/// Canonical WeChat Mini-Program top-right capsule width and right margin at 1080px reference width.
-pub const MINI_CAPSULE_BASE_W: f32 = 236.0;
-pub const MINI_CAPSULE_RIGHT_PAD: f32 = 22.0;
-
-/// First-party OS apps that own their own header directly beneath the seamless system status bar
-/// (no duplicate center title and no hard horizontal divider line).
-pub fn is_seamless_core_session(session: &str) -> bool {
-    matches!(
-        session,
-        "app-jianmu" | "app-camera" | "app-photos" | "app-files"
-    )
-}
-
-/// Hit-test geometry for the WeChat Mini-Program top-right floating capsule (`• ● • | ◉`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CapsuleGeom {
-    #[allow(dead_code)]
-    pub rect: Rect,
-    pub menu_rect: Rect,
-    pub close_rect: Rect,
-}
-
-impl CapsuleGeom {
-    pub fn hit_menu(&self, x: usize, y: usize) -> bool {
-        let pad = 20usize;
-        self.menu_rect.w > 0
-            && x >= self.menu_rect.x.saturating_sub(pad)
-            && x <= self.menu_rect.x + self.menu_rect.w + 4
-            && y >= self.menu_rect.y.saturating_sub(pad)
-            && y <= self.menu_rect.y + self.menu_rect.h + pad
-    }
-
-    pub fn hit_close(&self, x: usize, y: usize) -> bool {
-        let pad = 20usize;
-        self.close_rect.w > 0
-            && x >= self.close_rect.x.saturating_sub(4)
-            && x <= self.close_rect.x + self.close_rect.w + pad
-            && y >= self.close_rect.y.saturating_sub(pad)
-            && y <= self.close_rect.y + self.close_rect.h + pad
-    }
-}
-
-/// Draw the WeChat Mini-Program floating top-right capsule (`• ● • | ◉`) matching the native
-/// rounded-pill proportions: left 3-dot rhythm menu (`• ● •`), center hairline divider, and
-/// right double-ring target close button (`◉`). Shared across mini-programs, core apps, and
-/// the native fullscreen video player.
-pub fn draw_mini_capsule(
-    pix: &mut [u32],
-    pitch: usize,
-    w: usize,
-    h: usize,
-    bar_h: usize,
-    sf: f32,
-    dark: bool,
-) -> CapsuleGeom {
-    let top_inset = (bar_h * 24 / 100).min(34);
-    let usable_h = bar_h.saturating_sub(top_inset);
-    let cap_h = (82.0 * sf).round().min(usable_h.saturating_sub(10).max(48) as f32) as usize;
-    let cap_w = (MINI_CAPSULE_BASE_W * sf).round() as usize;
-    let right_pad = (MINI_CAPSULE_RIGHT_PAD * sf).round() as usize;
-    let cap_x = w.saturating_sub(right_pad + cap_w);
-    let cap_y = top_inset + usable_h.saturating_sub(cap_h) / 2;
-    let rect = Rect {
-        x: cap_x,
-        y: cap_y,
-        w: cap_w,
-        h: cap_h,
-    };
-    let half_w = cap_w / 2;
-    let menu_rect = Rect {
-        x: cap_x,
-        y: cap_y,
-        w: half_w,
-        h: cap_h,
-    };
-    let close_rect = Rect {
-        x: cap_x + half_w,
-        y: cap_y,
-        w: cap_w.saturating_sub(half_w),
-        h: cap_h,
-    };
-
-    let (fill_bg, border_col, div_col, fg_ink, alpha) = if dark {
-        (0x001E_2128u32, 0x004A_4F5C, 0x004A_4F5C, 0x00FF_FFFF, 224u32)
-    } else {
-        (0x00FF_FFFFu32, 0x00D4_D8E0, 0x00D4_D8E0, 0x0019_1919, 244u32)
-    };
-
-    fill_glass_rect(
-        pix,
-        pitch,
-        w,
-        h,
-        rect,
-        cap_h / 2,
-        fill_bg,
-        fill_bg,
-        border_col,
-        border_col,
-        alpha,
-        None,
-    );
-
-    // Center vertical hairline divider
-    let div_h = ((cap_h as f32) * 0.52).round().max(22.0) as i32;
-    let div_y = (cap_y + (cap_h.saturating_sub(div_h as usize)) / 2) as i32;
-    let div_w = (2.2 * sf).round().max(1.0) as i32;
-    fill_rect(
-        pix,
-        pitch,
-        w,
-        h,
-        (cap_x + half_w) as i32,
-        div_y,
-        div_w,
-        div_h,
-        div_col,
-    );
-
-    let cy = cap_y as f32 + cap_h as f32 * 0.5;
-
-    // Left half: WeChat 3-dot rhythm `• ● •` (1:1 scaled for 236×82 capsule)
-    let left_cx = cap_x as f32 + half_w as f32 * 0.52;
-    let dot_gap = 19.0 * sf;
-    fill_circle_aa(pix, pitch, w, h, left_cx - dot_gap, cy, 4.5 * sf, fg_ink, 255);
-    fill_circle_aa(pix, pitch, w, h, left_cx, cy, 6.6 * sf, fg_ink, 255);
-    fill_circle_aa(pix, pitch, w, h, left_cx + dot_gap, cy, 4.5 * sf, fg_ink, 255);
-
-    // Right half: WeChat concentric target close icon `◉` (crisp 41px outer diameter)
-    let right_cx = (cap_x + half_w) as f32 + (cap_w - half_w) as f32 * 0.48;
-    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 20.5 * sf, fg_ink, 255);
-    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 15.4 * sf, fill_bg, 255);
-    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 7.2 * sf, fg_ink, 255);
-
-    CapsuleGeom {
-        rect,
-        menu_rect,
-        close_rect,
-    }
-}
+pub use crate::chrome::top_bar_height;
+pub use crate::diting_ipc::resolve_diting_socket;
 
 /// Side-effect actions requested by the Web Desktop surface for `main.rs` to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,286 +57,39 @@ pub struct InboundAlert {
     pub show_toast: bool,
 }
 
-#[derive(Debug, Clone)]
-struct PendingHostCall {
-    session: String,
-    id: Value,
-    method: String,
-    params: Value,
-}
-
-#[derive(Debug, Clone)]
-struct AsyncHostReply {
-    session: String,
-    id: Value,
-    ok: bool,
-    payload: Value,
-}
-
-#[derive(Debug, Default)]
-struct SurfaceShared {
-    active: bool,
-    fullscreen: bool,
-    session: String,
-    title: String,
-    shm_path: Option<PathBuf>,
-    width: usize,
-    height: usize,
-    stride: usize,
-    pixels: Vec<u32>,
-    /// True once at least one `frame_ready` has populated `pixels` (prevents black-frame flash
-    /// between `open_surface`/`opened` and the first painted frame).
-    has_frame: bool,
-    dirty: bool,
-    toast: Option<(String, Instant)>,
-    last_error: Option<String>,
-    pending_calls: Vec<PendingHostCall>,
-    /// Set when an `app-*` surface requests close so `poll_with_host` returns cleanly to Home.
-    app_closed_by_page: bool,
-    /// Set when `session == "home"` itself errors/disconnects so we stay on Safe Shell.
-    home_crashed: bool,
-    /// True while a `<input>` / `<textarea>` inside the active `diting` surface holds focus.
-    ime_active: bool,
-    ime_value: String,
-    ime_preedit: String,
-    ime_input_type: String,
-}
-
-/// Non-blocking Unix self-pipe used by `reader_loop` and async RPC worker threads
-/// to wake `aginx-term`'s main `libc::poll()` loop in <1ms instead of waiting for
-/// the idle poll timeout.
-struct WakePipe {
-    read_fd: RawFd,
-    write_fd: RawFd,
-}
-
-impl WakePipe {
-    fn new() -> Option<Self> {
-        let mut fds = [-1 as libc::c_int; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        for &fd in &fds {
-            unsafe {
-                let fl = libc::fcntl(fd, libc::F_GETFL);
-                if fl >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-                }
-                let fdfl = libc::fcntl(fd, libc::F_GETFD);
-                if fdfl >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, fdfl | libc::FD_CLOEXEC);
-                }
-            }
-        }
-        Some(Self {
-            read_fd: fds[0],
-            write_fd: fds[1],
-        })
-    }
-
-    fn read_fd(&self) -> RawFd {
-        self.read_fd
-    }
-
-    fn notify(&self) {
-        let byte: u8 = 1;
-        let _ = unsafe {
-            libc::write(
-                self.write_fd,
-                &byte as *const u8 as *const libc::c_void,
-                1,
-            )
-        };
-    }
-
-    fn drain(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            let n = unsafe {
-                libc::read(
-                    self.read_fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-        }
-    }
-}
-
-impl Drop for WakePipe {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.read_fd);
-            libc::close(self.write_fd);
-        }
-    }
-}
-
-fn notify_wake(wake: &Option<Arc<WakePipe>>) {
-    if let Some(w) = wake {
-        w.notify();
-    }
-}
-
-/// Persistent read-only `mmap` over `diting`'s XRGB8888 SHM file.
-/// Eliminates per-frame `open()` + up to 4,418 `seek()`/`read()` syscalls and heap allocations.
-struct ShmMapping {
-    path: PathBuf,
-    ino: u64,
-    ptr: *const u8,
-    len: usize,
-}
-
-impl ShmMapping {
-    fn open(path: &Path, min_bytes: usize) -> std::io::Result<Self> {
-        if min_bytes == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "empty shm mapping",
-            ));
-        }
-        let file = File::open(path)?;
-        let meta = file.metadata()?;
-        let len = usize::try_from(meta.len()).unwrap_or(0);
-        if len < min_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!("shm too small: {len} < {min_bytes}"),
-            ));
-        }
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED || ptr.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self {
-            path: path.to_path_buf(),
-            ino: meta.ino(),
-            ptr: ptr as *const u8,
-            len,
-        })
-    }
-
-    fn matches(&self, path: &Path, min_bytes: usize) -> bool {
-        if self.path != path || self.len < min_bytes {
-            return false;
-        }
-        std::fs::metadata(path)
-            .map(|m| m.ino() == self.ino && (m.len() as usize) >= min_bytes)
-            .unwrap_or(false)
-    }
-
-    fn copy_rects_into(
-        &self,
-        width: usize,
-        height: usize,
-        stride: usize,
-        dirty_rects: &[(usize, usize, usize, usize)],
-        dst: &mut [u32],
-    ) -> std::io::Result<()> {
-        let min_bytes = height
-            .checked_mul(stride)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "size overflow"))?;
-        if self.len < min_bytes || dst.len() < width.saturating_mul(height) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "shm mapping or dst buffer too small",
-            ));
-        }
-        let raw_all = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
-        let full = [(0, 0, width, height)];
-        let rects: &[(usize, usize, usize, usize)] = if dirty_rects.is_empty() {
-            &full
-        } else {
-            dirty_rects
-        };
-        for &(dx, dy, dw, dh) in rects {
-            let x0 = dx.min(width);
-            let y0 = dy.min(height);
-            let x1 = dx.saturating_add(dw).min(width);
-            let y1 = dy.saturating_add(dh).min(height);
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
-            let row_px = x1 - x0;
-            let row_bytes = row_px * 4;
-            for y in y0..y1 {
-                let src_off = y * stride + x0 * 4;
-                if src_off + row_bytes > raw_all.len() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "shm row out of bounds",
-                    ));
-                }
-                let src_row = &raw_all[src_off..src_off + row_bytes];
-                let dst_off = y * width + x0;
-                let dst_slice = &mut dst[dst_off..dst_off + row_px];
-                let (chunks, _) = src_row.as_chunks::<4>();
-                for (d, c) in dst_slice.iter_mut().zip(chunks.iter()) {
-                    *d = u32::from_le_bytes(*c) & 0x00FF_FFFF;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for ShmMapping {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() && self.len > 0 {
-            unsafe {
-                libc::munmap(self.ptr as *mut libc::c_void, self.len);
-            }
-        }
-    }
-}
-
 /// Non-blocking UDS + XRGB8888 shm compositor client embedded in `aginx-term`.
 pub struct DitingHost {
     socket_path: PathBuf,
     writer: Option<UnixStream>,
-    shared: Arc<Mutex<SurfaceShared>>,
-    async_replies: Arc<Mutex<Vec<AsyncHostReply>>>,
-    wake: Option<Arc<WakePipe>>,
+    pub(crate) shared: Arc<Mutex<SurfaceShared>>,
+    pub(crate) async_replies: Arc<Mutex<Vec<AsyncHostReply>>>,
+    pub(crate) wake: Option<Arc<WakePipe>>,
     capsule: CapsuleGeom,
     mini_menu_open: bool,
-    menu_reload_rect: Rect,
-    menu_close_rect: Rect,
-    menu_cancel_rect: Rect,
+    mini_menu_rects: MiniMenuRects,
     touch_in_content: bool,
     home_swipe_start: Option<(usize, usize)>,
     home_swipe_cur: (usize, usize),
     home_swipe_fired: bool,
     active_entry: Option<PathBuf>,
     active_entry_mtime: Option<SystemTime>,
-    active_state_path: Option<PathBuf>,
+    pub(crate) active_state_path: Option<PathBuf>,
     last_reload_check: Instant,
-    home_html_dismissed: bool,
-    return_to_home_pending: bool,
+    pub(crate) home_html_dismissed: bool,
+    pub(crate) return_to_home_pending: bool,
     last_home_probe: Instant,
     last_theme_accent: String,
     last_theme_mode: String,
-    last_pushed_sys: Option<Value>,
-    last_pushed_apps: Option<Vec<Value>>,
+    pub(crate) last_pushed_sys: Option<Value>,
+    pub(crate) last_pushed_apps: Option<Vec<Value>>,
     last_apps_scan: Instant,
     last_jianmu_watch: Instant,
     last_jianmu_stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
     last_vault_watch: Instant,
     last_vault_stamp: Option<SystemTime>,
     last_unread_check: Instant,
-    last_unread_stamp: (Option<SystemTime>, Option<SystemTime>),
-    cached_unread: usize,
+    pub(crate) last_unread_stamp: (Option<SystemTime>, Option<SystemTime>),
+    pub(crate) cached_unread: usize,
     last_alerted_msg_id: Option<String>,
     pending_alert: Option<InboundAlert>,
 }
@@ -633,9 +104,7 @@ impl DitingHost {
             wake: WakePipe::new().map(Arc::new),
             capsule: CapsuleGeom::default(),
             mini_menu_open: false,
-            menu_reload_rect: Rect::default(),
-            menu_close_rect: Rect::default(),
-            menu_cancel_rect: Rect::default(),
+            mini_menu_rects: MiniMenuRects::default(),
             touch_in_content: false,
             home_swipe_start: None,
             home_swipe_cur: (0, 0),
@@ -693,7 +162,10 @@ impl DitingHost {
     }
 
     pub fn is_fullscreen(&self) -> bool {
-        self.shared.lock().map(|s| s.active && s.fullscreen).unwrap_or(false)
+        self.shared
+            .lock()
+            .map(|s| s.active && s.fullscreen)
+            .unwrap_or(false)
     }
 
     pub fn ime_active(&self) -> bool {
@@ -765,15 +237,15 @@ impl DitingHost {
     /// Dismiss the overlaid system keyboard locally (e.g. user tapped `∨` / `ESC` or submitted).
     pub fn clear_ime(&mut self) {
         let mut notify_sess: Option<String> = None;
-        if let Ok(mut st) = self.shared.lock() {
-            if st.ime_active {
-                st.ime_active = false;
-                st.ime_value.clear();
-                st.ime_preedit.clear();
-                st.dirty = true;
-                if st.active && !st.session.is_empty() {
-                    notify_sess = Some(st.session.clone());
-                }
+        if let Ok(mut st) = self.shared.lock()
+            && st.ime_active
+        {
+            st.ime_active = false;
+            st.ime_value.clear();
+            st.ime_preedit.clear();
+            st.dirty = true;
+            if st.active && !st.session.is_empty() {
+                notify_sess = Some(st.session.clone());
             }
         }
         if let Some(sess) = notify_sess {
@@ -839,8 +311,7 @@ impl DitingHost {
         self.return_to_home_pending = true;
     }
 
-    /// True only when `home` explicitly crashed or was dismissed into Safe Shell fallback —
-    /// prevents transient TUI-exit or boot ticks from flashing the legacy native shell.
+    /// True only when `home` explicitly crashed or was dismissed into Safe Shell fallback.
     pub fn is_fallback_shell(&self) -> bool {
         self.home_html_dismissed
     }
@@ -859,7 +330,6 @@ impl DitingHost {
         self.last_apps_scan = Instant::now() - Duration::from_secs(10);
     }
 
-    /// Lightweight poll (used by standalone tests without a full `PhoneShellRuntime`).
     #[cfg(test)]
     pub fn poll(
         &mut self,
@@ -872,9 +342,6 @@ impl DitingHost {
             .0
     }
 
-    /// Full host poll wired into `aginx-term`'s event loop: serves `window.baize` RPC calls,
-    /// pushes live `sys_update` + `apps_changed` events on change (0% idle CPU), consumes
-    /// `/home/ui/.open_app`, and returns side-effect actions (`VoiceHold`, `ScanInstall`).
     #[allow(clippy::too_many_arguments)]
     pub fn poll_with_host(
         &mut self,
@@ -924,11 +391,11 @@ impl DitingHost {
                 st.dirty = false;
                 changed = true;
             }
-            if let Some((_, exp)) = &st.toast {
-                if Instant::now() >= *exp {
-                    st.toast = None;
-                    changed = true;
-                }
+            if let Some((_, exp)) = &st.toast
+                && Instant::now() >= *exp
+            {
+                st.toast = None;
+                changed = true;
             }
             active_now = st.active;
             cur_session = st.session.clone();
@@ -954,7 +421,6 @@ impl DitingHost {
             self.home_html_dismissed = false;
         }
 
-        // Drain async background `host_reply` completions (e.g. `ask` from mini-apps)
         let pending_async: Vec<AsyncHostReply> = self
             .async_replies
             .lock()
@@ -967,7 +433,6 @@ impl DitingHost {
             }
         }
 
-        // Process inbound `window.__ditingHost.call(...)` RPCs from the active surface
         for call in calls {
             if !active_now || call.session != cur_session {
                 continue;
@@ -1002,8 +467,7 @@ impl DitingHost {
             }
         }
 
-        // Consume atomic app open/close requests emitted by `aginx-agent` (`ui_write`),
-        // QR app installer, or 0-LLM voice fast-path (`/home/ui/.open_app`).
+        // Consume atomic app open/close requests (`/home/ui/.open_app`)
         let open_sig = home_dir.join("ui/.open_app");
         if open_sig.exists() {
             let claimed = home_dir.join("ui/.open_app.reading");
@@ -1011,11 +475,11 @@ impl DitingHost {
                 let raw = std::fs::read_to_string(&claimed).ok();
                 let _ = std::fs::remove_file(&claimed);
                 if let Some(v) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-                    if let Some(toast_msg) = v.get("toast").and_then(|s| s.as_str()) {
-                        if !toast_msg.trim().is_empty() {
-                            self.show_toast(toast_msg);
-                            changed = true;
-                        }
+                    if let Some(toast_msg) = v.get("toast").and_then(|s| s.as_str())
+                        && !toast_msg.trim().is_empty()
+                    {
+                        self.show_toast(toast_msg);
+                        changed = true;
                     }
                     if v.get("refresh_apps").and_then(|b| b.as_bool()) == Some(true) {
                         self.invalidate_apps_cache();
@@ -1036,47 +500,43 @@ impl DitingHost {
                             }
                             changed = true;
                         }
-                    } else if let Some(app_id) = v.get("app").and_then(|s| s.as_str()).map(str::trim)
+                    } else if let Some(app_id) =
+                        v.get("app").and_then(|s| s.as_str()).map(str::trim)
+                        && !app_id.is_empty()
                     {
-                        if !app_id.is_empty() {
-                            let title = v
-                                .get("title")
-                                .and_then(|s| s.as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or(app_id);
-                            if let Some(tui_res) = try_prepare_tui_app(app_id, title, home_dir) {
-                                match tui_res {
-                                    Ok(act) => {
-                                        // Suppress auto-reattach of fullscreen `home` at the bottom of
-                                        // `poll_core` while the native TUI owns the panel; `main.rs`
-                                        // calls `diting.resume_home()` when exiting the TUI.
-                                        self.home_html_dismissed = true;
-                                        self.return_to_home_pending = false;
-                                        self.close();
-                                        active_now = false;
-                                        cur_session.clear();
-                                        self.invalidate_apps_cache();
-                                        actions.push(act);
-                                        changed = true;
-                                    }
-                                    Err(e) => {
-                                        eprintln!("aginx-term: .open_app TUI '{app_id}' failed: {e}");
-                                        self.show_toast(e);
-                                        changed = true;
-                                    }
+                        let title = v
+                            .get("title")
+                            .and_then(|s| s.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(app_id);
+                        if let Some(tui_res) = try_prepare_tui_app(app_id, title, home_dir) {
+                            match tui_res {
+                                Ok(act) => {
+                                    self.home_html_dismissed = true;
+                                    self.return_to_home_pending = false;
+                                    self.close();
+                                    active_now = false;
+                                    cur_session.clear();
+                                    self.invalidate_apps_cache();
+                                    actions.push(act);
+                                    changed = true;
                                 }
-                            } else {
-                                match self.open_app(app_id, title, home_dir, screen_w, screen_h, cfg)
-                                {
-                                    Ok(()) => {
-                                        active_now = true;
-                                        cur_session = format!("app-{app_id}");
-                                        self.invalidate_apps_cache();
-                                        changed = true;
-                                    }
-                                    Err(e) => {
-                                        eprintln!("aginx-term: .open_app '{app_id}' failed: {e}");
-                                    }
+                                Err(e) => {
+                                    eprintln!("aginx-term: .open_app TUI '{app_id}' failed: {e}");
+                                    self.show_toast(e);
+                                    changed = true;
+                                }
+                            }
+                        } else {
+                            match self.open_app(app_id, title, home_dir, screen_w, screen_h, cfg) {
+                                Ok(()) => {
+                                    active_now = true;
+                                    cur_session = format!("app-{app_id}");
+                                    self.invalidate_apps_cache();
+                                    changed = true;
+                                }
+                                Err(e) => {
+                                    eprintln!("aginx-term: .open_app '{app_id}' failed: {e}");
                                 }
                             }
                         }
@@ -1085,7 +545,7 @@ impl DitingHost {
             }
         }
 
-        // Auto hot-reload currently open surface if its `index.html` was updated on disk
+        // Auto hot-reload active surface when `index.html` changes on disk
         if active_now && self.last_reload_check.elapsed() >= Duration::from_millis(600) {
             self.last_reload_check = Instant::now();
             if let Some(ref p) = self.active_entry {
@@ -1098,7 +558,6 @@ impl DitingHost {
             }
         }
 
-        // Propagate live theme hot-reloads to active `diting` surface per contract §1.2
         if active_now
             && (cfg.theme.accent != self.last_theme_accent || cfg.theme.mode != self.last_theme_mode)
         {
@@ -1116,13 +575,13 @@ impl DitingHost {
                 .ok();
             let cur_stamp = (seq_mt, chats_mt);
             if cur_stamp != self.last_unread_stamp {
-                let first_init = self.last_unread_stamp == (None, None) && self.last_alerted_msg_id.is_none();
+                let first_init =
+                    self.last_unread_stamp == (None, None) && self.last_alerted_msg_id.is_none();
                 self.last_unread_stamp = cur_stamp;
                 let (unread, latest_ext) = crate::jianmu_host::unread_and_latest_external(home_dir);
                 self.cached_unread = unread;
                 if let Some(m) = latest_ext {
                     if first_init {
-                        // Seed baseline on boot without chiming for historical messages
                         self.last_alerted_msg_id = Some(m.id);
                     } else if self.last_alerted_msg_id.as_deref() != Some(m.id.as_str()) {
                         self.last_alerted_msg_id = Some(m.id.clone());
@@ -1166,7 +625,7 @@ impl DitingHost {
             }
         }
 
-        // Zero-idle-CPU live push for 建木 (`app-jianmu`): watch `/home/jianmu/.seq` + QR login + WeChat bindings
+        // Live push for 建木 (`app-jianmu`)
         if active_now
             && cur_session == "app-jianmu"
             && self.last_jianmu_watch.elapsed() >= Duration::from_millis(350)
@@ -1184,7 +643,7 @@ impl DitingHost {
             }
         }
 
-        // Zero-idle-CPU live directory mtime watch for 相册 (`app-photos`) and 文件 (`app-files`)
+        // Live directory mtime watch for 相册 (`app-photos`) and 文件 (`app-files`)
         if active_now
             && (cur_session == "app-photos" || cur_session == "app-files")
             && self.last_vault_watch.elapsed() >= Duration::from_millis(500)
@@ -1218,7 +677,6 @@ impl DitingHost {
             self.last_home_probe = Instant::now();
             let home_entry = home_dir.join("ui/home/index.html");
             if home_entry.is_file() && self.socket_path.exists() {
-                // `app_root = /home/ui` so `/home/ui/home/index.html` can load `../tokens.css` inside sandbox!
                 let app_root = home_dir.join("ui");
                 let state_path = home_dir.join("ui/home/state.json");
                 if self
@@ -1244,934 +702,6 @@ impl DitingHost {
             self.writer = None;
         }
         (changed, actions)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_host_call(
-        &mut self,
-        call: PendingHostCall,
-        home_dir: &Path,
-        screen_w: usize,
-        screen_h: usize,
-        cfg: &PhoneUiConfig,
-        phone_shell: Option<&mut PhoneShellRuntime>,
-        time: &str,
-        date: &str,
-        boot_net_ok: bool,
-    ) -> (bool, Option<HostAction>, bool, bool) {
-        match call.method.as_str() {
-            "sys" => {
-                let mut snap = match phone_shell {
-                    Some(ps) => ps.web_sys_snapshot(time, date, boot_net_ok),
-                    None => json!({
-                        "time": time,
-                        "date": date,
-                        "net": boot_net_ok,
-                        "persona_label": cfg.theme.title,
-                        "wake_word": cfg.theme.title,
-                        "voice_state": "standby",
-                        "voice_mode": "wake",
-                        "busy": false,
-                    }),
-                };
-                if let Some(obj) = snap.as_object_mut() {
-                    obj.insert("jianmu_unread".into(), json!(self.cached_unread));
-                }
-                self.last_pushed_sys = Some(snap.clone());
-                let _ = self.send_host_reply(&call.session, &call.id, true, snap);
-                (false, None, false, false)
-            }
-            "list_apps" => {
-                let apps = discover_apps(home_dir);
-                self.last_pushed_apps = Some(apps.clone());
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "apps": apps }));
-                (false, None, false, false)
-            }
-            "open_app" => {
-                let id = call
-                    .params
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                let title = call
-                    .params
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(id);
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                if let Some(tui_res) = try_prepare_tui_app(id, title, home_dir) {
-                    match tui_res {
-                        Ok(act) => {
-                            self.home_html_dismissed = true;
-                            self.return_to_home_pending = false;
-                            self.close();
-                            return (true, Some(act), true, false);
-                        }
-                        Err(e) => {
-                            self.show_toast(e);
-                            return (true, None, false, false);
-                        }
-                    }
-                }
-                match self.open_app(id, title, home_dir, screen_w, screen_h, cfg) {
-                    Ok(()) => (true, None, false, true),
-                    Err(e) => {
-                        self.show_toast(e);
-                        (true, None, false, false)
-                    }
-                }
-            }
-            "delete_app" => {
-                let id = call
-                    .params
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                match delete_app_jailed(home_dir, id) {
-                    Ok(apps) => {
-                        self.last_pushed_apps = Some(apps.clone());
-                        if let Some(ps) = phone_shell {
-                            ps.reload_ui_config();
-                        }
-                        let _ = self.send_host_reply(
-                            &call.session,
-                            &call.id,
-                            true,
-                            json!({ "ok": true, "apps": apps }),
-                        );
-                        (true, None, false, false)
-                    }
-                    Err(err) => {
-                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(err));
-                        (false, None, false, false)
-                    }
-                }
-            }
-            "ask" => {
-                let prompt = call
-                    .params
-                    .get("prompt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if prompt.is_empty() {
-                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("empty prompt"));
-                    return (false, None, false, false);
-                }
-                if call.session == "home" {
-                    if let Some(ps) = phone_shell {
-                        ps.trigger_voice_prompt(&prompt);
-                    }
-                    let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                    (true, None, false, false)
-                } else {
-                    // Mini-app `window.baize.ask(...)` (e.g. Sudoku "问白泽"): run non-blocking on worker
-                    // thread against `aginx-agent.sock` and deliver `{ reply }` via `host_reply`.
-                    let sock = phone_shell
-                        .map(|ps| ps.socket_path.clone())
-                        .unwrap_or_else(|| PathBuf::from("/run/aginx-agent.sock"));
-                    let replies = Arc::clone(&self.async_replies);
-                    let wake = self.wake.clone();
-                    let sess = call.session.clone();
-                    let req_id = call.id.clone();
-                    std::thread::spawn(move || {
-                        let res = send_agent_prompt(
-                            &sock,
-                            "baize",
-                            "phone-app",
-                            &prompt,
-                            Duration::from_secs(120),
-                            |_| {},
-                        );
-                        let rep = match res {
-                            Ok(reply) => AsyncHostReply {
-                                session: sess,
-                                id: req_id,
-                                ok: true,
-                                payload: json!({ "reply": reply.reply }),
-                            },
-                            Err(e) => AsyncHostReply {
-                                session: sess,
-                                id: req_id,
-                                ok: false,
-                                payload: json!(e),
-                            },
-                        };
-                        if let Ok(mut q) = replies.lock() {
-                            q.push(rep);
-                        }
-                        notify_wake(&wake);
-                    });
-                    (false, None, false, false)
-                }
-            }
-            "dismiss_reply" => {
-                if let Some(ps) = phone_shell {
-                    ps.dismiss_reply();
-                }
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                (true, None, false, false)
-            }
-            "voice_hold" => {
-                let active = call
-                    .params
-                    .get("active")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                (true, Some(HostAction::VoiceHold(active)), false, false)
-            }
-            "toggle_dictation" => {
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                (true, Some(HostAction::ToggleDictation), false, false)
-            }
-            "dismiss_ime" => {
-                self.clear_ime();
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                (true, None, false, false)
-            }
-            "scan_install" => {
-                let return_app = if call.session == "app-jianmu" {
-                    Some(("jianmu".to_string(), "建木".to_string()))
-                } else if call.session == "app-camera" {
-                    Some(("camera".to_string(), "相机".to_string()))
-                } else {
-                    None
-                };
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                (true, Some(HostAction::ScanInstall { return_app }), false, false)
-            }
-            "open_safe_shell" => {
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                self.home_html_dismissed = true;
-                self.return_to_home_pending = false;
-                self.close();
-                (true, None, true, false)
-            }
-            "storage_get" => {
-                let key = call
-                    .params
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let val = self
-                    .active_state_path
-                    .as_deref()
-                    .and_then(|p| read_state_map(p).remove(key))
-                    .unwrap_or(Value::Null);
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "value": val }));
-                (false, None, false, false)
-            }
-            "storage_set" => {
-                let key = call
-                    .params
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let value = call.params.get("value").cloned().unwrap_or(Value::Null);
-                if let Some(ref p) = self.active_state_path {
-                    let mut map = read_state_map(p);
-                    if value.is_null() {
-                        map.remove(&key);
-                    } else {
-                        map.insert(key, value);
-                    }
-                    let _ = write_state_map(p, &map);
-                }
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                (false, None, false, false)
-            }
-            "jianmu_overview"
-            | "jianmu_my_card"
-            | "jianmu_qr_state"
-            | "jianmu_channel_code"
-            | "jianmu_set_peer_mode"
-            | "jianmu_messages"
-            | "jianmu_send"
-            | "jianmu_weixin_login"
-            | "jianmu_set_auto_reply"
-            | "jianmu_set_contact"
-            | "jianmu_remove_contact"
-            | "jianmu_mark_read"
-            | "jianmu_set_profile"
-            | "jianmu_draft_reply"
-            | "jianmu_add_peer"
-            | "jianmu_delete_peer"
-            | "jianmu_save_to_photos"
-            | "jianmu_save_to_files"
-            | "jianmu_chat_media"
-            | "jianmu_clear_chat"
-            | "camera_start"
-            | "camera_frame"
-            | "camera_focus"
-            | "camera_capture"
-            | "camera_stop"
-            | "photos_list"
-            | "files_list"
-            | "media_read"
-            | "file_preview"
-            | "file_delete" => {
-                if !crate::jianmu_host::is_system_session(&call.session) {
-                    let _ = self.send_host_reply(
-                        &call.session,
-                        &call.id,
-                        false,
-                        json!("权限拒绝：仅系统内置应用可访问建木、相册与文件"),
-                    );
-                    return (false, None, false, false);
-                }
-                match call.method.as_str() {
-                    "jianmu_overview" => {
-                        let def_nick = phone_shell
-                            .as_deref()
-                            .and_then(|ps| ps.voice_status.as_ref().map(|v| v.wake_word.as_str()))
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&cfg.theme.title);
-                        let ov = crate::jianmu_host::jianmu_overview(home_dir, def_nick);
-                        let _ = self.send_host_reply(&call.session, &call.id, true, ov);
-                    }
-                    "jianmu_my_card" => {
-                        let def_nick = phone_shell
-                            .as_deref()
-                            .and_then(|ps| ps.voice_status.as_ref().map(|v| v.wake_word.as_str()))
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&cfg.theme.title);
-                        let card = crate::jianmu_host::jianmu_my_card(home_dir, def_nick);
-                        let _ = self.send_host_reply(&call.session, &call.id, true, card);
-                    }
-                    "jianmu_qr_state" => {
-                        let qs = crate::jianmu_host::jianmu_qr_state();
-                        let _ = self.send_host_reply(&call.session, &call.id, true, qs);
-                    }
-                    "jianmu_channel_code" => {
-                        let def_nick = phone_shell
-                            .as_deref()
-                            .and_then(|ps| ps.voice_status.as_ref().map(|v| v.wake_word.as_str()))
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&cfg.theme.title);
-                        let cid = call
-                            .params
-                            .get("channel_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("weixin");
-                        let start = call
-                            .params
-                            .get("start_login")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        match crate::jianmu_host::jianmu_channel_code(home_dir, def_nick, cid, start) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_set_peer_mode" => {
-                        let id = call.params.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        let mode = call.params.get("mode").and_then(|v| v.as_str()).unwrap_or("agent_proxy");
-                        match crate::jianmu_host::set_peer_mode_rpc(home_dir, id, mode) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_messages" => {
-                        let tid = call
-                            .params
-                            .get("thread_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(baize_common::jianmu::THREAD_SELF_BAIZE);
-                        let lim = call
-                            .params
-                            .get("limit")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(80) as usize;
-                        let out = crate::jianmu_host::jianmu_messages_json(home_dir, tid, lim);
-                        let _ = self.send_host_reply(&call.session, &call.id, true, out);
-                    }
-                    "jianmu_send" => {
-                        let tid = call
-                            .params
-                            .get("thread_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let text = call
-                            .params
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let media_path = call
-                            .params
-                            .get("media_path")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .filter(|s| !s.trim().is_empty());
-                        let kind_hint = call
-                            .params
-                            .get("kind")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .filter(|s| !s.trim().is_empty());
-                        let sock = phone_shell
-                            .map(|ps| ps.socket_path.clone())
-                            .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
-                        let home_owned = home_dir.to_path_buf();
-                        let replies = Arc::clone(&self.async_replies);
-                        let wake = self.wake.clone();
-                        let sess = call.session.clone();
-                        let req_id = call.id.clone();
-                        std::thread::spawn(move || {
-                            let res = crate::jianmu_host::jianmu_send_blocking(
-                                &home_owned,
-                                &sock,
-                                &tid,
-                                &text,
-                                media_path.as_deref(),
-                                kind_hint.as_deref(),
-                            );
-                            let rep = match res {
-                                Ok(v) => AsyncHostReply {
-                                    session: sess,
-                                    id: req_id,
-                                    ok: true,
-                                    payload: v,
-                                },
-                                Err(e) => AsyncHostReply {
-                                    session: sess,
-                                    id: req_id,
-                                    ok: false,
-                                    payload: json!(e),
-                                },
-                            };
-                            if let Ok(mut q) = replies.lock() {
-                                q.push(rep);
-                            }
-                            notify_wake(&wake);
-                        });
-                    }
-                    "jianmu_weixin_login" => {
-                        match crate::jianmu_host::start_channel_qr_login("weixin") {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_set_auto_reply" => {
-                        let enabled = call
-                            .params
-                            .get("enabled")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true);
-                        match crate::jianmu_host::set_auto_reply(home_dir, enabled) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_set_contact" => {
-                        let cid = call.params.get("channel_id").and_then(|v| v.as_str()).unwrap_or("weixin");
-                        let uid = call.params.get("uid").and_then(|v| v.as_str()).unwrap_or("");
-                        let alias = call.params.get("alias").and_then(|v| v.as_str()).unwrap_or("");
-                        let mode = call.params.get("mode").and_then(|v| v.as_str()).unwrap_or("direct");
-                        let note = call.params.get("note").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::jianmu_host::set_channel_contact_rpc(home_dir, cid, uid, alias, mode, note) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_remove_contact" => {
-                        let cid = call.params.get("channel_id").and_then(|v| v.as_str()).unwrap_or("weixin");
-                        let uid = call.params.get("uid").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::jianmu_host::remove_channel_contact_rpc(home_dir, cid, uid) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_mark_read" => {
-                        let tid = call.params.get("thread_id").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::jianmu_host::mark_read_rpc(home_dir, tid) {
-                            Ok(v) => {
-                                self.last_unread_stamp = (None, None);
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_set_profile" => {
-                        let nick = call.params.get("nickname").and_then(|v| v.as_str());
-                        let snd = call.params.get("notify_sound").and_then(|v| v.as_bool());
-                        match crate::jianmu_host::set_profile_rpc(home_dir, nick, snd) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_draft_reply" => {
-                        let tid = call
-                            .params
-                            .get("thread_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let sock = phone_shell
-                            .map(|ps| ps.socket_path.clone())
-                            .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
-                        let home_owned = home_dir.to_path_buf();
-                        let replies = Arc::clone(&self.async_replies);
-                        let wake = self.wake.clone();
-                        let sess = call.session.clone();
-                        let req_id = call.id.clone();
-                        std::thread::spawn(move || {
-                            let res = crate::jianmu_host::draft_reply_blocking(&home_owned, &sock, &tid);
-                            let rep = match res {
-                                Ok(v) => AsyncHostReply {
-                                    session: sess,
-                                    id: req_id,
-                                    ok: true,
-                                    payload: v,
-                                },
-                                Err(e) => AsyncHostReply {
-                                    session: sess,
-                                    id: req_id,
-                                    ok: false,
-                                    payload: json!(e),
-                                },
-                            };
-                            if let Ok(mut q) = replies.lock() {
-                                q.push(rep);
-                            }
-                            notify_wake(&wake);
-                        });
-                    }
-                    "jianmu_add_peer" => {
-                        let name = call.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let uri = call.params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-                        let mode = call.params.get("mode").and_then(|v| v.as_str()).unwrap_or("direct");
-                        let note = call.params.get("note").and_then(|v| v.as_str()).unwrap_or("");
-                        match baize_common::jianmu::add_peer(home_dir, name, uri, mode, note) {
-                            Ok(peer) => {
-                                let _ = self.send_host_reply(
-                                    &call.session,
-                                    &call.id,
-                                    true,
-                                    json!({ "ok": true, "peer": peer }),
-                                );
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_delete_peer" => {
-                        let id = call.params.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        match baize_common::jianmu::delete_peer(home_dir, id) {
-                            Ok(()) => {
-                                let _ = self.send_host_reply(
-                                    &call.session,
-                                    &call.id,
-                                    true,
-                                    json!({ "ok": true }),
-                                );
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_save_to_photos" => {
-                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::jianmu_host::save_to_photos_rpc(home_dir, p) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_save_to_files" => {
-                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::jianmu_host::save_to_files_rpc(home_dir, p) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "jianmu_chat_media" => {
-                        let tid = call
-                            .params
-                            .get("thread_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let v = crate::jianmu_host::chat_media_rpc(home_dir, tid);
-                        let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                    }
-                    "jianmu_clear_chat" => {
-                        let tid = call
-                            .params
-                            .get("thread_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        match crate::jianmu_host::clear_chat_rpc(home_dir, tid) {
-                            Ok(v) => {
-                                self.last_unread_stamp = (None, None);
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "camera_start" => {
-                        let lens = call.params.get("lens").and_then(|v| v.as_str()).unwrap_or("rear");
-                        match crate::camera_host::camera_start(lens) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "camera_frame" => {
-                        let since = call.params.get("since_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let v = crate::camera_host::camera_frame(since);
-                        let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                    }
-                    "camera_focus" => {
-                        let nx = call.params.get("x").and_then(|v| v.as_f64());
-                        let ny = call.params.get("y").and_then(|v| v.as_f64());
-                        match crate::camera_host::camera_focus(nx, ny) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "camera_capture" => {
-                        match crate::camera_host::camera_capture(home_dir) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "camera_stop" => {
-                        crate::camera_host::camera_stop();
-                        let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                    }
-                    "photos_list" => {
-                        let photos = crate::media_host::list_photos(home_dir);
-                        let _ = self.send_host_reply(
-                            &call.session,
-                            &call.id,
-                            true,
-                            json!({ "photos": photos }),
-                        );
-                    }
-                    "files_list" => {
-                        let files = crate::media_host::list_files(home_dir);
-                        let _ = self.send_host_reply(
-                            &call.session,
-                            &call.id,
-                            true,
-                            json!({ "files": files }),
-                        );
-                    }
-                    "media_read" => {
-                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        let max_dim = call
-                            .params
-                            .get("max_dim")
-                            .and_then(|v| v.as_u64())
-                            .filter(|&d| d > 0)
-                            .map(|d| d as u32);
-                        let crop = call
-                            .params
-                            .get("crop")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        match crate::media_host::read_media_data_url(home_dir, p, max_dim, crop) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "file_preview" => {
-                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::media_host::preview_file(home_dir, p) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    "file_delete" => {
-                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::media_host::delete_jailed_file(home_dir, p) {
-                            Ok(v) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                            }
-                            Err(e) => {
-                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                (false, None, false, false)
-            }
-            "play_video" => {
-                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
-                    let _ = self.send_host_reply(
-                        &call.session,
-                        &call.id,
-                        false,
-                        json!("权限拒绝：仅系统相册、文件与建木可打开视频播放器"),
-                    );
-                    return (false, None, false, false);
-                }
-                let raw_path = call
-                    .params
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                match crate::media_host::resolve_jailed_file(home_dir, raw_path, true, true, true) {
-                    Ok(target) => {
-                        let name = target
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "视频".into());
-                        if !crate::media_player::is_video_filename(&name) {
-                            let _ = self.send_host_reply(
-                                &call.session,
-                                &call.id,
-                                false,
-                                json!("仅支持播放 MP4 / M4V / MOV 视频"),
-                            );
-                            return (false, None, false, false);
-                        }
-                        let title = call
-                            .params
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .unwrap_or(name);
-                        let return_app = match call.session.as_str() {
-                            "app-photos" => Some(("photos".to_string(), "相册".to_string())),
-                            "app-files" => Some(("files".to_string(), "文件".to_string())),
-                            "app-jianmu" => Some(("jianmu".to_string(), "建木".to_string())),
-                            _ => None,
-                        };
-                        let _ = self.send_host_reply(
-                            &call.session,
-                            &call.id,
-                            true,
-                            json!({ "ok": true }),
-                        );
-                        self.home_html_dismissed = true;
-                        self.return_to_home_pending = false;
-                        self.close();
-                        (
-                            true,
-                            Some(HostAction::OpenVideo {
-                                path: target,
-                                title,
-                                return_app,
-                            }),
-                            true,
-                            false,
-                        )
-                    }
-                    Err(e) => {
-                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                        (false, None, false, false)
-                    }
-                }
-            }
-            "audio_play" => {
-                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
-                    let _ = self.send_host_reply(
-                        &call.session,
-                        &call.id,
-                        false,
-                        json!("权限拒绝：仅系统应用可播放音频"),
-                    );
-                    return (false, None, false, false);
-                }
-                let raw_path = call
-                    .params
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                match crate::media_host::resolve_jailed_file(home_dir, raw_path, true, true, true) {
-                    Ok(target) => {
-                        let name = target
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "音频".into());
-                        if !crate::media_player::is_audio_filename(&name)
-                            && !crate::media_player::is_video_filename(&name)
-                        {
-                            let _ = self.send_host_reply(
-                                &call.session,
-                                &call.id,
-                                false,
-                                json!("不支持的音频格式"),
-                            );
-                            return (false, None, false, false);
-                        }
-                        let title = call
-                            .params
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&name);
-                        let st = crate::media_player::bg_audio_play(&target, title);
-                        let _ = self.send_host_reply(&call.session, &call.id, true, st);
-                        (true, None, false, false)
-                    }
-                    Err(e) => {
-                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                        (false, None, false, false)
-                    }
-                }
-            }
-            "audio_pause" => {
-                let paused = call
-                    .params
-                    .get("paused")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let st = crate::media_player::bg_audio_pause(paused);
-                let _ = self.send_host_reply(&call.session, &call.id, true, st);
-                (false, None, false, false)
-            }
-            "audio_stop" => {
-                crate::media_player::bg_audio_stop();
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "playing": false }));
-                (false, None, false, false)
-            }
-            "audio_status" => {
-                let st = crate::media_player::bg_audio_status();
-                let _ = self.send_host_reply(&call.session, &call.id, true, st);
-                (false, None, false, false)
-            }
-            "flow_snapshot" => {
-                let flow = call
-                    .params
-                    .get("flow")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                let allowed = call.session == "home" || call.session == format!("app-{flow}");
-                if !allowed {
-                    let _ = self.send_host_reply(
-                        &call.session,
-                        &call.id,
-                        false,
-                        json!("权限拒绝：跨小程序禁止读取其他 Flow 数据"),
-                    );
-                    return (false, None, false, false);
-                }
-                match flow_snapshot(home_dir, flow) {
-                    Ok(v) => {
-                        let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                    }
-                    Err(e) => {
-                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                    }
-                }
-                (false, None, false, false)
-            }
-            "research_toggle" => {
-                let name = call
-                    .params
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                let enabled = call
-                    .params
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if call.session != format!("app-{name}") {
-                    let _ = self.send_host_reply(
-                        &call.session,
-                        &call.id,
-                        false,
-                        json!("权限拒绝：仅对应研究小程序可启停该任务"),
-                    );
-                    return (false, None, false, false);
-                }
-                match toggle_research(home_dir, name, enabled) {
-                    Ok(v) => {
-                        let _ = self.send_host_reply(&call.session, &call.id, true, v);
-                    }
-                    Err(e) => {
-                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
-                    }
-                }
-                (true, None, false, false)
-            }
-            other => {
-                let _ = self.send_host_reply(
-                    &call.session,
-                    &call.id,
-                    false,
-                    json!(format!("unknown host_call method: {other}")),
-                );
-                (false, None, false, false)
-            }
-        }
     }
 
     /// Launch an on-demand sandboxed mini-program from `/home/ui/apps/<app_id>/index.html`
@@ -2307,15 +837,14 @@ impl DitingHost {
         let fullscreen = self.is_fullscreen();
         let bar_h = if fullscreen { 0 } else { top_bar_height(screen_h) };
 
-        // Native `• ● •` mini-menu bottom sheet intercepts touches while open
         if self.mini_menu_open {
             if phase == "down" {
                 self.touch_in_content = false;
-                if self.menu_reload_rect.contains(x, y) {
+                if self.mini_menu_rects.reload.contains(x, y) {
                     self.mini_menu_open = false;
                     self.send_reload();
                     self.show_toast("已重新加载");
-                } else if self.menu_close_rect.contains(x, y) {
+                } else if self.mini_menu_rects.close.contains(x, y) {
                     self.mini_menu_open = false;
                     self.close_current_app_to_home();
                 } else {
@@ -2344,8 +873,6 @@ impl DitingHost {
                 }
                 self.touch_in_content = true;
                 if fullscreen {
-                    // Track horizontal swipes anywhere above the bottom Dock so Page 0 <-> Page 1
-                    // flipping is 100% deterministic at the input-host layer.
                     let dock_guard = (screen_h * 11 / 100).clamp(180, 270);
                     if y < screen_h.saturating_sub(dock_guard) {
                         self.home_swipe_start = Some((x, y));
@@ -2379,7 +906,6 @@ impl DitingHost {
             }
             "up" | "cancel" => {
                 if !self.touch_in_content {
-                    // Ignore orphan lift from the launcher tap that just opened this surface.
                     return true;
                 }
                 self.touch_in_content = false;
@@ -2390,14 +916,14 @@ impl DitingHost {
                     if already {
                         return true;
                     }
-                    if phase == "up" {
-                        if let Some((sx, sy)) = start {
-                            let dx = x as isize - sx as isize;
-                            let dy = y as isize - sy as isize;
-                            if dx.abs() >= 64 && dx.abs() * 4 > dy.abs() * 5 {
-                                self.emit_home_swipe(if dx < 0 { 1 } else { -1 }, x, y);
-                                return true;
-                            }
+                    if phase == "up"
+                        && let Some((sx, sy)) = start
+                    {
+                        let dx = x as isize - sx as isize;
+                        let dy = y as isize - sy as isize;
+                        if dx.abs() >= 64 && dx.abs() * 4 > dy.abs() * 5 {
+                            self.emit_home_swipe(if dx < 0 { 1 } else { -1 }, x, y);
+                            return true;
                         }
                     }
                 }
@@ -2435,7 +961,6 @@ impl DitingHost {
             .unwrap_or(false);
         self.close();
         if was_app {
-            // Returning from a mini-program goes seamlessly back to Web Desktop!
             self.home_html_dismissed = false;
             self.return_to_home_pending = true;
         } else {
@@ -2448,7 +973,6 @@ impl DitingHost {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        // Cancel any in-flight tap inside `diting` before flipping desktop page
         let _ = self.send_json(&json!({
             "op": "touch",
             "session": "home",
@@ -2491,7 +1015,7 @@ impl DitingHost {
         let _ = self.send_json(&json!({ "op": "reload", "session": session }));
     }
 
-    fn send_host_reply(
+    pub(crate) fn send_host_reply(
         &mut self,
         session: &str,
         id: &Value,
@@ -2558,9 +1082,6 @@ impl DitingHost {
         if self.writer.is_some() && !session.is_empty() {
             let _ = self.send_json(&json!({ "op": "close", "session": session }));
         }
-        // Explicitly shut down both halves of the UDS so the peer receives EOF cleanly AND
-        // our own cloned `reader_loop` wakes immediately, exits, and unmaps its `ShmMapping`
-        // instead of leaking a blocked thread + socket FD + 10MB deleted tmpfs mapping per switch!
         if let Some(ref w) = self.writer {
             let _ = w.shutdown(std::net::Shutdown::Both);
         }
@@ -2577,7 +1098,6 @@ impl DitingHost {
         w.flush().map_err(|e| e.to_string())
     }
 
-    /// Composite optional System Top Bar (`bar_h = 0` for fullscreen Home) + `diting` XRGB8888 surface.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn composite(
@@ -2594,8 +1114,9 @@ impl DitingHost {
         self.composite_clipped(pix, pitch, w, h, font, cfg, time, net, None);
     }
 
-    /// Like [`Self::composite`], optionally skipping surface blit rows at or below `clip_bottom`
-    /// (e.g. when the opaque IME keyboard covers the bottom ~43% of the display).
+    /// Composite optional System Top Bar (`bar_h = 0` for fullscreen Home) + `diting` XRGB8888
+    /// surface + optional mini-menu / toast overlays. When `clip_bottom` is `Some(y)`, skips
+    /// surface blit rows at or below `y` (e.g. occluded beneath the opaque IME keyboard).
     #[allow(clippy::too_many_arguments)]
     pub fn composite_clipped(
         &mut self,
@@ -2611,14 +1132,16 @@ impl DitingHost {
     ) {
         let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
 
-        // Single lock acquisition: read surface metadata AND blit XRGB8888 surface into rows
-        // `[bar_h .. blit_limit]` (completely disjoint from the top bar `[0 .. bar_h]`).
-        // While `!st.has_frame`, preserve the previous frame cleanly instead of flashing black.
         let (bar_h, session, title, toast) = if let Ok(st) = self.shared.lock() {
             let fullscreen = st.active && st.fullscreen;
             let bar_h = if fullscreen { 0 } else { top_bar_height(h) };
             let blit_limit = clip_bottom.map(|c| c.min(h)).unwrap_or(h);
-            if st.has_frame && !st.pixels.is_empty() && st.width > 0 && st.height > 0 && blit_limit > bar_h {
+            if st.has_frame
+                && !st.pixels.is_empty()
+                && st.width > 0
+                && st.height > 0
+                && blit_limit > bar_h
+            {
                 let copy_h = st.height.min(blit_limit - bar_h);
                 let copy_w = st.width.min(w);
                 if pitch == w && st.width == w && copy_w == w {
@@ -2649,585 +1172,27 @@ impl DitingHost {
             (top_bar_height(h), String::new(), String::new(), None)
         };
 
-        // Unified WeChat Mini-Program Top Bar (NO left back button — instant top-right `• ● • | ◉`):
-        // - Left (punch-hole-safe `x >= 124*sf`): clean status clock + tiny online indicator dot.
-        // - Center: mini-program title for Web/Flow mini-programs; omitted on first-party seamless
-        //   apps (`app-jianmu`, `app-camera`, `app-photos`, `app-files`) that paint their own header.
-        // - Right: floating WeChat mini-program capsule (`• ● • | ◉`).
-        let seamless_core = is_seamless_core_session(&session);
-        let is_dark_app = session == "app-camera";
-        let (bar_bg, bar_div, title_ink, time_ink, net_dot) = if is_dark_app {
-            (
-                0x0000_0000u32,
-                0x001C_1C1E,
-                0x00FF_FFFF,
-                0x00D1_D1D6,
-                if net { 0x0034_C759 } else { 0x00FF_453A },
-            )
-        } else if session == "app-jianmu" {
-            (
-                0x00ED_EDED,
-                0x00DC_DCDC,
-                0x0019_1919,
-                0x003A_3A3C,
-                if net { 0x0007_C160 } else { 0x00FA_5151 },
-            )
-        } else {
-            (
-                0x00FF_FFFF,
-                0x00E5_E5EA,
-                0x0019_1919,
-                0x003A_3A3C,
-                if net { 0x0034_C759 } else { 0x00FF_3B30 },
-            )
-        };
-
-        // 1. WeChat Mini-Program Top Bar (only for sandboxed apps; skipped in fullscreen Home!)
         if bar_h > 0 {
-            fill_rect(pix, pitch, w, h, 0, 0, w as i32, bar_h as i32, bar_bg);
-            if !seamless_core {
-                fill_rect(
-                    pix,
-                    pitch,
-                    w,
-                    h,
-                    0,
-                    bar_h.saturating_sub(1) as i32,
-                    w as i32,
-                    1,
-                    bar_div,
-                );
-            }
-
-            let top_inset = (bar_h * 24 / 100).min(34);
-            let usable_h = bar_h.saturating_sub(top_inset);
-            let row_cy = top_inset + usable_h / 2;
-
-            // Left: punch-hole-safe clock + subtle online dot (zero back button!)
-            let left_x = if w >= 900 {
-                (126.0 * sf).round() as usize
-            } else {
-                (26.0 * sf).round() as usize
-            };
-            ui_text(
-                pix,
-                pitch,
-                w,
-                h,
-                font,
-                left_x as i32,
-                (row_cy as f32 - 18.0 * sf) as i32,
-                time,
-                36.0 * sf,
-                0,
-                true,
-                time_ink,
-            );
-            let tw = ui_measure(time, 36.0 * sf, 0) as usize;
-            fill_circle_aa(
-                pix,
-                pitch,
-                w,
-                h,
-                (left_x + tw + (16.0 * sf) as usize) as f32,
-                row_cy as f32,
-                5.8 * sf,
-                net_dot,
-                255,
-            );
-
-            // Center: mini-program title (suppressed on seamless core apps)
-            if !seamless_core {
-                ui_text_centered(
-                    pix,
-                    pitch,
-                    w,
-                    h,
-                    font,
-                    w as i32 / 2,
-                    (row_cy as f32 - 18.0 * sf) as i32,
-                    &title,
-                    36.0 * sf,
-                    0,
-                    true,
-                    title_ink,
-                );
-            }
-
-            // Right: WeChat Mini-Program Capsule (`• ● • | ◉`)
-            self.capsule = draw_mini_capsule(pix, pitch, w, h, bar_h, sf, is_dark_app);
+            self.capsule =
+                paint_top_bar(pix, pitch, w, h, bar_h, font, &session, &title, time, net, sf);
         }
-
-        // 3. Optional WeChat Mini-Program `• ● •` action sheet overlay
         if self.mini_menu_open {
-            // Subtle dim scrim over content area
-            for row in bar_h..h {
-                let off = row * pitch;
-                for col in 0..w {
-                    if off + col < pix.len() {
-                        let p = pix[off + col];
-                        let r = ((p >> 16) & 0xFF) * 55 / 100;
-                        let g = ((p >> 8) & 0xFF) * 55 / 100;
-                        let b = (p & 0xFF) * 55 / 100;
-                        pix[off + col] = (r << 16) | (g << 8) | b;
-                    }
-                }
-            }
-            let pad_x = (36.0 * sf) as usize;
-            let btn_w = w.saturating_sub(pad_x * 2);
-            let btn_h = (92.0 * sf) as usize;
-            let gap = (16.0 * sf) as usize;
-            let sheet_h = btn_h * 3 + gap * 4 + (76.0 * sf) as usize;
-            let sheet_r = Rect {
-                x: (16.0 * sf) as usize,
-                y: h.saturating_sub(sheet_h + (24.0 * sf) as usize),
-                w: w.saturating_sub((32.0 * sf) as usize),
-                h: sheet_h,
-            };
-            fill_glass_rect(
-                pix,
-                pitch,
-                w,
-                h,
-                sheet_r,
-                (38.0 * sf) as usize,
-                0x00F6_F7FA,
-                0x00EE_F0F5,
-                0x00DF_E2EA,
-                0x00DF_E2EA,
-                250,
-                None,
-            );
-            let hdr_title = if title.is_empty() {
-                "小程序选项".to_string()
-            } else {
-                format!("{} · 小程序", title)
-            };
-            ui_text_centered(
-                pix,
-                pitch,
-                w,
-                h,
-                font,
-                w as i32 / 2,
-                (sheet_r.y + (26.0 * sf) as usize) as i32,
-                &hdr_title,
-                25.0 * sf,
-                0,
-                true,
-                0x006E_6E73,
-            );
-
-            let y1 = sheet_r.y + (76.0 * sf) as usize;
-            self.menu_reload_rect = Rect {
-                x: pad_x,
-                y: y1,
-                w: btn_w,
-                h: btn_h,
-            };
-            self.menu_close_rect = Rect {
-                x: pad_x,
-                y: y1 + btn_h + gap,
-                w: btn_w,
-                h: btn_h,
-            };
-            self.menu_cancel_rect = Rect {
-                x: pad_x,
-                y: y1 + (btn_h + gap) * 2 + gap / 2,
-                w: btn_w,
-                h: btn_h,
-            };
-            for (r, lbl, fg) in [
-                (self.menu_reload_rect, "重新进入小程序", 0x0019_1919u32),
-                (self.menu_close_rect, "关闭并返回桌面", 0x00FA_5151u32),
-                (self.menu_cancel_rect, "取消", 0x0057_5757u32),
-            ] {
-                fill_glass_rect(
-                    pix,
-                    pitch,
-                    w,
-                    h,
-                    r,
-                    (24.0 * sf) as usize,
-                    0x00FF_FFFF,
-                    0x00FF_FFFF,
-                    0x00E5_E7EB,
-                    0x00E5_E7EB,
-                    255,
-                    None,
-                );
-                ui_text_centered(
-                    pix,
-                    pitch,
-                    w,
-                    h,
-                    font,
-                    (r.x + r.w / 2) as i32,
-                    (r.y as f32 + (r.h as f32 - 28.0 * sf) * 0.44) as i32,
-                    lbl,
-                    28.0 * sf,
-                    0,
-                    true,
-                    fg,
-                );
-            }
+            self.mini_menu_rects = paint_mini_menu(pix, pitch, w, h, bar_h, font, &title, sf);
         }
-
-        // 4. Optional floating toast overlay (clean iOS frosted dark pill)
         if let Some(msg) = toast {
-            let tw = ui_measure(&msg, 23.0 * sf, 0) as usize;
-            let pw = (tw + (52.0 * sf) as usize).min(w.saturating_sub(48));
-            let ph = (58.0 * sf).round() as usize;
-            let prect = Rect {
-                x: (w.saturating_sub(pw)) / 2,
-                y: h.saturating_sub(ph + (60.0 * sf) as usize),
-                w: pw,
-                h: ph,
-            };
-            fill_glass_rect(
-                pix,
-                pitch,
-                w,
-                h,
-                prect,
-                ph / 2,
-                0x001C_1C1E,
-                0x001C_1C1E,
-                0x0038_383A,
-                0x0038_383A,
-                238,
-                None,
-            );
-            ui_text_centered(
-                pix,
-                pitch,
-                w,
-                h,
-                font,
-                w as i32 / 2,
-                (prect.y as f32 + (ph as f32 - 23.0 * sf) * 0.44) as i32,
-                &msg,
-                23.0 * sf,
-                0,
-                false,
-                0x00FF_FFFF,
-            );
+            paint_toast(pix, pitch, w, h, font, &msg, sf);
         }
     }
-}
-
-fn read_state_map(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
-
-fn write_state_map(path: &Path, map: &Map<String, Value>) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(map).unwrap_or_else(|_| "{}".into()))?;
-    std::fs::rename(&tmp, path)
-}
-
-fn theme_payload(cfg: &PhoneUiConfig) -> Value {
-    let p = cfg.palette();
-    let hex = |c: u32| format!("#{:06x}", c & 0x00FF_FFFF);
-    json!({
-        "mode": cfg.theme.mode,
-        "bg": hex(p.bg),
-        "card": hex(p.card_top),
-        "ink": hex(p.ink),
-        "dim": hex(p.dim),
-        "accent": hex(p.accent),
-    })
-}
-
-fn reader_loop(
-    stream: UnixStream,
-    shared: Arc<Mutex<SurfaceShared>>,
-    session: String,
-    wake: Option<Arc<WakePipe>>,
-) {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let mut local_shm: Option<(PathBuf, usize, usize, usize)> = None;
-    let mut shm_map: Option<ShmMapping> = None;
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => {
-                if let Ok(mut st) = shared.lock() {
-                    if st.session == session && st.active {
-                        st.active = false;
-                        st.fullscreen = false;
-                        st.ime_active = false;
-                        if session == "home" {
-                            st.home_crashed = true;
-                        } else if session.starts_with("app-") {
-                            st.app_closed_by_page = true;
-                        }
-                        st.last_error = Some("diting 连接断开，已退回安全壳".into());
-                        st.dirty = true;
-                    }
-                }
-                notify_wake(&wake);
-                break;
-            }
-            Ok(_) => {}
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if v.get("session").and_then(|s| s.as_str()).unwrap_or(&session) != session {
-            continue;
-        }
-        match v.get("event").and_then(|e| e.as_str()).unwrap_or("") {
-            "opened" => {
-                let fmt = v.get("format").and_then(|f| f.as_str()).unwrap_or("xrgb8888");
-                let shm = v.get("shm_path").and_then(|s| s.as_str()).map(PathBuf::from);
-                let rw = v.get("width").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
-                let rh = v.get("height").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
-                let stride = v
-                    .get("stride")
-                    .and_then(|n| n.as_u64())
-                    .unwrap_or((rw * 4) as u64) as usize;
-                if fmt != "xrgb8888" || shm.is_none() || rw == 0 || rh == 0 {
-                    if let Ok(mut st) = shared.lock() {
-                        st.active = false;
-                        st.fullscreen = false;
-                        if session == "home" {
-                            st.home_crashed = true;
-                        }
-                        st.last_error = Some("diting opened 参数无效，已退回安全壳".into());
-                        st.dirty = true;
-                    }
-                    notify_wake(&wake);
-                    break;
-                }
-                let shm_path = shm.clone().unwrap();
-                local_shm = Some((shm_path.clone(), rw, rh, stride));
-                shm_map = rh
-                    .checked_mul(stride)
-                    .and_then(|min_bytes| ShmMapping::open(&shm_path, min_bytes).ok());
-                if let Ok(mut st) = shared.lock() {
-                    st.shm_path = shm;
-                    st.width = rw;
-                    st.height = rh;
-                    st.stride = stride;
-                    st.pixels = vec![0u32; rw * rh];
-                    st.has_frame = false;
-                }
-            }
-            "frame_ready" => {
-                let dirty_rects = parse_dirty_rects(&v);
-                if let Some((ref shm_path, rw, rh, stride)) = local_shm {
-                    let min_bytes = rh.saturating_mul(stride);
-                    // Ensure read-only mmap OUTSIDE `shared.lock()` so file open/mmap never stalls UI.
-                    let map_valid = shm_map
-                        .as_ref()
-                        .is_some_and(|m| m.matches(shm_path, min_bytes));
-                    if !map_valid {
-                        shm_map = ShmMapping::open(shm_path, min_bytes).ok();
-                    }
-                    let mut updated = false;
-                    if let Ok(mut st) = shared.lock() {
-                        let ok = if let Some(ref map) = shm_map {
-                            map.copy_rects_into(rw, rh, stride, &dirty_rects, &mut st.pixels)
-                                .is_ok()
-                        } else {
-                            read_shm_rects_into(
-                                shm_path,
-                                rw,
-                                rh,
-                                stride,
-                                &dirty_rects,
-                                &mut st.pixels,
-                            )
-                            .is_ok()
-                        };
-                        if ok {
-                            st.has_frame = true;
-                            st.dirty = true;
-                            updated = true;
-                        }
-                    }
-                    if updated {
-                        notify_wake(&wake);
-                    }
-                }
-            }
-            "host_call" => {
-                let id = v.get("id").cloned().unwrap_or(Value::Null);
-                let method = v
-                    .get("method")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let params = v.get("params").cloned().unwrap_or_else(|| json!({}));
-                if !method.is_empty() {
-                    if let Ok(mut st) = shared.lock() {
-                        st.pending_calls.push(PendingHostCall {
-                            session: session.clone(),
-                            id,
-                            method,
-                            params,
-                        });
-                        st.dirty = true;
-                    }
-                    notify_wake(&wake);
-                }
-            }
-            "toast" => {
-                if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
-                    if let Ok(mut st) = shared.lock() {
-                        st.toast = Some((msg.to_string(), Instant::now() + Duration::from_millis(2800)));
-                        st.dirty = true;
-                    }
-                    notify_wake(&wake);
-                }
-            }
-            "ime_focus" => {
-                if let Ok(mut st) = shared.lock() {
-                    st.ime_active = true;
-                    st.ime_value = v
-                        .get("value")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    st.ime_preedit.clear();
-                    st.ime_input_type = v
-                        .get("input_type")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("text")
-                        .to_string();
-                    st.dirty = true;
-                }
-                notify_wake(&wake);
-            }
-            "ime_blur" => {
-                if let Ok(mut st) = shared.lock() {
-                    st.ime_active = false;
-                    st.ime_preedit.clear();
-                    st.dirty = true;
-                }
-                notify_wake(&wake);
-            }
-            "close_request" => {
-                if let Ok(mut st) = shared.lock() {
-                    st.active = false;
-                    st.fullscreen = false;
-                    st.ime_active = false;
-                    if session.starts_with("app-") {
-                        st.app_closed_by_page = true;
-                    }
-                    st.dirty = true;
-                }
-                notify_wake(&wake);
-                break;
-            }
-            "error" => {
-                let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("error");
-                let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("diting error");
-                eprintln!("aginx-term: diting surface '{session}' error ({code}): {msg}");
-                if let Ok(mut st) = shared.lock() {
-                    st.active = false;
-                    st.fullscreen = false;
-                    st.ime_active = false;
-                    if session == "home" {
-                        st.home_crashed = true;
-                    } else if session.starts_with("app-") {
-                        st.app_closed_by_page = true;
-                        st.toast = Some((
-                            "应用响应超时，已返回桌面".to_string(),
-                            Instant::now() + Duration::from_millis(2400),
-                        ));
-                    }
-                    st.last_error = Some(format!("diting 异常 ({code}): {msg}，已切回安全壳"));
-                    st.dirty = true;
-                }
-                notify_wake(&wake);
-                break;
-            }
-            _ => {}
-        }
-    }
-}
-
-fn parse_one_rect(d: &Value) -> Option<(usize, usize, usize, usize)> {
-    Some((
-        d.get("x")?.as_u64()? as usize,
-        d.get("y")?.as_u64()? as usize,
-        d.get("w")?.as_u64()? as usize,
-        d.get("h")?.as_u64()? as usize,
-    ))
-}
-
-/// Prefer `diting 2de225df+`'s disjoint `dirty_rects` array so SHM reads skip untouched
-/// gaps between distant updates (e.g. top HUD score + bottom moving sprite); falls back
-/// to legacy single `dirty` rect or full frame when absent.
-fn parse_dirty_rects(v: &Value) -> Vec<(usize, usize, usize, usize)> {
-    if let Some(arr) = v.get("dirty_rects").and_then(|d| d.as_array()) {
-        let rects: Vec<_> = arr.iter().filter_map(parse_one_rect).collect();
-        if !rects.is_empty() {
-            return rects;
-        }
-    }
-    if let Some(one) = v.get("dirty").and_then(parse_one_rect) {
-        return vec![one];
-    }
-    Vec::new()
-}
-
-fn read_shm_rects_into(
-    path: &Path,
-    width: usize,
-    height: usize,
-    stride: usize,
-    dirty_rects: &[(usize, usize, usize, usize)],
-    dst: &mut [u32],
-) -> std::io::Result<()> {
-    let mut f = File::open(path)?;
-    let full = [(0, 0, width, height)];
-    let rects: &[(usize, usize, usize, usize)] = if dirty_rects.is_empty() {
-        &full
-    } else {
-        dirty_rects
-    };
-    let mut raw: Vec<u8> = Vec::new();
-    for &(dx, dy, dw, dh) in rects {
-        let x0 = dx.min(width);
-        let y0 = dy.min(height);
-        let x1 = dx.saturating_add(dw).min(width);
-        let y1 = dy.saturating_add(dh).min(height);
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-        let row_bytes = (x1 - x0) * 4;
-        if raw.len() != row_bytes {
-            raw.resize(row_bytes, 0);
-        }
-        for y in y0..y1 {
-            let off = (y * stride + x0 * 4) as u64;
-            f.seek(SeekFrom::Start(off))?;
-            f.read_exact(&mut raw)?;
-            let dst_row = y * width + x0;
-            let (chunks, _) = raw.as_chunks::<4>();
-            for (d, c) in dst[dst_row..dst_row + chunks.len()].iter_mut().zip(chunks.iter()) {
-                *d = u32::from_le_bytes(*c) & 0x00FF_FFFF;
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apps_host::{install_app_from_qr, is_app_install_qr};
+    use crate::apps_host::{
+        delete_app_jailed, flow_snapshot, install_app_from_qr, is_app_install_qr, toggle_research,
+    };
+    use crate::diting_ipc::{parse_dirty_rects, read_shm_rects_into, ShmMapping, WakePipe};
+    use std::io::{BufRead, BufReader};
     use std::fs;
     use std::os::unix::net::UnixListener;
 

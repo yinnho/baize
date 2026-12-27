@@ -1,0 +1,823 @@
+//! Domain-partitioned `window.__ditingHost.call(...)` RPC dispatcher for [`DitingHost`].
+//!
+//! Splits the former 900-line monolithic `match` into clean domain handlers:
+//! - Desktop / shell / storage (`sys`, `list_apps`, `open_app`, `delete_app`, `ask`, `storage_*`)
+//! - Jailed system-session Jianmu & media vault (`jianmu_*`, `camera_*`, `photos_*`, `files_*`)
+//! - Media playback (`play_video`, `audio_*`) and Flow/research apps (`flow_snapshot`, `research_toggle`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use baize_common::send_agent_prompt;
+use serde_json::{json, Value};
+
+use crate::apps_host::{
+    delete_app_jailed, discover_apps, flow_snapshot, toggle_research, try_prepare_tui_app,
+};
+use crate::diting_host::{DitingHost, HostAction};
+use crate::diting_ipc::{
+    notify_wake, read_state_map, write_state_map, AsyncHostReply, PendingHostCall,
+};
+use crate::phone_ui::PhoneShellRuntime;
+use crate::ui_config::PhoneUiConfig;
+
+/// `(did_change, optional_host_action, closed_surface, switched_surface)`
+pub(crate) type RpcOutcome = (bool, Option<HostAction>, bool, bool);
+
+const NOOP: RpcOutcome = (false, None, false, false);
+
+impl DitingHost {
+    fn reply_result(&mut self, call: &PendingHostCall, res: Result<Value, String>) {
+        match res {
+            Ok(v) => {
+                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+            }
+            Err(e) => {
+                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+            }
+        }
+    }
+
+    fn spawn_async_reply<F>(&self, call: &PendingHostCall, job: F)
+    where
+        F: FnOnce() -> Result<Value, String> + Send + 'static,
+    {
+        let replies = Arc::clone(&self.async_replies);
+        let wake = self.wake.clone();
+        let sess = call.session.clone();
+        let req_id = call.id.clone();
+        std::thread::spawn(move || {
+            let rep = match job() {
+                Ok(payload) => AsyncHostReply {
+                    session: sess,
+                    id: req_id,
+                    ok: true,
+                    payload,
+                },
+                Err(e) => AsyncHostReply {
+                    session: sess,
+                    id: req_id,
+                    ok: false,
+                    payload: json!(e),
+                },
+            };
+            if let Ok(mut q) = replies.lock() {
+                q.push(rep);
+            }
+            notify_wake(&wake);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_host_call(
+        &mut self,
+        call: PendingHostCall,
+        home_dir: &Path,
+        screen_w: usize,
+        screen_h: usize,
+        cfg: &PhoneUiConfig,
+        phone_shell: Option<&mut PhoneShellRuntime>,
+        time: &str,
+        date: &str,
+        boot_net_ok: bool,
+    ) -> RpcOutcome {
+        let m = call.method.as_str();
+        if m.starts_with("jianmu_")
+            || m.starts_with("camera_")
+            || matches!(
+                m,
+                "photos_list" | "files_list" | "media_read" | "file_preview" | "file_delete"
+            )
+        {
+            return self.rpc_system_apps(call, home_dir, cfg, phone_shell);
+        }
+        if matches!(
+            m,
+            "play_video" | "audio_play" | "audio_pause" | "audio_stop" | "audio_status"
+        ) {
+            return self.rpc_media_playback(call, home_dir);
+        }
+        if matches!(m, "flow_snapshot" | "research_toggle") {
+            return self.rpc_flow(call, home_dir);
+        }
+        self.rpc_shell_and_apps(
+            call,
+            home_dir,
+            screen_w,
+            screen_h,
+            cfg,
+            phone_shell,
+            time,
+            date,
+            boot_net_ok,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rpc_shell_and_apps(
+        &mut self,
+        call: PendingHostCall,
+        home_dir: &Path,
+        screen_w: usize,
+        screen_h: usize,
+        cfg: &PhoneUiConfig,
+        phone_shell: Option<&mut PhoneShellRuntime>,
+        time: &str,
+        date: &str,
+        boot_net_ok: bool,
+    ) -> RpcOutcome {
+        match call.method.as_str() {
+            "sys" => {
+                let mut snap = match phone_shell {
+                    Some(ps) => ps.web_sys_snapshot(time, date, boot_net_ok),
+                    None => json!({
+                        "time": time,
+                        "date": date,
+                        "net": boot_net_ok,
+                        "persona_label": cfg.theme.title,
+                        "wake_word": cfg.theme.title,
+                        "voice_state": "standby",
+                        "voice_mode": "wake",
+                        "busy": false,
+                    }),
+                };
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("jianmu_unread".into(), json!(self.cached_unread));
+                }
+                self.last_pushed_sys = Some(snap.clone());
+                let _ = self.send_host_reply(&call.session, &call.id, true, snap);
+                NOOP
+            }
+            "list_apps" => {
+                let apps = discover_apps(home_dir);
+                self.last_pushed_apps = Some(apps.clone());
+                let _ =
+                    self.send_host_reply(&call.session, &call.id, true, json!({ "apps": apps }));
+                NOOP
+            }
+            "open_app" => {
+                let id = call
+                    .params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let title = call
+                    .params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id);
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                if let Some(tui_res) = try_prepare_tui_app(id, title, home_dir) {
+                    return match tui_res {
+                        Ok(act) => {
+                            self.home_html_dismissed = true;
+                            self.return_to_home_pending = false;
+                            self.close();
+                            (true, Some(act), true, false)
+                        }
+                        Err(e) => {
+                            self.show_toast(e);
+                            (true, None, false, false)
+                        }
+                    };
+                }
+                match self.open_app(id, title, home_dir, screen_w, screen_h, cfg) {
+                    Ok(()) => (true, None, false, true),
+                    Err(e) => {
+                        self.show_toast(e);
+                        (true, None, false, false)
+                    }
+                }
+            }
+            "delete_app" => {
+                let id = call
+                    .params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                match delete_app_jailed(home_dir, id) {
+                    Ok(apps) => {
+                        self.last_pushed_apps = Some(apps.clone());
+                        if let Some(ps) = phone_shell {
+                            ps.reload_ui_config();
+                        }
+                        let _ = self.send_host_reply(
+                            &call.session,
+                            &call.id,
+                            true,
+                            json!({ "ok": true, "apps": apps }),
+                        );
+                        (true, None, false, false)
+                    }
+                    Err(err) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(err));
+                        NOOP
+                    }
+                }
+            }
+            "ask" => {
+                let prompt = call
+                    .params
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if prompt.is_empty() {
+                    let _ =
+                        self.send_host_reply(&call.session, &call.id, false, json!("empty prompt"));
+                    return NOOP;
+                }
+                if call.session == "home" {
+                    if let Some(ps) = phone_shell {
+                        ps.trigger_voice_prompt(&prompt);
+                    }
+                    let _ =
+                        self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                    (true, None, false, false)
+                } else {
+                    let sock = phone_shell
+                        .map(|ps| ps.socket_path.clone())
+                        .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
+                    self.spawn_async_reply(&call, move || {
+                        send_agent_prompt(
+                            &sock,
+                            "baize",
+                            "phone-app",
+                            &prompt,
+                            Duration::from_secs(120),
+                            |_| {},
+                        )
+                        .map(|reply| json!({ "reply": reply.reply }))
+                    });
+                    NOOP
+                }
+            }
+            "dismiss_reply" => {
+                if let Some(ps) = phone_shell {
+                    ps.dismiss_reply();
+                }
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (true, None, false, false)
+            }
+            "voice_hold" => {
+                let active = call
+                    .params
+                    .get("active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (true, Some(HostAction::VoiceHold(active)), false, false)
+            }
+            "toggle_dictation" => {
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (true, Some(HostAction::ToggleDictation), false, false)
+            }
+            "dismiss_ime" => {
+                self.clear_ime();
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (true, None, false, false)
+            }
+            "scan_install" => {
+                let return_app = if call.session == "app-jianmu" {
+                    Some(("jianmu".to_string(), "建木".to_string()))
+                } else if call.session == "app-camera" {
+                    Some(("camera".to_string(), "相机".to_string()))
+                } else {
+                    None
+                };
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (
+                    true,
+                    Some(HostAction::ScanInstall { return_app }),
+                    false,
+                    false,
+                )
+            }
+            "open_safe_shell" => {
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                self.home_html_dismissed = true;
+                self.return_to_home_pending = false;
+                self.close();
+                (true, None, true, false)
+            }
+            "storage_get" => {
+                let key = call
+                    .params
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let val = self
+                    .active_state_path
+                    .as_deref()
+                    .and_then(|p| read_state_map(p).remove(key))
+                    .unwrap_or(Value::Null);
+                let _ =
+                    self.send_host_reply(&call.session, &call.id, true, json!({ "value": val }));
+                NOOP
+            }
+            "storage_set" => {
+                let key = call
+                    .params
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let value = call.params.get("value").cloned().unwrap_or(Value::Null);
+                if let Some(ref p) = self.active_state_path {
+                    let mut map = read_state_map(p);
+                    if value.is_null() {
+                        map.remove(&key);
+                    } else {
+                        map.insert(key, value);
+                    }
+                    let _ = write_state_map(p, &map);
+                }
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                NOOP
+            }
+            other => {
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    false,
+                    json!(format!("unknown host_call method: {other}")),
+                );
+                NOOP
+            }
+        }
+    }
+
+    fn rpc_system_apps(
+        &mut self,
+        call: PendingHostCall,
+        home_dir: &Path,
+        cfg: &PhoneUiConfig,
+        phone_shell: Option<&mut PhoneShellRuntime>,
+    ) -> RpcOutcome {
+        if !crate::jianmu_host::is_system_session(&call.session) {
+            let _ = self.send_host_reply(
+                &call.session,
+                &call.id,
+                false,
+                json!("权限拒绝：仅系统内置应用可访问建木、相册与文件"),
+            );
+            return NOOP;
+        }
+        let def_nick = || {
+            phone_shell
+                .as_deref()
+                .and_then(|ps| ps.voice_status.as_ref().map(|v| v.wake_word.as_str()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&cfg.theme.title)
+        };
+        let pstr = |k: &str, def: &'static str| -> &str {
+            call.params.get(k).and_then(|v| v.as_str()).unwrap_or(def)
+        };
+        match call.method.as_str() {
+            "jianmu_overview" => {
+                let ov = crate::jianmu_host::jianmu_overview(home_dir, def_nick());
+                let _ = self.send_host_reply(&call.session, &call.id, true, ov);
+            }
+            "jianmu_my_card" => {
+                let card = crate::jianmu_host::jianmu_my_card(home_dir, def_nick());
+                let _ = self.send_host_reply(&call.session, &call.id, true, card);
+            }
+            "jianmu_qr_state" => {
+                let qs = crate::jianmu_host::jianmu_qr_state();
+                let _ = self.send_host_reply(&call.session, &call.id, true, qs);
+            }
+            "jianmu_channel_code" => {
+                let cid = pstr("channel_id", "weixin");
+                let start = call
+                    .params
+                    .get("start_login")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let res =
+                    crate::jianmu_host::jianmu_channel_code(home_dir, def_nick(), cid, start);
+                self.reply_result(&call, res);
+            }
+            "jianmu_set_peer_mode" => {
+                let res = crate::jianmu_host::set_peer_mode_rpc(
+                    home_dir,
+                    pstr("id", ""),
+                    pstr("mode", "agent_proxy"),
+                );
+                self.reply_result(&call, res);
+            }
+            "jianmu_messages" => {
+                let tid = pstr("thread_id", baize_common::jianmu::THREAD_SELF_BAIZE);
+                let lim = call
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(80) as usize;
+                let out = crate::jianmu_host::jianmu_messages_json(home_dir, tid, lim);
+                let _ = self.send_host_reply(&call.session, &call.id, true, out);
+            }
+            "jianmu_send" => {
+                let tid = pstr("thread_id", "").to_string();
+                let text = pstr("text", "").to_string();
+                let media_path = call
+                    .params
+                    .get("media_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .filter(|s| !s.trim().is_empty());
+                let kind_hint = call
+                    .params
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .filter(|s| !s.trim().is_empty());
+                let sock = phone_shell
+                    .map(|ps| ps.socket_path.clone())
+                    .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
+                let home_owned = home_dir.to_path_buf();
+                self.spawn_async_reply(&call, move || {
+                    crate::jianmu_host::jianmu_send_blocking(
+                        &home_owned,
+                        &sock,
+                        &tid,
+                        &text,
+                        media_path.as_deref(),
+                        kind_hint.as_deref(),
+                    )
+                });
+            }
+            "jianmu_weixin_login" => {
+                let res = crate::jianmu_host::start_channel_qr_login("weixin");
+                self.reply_result(&call, res);
+            }
+            "jianmu_set_auto_reply" => {
+                let enabled = call
+                    .params
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let res = crate::jianmu_host::set_auto_reply(home_dir, enabled);
+                self.reply_result(&call, res);
+            }
+            "jianmu_set_contact" => {
+                let res = crate::jianmu_host::set_channel_contact_rpc(
+                    home_dir,
+                    pstr("channel_id", "weixin"),
+                    pstr("uid", ""),
+                    pstr("alias", ""),
+                    pstr("mode", "direct"),
+                    pstr("note", ""),
+                );
+                self.reply_result(&call, res);
+            }
+            "jianmu_remove_contact" => {
+                let res = crate::jianmu_host::remove_channel_contact_rpc(
+                    home_dir,
+                    pstr("channel_id", "weixin"),
+                    pstr("uid", ""),
+                );
+                self.reply_result(&call, res);
+            }
+            "jianmu_mark_read" => {
+                let res = crate::jianmu_host::mark_read_rpc(home_dir, pstr("thread_id", ""));
+                if res.is_ok() {
+                    self.last_unread_stamp = (None, None);
+                }
+                self.reply_result(&call, res);
+            }
+            "jianmu_set_profile" => {
+                let nick = call.params.get("nickname").and_then(|v| v.as_str());
+                let snd = call.params.get("notify_sound").and_then(|v| v.as_bool());
+                let res = crate::jianmu_host::set_profile_rpc(home_dir, nick, snd);
+                self.reply_result(&call, res);
+            }
+            "jianmu_draft_reply" => {
+                let tid = pstr("thread_id", "").to_string();
+                let sock = phone_shell
+                    .map(|ps| ps.socket_path.clone())
+                    .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
+                let home_owned = home_dir.to_path_buf();
+                self.spawn_async_reply(&call, move || {
+                    crate::jianmu_host::draft_reply_blocking(&home_owned, &sock, &tid)
+                });
+            }
+            "jianmu_add_peer" => {
+                let res = baize_common::jianmu::add_peer(
+                    home_dir,
+                    pstr("name", ""),
+                    pstr("uri", ""),
+                    pstr("mode", "direct"),
+                    pstr("note", ""),
+                )
+                .map(|peer| json!({ "ok": true, "peer": peer }));
+                self.reply_result(&call, res);
+            }
+            "jianmu_delete_peer" => {
+                let res = baize_common::jianmu::delete_peer(home_dir, pstr("id", ""))
+                    .map(|()| json!({ "ok": true }));
+                self.reply_result(&call, res);
+            }
+            "jianmu_save_to_photos" => {
+                let res = crate::jianmu_host::save_to_photos_rpc(home_dir, pstr("path", ""));
+                self.reply_result(&call, res);
+            }
+            "jianmu_save_to_files" => {
+                let res = crate::jianmu_host::save_to_files_rpc(home_dir, pstr("path", ""));
+                self.reply_result(&call, res);
+            }
+            "jianmu_chat_media" => {
+                let v = crate::jianmu_host::chat_media_rpc(home_dir, pstr("thread_id", ""));
+                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+            }
+            "jianmu_clear_chat" => {
+                let res = crate::jianmu_host::clear_chat_rpc(home_dir, pstr("thread_id", ""));
+                if res.is_ok() {
+                    self.last_unread_stamp = (None, None);
+                }
+                self.reply_result(&call, res);
+            }
+            "camera_start" => {
+                let res = crate::camera_host::camera_start(pstr("lens", "rear"));
+                self.reply_result(&call, res);
+            }
+            "camera_frame" => {
+                let since = call
+                    .params
+                    .get("since_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let v = crate::camera_host::camera_frame(since);
+                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+            }
+            "camera_focus" => {
+                let nx = call.params.get("x").and_then(|v| v.as_f64());
+                let ny = call.params.get("y").and_then(|v| v.as_f64());
+                let res = crate::camera_host::camera_focus(nx, ny);
+                self.reply_result(&call, res);
+            }
+            "camera_capture" => {
+                let res = crate::camera_host::camera_capture(home_dir);
+                self.reply_result(&call, res);
+            }
+            "camera_stop" => {
+                crate::camera_host::camera_stop();
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+            }
+            "photos_list" => {
+                let photos = crate::media_host::list_photos(home_dir);
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    true,
+                    json!({ "photos": photos }),
+                );
+            }
+            "files_list" => {
+                let files = crate::media_host::list_files(home_dir);
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    true,
+                    json!({ "files": files }),
+                );
+            }
+            "media_read" => {
+                let max_dim = call
+                    .params
+                    .get("max_dim")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&d| d > 0)
+                    .map(|d| d as u32);
+                let crop = call
+                    .params
+                    .get("crop")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let res = crate::media_host::read_media_data_url(
+                    home_dir,
+                    pstr("path", ""),
+                    max_dim,
+                    crop,
+                );
+                self.reply_result(&call, res);
+            }
+            "file_preview" => {
+                let res = crate::media_host::preview_file(home_dir, pstr("path", ""));
+                self.reply_result(&call, res);
+            }
+            "file_delete" => {
+                let res = crate::media_host::delete_jailed_file(home_dir, pstr("path", ""));
+                self.reply_result(&call, res);
+            }
+            _ => {}
+        }
+        NOOP
+    }
+
+    fn rpc_media_playback(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        match call.method.as_str() {
+            "play_video" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅系统相册、文件与建木可打开视频播放器"),
+                    );
+                    return NOOP;
+                }
+                let raw_path = call
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match crate::media_host::resolve_jailed_file(home_dir, raw_path, true, true, true) {
+                    Ok(target) => {
+                        let name = target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "视频".into());
+                        if !crate::media_player::is_video_filename(&name) {
+                            let _ = self.send_host_reply(
+                                &call.session,
+                                &call.id,
+                                false,
+                                json!("仅支持播放 MP4 / M4V / MOV 视频"),
+                            );
+                            return NOOP;
+                        }
+                        let title = call
+                            .params
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or(name);
+                        let return_app = match call.session.as_str() {
+                            "app-photos" => Some(("photos".to_string(), "相册".to_string())),
+                            "app-files" => Some(("files".to_string(), "文件".to_string())),
+                            "app-jianmu" => Some(("jianmu".to_string(), "建木".to_string())),
+                            _ => None,
+                        };
+                        let _ = self.send_host_reply(
+                            &call.session,
+                            &call.id,
+                            true,
+                            json!({ "ok": true }),
+                        );
+                        self.home_html_dismissed = true;
+                        self.return_to_home_pending = false;
+                        self.close();
+                        (
+                            true,
+                            Some(HostAction::OpenVideo {
+                                path: target,
+                                title,
+                                return_app,
+                            }),
+                            true,
+                            false,
+                        )
+                    }
+                    Err(e) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                        NOOP
+                    }
+                }
+            }
+            "audio_play" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅系统应用可播放音频"),
+                    );
+                    return NOOP;
+                }
+                let raw_path = call
+                    .params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match crate::media_host::resolve_jailed_file(home_dir, raw_path, true, true, true) {
+                    Ok(target) => {
+                        let name = target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "音频".into());
+                        if !crate::media_player::is_audio_filename(&name)
+                            && !crate::media_player::is_video_filename(&name)
+                        {
+                            let _ = self.send_host_reply(
+                                &call.session,
+                                &call.id,
+                                false,
+                                json!("不支持的音频格式"),
+                            );
+                            return NOOP;
+                        }
+                        let title = call
+                            .params
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&name);
+                        let st = crate::media_player::bg_audio_play(&target, title);
+                        let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                        (true, None, false, false)
+                    }
+                    Err(e) => {
+                        let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                        NOOP
+                    }
+                }
+            }
+            "audio_pause" => {
+                let paused = call
+                    .params
+                    .get("paused")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let st = crate::media_player::bg_audio_pause(paused);
+                let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                NOOP
+            }
+            "audio_stop" => {
+                crate::media_player::bg_audio_stop();
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    true,
+                    json!({ "playing": false }),
+                );
+                NOOP
+            }
+            "audio_status" => {
+                let st = crate::media_player::bg_audio_status();
+                let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                NOOP
+            }
+            _ => NOOP,
+        }
+    }
+
+    fn rpc_flow(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        match call.method.as_str() {
+            "flow_snapshot" => {
+                let flow = call
+                    .params
+                    .get("flow")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let allowed = call.session == "home" || call.session == format!("app-{flow}");
+                if !allowed {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：跨小程序禁止读取其他 Flow 数据"),
+                    );
+                    return NOOP;
+                }
+                let res = flow_snapshot(home_dir, flow);
+                self.reply_result(&call, res);
+                NOOP
+            }
+            "research_toggle" => {
+                let name = call
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let enabled = call
+                    .params
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if call.session != format!("app-{name}") {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅对应研究小程序可启停该任务"),
+                    );
+                    return NOOP;
+                }
+                let res = toggle_research(home_dir, name, enabled);
+                self.reply_result(&call, res);
+                (true, None, false, false)
+            }
+            _ => NOOP,
+        }
+    }
+}

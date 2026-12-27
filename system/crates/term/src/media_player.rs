@@ -26,10 +26,9 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use crate::diting_host::{draw_mini_capsule, CapsuleGeom};
-use crate::fill_rect;
-use crate::phone_ui::{
-    fill_circle_aa, fill_glass_rect, ui_measure, ui_text, ui_text_centered, Rect,
+use crate::chrome::{draw_mini_capsule, CapsuleGeom};
+use crate::gfx::{
+    fill_circle_aa, fill_glass_rect, fill_rect, ui_measure, ui_text, ui_text_centered, Rect,
 };
 
 pub fn is_video_filename(name: &str) -> bool {
