@@ -133,6 +133,15 @@
 (function () {
   var running = false;
   function toast(m) { if (window.baize && window.baize.toast) window.baize.toast(m); }
+  function esc(s) { return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+  function softBreakHtml(s) {
+    var clean = String(s || "").replace(/\u0000/g, "");
+    clean = clean.replace(/([\/._\-?&=#:%@+,;:])(?=[A-Za-z0-9])/g, "$1\u0000");
+    clean = clean.replace(/[A-Za-z0-9]{14,}/g, function (tok) {
+      return tok.replace(/(.{10})(?=.)/g, "$1\u0000");
+    });
+    return esc(clean).replace(/\u0000/g, "<wbr>");
+  }
 
   function render(d) {
     running = !!(d && d.running);
@@ -145,8 +154,8 @@
     btn.textContent = running ? "停止研究" : "恢复研究";
     document.getElementById("mDb").textContent = (d && d.db_mb ? d.db_mb : 0) + " MB";
     document.getElementById("mAssets").textContent = (d && d.assets_count ? d.assets_count : 0) + " 份";
-    document.getElementById("logBox").textContent = (d && d.recent_log) ? d.recent_log : "（暂无运行日志）";
-    document.getElementById("progBox").textContent = (d && d.program_excerpt) ? d.program_excerpt : "（未找到研究纲领）";
+    document.getElementById("logBox").innerHTML = softBreakHtml((d && d.recent_log) ? d.recent_log : "（暂无运行日志）");
+    document.getElementById("progBox").innerHTML = softBreakHtml((d && d.program_excerpt) ? d.program_excerpt : "（未找到研究纲领）");
   }
 
   function load() {

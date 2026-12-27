@@ -150,6 +150,14 @@
 (function () {
   var reports = [], activeIdx = 0, generating = false;
   function esc(s) { return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+  function softBreakHtml(s) {
+    var clean = String(s || "").replace(/\u0000/g, "");
+    clean = clean.replace(/([\/._\-?&=#:%@+,;:])(?=[A-Za-z0-9])/g, "$1\u0000");
+    clean = clean.replace(/[A-Za-z0-9]{14,}/g, function (tok) {
+      return tok.replace(/(.{10})(?=.)/g, "$1\u0000");
+    });
+    return esc(clean).replace(/\u0000/g, "<wbr>");
+  }
   function toast(m) { if (window.baize && window.baize.toast) window.baize.toast(m); }
 
   function shortLabel(name) {
@@ -164,13 +172,13 @@
       var l = lines[i].trim();
       if (!l) continue;
       if (l.indexOf("### ") === 0 || l.indexOf("## ") === 0) {
-        out.push('<div class="mr-h2">' + esc(l.replace(/^#+\s*/, "").replace(/\*\*/g, "")) + '</div>');
+        out.push('<div class="mr-h2">' + softBreakHtml(l.replace(/^#+\s*/, "").replace(/\*\*/g, "")) + '</div>');
       } else if (l.indexOf("# ") === 0) {
-        out.push('<div class="mr-h1">' + esc(l.replace(/^#+\s*/, "").replace(/\*\*/g, "")) + '</div>');
+        out.push('<div class="mr-h1">' + softBreakHtml(l.replace(/^#+\s*/, "").replace(/\*\*/g, "")) + '</div>');
       } else if (l.indexOf("- ") === 0 || l.indexOf("* ") === 0) {
-        out.push('<div class="mr-li"><span class="mr-li-dot"></span>' + esc(l.slice(2).replace(/\*\*/g, "")) + '</div>');
+        out.push('<div class="mr-li"><span class="mr-li-dot"></span>' + softBreakHtml(l.slice(2).replace(/\*\*/g, "")) + '</div>');
       } else {
-        out.push('<div class="mr-p">' + esc(l.replace(/\*\*/g, "")) + '</div>');
+        out.push('<div class="mr-p">' + softBreakHtml(l.replace(/\*\*/g, "")) + '</div>');
       }
     }
     return out.join("");

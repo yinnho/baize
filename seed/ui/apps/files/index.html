@@ -342,6 +342,14 @@
 
   function toast(m) { if (window.baize && window.baize.toast) window.baize.toast(m); }
   function esc(s) { return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+  function softBreakHtml(s) {
+    var clean = String(s || "").replace(/\u0000/g, "");
+    clean = clean.replace(/([\/._\-?&=#:%@+,;:])(?=[A-Za-z0-9])/g, "$1\u0000");
+    clean = clean.replace(/[A-Za-z0-9]{12,}/g, function (tok) {
+      return tok.replace(/(.{8})(?=.)/g, "$1\u0000");
+    });
+    return esc(clean).replace(/\u0000/g, "<wbr>");
+  }
   function extOf(name) {
     var dot = String(name || "").lastIndexOf(".");
     return (dot < 0 || dot >= name.length - 1) ? "FILE" : name.slice(dot + 1, dot + 5).toUpperCase();
@@ -400,7 +408,7 @@
             '<div class="paper-lines"><div class="pl"></div><div class="pl m"></div><div class="pl"></div><div class="pl s"></div></div>' +
             '<div class="paper-foot"><span>' + esc(footCat) + '</span><span>' + esc(fmtSize(f.size)) + '</span></div>' +
           '</div>' +
-          '<div class="doc-name">' + esc(f.name) + '</div>' +
+          '<div class="doc-name">' + softBreakHtml(f.name) + '</div>' +
           '<div class="doc-meta">' + esc(fmtDateShort(f.mtime)) + '</div>' +
         '</div>'
       );
@@ -412,7 +420,7 @@
   function openPreview(f) {
     curFile = f; delArmed = false;
     document.getElementById("btnDelFile").textContent = "删除";
-    document.getElementById("mName").textContent = f.name;
+    document.getElementById("mName").innerHTML = softBreakHtml(f.name);
     document.getElementById("mMeta").textContent = (f.is_video ? "视频" : (f.is_audio ? "音频" : (CAT_NAMES[f.category] || "文件"))) + " · " + fmtSize(f.size);
     var playBtn = document.getElementById("btnPlayMedia");
     if (f.is_video) {
