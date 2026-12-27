@@ -1,30 +1,38 @@
-# system/ — 平台源码快照（骨）
+# system/ — baize 纯 Rust 平台源码（骨）
 
-AginxOS→baize 二代封仓树（aginxos-next，tag `seal` 2026-10-27）的**源码
-快照**——烤出 rootfs v0.0.2（release `rootfs-v0.0.2-redfin.img.gz`，
-血统 sha f9c5c53）的那副骨。三代起本仓为真源续长。
+三代 `baize` 原生单 Workspace（Rust 1.101 · Edition 2024 · resolver 3 · `aarch64-unknown-linux-musl` 静态交叉编译）。
 
-- `crates/` — Rust 工作区：`aginx`（路由/系统脸）、`aginx-server`、
-  `aginx-pkg`（四件套包工）、`aginx-svcd/svc`（监督者）、`aginx-sign`
-  （ed25519 签名）、hwd（D14 机器档案单源）、voice/call/channels/term/
-  wizard/qr/pair/download/update/done/secret + carrier 遗产件。
-- `rootfs/` — 镜像配方（L0：kernel+init+svc+network+ssh+pkg，其余皆包；
-  busybox/字体/C 源在树内）。
-- `scripts/` — 烤链 `build-rootfs.sh`（`DEVICE=<codename>`）+ 验收套件。
-- `devices/` — 机器即数据（D14）：`device.toml`/`modules.txt`/`boot/`
-  配方/`cam/`。一台机器一个目录，boot 面随机器、rootfs 之上复用。
+## 目录布局
 
-**不在此快照**（永不上架）：boot 侧二进制（vendor blob——真源在
-`.local/device/<codename>/`，再生路径见 `devices/<codename>/boot/assets.md`）、
-bringup 收据层、构建产物（`target/`）、任何秘密（串号/密钥/口令经
-发布前审计门逐类扫描，零命中——测试桩除外）。
+- `crates/` — 核心 Rust 工作区：
+  - `agent` (`aginx-agent`) — L1 原生 Agent 内核（UDS / ACP 双入口、多模型适配、记忆与工具沙箱）
+  - `term` (`aginx-term`) — L3 硬件自适应壳（DRM/KMS + `evdev` 触控、`diting` 全面屏微应用宿主、原生离线 5 万词拼音输入法与 26 键键盘、VT100/Truecolor TUI 应用宿、建木/相机/相册/文件核心宿主 RPC、异步 NEON JPEG 录屏）
+  - `channels` (`aginx-channels`) — 全渠道扫码接入与纯出站长连接守护（`weixin` iLink、`wecom` 企业微信 SmartBot、`feishu` 飞书 WS v2 Protobuf、`dingtalk` 钉钉 Stream）
+  - `voice` (`aginx-voice`) — 免手触唤醒词、前端 DSP、云端/离线三级 ASR 容灾与 TTS
+  - `common` (`baize-common`) — 共享类型、建木 `/home/jianmu/` 独立会话账本与多渠道描述符
+  - `img` (`aginx-img`) — NEON 加速图片解码、缩略图裁剪与原生帧编码
+  - `hwd` — D14 硬件档案单源解析（`/etc/aginx/device.toml`）
+  - `router` (`aginx`)、`pkg` (`aginx-pkg`)、`update` (`aginx-update` A/B OTA)、`svc` (`aginx-svcd`/`aginx-svc`)、`sign`、`download`、`secret`、`api`、`pair`、`wificonf`、`netgate`、`homemig`、`usage`、`fg`、`call`、`qr`
+- `rootfs/` — 极简 L0 根文件系统配方（kernel + init + svc + network + dropbear + pkg，其余能力均按包/服务形态解耦）。
+- `scripts/` — 镜像构建链（`DEVICE=<codename> ./scripts/build-rootfs.sh`）与架构门禁（`./scripts/check.sh lint`）。
+- `devices/` — 机器即数据（D14）：每机型独立目录（`device.toml` / `modules.txt` / `boot/` 配方 / `cam/` 原生相机栈）。
+- `pkgs/` — 机上独立软件包配方。
 
-烤整机镜像：`DEVICE=redfin ./scripts/build-rootfs.sh`（需自备
-`.local/` 资产；boot 件配方见 `devices/`）。
+## 公开边界（永不上架）
 
-**本机 `.local`（2026-10-31）**：已是 baize 树内自有副本（非链到
-aginxos-next）；pack 只写 `system/.local/device/redfin/boot-out/`。布局见
-`.local/README.md` 与 `devices/redfin/boot/assets.md`。License=Apache-2.0（同仓）。
+以下资产绝不进入公开仓库：vendor boot 二进制（本地位于 `.local/device/<codename>/`，再生方式见 `devices/<codename>/boot/assets.md`）、编译产物（`target/` / `out/` / `dist/`）、以及任何设备串号、私钥、口令或个人会话数据。
 
-**本机 `pkgs/`（2026-10-31）**：已是 baize 自有配方快照（非链到
-aginxos-next）；`local-pkgs/` 仍为特供 overlay（优先）。律见 `pkgs/README.md`。
+## 构建与校验
+
+```sh
+# 架构门禁（HOME-PHASE / PLATFORM-ROOT / CLI-ROUTER / aginx commands）
+./scripts/check.sh lint
+
+# 宿主机核心单测
+cargo test -p baize-common -p channels -p aginx-term -p aginx-agent
+
+# ARM64 musl 静态交叉编译（需 cargo-zigbuild）
+cargo zigbuild --release --target aarch64-unknown-linux-musl -p channels -p aginx-term -p aginx-agent
+```
+
+License: Apache-2.0（同主仓）。

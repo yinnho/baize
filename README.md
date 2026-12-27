@@ -1,26 +1,74 @@
 # baize · 白泽
 
-**Agent 版的 Omarchy**——一个人的数字化身，也是一套为 Agent 而生、跨硬件自适应的开箱即用个人操作系统。
+> **Pure-Rust Agent-Native Personal OS — No Android, No Chromium, No Electron.**  
+> **纯 Rust 打造的 Agent 原生个人操作系统：一台设备，一只白泽，自造界面、自管记忆、全渠道互联。**
 
-机器是它的身体（可换），大模型是它的算力（可换），**`/home` 里的记忆、能力与为你长出的界面是它（不可换）**。
-- **装在手机里** → 自研极简原生界面（豆包手机形态），且界面即数据（`/home/ui/`），底层 Agent 可按你的习惯直接生成与热改，**千人千面**。
-- **装在黑盒里** → 零图形开销的统一终端（CLI / TUI + 微信 / 电话 / `agent://`）。
+[![Rust 1.101](https://img.shields.io/badge/Rust-1.101%20(Edition%202024)-orange)](https://www.rust-lang.org/)
+[![Target](https://img.shields.io/badge/Target-aarch64--unknown--linux--musl-blue)](#硬件与形态)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Watch%20on%20X-black)](https://x.com/aginxbrowser/status/2137011723030630491)
+[![License](https://img.shields.io/badge/License-Apache--2.0-green)](LICENSE)
+
+**机器是它的身体（可换），大模型是它的算力（可换），`/home` 里的记忆、能力与为你长出的界面是它（不可换）。**  
+一台设备出生一只白泽，各是各的人、各长各的记忆——本地优先、无中心同步、无主从。
+
+---
+
+## 核心特性（Pixel 5 实机在役）
+
+### 1. 手机原生形态：纯 Rust DRM 合成壳 + `diting` 引擎
+- **零 Android、零桌面环境**：Linux 内核之上直接由纯 Rust 编写的 `aginx-term`（DRM/KMS + `evdev` 触控 + NEON 渲染）驱动整块 `1080×2340` OLED 屏，搭配纯 Rust 渲染引擎 `diting`（`0.20.0`）实现全面屏 Web 微应用宿主与 `dirty_rects` 增量合成。
+- **一句话自造应用，桌面即数据（`/home/ui/`）**：对白泽说一句话即可现场生成并上线全新微应用（如数独、飞车、个人工具），桌面像真实手机一样左右滑屏、点击打开、长按卸载、**扫码分享安装**。
+- **内置硬件原生应用**：
+  - **相机 / 相册 / 文件**：自研 Pixel 5 裸机相机栈（后摄 IMX363 30fps + Sobel Tenengrad 自动对焦/点按对焦 + 超广角 + 前置镜像自拍），独立 `/home/photos/` 与 `/home/files/`。
+  - **原生离线中文输入法 + 语音听写**：纯 Rust Viterbi 全句中文拼音引擎（内置 5 万词库 + 用户自学习词库），搭配微信风格 26 键键盘与一键语音听写（支持硅基流动 / Groq / 本地离线三级容灾）。
+- **原生运行任意 ARM64 musl / TUI 工具**：可直接安装 **Claude Code、Grok、Codex** 或任意 `aarch64-unknown-linux-musl` CLI 程序，桌面生成原生图标，点开即进自研 VT100/Truecolor 全屏终端（自带系统输入法与外网 SOCKS5 代理注入）。
+
+### 2. 建木（Jianmu）：5 大全渠道通信中枢 + 默认「白泽代聊」
+手机内置通信应用 **建木**（独立数据根 `/home/jianmu/`，按聊天对象严格隔离消息与图文，绝不污染系统相册与文件库，仅用户显式「保存到相册 / 另存到文件」才导出），支持 **5 大渠道零配置扫码接入**（纯出站长连接，手机无需公网 IP）：
+
+| 渠道 | 接入方式 | 长连接协议 | 安全默认策略 |
+|---|---|---|---|
+| **微信 (`weixin`)** | iLink 实时扫码（支持多号/多人） | iLink 长轮询 + CDN 加密媒体 | 新好友默认**白泽代聊**，可一键切**本人直聊** |
+| **企业微信 (`wecom`)** | SmartBot 实时扫码自动建号 | 纯出站 WebSocket + `aibot_gateway` | 默认**白泽代聊**，可随时切**本人直聊** |
+| **飞书 (`feishu`)** | Device-Auth 实时扫码自动建号 | 纯出站 WebSocket v2 (`pbbp2` Protobuf) | 默认**白泽代聊**，可随时切**本人直聊** |
+| **钉钉 (`dingtalk`)** | Stream 实时扫码自动建号 | 纯出站 Stream WebSocket | 默认**白泽代聊**，可随时切**本人直聊** |
+| **白泽互联 (`agent://`)** | 名片二维码扫一扫互加 | 公网中继端到端 `agent://` | 默认**白泽代聊**，可随时切**端到端直聊** |
+
+> **几条渠道，就有几枚接入码**：在建木「我 → 我的渠道接入码」中自动按已装渠道动态生成对应二维码标签；默认由白泽在隐私隔离沙箱下礼貌代为接待，每位联系人均可随时一键切换为本人亲自直聊。
+
+### 3. 黑盒 / 终端形态 & 本地人格核
+- **无屏设备 / 服务器**：自动降级为零图形开销的统一终端形态（CLI / TUI + 全渠道 + `agent://` 公网远程接入），由 `aginx-agent` 原生内核驱动。
+- **人格记忆与夜巡进化**：纯 `sh` + `jq` 的极简人格核 `baize`（`day` / `night` / `harvest` / `gate` / `adopt` / `k`），每晚 `23:47` 自动收割当日对话、三关验收沉淀正典至 `home/knowledge/`，数据与隐私永不出本机。
+
+---
 
 ## 仓库组成
 
 | 路径 | 是什么 |
 |---|---|
+| [`system/`](system/README.md) | 纯 Rust 1.101（Edition 2024）整机源码：`crates/agent`（原生 Agent 内核）、`crates/term`（DRM 手机壳/键盘/拼音/建木宿主/录屏）、`crates/channels`（微信/企微/飞书/钉钉全渠道）、`crates/voice`（唤醒/ASR/TTS）、`crates/common`、`crates/img`、`crates/hwd`、`crates/pkg`、`crates/update` 等，以及 `devices/`、`rootfs/`、`pkgs/` |
 | `bin/baize*` | 人格核与夜巡命令：`baize <day\|night\|harvest\|gate\|adopt\|k>`（纯 `sh` + `jq`） |
-| `home/` · `seed/` | 本地人格树与新机出生种子（`AGENTS.md` / `knowledge/` / `MEMORY.md` / `history/`；`traces/` 与 `sessions/` 永不入公开仓） |
-| `system/` | 机身平台源码（Rust workspace：`aginx-agent` 原生内核规划、`term`/`voice` 自研壳底盘、`hwd`/`router`/`channels`/`api`/`pkg`/`update` 等、`devices/`、`rootfs/`、`pkgs/`） |
+| `seed/` | 新机出生底模（基础人格件与通用正典，不含任何个人隐私或密钥） |
+| [`manual/`](manual/README.md) | 主人使用手册与从零安装指南（[`manual/01-install.md`](manual/01-install.md)） |
 | `check.sh` | 宿主机绿门：正典体检 + 合成日心跳（stub） |
 
-## 文档三树
+---
 
-对人 / 对 agent / 对系统——三入口，禁止混装：
+## 快速验证（宿主机）
 
-| 树 | 入口 | 受众 | 放什么 |
-|----|------|------|--------|
-| **对 agent** | [`AGENTS.md`](AGENTS.md)（仓规）+ [`home/AGENTS.md`](home/AGENTS.md)（人格）+ [`home/knowledge/`](home/knowledge/) | 干活的 agent | 工程纪律、测试门、正典；安装全文见 [`manual/01-install.md`](manual/01-install.md) |
-| **对系统** | [`docs/README.md`](docs/README.md) | 改机身 / 读架构 | 五层架构、`PRODUCT`、`DESIGN`、`NATIVE-AGENT`、`SHELL`、`SELF-EVOLUTION`；源码入口见 [`system/README.md`](system/README.md) |
-| **对人** | [`manual/README.md`](manual/README.md) | 主人 | 手机日常使用与黑盒三触点；**禁止**机身内幕 |
+```sh
+# 1. 人格核与知识库自检
+./check.sh
+
+# 2. 机身架构门禁检查
+system/scripts/check.sh lint
+
+# 3. Rust 工作区单测（需 Rust 1.101+）
+cd system && cargo test -p baize-common -p channels -p aginx-term -p aginx-agent
+```
+
+## 硬件与形态
+
+- **已真机在役**：Google Pixel 5 (`redfin`)、Panther X2 (`panther-x2`) 等 ARM64 设备（`aarch64-unknown-linux-musl` 静态编译）。
+- **整机实机演示视频**：[Watch the live Pixel 5 demo on X](https://x.com/aginxbrowser/status/2137011723030630491)
+- **开源协议**：[Apache-2.0](LICENSE)
