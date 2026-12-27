@@ -1,15 +1,16 @@
 //! Jailed OS-level host RPC handlers for the built-in core apps:
-//! - **建木 (`app-jianmu`)**: unified channel + `self:baize` + `weixin_ilink` + `agent://` hub
-//! - **相册 (`app-photos`)**: `/home/photos/` gallery viewer & sender
-//! - **文件 (`app-files`)**: `/home/files/` document & credential vault
+//! - **建木 (`app-jianmu`)**: independent `/home/jianmu/` per-chat hub (`self:baize` + `weixin_ilink` + `agent://`)
+//! - **相机 (`app-camera`)**: live viewfinder shutter -> `/home/photos/`
+//! - **相册 (`app-photos`)**: `/home/photos/` gallery (camera shots + explicit "保存到相册" exports)
+//! - **文件 (`app-files`)**: `/home/files/` document vault (explicit "另存到文件" exports + local files)
 //!
 //! Security boundary:
-//! - Only trusted built-in sessions (`home`, `app-jianmu`, `app-photos`, `app-files`) may invoke
-//!   these RPC methods; third-party sandboxed micro-apps are unconditionally rejected.
-//! - Every file read/preview/delete canonicalizes paths and enforces strict confinement inside
-//!   `/home/photos/` or `/home/files/` (never exposing `/home/knowledge`, `/etc`, or `/home/.grok`).
+//! - Only trusted built-in sessions (`home`, `app-jianmu`, `app-camera`, `app-photos`, `app-files`)
+//!   may invoke these RPC methods; third-party sandboxed micro-apps are unconditionally rejected.
+//! - Every file read/preview/export canonicalizes paths and enforces strict confinement inside
+//!   `/home/photos/`, `/home/files/`, or `/home/jianmu/chats/` (never exposing `/home/knowledge`,
+//!   `/etc`, or `/home/.grok`). File deletion is further restricted to `/home/photos/` & `/home/files/`.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -44,12 +45,13 @@ pub fn is_protected_core_app(id: &str) -> bool {
     matches!(id, "jianmu" | "camera" | "photos" | "files")
 }
 
-/// Canonicalize `raw_path` and verify it lives strictly inside allowed user media/file roots.
+/// Canonicalize `raw_path` and verify it lives strictly inside allowed user media/file/chat roots.
 pub fn resolve_jailed_file(
     home: &Path,
     raw_path: &str,
     allow_photos: bool,
     allow_files: bool,
+    allow_jianmu_chats: bool,
 ) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -74,10 +76,17 @@ pub fn resolve_jailed_file(
             allowed.push(c);
         }
     }
+    if allow_jianmu_chats {
+        let jc = jianmu::chats_root(home);
+        let _ = fs::create_dir_all(&jc);
+        if let Ok(c) = fs::canonicalize(&jc) {
+            allowed.push(c);
+        }
+    }
     if allowed.iter().any(|root| target.starts_with(root)) {
         Ok(target)
     } else {
-        Err("安全拦截：禁止访问相册/文件目录之外的路径".into())
+        Err("安全拦截：禁止访问建木/相册/文件目录之外的路径".into())
     }
 }
 
@@ -172,13 +181,13 @@ fn read_login_state() -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Fingerprint mtime changes for live push to `app-jianmu` (zero-CPU `stat` check).
-/// Intentionally does NOT watch `settings.json` so `mark_read` / contact edits never cause a
-/// self-triggering `jianmu_updated` feedback storm.
+/// Fingerprint mtime changes for live push to `app-jianmu` (O(1) single `stat` on `/home/jianmu/.seq`).
+/// Intentionally does NOT watch per-chat `chat.json` or `profile.json` so `mark_read` / remark edits
+/// never trigger a self-feeding `jianmu_updated` feedback storm.
 pub fn jianmu_watch_stamp(
     home: &Path,
 ) -> (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>) {
-    let msg_mt = fs::metadata(jianmu::messages_path(home))
+    let seq_mt = fs::metadata(jianmu::seq_path(home))
         .and_then(|m| m.modified())
         .ok();
     let qr_mt = fs::metadata(JIANMU_QR_STATE_PATH)
@@ -187,7 +196,7 @@ pub fn jianmu_watch_stamp(
     let wx_mt = fs::metadata(home.join("channels/weixin/senders"))
         .and_then(|m| m.modified())
         .ok();
-    (msg_mt, qr_mt, wx_mt)
+    (seq_mt, qr_mt, wx_mt)
 }
 
 /// Resolve this device's canonical `agent://` relay URI from gateway/relay config or hostname.
@@ -229,46 +238,40 @@ pub fn resolve_my_agent_base_uri(home: &Path) -> String {
     format!("agent://{host}.relay.aginx.net/system")
 }
 
-/// Build the unified Jianmu overview: pinned `白泽`, multi-iLink WeChat contacts (sorted by recency),
-/// `/home/peers/` (`agent://`), persistent unread counts, and this device's `agent://` QR card.
-pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
-    let settings = jianmu::read_settings(home);
-    let messages = jianmu::read_messages(home, None, 500);
-    let (unread_map, unread_total) = jianmu::compute_unread_counts(&messages, &settings);
-
-    let mut last_by_thread: HashMap<String, &JianmuMessage> = HashMap::new();
-    let mut count_by_thread: HashMap<String, usize> = HashMap::new();
-    for m in &messages {
-        last_by_thread.insert(m.thread_id.clone(), m);
-        *count_by_thread.entry(m.thread_id.clone()).or_insert(0) += 1;
-    }
-
-    let preview_of = |tid: &str, fallback: &str| -> (String, u64, usize) {
-        if let Some(m) = last_by_thread.get(tid) {
-            let p = match m.kind.as_str() {
-                "image" => format!("[图片] {}", m.filename.as_deref().unwrap_or("照片")),
-                "file" => format!("[文件] {}", m.filename.as_deref().unwrap_or("附件")),
-                "voice" => {
-                    if m.text.trim().is_empty() {
-                        "[语音消息]".into()
-                    } else {
-                        format!("[语音] {}", m.text.trim())
-                    }
+fn thread_preview(home: &Path, tid: &str, fallback: &str) -> (String, u64, usize) {
+    let unread = jianmu::chat_unread_count(home, tid);
+    if let Some(m) = jianmu::read_chat_messages(home, tid, 1).pop() {
+        let p = match m.kind.as_str() {
+            "image" => format!("[图片] {}", m.filename.as_deref().unwrap_or("照片")),
+            "file" => format!("[文件] {}", m.filename.as_deref().unwrap_or("附件")),
+            "voice" => {
+                if m.text.trim().is_empty() {
+                    "[语音消息]".into()
+                } else {
+                    format!("[语音] {}", m.text.trim())
                 }
-                _ => m.text.trim().to_string(),
-            };
-            let cnt = *count_by_thread.get(tid).unwrap_or(&0);
-            (p, m.ts, cnt)
-        } else {
-            (fallback.to_string(), 0, 0)
-        }
-    };
+            }
+            _ => m.text.trim().to_string(),
+        };
+        (p, m.ts, unread)
+    } else {
+        (fallback.to_string(), 0, unread)
+    }
+}
+
+/// Build the unified Jianmu overview: pinned `白泽`, multi-iLink WeChat contacts (sorted by recency),
+/// `/home/peers/` (`agent://`), persistent per-chat unread counts, and this device's `agent://` card.
+pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
+    let _ = jianmu::migrate_legacy_channels_jianmu(home);
+    let profile = jianmu::read_profile(home);
+    let mut unread_total = 0usize;
 
     let mut threads: Vec<Value> = Vec::new();
 
     // 1. Pinned local Baize thread (always #1)
-    let (self_prev, self_ts, self_cnt) =
-        preview_of(THREAD_SELF_BAIZE, "直接打字或语音，也能发图/文件给白泽处理");
+    let (self_prev, self_ts, self_unread) =
+        thread_preview(home, THREAD_SELF_BAIZE, "直接打字或语音，也能发图/文件给白泽处理");
+    unread_total += self_unread;
     threads.push(json!({
         "id": THREAD_SELF_BAIZE,
         "title": "白泽",
@@ -279,8 +282,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         "connected": true,
         "preview": self_prev,
         "last_ts": self_ts,
-        "count": self_cnt,
-        "unread": unread_map.get(THREAD_SELF_BAIZE).copied().unwrap_or(0),
+        "unread": self_unread,
     }));
 
     // Collect non-pinned threads to sort by most recent activity (WeChat style)
@@ -302,10 +304,9 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                 "connected": false,
                 "uid": "",
                 "mode": jianmu::WX_MODE_ASSISTANT,
-                "auto_reply": settings.weixin_auto_reply,
-                "preview": "扫码后即可直接微信聊天、传图自动存相册、传文件进文件库",
+                "auto_reply": profile.default_primary_auto_reply,
+                "preview": "扫码接入微信聊天，图片与文件按会话归档，按需另存相册或文件",
                 "last_ts": 0,
-                "count": 0,
                 "unread": 0,
             }),
         ));
@@ -314,31 +315,30 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
             let uid = acc["uid"].as_str().unwrap_or("");
             let expired = acc["expired"].as_bool().unwrap_or(false);
             let tid = format!("weixin:{uid}");
-            let alias = jianmu::effective_weixin_alias(&settings, uid, i);
-            let mode = jianmu::effective_weixin_mode(&settings, uid, i == 0).to_string();
-            let note = settings
-                .contacts
-                .get(uid)
-                .map(|c| c.note.clone())
-                .unwrap_or_default();
-            let has_custom = settings.contacts.contains_key(uid);
+            let meta = jianmu::read_chat_meta(home, &tid);
+            let alias = jianmu::effective_weixin_alias(home, uid, i);
+            let mode = jianmu::effective_weixin_mode(home, &profile, uid, i == 0).to_string();
+            let note = meta.note.clone();
+            let has_custom = jianmu::has_custom_weixin_meta(home, uid);
             let mode_sub = match mode.as_str() {
                 jianmu::WX_MODE_ASSISTANT => "微信专线 · 个人助手（自动应答）",
                 jianmu::WX_MODE_PROXY => "微信专线 · 白泽代聊",
                 _ => "微信专线 · 真人直聊",
             };
-            let (prev, ts, cnt) = preview_of(
+            let (prev, ts, unread) = thread_preview(
+                home,
                 &tid,
                 if expired {
                     "会话已过期 · 点右上角「···」重扫续期"
                 } else if mode == jianmu::WX_MODE_DIRECT {
-                    "已连接 · 真人直聊（图存相册、文件进文件库）"
+                    "已连接 · 真人直聊（图/文件归档本会话）"
                 } else if mode == jianmu::WX_MODE_PROXY {
                     "已连接 · 白泽代聊模式"
                 } else {
                     "已连接 · 个人助手模式（白泽自动应答）"
                 },
             );
+            unread_total += unread;
             let mut acc_obj = acc.clone();
             if let Some(m) = acc_obj.as_object_mut() {
                 m.insert("alias".into(), json!(alias));
@@ -366,8 +366,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                     "auto_reply": mode != jianmu::WX_MODE_DIRECT,
                     "preview": prev,
                     "last_ts": ts,
-                    "count": cnt,
-                    "unread": unread_map.get(&tid).copied().unwrap_or(0),
+                    "unread": unread,
                 }),
             ));
         }
@@ -377,7 +376,8 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
     let peers = jianmu::list_peers(home);
     for p in &peers {
         let tid = format!("agent:{}", p.id);
-        let (prev, ts, cnt) = preview_of(&tid, &p.uri);
+        let (prev, ts, unread) = thread_preview(home, &tid, &p.uri);
+        unread_total += unread;
         dynamic_threads.push((
             ts,
             json!({
@@ -393,8 +393,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                 "connected": true,
                 "preview": prev,
                 "last_ts": ts,
-                "count": cnt,
-                "unread": unread_map.get(&tid).copied().unwrap_or(0),
+                "unread": unread,
             }),
         ));
     }
@@ -410,8 +409,8 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         .iter()
         .any(|a| a["connected"].as_bool().unwrap_or(false));
 
-    let nick = if !settings.my_nickname.trim().is_empty() {
-        settings.my_nickname.trim().to_string()
+    let nick = if !profile.my_nickname.trim().is_empty() {
+        profile.my_nickname.trim().to_string()
     } else if !default_nickname.trim().is_empty() {
         default_nickname.trim().to_string()
     } else {
@@ -426,8 +425,8 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         "threads": threads,
         "weixin_bound": weixin_active,
         "weixin_accounts": enriched_wx,
-        "auto_reply": settings.weixin_auto_reply,
-        "notify_sound": settings.notify_sound,
+        "auto_reply": profile.default_primary_auto_reply,
+        "notify_sound": profile.notify_sound,
         "unread_total": unread_total,
         "peers_count": peers.len(),
         "my_card": {
@@ -438,16 +437,15 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         "counts": {
             "photos": photos_count,
             "files": files_count,
-            "messages": messages.len(),
         }
     })
 }
 
 /// On-demand SVG QR business card for this device (`agent://...`).
 pub fn jianmu_my_card(home: &Path, default_nickname: &str) -> Value {
-    let settings = jianmu::read_settings(home);
-    let nick = if !settings.my_nickname.trim().is_empty() {
-        settings.my_nickname.trim().to_string()
+    let profile = jianmu::read_profile(home);
+    let nick = if !profile.my_nickname.trim().is_empty() {
+        profile.my_nickname.trim().to_string()
     } else if !default_nickname.trim().is_empty() {
         default_nickname.trim().to_string()
     } else {
@@ -471,14 +469,8 @@ pub fn jianmu_qr_state() -> Value {
 
 /// Fast unread count & latest external inbound message check for Home badge + wake/chime.
 pub fn unread_and_latest_external(home: &Path) -> (usize, Option<JianmuMessage>) {
-    let settings = jianmu::read_settings(home);
-    let messages = jianmu::read_messages(home, None, 200);
-    let (_, total) = jianmu::compute_unread_counts(&messages, &settings);
-    let latest_ext = messages
-        .into_iter()
-        .rev()
-        .find(|m| m.direction == "in" && m.thread_id != THREAD_SELF_BAIZE);
-    (total, latest_ext)
+    let _ = jianmu::migrate_legacy_channels_jianmu(home);
+    jianmu::scan_all_chats_unread_and_latest_external(home)
 }
 
 /// Check if a decoded QR payload is an `agent://` friend card.
@@ -555,7 +547,8 @@ pub fn play_notify_chime() {
 }
 
 pub fn jianmu_messages_json(home: &Path, thread_id: &str, limit: usize) -> Value {
-    let msgs = jianmu::read_messages(home, Some(thread_id), limit.clamp(1, 200));
+    let _ = jianmu::migrate_legacy_channels_jianmu(home);
+    let msgs = jianmu::read_chat_messages(home, thread_id, limit.clamp(1, 200));
     let items: Vec<Value> = msgs
         .into_iter()
         .map(|m| {
@@ -623,7 +616,7 @@ pub fn jianmu_send_blocking(
 ) -> Result<Value, String> {
     let text = text.trim();
     let media_checked = match media_path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(mp) => Some(resolve_jailed_file(home, mp, true, true)?),
+        Some(mp) => Some(resolve_jailed_file(home, mp, true, true, true)?),
         None => None,
     };
     if text.is_empty() && media_checked.is_none() {
@@ -631,7 +624,7 @@ pub fn jianmu_send_blocking(
     }
 
     let (msg_kind, fname, fsize, saved_str) = if let Some(ref p) = media_checked {
-        let name = p
+        let orig_name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".into());
@@ -639,14 +632,34 @@ pub fn jianmu_send_blocking(
         let k = match kind_hint {
             Some("image") => "image",
             Some("file") => "file",
-            _ if is_image_filename(&name) => "image",
+            _ if is_image_filename(&orig_name) => "image",
             _ => "file",
+        };
+        // Archive an isolated copy inside this chat's `{Image,File}/YYYY-MM/` if sending from
+        // `/home/photos`, `/home/files`, or another chat so this chat's "聊天图片与文件" stays
+        // self-contained and clearing chat never touches `/home/photos` or `/home/files`.
+        let chat_root = jianmu::chat_dir(home, thread_id);
+        let already_in_chat = fs::canonicalize(&chat_root)
+            .map(|c| p.starts_with(&c))
+            .unwrap_or(false);
+        let (archived_path, archived_name) = if already_in_chat {
+            (p.clone(), orig_name)
+        } else if let Ok(bytes) = fs::read(p) {
+            if k == "image" {
+                jianmu::save_chat_image(home, thread_id, "sent", &bytes)
+                    .unwrap_or_else(|_| (p.clone(), orig_name.clone()))
+            } else {
+                jianmu::save_chat_file(home, thread_id, &orig_name, &bytes)
+                    .unwrap_or_else(|_| (p.clone(), orig_name.clone()))
+            }
+        } else {
+            (p.clone(), orig_name)
         };
         (
             k.to_string(),
-            Some(name),
+            Some(archived_name),
             size,
-            Some(p.to_string_lossy().to_string()),
+            Some(archived_path.to_string_lossy().to_string()),
         )
     } else {
         ("text".to_string(), None, None, None)
@@ -891,9 +904,9 @@ pub fn jianmu_send_blocking(
 }
 
 pub fn set_auto_reply(home: &Path, enabled: bool) -> Result<Value, String> {
-    let mut settings = jianmu::read_settings(home);
-    settings.weixin_auto_reply = enabled;
-    jianmu::write_settings(home, &settings)?;
+    let mut profile = jianmu::read_profile(home);
+    profile.default_primary_auto_reply = enabled;
+    jianmu::write_profile(home, &profile)?;
     Ok(json!({ "ok": true, "weixin_auto_reply": enabled }))
 }
 
@@ -904,9 +917,8 @@ pub fn set_weixin_contact_rpc(
     mode: &str,
     note: &str,
 ) -> Result<Value, String> {
-    let settings = jianmu::set_weixin_contact(home, uid, alias, mode, note)?;
-    let contact = settings.contacts.get(uid.trim()).cloned();
-    Ok(json!({ "ok": true, "uid": uid.trim(), "contact": contact }))
+    let meta = jianmu::set_weixin_contact(home, uid, alias, mode, note)?;
+    Ok(json!({ "ok": true, "uid": uid.trim(), "contact": meta }))
 }
 
 pub fn remove_weixin_contact_rpc(home: &Path, uid: &str) -> Result<Value, String> {
@@ -918,7 +930,7 @@ pub fn remove_weixin_contact_rpc(home: &Path, uid: &str) -> Result<Value, String
     if session_file.is_file() {
         let _ = fs::remove_file(&session_file);
     }
-    jianmu::remove_weixin_contact(home, uid)?;
+    jianmu::delete_chat_dir(home, &format!("weixin:{uid}"))?;
     Ok(json!({ "ok": true, "removed": uid }))
 }
 
@@ -927,17 +939,12 @@ pub fn mark_read_rpc(home: &Path, thread_id: &str) -> Result<Value, String> {
     if tid.is_empty() {
         return Err("无效会话 ID".into());
     }
-    let latest_ts = jianmu::read_messages(home, Some(tid), 1)
+    let latest_ts = jianmu::read_chat_messages(home, tid, 1)
         .last()
         .map(|m| m.ts)
         .unwrap_or(0);
-    let mut settings = jianmu::read_settings(home);
-    let prev = settings.last_read.get(tid).copied().unwrap_or(0);
-    if latest_ts > prev {
-        settings.last_read.insert(tid.to_string(), latest_ts);
-        jianmu::write_settings(home, &settings)?;
-    }
-    Ok(json!({ "ok": true, "thread_id": tid, "ts": latest_ts.max(prev) }))
+    let ts = jianmu::mark_thread_read(home, tid, latest_ts)?;
+    Ok(json!({ "ok": true, "thread_id": tid, "ts": ts }))
 }
 
 pub fn set_profile_rpc(
@@ -945,19 +952,60 @@ pub fn set_profile_rpc(
     nickname: Option<&str>,
     notify_sound: Option<bool>,
 ) -> Result<Value, String> {
-    let mut settings = jianmu::read_settings(home);
+    let mut profile = jianmu::read_profile(home);
     if let Some(n) = nickname {
-        settings.my_nickname = n.trim().chars().take(24).collect();
+        profile.my_nickname = n.trim().chars().take(24).collect();
     }
     if let Some(snd) = notify_sound {
-        settings.notify_sound = snd;
+        profile.notify_sound = snd;
     }
-    jianmu::write_settings(home, &settings)?;
+    jianmu::write_profile(home, &profile)?;
     Ok(json!({
         "ok": true,
-        "my_nickname": settings.my_nickname,
-        "notify_sound": settings.notify_sound,
+        "my_nickname": profile.my_nickname,
+        "notify_sound": profile.notify_sound,
     }))
+}
+
+/// Explicitly export ("保存到相册") a jailed chat image into `/home/photos/`.
+pub fn save_to_photos_rpc(home: &Path, raw_path: &str) -> Result<Value, String> {
+    let target = resolve_jailed_file(home, raw_path, true, true, true)?;
+    let (dest, name) = jianmu::copy_to_system_photos(home, &target)?;
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "path": dest.to_string_lossy(),
+    }))
+}
+
+/// Explicitly export ("另存到文件") a jailed chat file into `/home/files/`.
+pub fn save_to_files_rpc(home: &Path, raw_path: &str) -> Result<Value, String> {
+    let target = resolve_jailed_file(home, raw_path, true, true, true)?;
+    let (dest, name) = jianmu::copy_to_system_files(home, &target)?;
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "path": dest.to_string_lossy(),
+    }))
+}
+
+/// List all images & files archived inside one chat's `Image/` + `File/` folders (WeChat style).
+pub fn chat_media_rpc(home: &Path, thread_id: &str) -> Value {
+    let items = jianmu::list_chat_media(home, thread_id);
+    json!({
+        "thread_id": thread_id,
+        "items": items,
+    })
+}
+
+/// Clear chat messages & per-chat media for one thread (never touches `/home/photos` or `/home/files`).
+pub fn clear_chat_rpc(home: &Path, thread_id: &str) -> Result<Value, String> {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return Err("无效会话 ID".into());
+    }
+    jianmu::clear_chat_history(home, tid)?;
+    Ok(json!({ "ok": true, "thread_id": tid }))
 }
 
 /// Ask local `aginx-agent` to draft ONE concise, natural reply based on recent chat messages
@@ -967,7 +1015,7 @@ pub fn draft_reply_blocking(
     agent_sock: &Path,
     thread_id: &str,
 ) -> Result<Value, String> {
-    let recent = jianmu::read_messages(home, Some(thread_id), 8);
+    let recent = jianmu::read_chat_messages(home, thread_id, 8);
     if recent.is_empty() {
         return Err("当前会话暂无聊天记录，无法拟稿".into());
     }
@@ -1018,10 +1066,10 @@ pub fn list_photos(home: &Path) -> Vec<Value> {
         }
         let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         let mtime = file_mtime_secs(&p);
-        let source = if name.starts_with("wx_") {
-            "微信"
-        } else if name.starts_with("cam_") || name.starts_with("IMG_") {
+        let source = if name.starts_with("cam_") || name.starts_with("IMG_") {
             "相机"
+        } else if name.starts_with("wx_") || name.starts_with("jm_") || name.starts_with("sent_") {
+            "建木"
         } else {
             "本机"
         };
@@ -1077,7 +1125,7 @@ pub fn list_files(home: &Path) -> Vec<Value> {
 }
 
 pub fn read_media_data_url(home: &Path, raw_path: &str) -> Result<Value, String> {
-    let target = resolve_jailed_file(home, raw_path, true, true)?;
+    let target = resolve_jailed_file(home, raw_path, true, true, true)?;
     let md = fs::metadata(&target).map_err(|e| format!("读取元数据失败：{e}"))?;
     if md.len() > MAX_MEDIA_READ_BYTES {
         return Err(format!("图片过大（超过 {} MB）", MAX_MEDIA_READ_BYTES / 1024 / 1024));
@@ -1105,7 +1153,7 @@ pub fn read_media_data_url(home: &Path, raw_path: &str) -> Result<Value, String>
 }
 
 pub fn preview_file(home: &Path, raw_path: &str) -> Result<Value, String> {
-    let target = resolve_jailed_file(home, raw_path, true, true)?;
+    let target = resolve_jailed_file(home, raw_path, true, true, true)?;
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -1149,7 +1197,7 @@ pub fn preview_file(home: &Path, raw_path: &str) -> Result<Value, String> {
 }
 
 pub fn delete_jailed_file(home: &Path, raw_path: &str) -> Result<Value, String> {
-    let target = resolve_jailed_file(home, raw_path, true, true)?;
+    let target = resolve_jailed_file(home, raw_path, true, true, false)?;
     fs::remove_file(&target).map_err(|e| format!("删除失败：{e}"))?;
     Ok(json!({ "ok": true, "deleted": target.to_string_lossy() }))
 }
@@ -1246,7 +1294,7 @@ pub fn camera_capture(home: &Path) -> Result<Value, String> {
     if bytes.len() < 1024 || !bytes.starts_with(&[0xFF, 0xD8]) {
         return Err("当前帧尚未就绪，请重试".into());
     }
-    let (saved_path, filename) = jianmu::save_inbound_image(home, "cam", &bytes)?;
+    let (saved_path, filename) = jianmu::save_system_photo(home, "cam", &bytes)?;
     let b64 = jianmu::base64_encode(&bytes);
     Ok(json!({
         "ok": true,
@@ -1291,28 +1339,59 @@ mod tests {
     }
 
     #[test]
-    fn jailed_file_ops_block_escape_and_allow_photos_and_files() {
+    fn jailed_file_ops_block_escape_and_allow_jianmu_save_as() {
         let h = tmp_home("jail");
         let secret = h.join("knowledge/secret.md");
         fs::write(&secret, "top-secret").unwrap();
         let file = h.join("files/auth.json");
         fs::write(&file, r#"{"token":"ok"}"#).unwrap();
-        let photo = h.join("photos/wx_1.png");
+        let photo = h.join("photos/cam_1.png");
         fs::write(&photo, &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]).unwrap();
 
-        // Negative: escape outside photos/files MUST fail
-        assert!(resolve_jailed_file(&h, &secret.to_string_lossy(), true, true).is_err());
-        assert!(delete_jailed_file(&h, &secret.to_string_lossy()).is_err());
-        assert!(secret.is_file());
+        // Chat-local image & file under /home/jianmu/chats/wx-u1/
+        let (chat_img, _) = jianmu::save_chat_image(
+            &h,
+            "weixin:u1",
+            "wx",
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9],
+        )
+        .unwrap();
+        let (chat_pdf, _) = jianmu::save_chat_file(&h, "weixin:u1", "plan.pdf", b"%PDF-1.7").unwrap();
 
-        // Positive: list, preview, media_read, and delete inside jail work cleanly
+        // Negative: escape outside photos/files/chats MUST fail
+        assert!(resolve_jailed_file(&h, &secret.to_string_lossy(), true, true, true).is_err());
+        assert!(save_to_photos_rpc(&h, &secret.to_string_lossy()).is_err());
+        assert!(save_to_files_rpc(&h, &secret.to_string_lossy()).is_err());
+        assert!(delete_jailed_file(&h, &secret.to_string_lossy()).is_err());
+        // Negative: delete_jailed_file MUST NOT delete files inside /home/jianmu/chats/
+        assert!(delete_jailed_file(&h, &chat_pdf.to_string_lossy()).is_err());
+        assert!(secret.is_file());
+        assert!(chat_pdf.is_file());
+
+        // Positive: preview & media_read work across /home/photos, /home/files, AND /home/jianmu/chats
         assert_eq!(list_files(&h).len(), 1);
         assert_eq!(list_photos(&h).len(), 1);
+        assert_eq!(chat_media_rpc(&h, "weixin:u1")["items"].as_array().unwrap().len(), 2);
         let prev = preview_file(&h, &file.to_string_lossy()).unwrap();
         assert_eq!(prev["kind"], "text");
         assert_eq!(prev["category"], "credential");
-        let img = read_media_data_url(&h, &photo.to_string_lossy()).unwrap();
+        let img = read_media_data_url(&h, &chat_img.to_string_lossy()).unwrap();
         assert!(img["data_url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        // Positive: explicit Save-As exports chat media to /home/photos & /home/files
+        let exp_p = save_to_photos_rpc(&h, &chat_img.to_string_lossy()).unwrap();
+        let exp_f = save_to_files_rpc(&h, &chat_pdf.to_string_lossy()).unwrap();
+        assert_eq!(list_photos(&h).len(), 2);
+        assert_eq!(list_files(&h).len(), 2);
+        assert!(Path::new(exp_p["path"].as_str().unwrap()).is_file());
+        assert!(Path::new(exp_f["path"].as_str().unwrap()).is_file());
+
+        // Clearing chat removes chat files, leaves explicitly exported photos/files intact!
+        clear_chat_rpc(&h, "weixin:u1").unwrap();
+        assert!(!chat_img.exists() && !chat_pdf.exists());
+        assert_eq!(list_photos(&h).len(), 2);
+        assert_eq!(list_files(&h).len(), 2);
+
         delete_jailed_file(&h, &file.to_string_lossy()).unwrap();
         assert!(!file.exists());
         let _ = fs::remove_dir_all(&h);

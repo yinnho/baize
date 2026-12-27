@@ -223,7 +223,7 @@ fn cmd_status(args: &[String]) -> Result<()> {
                 for e in rd.flatten() {
                     if e.path().is_dir() {
                         let n = e.file_name().to_string_lossy().to_string();
-                        if !n.starts_with('.') && n != "jianmu" {
+                        if !n.starts_with('.') {
                             out.push(n);
                         }
                     }

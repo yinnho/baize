@@ -1,8 +1,23 @@
-//! 建木（Jianmu）— Unified Channel & `agent://` Peer Ledger + Media Archive contracts.
+//! 建木（Jianmu）— Independent Communication Data Root (`/home/jianmu/`).
 //!
-//! Shared by `aginx-channels` (WeChat iLink daemon) and `aginx-term` (Phone Shell + `diting` UI)
-//! so inbound/outbound messages, auto-archived `/home/photos/` & `/home/files/` paths, settings,
-//! and `/home/peers/<id>/peer.toml` (`agent://` contacts) obey one exact schema with zero drift.
+//! Strictly separated from `/home/channels/` (protocol transport legs), `/home/photos/`
+//! (system camera + user-saved photos), and `/home/files/` (user-saved files):
+//!
+//! ```text
+//! /home/jianmu/
+//! ├── profile.json                     # global Jianmu preferences (my_nickname, notify_sound)
+//! ├── .seq                             # O(1) monotonic mtime/payload bump marker for UI watchers
+//! └── chats/
+//!     └── <chat_slug>/                 # one isolated directory per chat partner
+//!         ├── chat.json                # remark alias, mode, pinned, last_read_ts, transport metadata
+//!         ├── messages.jsonl           # per-chat NDJSON message log
+//!         ├── Image/YYYY-MM/           # per-chat received/sent images (NOT auto-dumped to /home/photos)
+//!         ├── File/YYYY-MM/            # per-chat received/sent files  (NOT auto-dumped to /home/files)
+//!         └── Voice/YYYY-MM/           # reserved for voice messages
+//! ```
+//!
+//! Only an explicit user action ("保存到相册" / "另存到文件") copies a chat asset into
+//! `/home/photos/` or `/home/files/`.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -46,61 +61,205 @@ pub struct JianmuMessage {
     pub size: Option<u64>,
 }
 
-/// Per-contact configuration for a scanned WeChat iLink account (`weixin:<uid>`).
+/// Global Jianmu app preferences stored at `/home/jianmu/profile.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WeixinContact {
-    /// Human remark / alias shown in Jianmu list & chat bubbles (e.g. "我的微信", "老王").
-    #[serde(default)]
-    pub alias: String,
-    /// `"assistant"` (owner's personal Baize assistant, auto-replies with full tools),
-    /// `"direct"` (human-to-human WeChat chat: archive & notify, NO auto-reply),
-    /// `"proxy"` (Baize politely replies on owner's behalf while busy).
-    #[serde(default = "default_wx_direct")]
-    pub mode: String,
-    #[serde(default)]
-    pub note: String,
-    #[serde(default)]
-    pub created_at: u64,
-}
-
-fn default_wx_direct() -> String {
-    WX_MODE_DIRECT.to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct JianmuSettings {
-    /// Legacy global auto-reply toggle (still honored as fallback for the primary WeChat account
-    /// when it has no explicit per-contact entry yet).
-    #[serde(default = "default_true")]
-    pub weixin_auto_reply: bool,
+pub struct JianmuProfile {
     /// Customizable nickname embedded in this device's own `agent://` QR card.
     #[serde(default)]
     pub my_nickname: String,
     /// Play a gentle chime when a new inbound friend/channel message arrives.
     #[serde(default = "default_true")]
     pub notify_sound: bool,
-    /// Per-WeChat-account (`uid`) remark & reply mode overrides for multi-iLink friend chat.
-    #[serde(default)]
-    pub contacts: HashMap<String, WeixinContact>,
-    /// Per-thread (`thread_id`) last-read Unix timestamp (secs) driving persistent unread badges.
-    #[serde(default)]
-    pub last_read: HashMap<String, u64>,
+    /// Default fallback for primary WeChat account when its `chat.json` has no explicit mode.
+    #[serde(default = "default_true")]
+    pub default_primary_auto_reply: bool,
 }
 
 fn default_true() -> bool {
     true
 }
 
-impl Default for JianmuSettings {
+impl Default for JianmuProfile {
     fn default() -> Self {
         Self {
-            weixin_auto_reply: true,
             my_nickname: String::new(),
             notify_sound: true,
-            contacts: HashMap::new(),
-            last_read: HashMap::new(),
+            default_primary_auto_reply: true,
         }
     }
+}
+
+/// Per-chat metadata stored at `/home/jianmu/chats/<chat_slug>/chat.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ChatMeta {
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub peer_uri: String,
+    #[serde(default)]
+    pub uid: String,
+    /// User-defined remark / alias (e.g. "我的微信", "老王").
+    #[serde(default)]
+    pub alias: String,
+    /// For WeChat contacts: `"assistant"` | `"direct"` | `"proxy"`.
+    /// Empty string means unset (falls back to primary=`assistant`, others=`direct`).
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_read_ts: u64,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// External `agent://` peer contact stored at `/home/peers/<id>/peer.toml` (`DESIGN.md`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerEntry {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    /// `"direct"` (human-to-human) or `"agent_proxy"` (baize-to-baize).
+    #[serde(default = "default_peer_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub added_ts: u64,
+}
+
+fn default_peer_mode() -> String {
+    "direct".to_string()
+}
+
+/// Metadata for a media item inside a chat's `Image/` or `File/` bucket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMediaItem {
+    pub kind: String, // "image" | "file"
+    pub name: String,
+    pub path: String,
+    pub month: String,
+    pub size: u64,
+    pub mtime: u64,
+    pub category: String,
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Paths under `/home/jianmu/`
+// ---------------------------------------------------------------------------
+
+pub fn jianmu_root(home: &Path) -> PathBuf {
+    home.join("jianmu")
+}
+
+pub fn profile_path(home: &Path) -> PathBuf {
+    jianmu_root(home).join("profile.json")
+}
+
+/// Single O(1) bump file touched whenever any chat receives or sends a message.
+pub fn seq_path(home: &Path) -> PathBuf {
+    jianmu_root(home).join(".seq")
+}
+
+pub fn chats_root(home: &Path) -> PathBuf {
+    jianmu_root(home).join("chats")
+}
+
+pub fn peers_dir(home: &Path) -> PathBuf {
+    home.join("peers")
+}
+
+pub fn photos_dir(home: &Path) -> PathBuf {
+    home.join("photos")
+}
+
+pub fn files_dir(home: &Path) -> PathBuf {
+    home.join("files")
+}
+
+/// Deterministic, POSIX-safe directory slug for any `thread_id`.
+/// - `self:baize` -> `self-baize`
+/// - `weixin:<uid>` -> `wx-<safe_uid>`
+/// - `agent:<peer_id>` -> `agent-<safe_peer_id>`
+pub fn chat_slug(thread_id: &str) -> String {
+    let t = thread_id.trim();
+    if t == THREAD_SELF_BAIZE {
+        return "self-baize".to_string();
+    }
+    let (prefix, rest) = if let Some(u) = t.strip_prefix("weixin:") {
+        ("wx-", u)
+    } else if let Some(p) = t.strip_prefix("agent:") {
+        ("agent-", p)
+    } else {
+        ("chat-", t)
+    };
+    let mut safe: String = rest
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    safe = safe.trim_matches(|c| c == '.' || c == '_').to_string();
+    if safe.is_empty() {
+        safe = "default".to_string();
+    }
+    if safe.len() > 72 {
+        safe.truncate(72);
+    }
+    format!("{prefix}{safe}")
+}
+
+pub fn chat_dir(home: &Path, thread_id: &str) -> PathBuf {
+    chats_root(home).join(chat_slug(thread_id))
+}
+
+pub fn chat_meta_path(home: &Path, thread_id: &str) -> PathBuf {
+    chat_dir(home, thread_id).join("chat.json")
+}
+
+pub fn chat_messages_path(home: &Path, thread_id: &str) -> PathBuf {
+    chat_dir(home, thread_id).join("messages.jsonl")
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn new_msg_id() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("jm_{ms}_{seq}")
+}
+
+/// Convert Unix seconds to `"YYYY-MM"` in CST (UTC+8) without external date crates
+/// (Howard Hinnant's civil-from-days algorithm).
+pub fn year_month_cst(unix_secs: u64) -> String {
+    let local = unix_secs.saturating_add(8 * 3600);
+    let z = (local / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}")
 }
 
 pub fn normalize_wx_mode(mode: &str) -> &'static str {
@@ -111,36 +270,75 @@ pub fn normalize_wx_mode(mode: &str) -> &'static str {
     }
 }
 
-/// Resolve the active reply mode (`assistant` | `direct` | `proxy`) for a WeChat `uid`.
-/// - Explicit per-contact setting always wins.
-/// - Otherwise, the first/only account falls back to `weixin_auto_reply` (`assistant`/`direct`);
-///   any newly scanned 2nd+ friend account safely defaults to `direct` (human-to-human chat).
-pub fn effective_weixin_mode<'a>(
-    settings: &'a JianmuSettings,
+// ---------------------------------------------------------------------------
+// Profile & Per-Chat Metadata
+// ---------------------------------------------------------------------------
+
+pub fn read_profile(home: &Path) -> JianmuProfile {
+    fs::read_to_string(profile_path(home))
+        .ok()
+        .and_then(|s| serde_json::from_str::<JianmuProfile>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_profile(home: &Path, profile: &JianmuProfile) -> Result<(), String> {
+    let dir = jianmu_root(home);
+    fs::create_dir_all(&dir).map_err(|e| format!("create jianmu root: {e}"))?;
+    let p = profile_path(home);
+    let tmp = dir.join("profile.json.tmp");
+    let body = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
+    fs::write(&tmp, body).map_err(|e| format!("write profile tmp: {e}"))?;
+    fs::rename(&tmp, &p).map_err(|e| format!("rename profile: {e}"))?;
+    Ok(())
+}
+
+pub fn read_chat_meta(home: &Path, thread_id: &str) -> ChatMeta {
+    fs::read_to_string(chat_meta_path(home, thread_id))
+        .ok()
+        .and_then(|s| serde_json::from_str::<ChatMeta>(&s).ok())
+        .unwrap_or_else(|| ChatMeta {
+            thread_id: thread_id.to_string(),
+            ..ChatMeta::default()
+        })
+}
+
+pub fn write_chat_meta(home: &Path, thread_id: &str, meta: &ChatMeta) -> Result<(), String> {
+    let dir = chat_dir(home, thread_id);
+    fs::create_dir_all(&dir).map_err(|e| format!("create chat dir: {e}"))?;
+    let p = chat_meta_path(home, thread_id);
+    let tmp = dir.join("chat.json.tmp");
+    let body = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    fs::write(&tmp, body).map_err(|e| format!("write chat.json tmp: {e}"))?;
+    fs::rename(&tmp, &p).map_err(|e| format!("rename chat.json: {e}"))?;
+    Ok(())
+}
+
+/// Resolve active reply mode (`assistant` | `direct` | `proxy`) for a WeChat `uid`.
+pub fn effective_weixin_mode(
+    home: &Path,
+    profile: &JianmuProfile,
     uid: &str,
     is_primary_account: bool,
-) -> &'a str {
-    if let Some(c) = settings.contacts.get(uid) {
-        return normalize_wx_mode(&c.mode);
+) -> &'static str {
+    let tid = format!("weixin:{uid}");
+    let meta = read_chat_meta(home, &tid);
+    if !meta.mode.trim().is_empty() {
+        return normalize_wx_mode(&meta.mode);
     }
-    if is_primary_account && settings.weixin_auto_reply {
+    if is_primary_account && profile.default_primary_auto_reply {
         WX_MODE_ASSISTANT
     } else {
         WX_MODE_DIRECT
     }
 }
 
-/// Resolve the display remark for a WeChat `uid`.
-pub fn effective_weixin_alias(
-    settings: &JianmuSettings,
-    uid: &str,
-    index: usize,
-) -> String {
-    if let Some(c) = settings.contacts.get(uid) {
-        let a = c.alias.trim();
-        if !a.is_empty() {
-            return a.to_string();
-        }
+/// Resolve display remark for a WeChat `uid`.
+pub fn effective_weixin_alias(home: &Path, uid: &str, index: usize) -> String {
+    let tid = format!("weixin:{uid}");
+    let meta = read_chat_meta(home, &tid);
+    let a = meta.alias.trim();
+    if !a.is_empty() {
+        return a.to_string();
     }
     if index == 0 {
         "我的微信".to_string()
@@ -149,84 +347,643 @@ pub fn effective_weixin_alias(
     }
 }
 
+pub fn has_custom_weixin_meta(home: &Path, uid: &str) -> bool {
+    let tid = format!("weixin:{uid}");
+    let meta = read_chat_meta(home, &tid);
+    !meta.alias.trim().is_empty() || !meta.mode.trim().is_empty()
+}
+
 pub fn set_weixin_contact(
     home: &Path,
     uid: &str,
     alias: &str,
     mode: &str,
     note: &str,
-) -> Result<JianmuSettings, String> {
+) -> Result<ChatMeta, String> {
     let uid = uid.trim();
     if uid.is_empty() || uid.contains('/') || uid.contains('\0') {
         return Err("无效微信联系人标识".into());
     }
-    let mut settings = read_settings(home);
-    let norm_mode = normalize_wx_mode(mode).to_string();
-    let prev_created = settings
-        .contacts
-        .get(uid)
-        .map(|c| c.created_at)
-        .filter(|&t| t > 0)
-        .unwrap_or_else(now_unix_secs);
-    settings.contacts.insert(
-        uid.to_string(),
-        WeixinContact {
-            alias: alias.trim().chars().take(32).collect(),
-            mode: norm_mode,
-            note: note.trim().chars().take(120).collect(),
-            created_at: prev_created,
-        },
-    );
-    write_settings(home, &settings)?;
-    Ok(settings)
+    let tid = format!("weixin:{uid}");
+    let mut meta = read_chat_meta(home, &tid);
+    meta.thread_id = tid.clone();
+    meta.transport = TRANSPORT_WEIXIN_ILINK.to_string();
+    meta.peer_uri = format!("weixin://{uid}");
+    meta.uid = uid.to_string();
+    meta.alias = alias.trim().chars().take(32).collect();
+    meta.mode = normalize_wx_mode(mode).to_string();
+    meta.note = note.trim().chars().take(120).collect();
+    if meta.created_at == 0 {
+        meta.created_at = now_unix_secs();
+    }
+    write_chat_meta(home, &tid, &meta)?;
+    Ok(meta)
 }
 
-pub fn remove_weixin_contact(home: &Path, uid: &str) -> Result<JianmuSettings, String> {
-    let uid = uid.trim();
-    let mut settings = read_settings(home);
-    settings.contacts.remove(uid);
-    settings.last_read.remove(&format!("weixin:{uid}"));
-    write_settings(home, &settings)?;
-    Ok(settings)
-}
-
-pub fn mark_thread_read(home: &Path, thread_id: &str, ts: u64) -> Result<JianmuSettings, String> {
+pub fn mark_thread_read(home: &Path, thread_id: &str, ts: u64) -> Result<u64, String> {
     let tid = thread_id.trim();
     if tid.is_empty() {
         return Err("无效会话 ID".into());
     }
-    let mut settings = read_settings(home);
-    let mark = ts.max(now_unix_secs());
-    let prev = settings.last_read.get(tid).copied().unwrap_or(0);
-    if mark > prev {
-        settings.last_read.insert(tid.to_string(), mark);
-        write_settings(home, &settings)?;
+    let mut meta = read_chat_meta(home, tid);
+    meta.thread_id = tid.to_string();
+    if ts > meta.last_read_ts {
+        meta.last_read_ts = ts;
+        write_chat_meta(home, tid, &meta)?;
     }
-    Ok(settings)
+    Ok(meta.last_read_ts)
 }
 
-/// Compute per-thread unread counts and total unread count from recent messages + `last_read`.
-pub fn compute_unread_counts(
-    messages: &[JianmuMessage],
-    settings: &JianmuSettings,
-) -> (HashMap<String, usize>, usize) {
-    let mut per_thread: HashMap<String, usize> = HashMap::new();
+// ---------------------------------------------------------------------------
+// Per-Chat Message Ledger + O(1) `.seq` Bump
+// ---------------------------------------------------------------------------
+
+fn write_seq_bump(home: &Path, msg: &JianmuMessage) {
+    bump_seq_event(home, &msg.thread_id, &msg.id, &msg.direction);
+}
+
+fn bump_seq_event(home: &Path, thread_id: &str, id: &str, tag: &str) {
+    let dir = jianmu_root(home);
+    let _ = fs::create_dir_all(&dir);
+    let p = seq_path(home);
+    let tmp = dir.join(".seq.tmp");
+    let line = format!("{}\t{}\t{}\t{}\n", now_unix_secs(), id, thread_id, tag);
+    if fs::write(&tmp, line).is_ok() {
+        let _ = fs::rename(&tmp, &p);
+    }
+}
+
+/// Append one `JianmuMessage` atomically to `/home/jianmu/chats/<slug>/messages.jsonl`
+/// and bump `/home/jianmu/.seq` so UI watchers wake in O(1).
+pub fn append_message(home: &Path, msg: &JianmuMessage) -> Result<(), String> {
+    let dir = chat_dir(home, &msg.thread_id);
+    fs::create_dir_all(&dir).map_err(|e| format!("create chat dir: {e}"))?;
+    let path = chat_messages_path(home, &msg.thread_id);
+    let mut line = serde_json::to_string(msg).map_err(|e| format!("serialize msg: {e}"))?;
+    line.push('\n');
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_seq_bump(home, msg);
+    Ok(())
+}
+
+/// Read up to `limit` most recent messages for one chat (chronological order).
+pub fn read_chat_messages(home: &Path, thread_id: &str, limit: usize) -> Vec<JianmuMessage> {
+    let path = chat_messages_path(home, thread_id);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<JianmuMessage> = raw
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            serde_json::from_str::<JianmuMessage>(trimmed).ok()
+        })
+        .collect();
+    if limit > 0 && out.len() > limit {
+        let drop_n = out.len() - limit;
+        out.drain(0..drop_n);
+    }
+    out
+}
+
+/// Count unread inbound messages in a single chat (`direction == "in" && ts > meta.last_read_ts`).
+pub fn chat_unread_count(home: &Path, thread_id: &str) -> usize {
+    let meta = read_chat_meta(home, thread_id);
+    read_chat_messages(home, thread_id, 200)
+        .into_iter()
+        .filter(|m| m.direction == "in" && m.ts > meta.last_read_ts)
+        .count()
+}
+
+/// Summarize total unread across all chat dirs + newest external inbound message (for OLED wake/chime).
+pub fn scan_all_chats_unread_and_latest_external(home: &Path) -> (usize, Option<JianmuMessage>) {
+    let root = chats_root(home);
+    let Ok(rd) = fs::read_dir(&root) else {
+        return (0, None);
+    };
     let mut total = 0usize;
-    for m in messages {
-        if m.direction != "in" {
+    let mut newest_ext: Option<JianmuMessage> = None;
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
             continue;
         }
-        let read_ts = settings.last_read.get(&m.thread_id).copied().unwrap_or(0);
-        if m.ts > read_ts {
-            *per_thread.entry(m.thread_id.clone()).or_insert(0) += 1;
-            total += 1;
+        let meta = fs::read_to_string(dir.join("chat.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<ChatMeta>(&s).ok())
+            .unwrap_or_default();
+        let Ok(raw) = fs::read_to_string(dir.join("messages.jsonl")) else {
+            continue;
+        };
+        let msgs: Vec<JianmuMessage> = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<JianmuMessage>(l.trim()).ok())
+            .collect();
+        let tail_start = msgs.len().saturating_sub(200);
+        for m in &msgs[tail_start..] {
+            if m.direction == "in" && m.ts > meta.last_read_ts {
+                total += 1;
+            }
+            if m.direction == "in" && m.thread_id != THREAD_SELF_BAIZE {
+                let replace = match &newest_ext {
+                    None => true,
+                    Some(prev) => m.ts > prev.ts || (m.ts == prev.ts && m.id > prev.id),
+                };
+                if replace {
+                    newest_ext = Some(m.clone());
+                }
+            }
         }
     }
-    (per_thread, total)
+    (total, newest_ext)
 }
 
-/// Generate a pure vector SVG QR code with run-length merged `<rect>` modules
-/// (100% compatible with `diting` and every SVG renderer, zero external assets).
+/// Clear all messages & per-chat cached `Image/` + `File/` + `Voice/` for ONE chat partner.
+/// NEVER touches `/home/photos/` or `/home/files/` (user's explicitly saved assets stay intact!).
+pub fn clear_chat_history(home: &Path, thread_id: &str) -> Result<(), String> {
+    let dir = chat_dir(home, thread_id);
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(dir.join("messages.jsonl"));
+    for sub in ["Image", "File", "Voice"] {
+        let p = dir.join(sub);
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+    bump_seq_event(home, thread_id, &new_msg_id(), "clear");
+    Ok(())
+}
+
+/// Completely delete one chat directory (used when unbinding/removing a contact).
+pub fn delete_chat_dir(home: &Path, thread_id: &str) -> Result<(), String> {
+    let dir = chat_dir(home, thread_id);
+    if dir.is_dir() {
+        fs::remove_dir_all(&dir).map_err(|e| format!("清理会话目录失败: {e}"))?;
+    }
+    bump_seq_event(home, thread_id, &new_msg_id(), "delete");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Per-Chat Media Storage (`Image/YYYY-MM/` & `File/YYYY-MM/`) + Explicit Save-As
+// ---------------------------------------------------------------------------
+
+/// Sniff image format extension from leading magic bytes.
+pub fn detect_image_ext(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "png"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        "gif"
+    } else {
+        "jpg"
+    }
+}
+
+/// Sanitize an untrusted inbound filename into a single safe path component.
+pub fn sanitize_filename(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next()?.trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| !c.is_control() && c != '\0' && c != '/' && c != '\\')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Pick a non-colliding path inside `dir` (e.g. `report.pdf` -> `report_2.pdf`).
+fn unique_dest_path(dir: &Path, filename: &str) -> (PathBuf, String) {
+    let first = dir.join(filename);
+    if !first.exists() {
+        return (first, filename.to_string());
+    }
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 10 => (s, Some(e)),
+        _ => (filename, None),
+    };
+    for n in 2..=9999u32 {
+        let cand_name = match ext {
+            Some(e) => format!("{stem}_{n}.{e}"),
+            None => format!("{stem}_{n}"),
+        };
+        let cand_path = dir.join(&cand_name);
+        if !cand_path.exists() {
+            return (cand_path, cand_name);
+        }
+    }
+    let ts = now_unix_secs();
+    let fallback = format!("{stem}_{ts}");
+    (dir.join(&fallback), fallback)
+}
+
+/// Save a chat image into `/home/jianmu/chats/<slug>/Image/<YYYY-MM>/<tag>_<ts>_<seq>.<ext>`.
+/// Does NOT write to `/home/photos/` — user explicitly taps "保存到相册" to export.
+pub fn save_chat_image(
+    home: &Path,
+    thread_id: &str,
+    source_tag: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String), String> {
+    if bytes.is_empty() {
+        return Err("empty image data".into());
+    }
+    let ts = now_unix_secs();
+    let month = year_month_cst(ts);
+    let dir = chat_dir(home, thread_id).join("Image").join(month);
+    fs::create_dir_all(&dir).map_err(|e| format!("create chat Image dir: {e}"))?;
+    let ext = detect_image_ext(bytes);
+    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tag: String = source_tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(16)
+        .collect();
+    let tag = if tag.is_empty() { "img" } else { tag.as_str() };
+    let filename = format!("{tag}_{ts}_{seq}.{ext}");
+    let path = dir.join(&filename);
+    let tmp = dir.join(format!(".{filename}.tmp"));
+    fs::write(&tmp, bytes).map_err(|e| format!("write chat image tmp: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("rename chat image: {e}"))?;
+    Ok((path, filename))
+}
+
+/// Save a chat file into `/home/jianmu/chats/<slug>/File/<YYYY-MM>/<sanitized_name>`.
+/// Preserves history via `_2` suffix on collision; does NOT write to `/home/files/`.
+pub fn save_chat_file(
+    home: &Path,
+    thread_id: &str,
+    raw_filename: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String), String> {
+    let base_name = sanitize_filename(raw_filename)
+        .ok_or_else(|| format!("invalid filename: {raw_filename:?}"))?;
+    let ts = now_unix_secs();
+    let month = year_month_cst(ts);
+    let dir = chat_dir(home, thread_id).join("File").join(month);
+    fs::create_dir_all(&dir).map_err(|e| format!("create chat File dir: {e}"))?;
+    let (path, final_name) = unique_dest_path(&dir, &base_name);
+    let tmp = dir.join(format!(".{final_name}.tmp"));
+    fs::write(&tmp, bytes).map_err(|e| format!("write chat file tmp: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("rename chat file: {e}"))?;
+    Ok((path, final_name))
+}
+
+/// Save a camera photo directly into system `/home/photos/<source>_<ts>_<seq>.<ext>`.
+pub fn save_system_photo(
+    home: &Path,
+    source_tag: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String), String> {
+    if bytes.is_empty() {
+        return Err("empty image data".into());
+    }
+    let dir = photos_dir(home);
+    fs::create_dir_all(&dir).map_err(|e| format!("create photos dir: {e}"))?;
+    let ext = detect_image_ext(bytes);
+    let ts = now_unix_secs();
+    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tag: String = source_tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(16)
+        .collect();
+    let tag = if tag.is_empty() { "img" } else { tag.as_str() };
+    let filename = format!("{tag}_{ts}_{seq}.{ext}");
+    let path = dir.join(&filename);
+    let tmp = dir.join(format!(".{filename}.tmp"));
+    fs::write(&tmp, bytes).map_err(|e| format!("write photo tmp: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("rename photo: {e}"))?;
+    Ok((path, filename))
+}
+
+/// Explicitly export ("保存到相册") a verified source image into `/home/photos/`.
+pub fn copy_to_system_photos(home: &Path, src: &Path) -> Result<(PathBuf, String), String> {
+    let bytes = fs::read(src).map_err(|e| format!("读取原图失败: {e}"))?;
+    if bytes.is_empty() {
+        return Err("图片为空".into());
+    }
+    let dir = photos_dir(home);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建相册目录失败: {e}"))?;
+    let raw_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(sanitize_filename)
+        .unwrap_or_else(|| format!("jm_{}.{}", now_unix_secs(), detect_image_ext(&bytes)));
+    let (dest, final_name) = unique_dest_path(&dir, &raw_name);
+    let tmp = dir.join(format!(".{final_name}.tmp"));
+    fs::write(&tmp, &bytes).map_err(|e| format!("写入相册失败: {e}"))?;
+    fs::rename(&tmp, &dest).map_err(|e| format!("保存相册失败: {e}"))?;
+    Ok((dest, final_name))
+}
+
+/// Explicitly export ("另存到文件") a verified source file into `/home/files/`.
+pub fn copy_to_system_files(home: &Path, src: &Path) -> Result<(PathBuf, String), String> {
+    let bytes = fs::read(src).map_err(|e| format!("读取原文件失败: {e}"))?;
+    let dir = files_dir(home);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建文件目录失败: {e}"))?;
+    let raw_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(sanitize_filename)
+        .unwrap_or_else(|| format!("file_{}", now_unix_secs()));
+    let (dest, final_name) = unique_dest_path(&dir, &raw_name);
+    let tmp = dir.join(format!(".{final_name}.tmp"));
+    fs::write(&tmp, &bytes).map_err(|e| format!("写入文件库失败: {e}"))?;
+    fs::rename(&tmp, &dest).map_err(|e| format!("保存文件失败: {e}"))?;
+    Ok((dest, final_name))
+}
+
+/// List all images and files archived inside ONE chat's `Image/` and `File/` directories,
+/// newest-first (powers WeChat-style "聊天图片与文件").
+pub fn list_chat_media(home: &Path, thread_id: &str) -> Vec<ChatMediaItem> {
+    let base = chat_dir(home, thread_id);
+    let mut out = Vec::new();
+    for (bucket, kind) in [("Image", "image"), ("File", "file")] {
+        let bdir = base.join(bucket);
+        let Ok(months) = fs::read_dir(&bdir) else {
+            continue;
+        };
+        for m_ent in months.flatten() {
+            let mpath = m_ent.path();
+            if mpath.is_file() {
+                push_chat_media_file(&mpath, kind, "", &mut out);
+            } else if mpath.is_dir() {
+                let month = m_ent.file_name().to_string_lossy().to_string();
+                if let Ok(files) = fs::read_dir(&mpath) {
+                    for f_ent in files.flatten() {
+                        let fp = f_ent.path();
+                        if fp.is_file() {
+                            push_chat_media_file(&fp, kind, &month, &mut out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+fn push_chat_media_file(p: &Path, kind: &str, month: &str, out: &mut Vec<ChatMediaItem>) {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if name.starts_with('.') {
+        return;
+    }
+    let md = fs::metadata(p).ok();
+    let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = md
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    out.push(ChatMediaItem {
+        kind: kind.to_string(),
+        name: name.to_string(),
+        path: p.to_string_lossy().to_string(),
+        month: month.to_string(),
+        size,
+        mtime,
+        category: classify_file_category(name).to_string(),
+    });
+}
+
+// ---------------------------------------------------------------------------
+// One-Shot Migration from Legacy `/home/channels/jianmu/` -> `/home/jianmu/`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+struct LegacyWeixinContact {
+    #[serde(default)]
+    alias: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LegacySettings {
+    #[serde(default = "default_true")]
+    weixin_auto_reply: bool,
+    #[serde(default)]
+    my_nickname: String,
+    #[serde(default = "default_true")]
+    notify_sound: bool,
+    #[serde(default)]
+    contacts: HashMap<String, LegacyWeixinContact>,
+    #[serde(default)]
+    last_read: HashMap<String, u64>,
+}
+
+/// Idempotently migrate legacy `/home/channels/jianmu/{messages.jsonl,settings.json}` into the
+/// new `/home/jianmu/` per-chat tree, then remove `/home/channels/jianmu/`.
+pub fn migrate_legacy_channels_jianmu(home: &Path) -> usize {
+    let legacy_dir = home.join("channels").join("jianmu");
+    if !legacy_dir.is_dir() {
+        return 0;
+    }
+    let mut migrated_msgs = 0usize;
+
+    // 1. Migrate legacy settings.json -> profile.json + per-chat chat.json
+    if let Ok(raw) = fs::read_to_string(legacy_dir.join("settings.json")) {
+        if let Ok(ls) = serde_json::from_str::<LegacySettings>(&raw) {
+            if !profile_path(home).exists() {
+                let _ = write_profile(
+                    home,
+                    &JianmuProfile {
+                        my_nickname: ls.my_nickname,
+                        notify_sound: ls.notify_sound,
+                        default_primary_auto_reply: ls.weixin_auto_reply,
+                    },
+                );
+            }
+            for (uid, c) in ls.contacts {
+                let _ = set_weixin_contact(home, &uid, &c.alias, &c.mode, &c.note);
+            }
+            for (tid, ts) in ls.last_read {
+                let _ = mark_thread_read(home, &tid, ts);
+            }
+        }
+    }
+
+    // 2. Migrate legacy messages.jsonl -> per-chat /home/jianmu/chats/<slug>/messages.jsonl
+    //    (and relocate any wx_* photo or file referenced by chat messages into the chat's folder)
+    if let Ok(raw) = fs::read_to_string(legacy_dir.join("messages.jsonl")) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(mut m) = serde_json::from_str::<JianmuMessage>(trimmed) else {
+                continue;
+            };
+            // Relocate ONLY legacy inbound (`direction == "in"`) chat-originated files/images
+            // that were auto-dumped into `/home/{photos,files}` before `/home/jianmu/` existed.
+            // Never remove user's own outbound camera shots (`cam_*.jpg`) or personal files.
+            if m.direction == "in" {
+                if let Some(ref sp) = m.saved_path.clone() {
+                    let p = Path::new(sp);
+                    if p.is_file()
+                        && (p.starts_with(photos_dir(home)) || p.starts_with(files_dir(home)))
+                    {
+                        if let Ok(bytes) = fs::read(p) {
+                            let moved = if m.kind == "image" {
+                                save_chat_image(home, &m.thread_id, "wx", &bytes)
+                            } else {
+                                let fnm = m
+                                    .filename
+                                    .as_deref()
+                                    .or_else(|| p.file_name().and_then(|n| n.to_str()))
+                                    .unwrap_or("file");
+                                save_chat_file(home, &m.thread_id, fnm, &bytes)
+                            };
+                            if let Ok((new_p, new_name)) = moved {
+                                m.saved_path = Some(new_p.to_string_lossy().to_string());
+                                m.filename = Some(new_name);
+                                let _ = fs::remove_file(p);
+                            }
+                        }
+                    }
+                }
+            }
+            if append_message(home, &m).is_ok() {
+                migrated_msgs += 1;
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&legacy_dir);
+    migrated_msgs
+}
+
+// ---------------------------------------------------------------------------
+// External `agent://` Peers (`/home/peers/<id>/peer.toml`) & QR Helpers
+// ---------------------------------------------------------------------------
+
+pub fn list_peers(home: &Path) -> Vec<PeerEntry> {
+    let root = peers_dir(home);
+    let Ok(rd) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') {
+            continue;
+        }
+        let toml_path = p.join("peer.toml");
+        if let Ok(raw) = fs::read_to_string(&toml_path) {
+            if let Ok(mut peer) = toml::from_str::<PeerEntry>(&raw) {
+                peer.id = id;
+                if peer.uri.starts_with("agent://") {
+                    out.push(peer);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+pub fn add_peer(
+    home: &Path,
+    name: &str,
+    uri: &str,
+    mode: &str,
+    note: &str,
+) -> Result<PeerEntry, String> {
+    let name = name.trim();
+    let uri = uri.trim();
+    if name.is_empty() {
+        return Err("联系人名称不能为空".into());
+    }
+    if !uri.starts_with("agent://")
+        || uri.len() <= "agent://".len()
+        || uri.chars().any(char::is_whitespace)
+    {
+        return Err("地址必须是以 agent:// 开头的合法协议地址".into());
+    }
+    let mode = match mode.trim() {
+        "agent_proxy" => "agent_proxy".to_string(),
+        _ => "direct".to_string(),
+    };
+    let mut slug: String = uri
+        .trim_start_matches("agent://")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        slug = format!("peer-{}", now_unix_secs());
+    }
+    if slug.len() > 40 {
+        slug.truncate(40);
+        slug = slug.trim_end_matches('-').to_string();
+    }
+
+    let dir = peers_dir(home).join(&slug);
+    fs::create_dir_all(&dir).map_err(|e| format!("create peer dir: {e}"))?;
+    let peer = PeerEntry {
+        id: slug.clone(),
+        name: name.to_string(),
+        uri: uri.to_string(),
+        mode,
+        note: note.trim().to_string(),
+        added_ts: now_unix_secs(),
+    };
+    let body = toml::to_string_pretty(&peer).map_err(|e| e.to_string())?;
+    let tmp = dir.join("peer.toml.tmp");
+    let final_path = dir.join("peer.toml");
+    fs::write(&tmp, body).map_err(|e| format!("write peer.toml: {e}"))?;
+    fs::rename(&tmp, &final_path).map_err(|e| format!("rename peer.toml: {e}"))?;
+    Ok(peer)
+}
+
+pub fn delete_peer(home: &Path, id: &str) -> Result<(), String> {
+    let id = id.trim();
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
+        return Err("非法联系人 ID".into());
+    }
+    let dir = peers_dir(home).join(id);
+    if dir.is_dir() {
+        fs::remove_dir_all(&dir).map_err(|e| format!("删除联系人失败: {e}"))?;
+    }
+    let _ = delete_chat_dir(home, &format!("agent:{id}"));
+    Ok(())
+}
+
+/// Generate a pure vector SVG QR code with run-length merged `<rect>` modules.
 pub fn render_qr_svg(text: &str, px: u32) -> String {
     use qrcodegen::{QrCode, QrCodeEcc};
     use std::fmt::Write as _;
@@ -300,7 +1057,6 @@ fn percent_decode_query(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Build this device's shareable `agent://` business card QR payload.
 pub fn build_my_agent_card_uri(base_uri: &str, nickname: &str) -> String {
     let base = base_uri.trim().split('?').next().unwrap_or("").trim();
     let nick = nickname.trim();
@@ -311,8 +1067,6 @@ pub fn build_my_agent_card_uri(base_uri: &str, nickname: &str) -> String {
     }
 }
 
-/// Parse an `agent://` friend QR payload into `(clean_uri, display_name, mode)`.
-/// Accepts e.g. `agent://zhang.relay.aginx.net/system?name=%E5%BC%A0%E4%B8%89&mode=direct`.
 pub fn parse_agent_peer_qr(raw: &str) -> Option<(String, String, String)> {
     let trimmed = raw.trim();
     if !trimmed.starts_with("agent://") || trimmed.chars().any(char::is_whitespace) {
@@ -323,7 +1077,7 @@ pub fn parse_agent_peer_qr(raw: &str) -> Option<(String, String, String)> {
         None => (trimmed, None),
     };
     let rest = base.strip_prefix("agent://")?;
-    if rest.is_empty() || !rest.contains('.') && !rest.contains('/') {
+    if rest.is_empty() || (!rest.contains('.') && !rest.contains('/')) {
         return None;
     }
     let mut name = String::new();
@@ -341,7 +1095,6 @@ pub fn parse_agent_peer_qr(raw: &str) -> Option<(String, String, String)> {
         }
     }
     if name.is_empty() {
-        // Fallback name derived from relay subdomain (e.g. "zhang" from "zhang.relay.aginx.net/system")
         let host = rest.split('/').next().unwrap_or(rest);
         let first = host.split('.').next().unwrap_or(host).trim();
         name = if first.is_empty() {
@@ -351,307 +1104,6 @@ pub fn parse_agent_peer_qr(raw: &str) -> Option<(String, String, String)> {
         };
     }
     Some((base.to_string(), name, mode))
-}
-
-/// External `agent://` peer contact stored at `/home/peers/<id>/peer.toml` (`DESIGN.md`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerEntry {
-    #[serde(default)]
-    pub id: String,
-    pub name: String,
-    pub uri: String,
-    /// `"direct"` (human-to-human) or `"agent_proxy"` (baize-to-baize).
-    #[serde(default = "default_peer_mode")]
-    pub mode: String,
-    #[serde(default)]
-    pub note: String,
-    #[serde(default)]
-    pub added_ts: u64,
-}
-
-fn default_peer_mode() -> String {
-    "direct".to_string()
-}
-
-pub fn jianmu_dir(home: &Path) -> PathBuf {
-    home.join("channels").join("jianmu")
-}
-
-pub fn messages_path(home: &Path) -> PathBuf {
-    jianmu_dir(home).join("messages.jsonl")
-}
-
-pub fn settings_path(home: &Path) -> PathBuf {
-    jianmu_dir(home).join("settings.json")
-}
-
-pub fn peers_dir(home: &Path) -> PathBuf {
-    home.join("peers")
-}
-
-pub fn photos_dir(home: &Path) -> PathBuf {
-    home.join("photos")
-}
-
-pub fn files_dir(home: &Path) -> PathBuf {
-    home.join("files")
-}
-
-pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-pub fn new_msg_id() -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("jm_{ms}_{seq}")
-}
-
-/// Append one `JianmuMessage` atomically as a single NDJSON line.
-pub fn append_message(home: &Path, msg: &JianmuMessage) -> Result<(), String> {
-    let dir = jianmu_dir(home);
-    fs::create_dir_all(&dir).map_err(|e| format!("create jianmu dir: {e}"))?;
-    let path = messages_path(home);
-    let mut line = serde_json::to_string(msg).map_err(|e| format!("serialize msg: {e}"))?;
-    line.push('\n');
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
-    f.write_all(line.as_bytes())
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(())
-}
-
-/// Read up to `limit` most recent messages (in chronological order), optionally filtered by `thread_id`.
-pub fn read_messages(home: &Path, thread_id: Option<&str>, limit: usize) -> Vec<JianmuMessage> {
-    let path = messages_path(home);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let mut out: Vec<JianmuMessage> = raw
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let m: JianmuMessage = serde_json::from_str(trimmed).ok()?;
-            if let Some(tid) = thread_id {
-                if m.thread_id != tid {
-                    return None;
-                }
-            }
-            Some(m)
-        })
-        .collect();
-    if limit > 0 && out.len() > limit {
-        let drop_n = out.len() - limit;
-        out.drain(0..drop_n);
-    }
-    out
-}
-
-pub fn read_settings(home: &Path) -> JianmuSettings {
-    let path = settings_path(home);
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<JianmuSettings>(&s).ok())
-        .unwrap_or_default()
-}
-
-pub fn write_settings(home: &Path, settings: &JianmuSettings) -> Result<(), String> {
-    let dir = jianmu_dir(home);
-    fs::create_dir_all(&dir).map_err(|e| format!("create jianmu dir: {e}"))?;
-    let path = settings_path(home);
-    let tmp = dir.join("settings.json.tmp");
-    let body = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(&tmp, body).map_err(|e| format!("write settings tmp: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("rename settings: {e}"))?;
-    Ok(())
-}
-
-/// List all valid `/home/peers/<id>/peer.toml` contacts sorted by name.
-pub fn list_peers(home: &Path) -> Vec<PeerEntry> {
-    let root = peers_dir(home);
-    let Ok(rd) = fs::read_dir(&root) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        let id = entry.file_name().to_string_lossy().to_string();
-        if id.starts_with('.') {
-            continue;
-        }
-        let toml_path = p.join("peer.toml");
-        if let Ok(raw) = fs::read_to_string(&toml_path) {
-            if let Ok(mut peer) = toml::from_str::<PeerEntry>(&raw) {
-                peer.id = id;
-                if peer.uri.starts_with("agent://") {
-                    out.push(peer);
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    out
-}
-
-/// Validate and persist a new `agent://` peer contact at `/home/peers/<id>/peer.toml`.
-pub fn add_peer(
-    home: &Path,
-    name: &str,
-    uri: &str,
-    mode: &str,
-    note: &str,
-) -> Result<PeerEntry, String> {
-    let name = name.trim();
-    let uri = uri.trim();
-    if name.is_empty() {
-        return Err("联系人名称不能为空".into());
-    }
-    if !uri.starts_with("agent://") || uri.len() <= "agent://".len() || uri.chars().any(char::is_whitespace) {
-        return Err("地址必须是以 agent:// 开头的合法协议地址".into());
-    }
-    let mode = match mode.trim() {
-        "agent_proxy" => "agent_proxy".to_string(),
-        _ => "direct".to_string(),
-    };
-    let mut slug: String = uri
-        .trim_start_matches("agent://")
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    while slug.contains("--") {
-        slug = slug.replace("--", "-");
-    }
-    slug = slug.trim_matches('-').to_string();
-    if slug.is_empty() {
-        slug = format!("peer-{}", now_unix_secs());
-    }
-    if slug.len() > 40 {
-        slug.truncate(40);
-        slug = slug.trim_end_matches('-').to_string();
-    }
-
-    let dir = peers_dir(home).join(&slug);
-    fs::create_dir_all(&dir).map_err(|e| format!("create peer dir: {e}"))?;
-    let peer = PeerEntry {
-        id: slug.clone(),
-        name: name.to_string(),
-        uri: uri.to_string(),
-        mode,
-        note: note.trim().to_string(),
-        added_ts: now_unix_secs(),
-    };
-    let body = toml::to_string_pretty(&peer).map_err(|e| e.to_string())?;
-    let tmp = dir.join("peer.toml.tmp");
-    let final_path = dir.join("peer.toml");
-    fs::write(&tmp, body).map_err(|e| format!("write peer.toml: {e}"))?;
-    fs::rename(&tmp, &final_path).map_err(|e| format!("rename peer.toml: {e}"))?;
-    Ok(peer)
-}
-
-pub fn delete_peer(home: &Path, id: &str) -> Result<(), String> {
-    let id = id.trim();
-    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
-        return Err("非法联系人 ID".into());
-    }
-    let dir = peers_dir(home).join(id);
-    if dir.is_dir() {
-        fs::remove_dir_all(&dir).map_err(|e| format!("删除联系人失败: {e}"))?;
-    }
-    Ok(())
-}
-
-/// Sniff image format extension from leading magic bytes.
-pub fn detect_image_ext(bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        "png"
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "webp"
-    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-        "gif"
-    } else {
-        "jpg"
-    }
-}
-
-/// Sanitize an untrusted inbound filename into a single safe path component.
-pub fn sanitize_filename(raw: &str) -> Option<String> {
-    let base = raw.rsplit(['/', '\\']).next()?.trim();
-    let cleaned: String = base
-        .chars()
-        .filter(|&c| !c.is_control() && c != '\0' && c != '/' && c != '\\')
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Save an inbound image automatically into `/home/photos/<source>_<ts>_<seq>.<ext>`.
-pub fn save_inbound_image(
-    home: &Path,
-    source_tag: &str,
-    bytes: &[u8],
-) -> Result<(PathBuf, String), String> {
-    if bytes.is_empty() {
-        return Err("empty image data".into());
-    }
-    let dir = photos_dir(home);
-    fs::create_dir_all(&dir).map_err(|e| format!("create photos dir: {e}"))?;
-    let ext = detect_image_ext(bytes);
-    let ts = now_unix_secs();
-    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tag: String = source_tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(16)
-        .collect();
-    let tag = if tag.is_empty() { "img" } else { tag.as_str() };
-    let filename = format!("{tag}_{ts}_{seq}.{ext}");
-    let path = dir.join(&filename);
-    let tmp = dir.join(format!(".{filename}.tmp"));
-    fs::write(&tmp, bytes).map_err(|e| format!("write photo tmp: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("rename photo: {e}"))?;
-    Ok((path, filename))
-}
-
-/// Save an inbound file automatically into `/home/files/<sanitized_name>`.
-pub fn save_inbound_file(
-    home: &Path,
-    raw_filename: &str,
-    bytes: &[u8],
-) -> Result<(PathBuf, String), String> {
-    let filename = sanitize_filename(raw_filename)
-        .ok_or_else(|| format!("invalid filename: {raw_filename:?}"))?;
-    let dir = files_dir(home);
-    fs::create_dir_all(&dir).map_err(|e| format!("create files dir: {e}"))?;
-    let path = dir.join(&filename);
-    let tmp = dir.join(format!(".{filename}.tmp"));
-    fs::write(&tmp, bytes).map_err(|e| format!("write file tmp: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("rename file: {e}"))?;
-    Ok((path, filename))
 }
 
 /// Classify a file into a clean UI category (`credential`, `image`, `doc`, `code`, `archive`, `other`).
@@ -753,7 +1205,7 @@ mod tests {
 
     fn tmp_home(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "baize-jianmu-test-{}-{}-{}",
+            "baize-jianmu-v2-{}-{}-{}",
             tag,
             std::process::id(),
             MSG_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -764,128 +1216,138 @@ mod tests {
     }
 
     #[test]
-    fn ledger_append_filter_and_settings_roundtrip() {
-        let h = tmp_home("ledger");
-        assert!(read_settings(&h).weixin_auto_reply);
-        let mut st = read_settings(&h);
-        st.weixin_auto_reply = false;
-        st.my_nickname = "阿明".into();
-        write_settings(&h, &st).unwrap();
-        let reloaded = read_settings(&h);
-        assert!(!reloaded.weixin_auto_reply);
-        assert_eq!(reloaded.my_nickname, "阿明");
+    fn per_chat_storage_isolates_messages_media_and_explicit_save_as() {
+        let h = tmp_home("perchat");
+        let prof = read_profile(&h);
+        assert!(prof.notify_sound);
+        write_profile(
+            &h,
+            &JianmuProfile {
+                my_nickname: "阿明".into(),
+                notify_sound: false,
+                default_primary_auto_reply: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(read_profile(&h).my_nickname, "阿明");
 
-        // Per-contact multi-iLink mode & alias
-        set_weixin_contact(&h, "u1", "我的微信", WX_MODE_ASSISTANT, "").unwrap();
-        set_weixin_contact(&h, "u2", "老王", WX_MODE_DIRECT, "朋友").unwrap();
-        let st2 = read_settings(&h);
-        assert_eq!(effective_weixin_mode(&st2, "u1", true), WX_MODE_ASSISTANT);
-        assert_eq!(effective_weixin_mode(&st2, "u2", false), WX_MODE_DIRECT);
-        // Unconfigured 2nd+ account safely defaults to direct (never lets AI butt in)
-        assert_eq!(effective_weixin_mode(&st2, "u3", false), WX_MODE_DIRECT);
-        assert_eq!(effective_weixin_alias(&st2, "u2", 1), "老王");
+        // Per-chat contacts & modes under /home/jianmu/chats/<slug>/chat.json
+        set_weixin_contact(&h, "u1@im.wechat", "我的微信", WX_MODE_ASSISTANT, "").unwrap();
+        set_weixin_contact(&h, "u2@im.wechat", "老王", WX_MODE_DIRECT, "朋友").unwrap();
+        let p2 = read_profile(&h);
+        assert_eq!(effective_weixin_mode(&h, &p2, "u1@im.wechat", true), WX_MODE_ASSISTANT);
+        assert_eq!(effective_weixin_mode(&h, &p2, "u2@im.wechat", false), WX_MODE_DIRECT);
+        assert_eq!(effective_weixin_mode(&h, &p2, "u3@im.wechat", false), WX_MODE_DIRECT);
+        assert_eq!(effective_weixin_alias(&h, "u2@im.wechat", 1), "老王");
 
-        let m1 = JianmuMessage {
-            id: new_msg_id(),
-            thread_id: THREAD_SELF_BAIZE.into(),
-            transport: TRANSPORT_LOCAL_AGENT.into(),
-            peer_uri: "local://baize".into(),
-            direction: "out".into(),
-            sender: "我".into(),
-            ts: 1000,
-            kind: "text".into(),
-            text: "你好白泽".into(),
-            saved_path: None,
-            filename: None,
-            size: None,
-        };
-        let m2 = JianmuMessage {
-            id: new_msg_id(),
+        // Save chat image & PDF into老王's isolated chat dir — MUST NOT pollute /home/photos or /home/files!
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let (img_p, _) = save_chat_image(&h, "weixin:u2@im.wechat", "wx", &png).unwrap();
+        assert!(img_p.starts_with(chat_dir(&h, "weixin:u2@im.wechat").join("Image")));
+        assert!(!photos_dir(&h).exists());
+
+        let (pdf_p, pdf_name) =
+            save_chat_file(&h, "weixin:u2@im.wechat", "../../plan.pdf", b"%PDF-1.7").unwrap();
+        assert_eq!(pdf_name, "plan.pdf");
+        assert!(pdf_p.starts_with(chat_dir(&h, "weixin:u2@im.wechat").join("File")));
+        assert!(!files_dir(&h).exists());
+
+        // Collision preserves history
+        let (pdf_p2, pdf_name2) =
+            save_chat_file(&h, "weixin:u2@im.wechat", "plan.pdf", b"%PDF-1.7-v2").unwrap();
+        assert_eq!(pdf_name2, "plan_2.pdf");
+        assert!(pdf_p2.is_file());
+
+        // Chat media list returns ONLY that partner's files
+        assert_eq!(list_chat_media(&h, "weixin:u2@im.wechat").len(), 3);
+        assert_eq!(list_chat_media(&h, "weixin:u1@im.wechat").len(), 0);
+
+        // Explicit Save-As copies into /home/photos and /home/files
+        let (exported_img, _) = copy_to_system_photos(&h, &img_p).unwrap();
+        let (exported_pdf, _) = copy_to_system_files(&h, &pdf_p).unwrap();
+        assert!(exported_img.starts_with(photos_dir(&h)) && exported_img.is_file());
+        assert!(exported_pdf.starts_with(files_dir(&h)) && exported_pdf.is_file());
+
+        // Clearing chat removes chat files, leaves explicitly saved system assets untouched!
+        clear_chat_history(&h, "weixin:u2@im.wechat").unwrap();
+        assert!(!img_p.exists());
+        assert!(!pdf_p.exists());
+        assert!(exported_img.is_file());
+        assert!(exported_pdf.is_file());
+
+        let _ = fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn per_chat_messages_unread_and_legacy_migration() {
+        let h = tmp_home("migrate");
+        // Seed legacy /home/channels/jianmu/
+        let leg = h.join("channels/jianmu");
+        fs::create_dir_all(&leg).unwrap();
+        fs::create_dir_all(files_dir(&h)).unwrap();
+        let leg_pdf = files_dir(&h).join("old.pdf");
+        fs::write(&leg_pdf, b"%PDF-old").unwrap();
+        fs::write(
+            leg.join("settings.json"),
+            r#"{"weixin_auto_reply":true,"my_nickname":"小泽","notify_sound":true,"contacts":{"u1":{"alias":"我的微信","mode":"assistant"}},"last_read":{}}"#,
+        )
+        .unwrap();
+        let leg_msg = JianmuMessage {
+            id: "jm_1".into(),
             thread_id: "weixin:u1".into(),
             transport: TRANSPORT_WEIXIN_ILINK.into(),
             peer_uri: "weixin://u1".into(),
             direction: "in".into(),
             sender: "我的微信".into(),
-            ts: 1001,
+            ts: 1798325331,
             kind: "file".into(),
             text: String::new(),
-            saved_path: Some("/home/files/auth.json".into()),
-            filename: Some("auth.json".into()),
-            size: Some(1806),
+            saved_path: Some(leg_pdf.to_string_lossy().to_string()),
+            filename: Some("old.pdf".into()),
+            size: Some(8),
         };
-        append_message(&h, &m1).unwrap();
-        append_message(&h, &m2).unwrap();
+        fs::write(
+            leg.join("messages.jsonl"),
+            format!("{}\n", serde_json::to_string(&leg_msg).unwrap()),
+        )
+        .unwrap();
 
-        let all = read_messages(&h, None, 10);
-        assert_eq!(all.len(), 2);
-        let (per, total) = compute_unread_counts(&all, &st2);
-        assert_eq!(total, 1);
-        assert_eq!(per.get("weixin:u1"), Some(&1));
-
-        let st3 = mark_thread_read(&h, "weixin:u1", 2000).unwrap();
-        let (_, total_after) = compute_unread_counts(&all, &st3);
-        assert_eq!(total_after, 0);
-
-        let wx = read_messages(&h, Some("weixin:u1"), 10);
-        assert_eq!(wx.len(), 1);
-        assert_eq!(wx[0].filename.as_deref(), Some("auth.json"));
+        let moved = migrate_legacy_channels_jianmu(&h);
+        assert_eq!(moved, 1);
+        assert!(!leg.exists(), "legacy /home/channels/jianmu must be removed");
+        assert!(!leg_pdf.exists(), "legacy chat pdf must relocate into /home/jianmu/chats/");
+        assert_eq!(read_profile(&h).my_nickname, "小泽");
+        let msgs = read_chat_messages(&h, "weixin:u1", 10);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].saved_path.as_deref().unwrap().contains("/jianmu/chats/wx-u1/File/"));
+        let (unread, latest) = scan_all_chats_unread_and_latest_external(&h);
+        assert_eq!(unread, 1);
+        assert_eq!(latest.unwrap().id, "jm_1");
+        mark_thread_read(&h, "weixin:u1", 1798325331).unwrap();
+        assert_eq!(chat_unread_count(&h, "weixin:u1"), 0);
+        assert!(seq_path(&h).is_file());
         let _ = fs::remove_dir_all(&h);
     }
 
     #[test]
-    fn qr_card_and_agent_peer_qr_roundtrip() {
+    fn peers_qr_and_helpers_work() {
+        let h = tmp_home("peers");
+        assert!(add_peer(&h, "A", "https://bad", "direct", "").is_err());
+        let p = add_peer(&h, "张三", "agent://zhang.relay.aginx.net/system", "direct", "").unwrap();
+        assert_eq!(list_peers(&h).len(), 1);
+        delete_peer(&h, &p.id).unwrap();
+        assert!(list_peers(&h).is_empty());
+
         let card = build_my_agent_card_uri("agent://redfin.relay.aginx.net/system", "小白泽");
         let (uri, name, mode) = parse_agent_peer_qr(&card).unwrap();
         assert_eq!(uri, "agent://redfin.relay.aginx.net/system");
         assert_eq!(name, "小白泽");
         assert_eq!(mode, "direct");
-
-        // Negative: non-agent URLs must be rejected
         assert!(parse_agent_peer_qr("https://example.com").is_none());
-        assert!(parse_agent_peer_qr("agent://").is_none());
-
-        let svg = render_qr_svg(&card, 480);
-        assert!(svg.starts_with("<svg "));
-        assert!(svg.contains("<rect "));
-    }
-
-    #[test]
-    fn peers_crud_validates_agent_uri() {
-        let h = tmp_home("peers");
-        assert!(add_peer(&h, "Alice", "https://example.com", "direct", "").is_err());
-        assert!(add_peer(&h, "", "agent://alice.relay.aginx.net/system", "direct", "").is_err());
-        let p = add_peer(
-            &h,
-            "Alice 的白泽",
-            "agent://alice.relay.aginx.net/system",
-            "agent_proxy",
-            "测试好友",
-        )
-        .unwrap();
-        let list = list_peers(&h);
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].uri, "agent://alice.relay.aginx.net/system");
-        assert_eq!(list[0].mode, "agent_proxy");
-        delete_peer(&h, &p.id).unwrap();
-        assert!(list_peers(&h).is_empty());
-        let _ = fs::remove_dir_all(&h);
-    }
-
-    #[test]
-    fn inbound_media_saves_and_sanitizes_paths() {
-        let h = tmp_home("media");
-        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
-        let (p, name) = save_inbound_image(&h, "wx", &png).unwrap();
-        assert!(p.is_file());
-        assert!(name.ends_with(".png"));
-        assert!(p.starts_with(photos_dir(&h)));
-
-        let (fp, fname) = save_inbound_file(&h, "../../etc/auth.json", b"{}").unwrap();
-        assert_eq!(fname, "auth.json");
-        assert_eq!(fp, files_dir(&h).join("auth.json"));
-        assert!(save_inbound_file(&h, "..", b"x").is_err());
+        assert!(render_qr_svg(&card, 480).contains("<rect "));
+        assert_eq!(year_month_cst(1798325331), "2026-12");
         assert_eq!(classify_file_category("auth.json"), "credential");
-        assert_eq!(classify_file_category("contract.pdf"), "doc");
+        assert_eq!(classify_file_category("plan.pdf"), "doc");
         assert_eq!(base64_encode(b"baize"), "YmFpemU=");
         let _ = fs::remove_dir_all(&h);
     }

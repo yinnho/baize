@@ -13,9 +13,9 @@
 //!    新扫码，换绑同路拾取——文件字段即真源）。
 //! 3. 桥循环：PluginMessage → 选 agent（账号 bind_agent 字段 →
 //!    channel.toml default_agent → "system"）→ 每发信人一个串行锁
-//!    （跨发信人并行；ACP 回合可能数分钟，不能全局串）。入站文件
-//!    本体（协议腿已从 CDN 拉下）先落 `{AGINX_HOME}/files/` 再进桥
-//!    （v0.1.8 前桥只留文件名，data 字节当场扔）。
+//!    （跨发信人并行；ACP 回合可能数分钟，不能全局串）。入站图片与文件
+//!    本体按聊天对象隔离落盘到 `{AGINX_HOME}/jianmu/chats/<slug>/{Image,File}/YYYY-MM/`，
+//!    不自动污染系统 `/home/photos/` 或 `/home/files/`（仅用户显式「保存到相册 / 另存到文件」才导出）。
 //!
 //! gw.json：`senders/<peer>/gw.json` {agent, session_id?}——该发信人当前
 //! 挂在哪个 agent；`session_id` 仅作观测（引擎收割值）。HARNESS 后聊天面
@@ -55,6 +55,11 @@ pub fn run() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .with_target(true)
         .init();
+
+    let migrated_jm = baize_common::jianmu::migrate_legacy_channels_jianmu(&home_dir());
+    if migrated_jm > 0 {
+        info!(count = migrated_jm, "migrated legacy /home/channels/jianmu into /home/jianmu");
+    }
 
     let root = channels_root();
     std::fs::create_dir_all(&root)?;
@@ -103,7 +108,7 @@ fn scan_channels(root: &Path) -> Vec<ChannelEntry> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || name == "jianmu" {
+        if name.starts_with('.') {
             continue;
         }
         let root = entry.path();
@@ -214,7 +219,7 @@ fn bridge_one(
     let home = home_dir();
     let thread_id = format!("weixin:{}", msg.sender_id);
     let peer_uri = format!("weixin://{}", msg.sender_id);
-    let jm_settings = baize_common::jianmu::read_settings(&home);
+    let jm_profile = baize_common::jianmu::read_profile(&home);
 
     // Determine account index among bound senders so the primary owner account vs additional
     // scanned friends resolve cleanly (`assistant` vs `direct` default) with real remark names.
@@ -233,10 +238,10 @@ fn bridge_one(
         .unwrap_or(0);
     let is_primary = acc_idx == 0;
     let wx_mode =
-        baize_common::jianmu::effective_weixin_mode(&jm_settings, &msg.sender_id, is_primary)
+        baize_common::jianmu::effective_weixin_mode(&home, &jm_profile, &msg.sender_id, is_primary)
             .to_string();
     let sender_label =
-        baize_common::jianmu::effective_weixin_alias(&jm_settings, &msg.sender_id, acc_idx);
+        baize_common::jianmu::effective_weixin_alias(&home, &msg.sender_id, acc_idx);
 
     let (text, inbound_kind, saved_path, filename, size) = match &msg.content {
         PluginContent::Text(t) => (t.clone(), "text", None, None, None),
@@ -248,22 +253,22 @@ fn bridge_one(
             None,
         ),
         PluginContent::Image { caption, data, .. } => {
-            let saved = data
-                .as_deref()
-                .and_then(|b| baize_common::jianmu::save_inbound_image(&home, "wx", b).ok());
+            let saved = data.as_deref().and_then(|b| {
+                baize_common::jianmu::save_chat_image(&home, &thread_id, "wx", b).ok()
+            });
             match saved {
                 Some((path, fname)) => {
                     let sz = data.as_deref().map_or(0, <[u8]>::len) as u64;
                     let cap = caption.as_deref().unwrap_or("").trim();
                     let prompt = if cap.is_empty() {
                         format!(
-                            "收到微信图片 {fname}（{} B），已自动存入相册 {}",
+                            "收到微信图片 {fname}（{} B），已存入建木会话目录 {}",
                             sz,
                             path.display()
                         )
                     } else {
                         format!(
-                            "收到微信图片 {fname}（{} B，附言：{cap}），已自动存入相册 {}",
+                            "收到微信图片 {fname}（{} B，附言：{cap}），已存入建木会话目录 {}",
                             sz,
                             path.display()
                         )
@@ -286,16 +291,12 @@ fn bridge_one(
             }
         }
         PluginContent::File { filename, data, .. } => {
-            match save_inbound_file(filename, data.as_deref()) {
-                Some(path) => {
+            match save_inbound_chat_file(&home, &thread_id, filename, data.as_deref()) {
+                Some((path, fname)) => {
                     let sz = data.as_deref().map_or(0, <[u8]>::len) as u64;
-                    let fname = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| filename.clone());
                     (
                         format!(
-                            "收到文件 {fname}（{sz} B），已自动存入文件库 {}",
+                            "收到文件 {fname}（{sz} B），已存入建木会话文件 {}",
                             path.display()
                         ),
                         "file",
@@ -517,35 +518,22 @@ fn gw_json_path(root: &Path, sender: &str) -> PathBuf {
     root.join("senders").join(sender).join("gw.json")
 }
 
-/// 频道来的文件名净化：basename 化（`/` 与 `\` 都算分隔），空/
-/// `.`/`..` 拒收——频道字符串不可信，落盘前必须过这一关。
-fn sanitize_filename(raw: &str) -> Option<&str> {
-    let name = raw.rsplit(['/', '\\']).next()?.trim();
-    (!name.is_empty() && name != "." && name != "..").then_some(name)
-}
-
-/// 入站文件本体落盘。iLink 协议腿早就会拉本体（channel.rs 的
-/// ITEM_TYPE_FILE：CDN 下载+AES 解密，5528B/200ms 实证），v0.1 的
-/// 桥把 data 字节扔了只留文件名——本函数补上落盘：
-/// `{AGINX_HOME}/files/<净化名>`，同名新件覆写（new-wins，同迁移律）。
-/// 返回落盘路径；data 缺失（CDN 下载失败）或名字不可用 = None，
-/// 调用方如实转告发信人。
-fn save_inbound_file(filename: &str, data: Option<&[u8]>) -> Option<PathBuf> {
-    save_inbound_file_at(&crate::vocab::home_dir(), filename, data)
-}
-
-fn save_inbound_file_at(base: &Path, filename: &str, data: Option<&[u8]>) -> Option<PathBuf> {
+/// 入站文件按聊天对象隔离落盘到 `{AGINX_HOME}/jianmu/chats/<slug>/File/YYYY-MM/<净化名>`
+/// （同名自动 `_2` 保留历史，绝不自动污染 `/home/files/`）。
+fn save_inbound_chat_file(
+    home: &Path,
+    thread_id: &str,
+    filename: &str,
+    data: Option<&[u8]>,
+) -> Option<(PathBuf, String)> {
     let bytes = data?;
-    let name = sanitize_filename(filename)?;
-    let dir = base.join("files");
-    let path = dir.join(name);
-    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, bytes)) {
-        Ok(()) => {
-            info!(path = %path.display(), size = bytes.len(), "inbound file saved");
-            Some(path)
+    match baize_common::jianmu::save_chat_file(home, thread_id, filename, bytes) {
+        Ok((path, fname)) => {
+            info!(path = %path.display(), size = bytes.len(), "inbound chat file archived under /home/jianmu");
+            Some((path, fname))
         }
         Err(e) => {
-            warn!(path = %path.display(), error = %e, "inbound file save failed");
+            warn!(filename = %filename, error = %e, "inbound chat file archive failed");
             None
         }
     }
@@ -556,31 +544,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_keeps_basename_only() {
-        assert_eq!(sanitize_filename("report.md"), Some("report.md"));
-        assert_eq!(sanitize_filename("/etc/passwd"), Some("passwd"));
-        assert_eq!(sanitize_filename("..\\..\\evil.txt"), Some("evil.txt"));
-        assert_eq!(sanitize_filename("  spaced.md "), Some("spaced.md"));
-        assert_eq!(sanitize_filename(""), None);
-        assert_eq!(sanitize_filename("."), None);
-        assert_eq!(sanitize_filename(".."), None);
-        assert_eq!(sanitize_filename("a/b/"), None);
-    }
-
-    #[test]
-    fn save_inbound_file_lands_bytes() {
+    fn inbound_chat_file_isolates_per_partner_without_touching_system_files() {
         let base = std::env::temp_dir().join(format!("aginx-ch-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let p = save_inbound_file_at(&base, "../../../etc/passwd", Some(b"body".as_slice()))
-            .expect("save ok");
-        assert_eq!(p, base.join("files").join("passwd"));
+        let (p, fname) = save_inbound_chat_file(
+            &base,
+            "weixin:alice@im.wechat",
+            "../../../etc/passwd",
+            Some(b"body".as_slice()),
+        )
+        .expect("save ok");
+        assert_eq!(fname, "passwd");
+        assert!(p.starts_with(base.join("jianmu/chats/wx-alice_im.wechat/File")));
+        assert!(!base.join("files").exists(), "must not auto-dump into /home/files");
         assert_eq!(std::fs::read(&p).unwrap(), b"body");
-        // 同名覆写 new-wins
-        save_inbound_file_at(&base, "/etc/passwd", Some(b"new".as_slice())).unwrap();
-        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+
+        // 同名自动 _2 保留历史不覆写
+        let (p2, fname2) = save_inbound_chat_file(
+            &base,
+            "weixin:alice@im.wechat",
+            "/etc/passwd",
+            Some(b"new".as_slice()),
+        )
+        .expect("collision save ok");
+        assert_eq!(fname2, "passwd_2");
+        assert_eq!(std::fs::read(&p).unwrap(), b"body");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"new");
+
         // CDN 下载失败（data=None）不落盘；坏名字不落盘
-        assert!(save_inbound_file_at(&base, "x.md", None).is_none());
-        assert!(save_inbound_file_at(&base, "..", Some(b"y".as_slice())).is_none());
+        assert!(save_inbound_chat_file(&base, "weixin:alice", "x.md", None).is_none());
+        assert!(save_inbound_chat_file(&base, "weixin:alice", "..", Some(b"y".as_slice())).is_none());
         assert!(std::fs::remove_dir_all(&base).is_ok());
     }
 }

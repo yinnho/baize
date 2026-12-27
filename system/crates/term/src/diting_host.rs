@@ -70,6 +70,10 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     jianmuDraftReply: function(threadId){ return h.call("jianmu_draft_reply", { thread_id: String(threadId || "") }); },
     jianmuAddPeer: function(name, uri, mode, note){ return h.call("jianmu_add_peer", { name: String(name || ""), uri: String(uri || ""), mode: String(mode || "direct"), note: String(note || "") }); },
     jianmuDeletePeer: function(id){ return h.call("jianmu_delete_peer", { id: String(id || "") }); },
+    jianmuSaveToPhotos: function(path){ return h.call("jianmu_save_to_photos", { path: String(path || "") }); },
+    jianmuSaveToFiles: function(path){ return h.call("jianmu_save_to_files", { path: String(path || "") }); },
+    jianmuChatMedia: function(threadId){ return h.call("jianmu_chat_media", { thread_id: String(threadId || "") }); },
+    jianmuClearChat: function(threadId){ return h.call("jianmu_clear_chat", { thread_id: String(threadId || "") }); },
     scanQr: function(){ return h.call("scan_install", {}); },
     cameraStart: function(lens){ return h.call("camera_start", { lens: String(lens || "rear") }); },
     cameraFrame: function(sinceMs){ return h.call("camera_frame", { since_ms: Number(sinceMs || 0) }); },
@@ -198,6 +202,8 @@ pub struct DitingHost {
     last_apps_scan: Instant,
     last_jianmu_watch: Instant,
     last_jianmu_stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
+    last_vault_watch: Instant,
+    last_vault_stamp: Option<SystemTime>,
     last_unread_check: Instant,
     last_unread_stamp: (Option<SystemTime>, Option<SystemTime>),
     cached_unread: usize,
@@ -228,6 +234,8 @@ impl DitingHost {
             last_apps_scan: Instant::now() - Duration::from_secs(10),
             last_jianmu_watch: Instant::now() - Duration::from_secs(10),
             last_jianmu_stamp: (None, None, None),
+            last_vault_watch: Instant::now() - Duration::from_secs(10),
+            last_vault_stamp: None,
             last_unread_check: Instant::now() - Duration::from_secs(10),
             last_unread_stamp: (None, None),
             cached_unread: 0,
@@ -578,16 +586,16 @@ impl DitingHost {
             self.send_theme_update(cfg);
         }
 
-        // Zero-idle-CPU unread & external message watcher (stat-only every 450ms)
+        // Zero-idle-CPU unread & external message watcher (O(1) stat on `/home/jianmu/.seq`)
         if self.last_unread_check.elapsed() >= Duration::from_millis(450) {
             self.last_unread_check = Instant::now();
-            let msg_mt = std::fs::metadata(baize_common::jianmu::messages_path(home_dir))
+            let seq_mt = std::fs::metadata(baize_common::jianmu::seq_path(home_dir))
                 .and_then(|m| m.modified())
                 .ok();
-            let set_mt = std::fs::metadata(baize_common::jianmu::settings_path(home_dir))
+            let chats_mt = std::fs::metadata(baize_common::jianmu::chats_root(home_dir))
                 .and_then(|m| m.modified())
                 .ok();
-            let cur_stamp = (msg_mt, set_mt);
+            let cur_stamp = (seq_mt, chats_mt);
             if cur_stamp != self.last_unread_stamp {
                 let first_init = self.last_unread_stamp == (None, None) && self.last_alerted_msg_id.is_none();
                 self.last_unread_stamp = cur_stamp;
@@ -599,7 +607,7 @@ impl DitingHost {
                         self.last_alerted_msg_id = Some(m.id);
                     } else if self.last_alerted_msg_id.as_deref() != Some(m.id.as_str()) {
                         self.last_alerted_msg_id = Some(m.id.clone());
-                        let st = baize_common::jianmu::read_settings(home_dir);
+                        let prof = baize_common::jianmu::read_profile(home_dir);
                         let preview = match m.kind.as_str() {
                             "image" => "[图片]".to_string(),
                             "file" => format!("[文件] {}", m.filename.as_deref().unwrap_or("")),
@@ -608,7 +616,7 @@ impl DitingHost {
                         self.pending_alert = Some(InboundAlert {
                             sender: m.sender,
                             preview,
-                            play_sound: st.notify_sound,
+                            play_sound: prof.notify_sound,
                             show_toast: cur_session != "app-jianmu",
                         });
                     }
@@ -638,7 +646,7 @@ impl DitingHost {
             }
         }
 
-        // Zero-idle-CPU live push for 建木 (`app-jianmu`): watch ledger + QR login + WeChat bindings
+        // Zero-idle-CPU live push for 建木 (`app-jianmu`): watch `/home/jianmu/.seq` + QR login + WeChat bindings
         if active_now
             && cur_session == "app-jianmu"
             && self.last_jianmu_watch.elapsed() >= Duration::from_millis(350)
@@ -653,6 +661,32 @@ impl DitingHost {
                     &json!({ "ts": baize_common::jianmu::now_unix_secs() }),
                 );
                 changed = true;
+            }
+        }
+
+        // Zero-idle-CPU live directory mtime watch for 相册 (`app-photos`) and 文件 (`app-files`)
+        if active_now
+            && (cur_session == "app-photos" || cur_session == "app-files")
+            && self.last_vault_watch.elapsed() >= Duration::from_millis(500)
+        {
+            self.last_vault_watch = Instant::now();
+            let dir = if cur_session == "app-photos" {
+                baize_common::jianmu::photos_dir(home_dir)
+            } else {
+                baize_common::jianmu::files_dir(home_dir)
+            };
+            let mt = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+            if mt != self.last_vault_stamp {
+                let first = self.last_vault_stamp.is_none();
+                self.last_vault_stamp = mt;
+                if !first {
+                    self.send_host_event(
+                        &cur_session,
+                        "vault_updated",
+                        &json!({ "ts": baize_common::jianmu::now_unix_secs() }),
+                    );
+                    changed = true;
+                }
             }
         }
 
@@ -936,6 +970,10 @@ impl DitingHost {
             | "jianmu_draft_reply"
             | "jianmu_add_peer"
             | "jianmu_delete_peer"
+            | "jianmu_save_to_photos"
+            | "jianmu_save_to_files"
+            | "jianmu_chat_media"
+            | "jianmu_clear_chat"
             | "camera_start"
             | "camera_frame"
             | "camera_capture"
@@ -1189,6 +1227,53 @@ impl DitingHost {
                                     true,
                                     json!({ "ok": true }),
                                 );
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_save_to_photos" => {
+                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        match crate::jianmu_host::save_to_photos_rpc(home_dir, p) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_save_to_files" => {
+                        let p = call.params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        match crate::jianmu_host::save_to_files_rpc(home_dir, p) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_chat_media" => {
+                        let tid = call
+                            .params
+                            .get("thread_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let v = crate::jianmu_host::chat_media_rpc(home_dir, tid);
+                        let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                    }
+                    "jianmu_clear_chat" => {
+                        let tid = call
+                            .params
+                            .get("thread_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        match crate::jianmu_host::clear_chat_rpc(home_dir, tid) {
+                            Ok(v) => {
+                                self.last_unread_stamp = (None, None);
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
                             Err(e) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
@@ -1559,6 +1644,7 @@ impl DitingHost {
         self.active_entry = None;
         self.active_entry_mtime = None;
         self.active_state_path = None;
+        self.last_vault_stamp = None;
         let session = self
             .shared
             .lock()
