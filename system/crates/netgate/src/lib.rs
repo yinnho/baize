@@ -209,11 +209,10 @@ pub fn load_rules(src: &RuleSources) -> Result<Vec<Rule>, String> {
         let text = fs::read_to_string(p).map_err(|e| format!("{}：{e}", p.display()))?;
         for (i, line) in text.lines().enumerate() {
             let at = format!("{}:{}", p.display(), i + 1);
-            if let Some(r) = parse_rule_line(line, &at)? {
-                if !rules.iter().any(|x| x.port == r.port && x.addr == r.addr) {
+            if let Some(r) = parse_rule_line(line, &at)?
+                && !rules.iter().any(|x| x.port == r.port && x.addr == r.addr) {
                     rules.push(r);
                 }
-            }
         }
         Ok(())
     };
@@ -381,7 +380,7 @@ mod tests {
         let ssh = Listener { port: 22, addr: v4([0, 0, 0, 0]), any: true, v6: false, inode: "3".into() };
 
         // 空清单 + 有监听 = 全员 offender（fail-closed）
-        let v = judge(&[ssh.clone()], &[]);
+        let v = judge(std::slice::from_ref(&ssh), &[]);
         assert_eq!(v.offenders.len(), 1);
         assert!(v.red(false));
 

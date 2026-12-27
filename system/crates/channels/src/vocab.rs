@@ -138,10 +138,7 @@ pub trait Channel: Send + Sync {
 // 家
 // ---------------------------------------------------------------------------
 
-/// AGINX_HOME（设备=/home；host 开发可指到别处）。
+/// Canonical baize home root (`AGINX_HOME` > `BAIZE_HOME` > `/home`).
 pub fn home_dir() -> std::path::PathBuf {
-    if let Ok(home) = std::env::var("AGINX_HOME") {
-        return std::path::PathBuf::from(home);
-    }
-    std::path::PathBuf::from("/home")
+    baize_common::home_dir()
 }

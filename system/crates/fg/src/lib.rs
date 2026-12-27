@@ -337,11 +337,10 @@ pub fn fifo_i_ua_coulomb(raw: u32) -> i32 {
 /// Design / learned full capacity in µAh.
 pub fn read_full_uah() -> u32 {
     for p in [BMS_CHARGE_FULL, BMS_CHARGE_FULL_DESIGN] {
-        if let Ok(v) = read_sysfs_u32(p) {
-            if v > 0 {
+        if let Ok(v) = read_sysfs_u32(p)
+            && v > 0 {
                 return v;
             }
-        }
     }
     DEFAULT_FULL_UAH
 }
@@ -490,14 +489,13 @@ pub fn write_udata(
         });
     }
     let got = md5_hex(blob);
-    if let Some(expect) = expect_md5 {
-        if got != expect {
+    if let Some(expect) = expect_md5
+        && got != expect {
             return Err(FgError::Md5Gate {
                 got,
                 expect: expect.to_string(),
             });
         }
-    }
 
     // Never stamp a zero SOC into SYS/CC (would re-weld the 10-10 failure mode).
     let (sys, sys_v) = get_param(blob, QG_SYS_SOC);
@@ -745,13 +743,11 @@ pub fn seed_soco_raw() -> Result<u32, FgError> {
         .ok()
         .filter(|&v| (SOCO_FLOOR..=SOCO_FULL).contains(&v));
     let mut seed = from_sys.unwrap_or(from_bms).clamp(SOCO_FLOOR, SOCO_FULL);
-    if battery_is_discharging() {
-        if let Ok(live_cc) = read_sysfs_u32(BMS_CC_SOC) {
-            if (SOCO_FLOOR..=SOCO_FULL).contains(&live_cc) && live_cc < seed {
+    if battery_is_discharging()
+        && let Ok(live_cc) = read_sysfs_u32(BMS_CC_SOC)
+            && (SOCO_FLOOR..=SOCO_FULL).contains(&live_cc) && live_cc < seed {
                 seed = live_cc;
             }
-        }
-    }
     Ok(seed)
 }
 

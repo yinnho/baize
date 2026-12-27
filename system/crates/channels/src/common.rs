@@ -9,7 +9,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Cached OAuth/tenant access token with monotonic expiry.
 #[derive(Debug, Clone)]
@@ -112,12 +112,9 @@ pub fn build_http_client() -> Client {
         .unwrap_or_else(|_| Client::new())
 }
 
-/// Current Unix timestamp in seconds.
+/// Current Unix timestamp in seconds (delegated to `baize_common`).
 pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    baize_common::jianmu::now_unix_secs()
 }
 
 /// Lightweight SSRF guard for server-supplied callback/response URLs:

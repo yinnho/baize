@@ -114,7 +114,7 @@ fn main() {
         "repair" => {
             // no manifest argument: repair reads the ledger (stamps) and
             // only opens the DEFAULT manifest, and only in the net leg.
-            let net = rest.iter().any(|a| *a == "--net");
+            let net = rest.contains(&"--net");
             if rest.iter().any(|a| *a != "--net") {
                 die_usage();
             }

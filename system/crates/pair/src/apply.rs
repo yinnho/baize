@@ -183,15 +183,14 @@ fn join_wifi(p: &PairPaths, ssid: &str, psk: &str) -> Result<String, String> {
 fn iface_ip(p: &PairPaths) -> Option<String> {
     let out = Command::new(&p.ip).args(["-4", "addr", "show", &p.iface]).output().ok()?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(rest) = line.trim().strip_prefix("inet ") {
-            if let Some(ip) = rest.split_whitespace().next() {
+        if let Some(rest) = line.trim().strip_prefix("inet ")
+            && let Some(ip) = rest.split_whitespace().next() {
                 // real output carries the prefix length: 192.168.1.42/24
                 let bare = ip.split('/').next().unwrap_or(ip);
                 if bare != "127.0.0.1" && !bare.is_empty() {
                     return Some(bare.to_string());
                 }
             }
-        }
     }
     None
 }
@@ -309,8 +308,8 @@ fn write_gateway_config(p: &PairPaths, id: &str, secret: &str) -> Result<(), Str
             .unwrap_or(lines.len());
     }
     for (i, line) in lines.iter().enumerate() {
-        if i == relay_end {
-            if in_relay {
+        if i == relay_end
+            && in_relay {
                 if !wrote_id {
                     out.push_str(&format!("id = \"{id}\"\n"));
                 }
@@ -318,7 +317,6 @@ fn write_gateway_config(p: &PairPaths, id: &str, secret: &str) -> Result<(), Str
                     out.push_str(&format!("relay_secret = \"{secret}\"\n"));
                 }
             }
-        }
         if line.trim() == "[relay]" {
             in_relay = true;
             out.push_str(line);

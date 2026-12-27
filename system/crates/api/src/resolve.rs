@@ -225,11 +225,10 @@ fn run_other_tool(
 }
 
 fn extract_from_envelope(parsed: &Value, field: &str) -> Option<Value> {
-    if let Some(v) = parsed.pointer(&format!("/data/{field}")).cloned() {
-        if !v.is_null() {
+    if let Some(v) = parsed.pointer(&format!("/data/{field}")).cloned()
+        && !v.is_null() {
             return Some(v);
         }
-    }
     parsed.get(field).cloned().filter(|v| !v.is_null())
 }
 

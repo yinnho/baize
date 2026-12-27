@@ -53,13 +53,13 @@ fn main() {
                 let ty = env
                     .pointer("/error/type")
                     .and_then(|v| v.as_str())
-                    .and_then(|s| match s {
-                        "usage" => Some(agio::ErrorType::Usage),
-                        "not_found" => Some(agio::ErrorType::NotFound),
-                        "io" => Some(agio::ErrorType::Io),
-                        "state" => Some(agio::ErrorType::State),
-                        "auth" => Some(agio::ErrorType::Auth),
-                        _ => Some(agio::ErrorType::Internal),
+                    .map(|s| match s {
+                        "usage" => agio::ErrorType::Usage,
+                        "not_found" => agio::ErrorType::NotFound,
+                        "io" => agio::ErrorType::Io,
+                        "state" => agio::ErrorType::State,
+                        "auth" => agio::ErrorType::Auth,
+                        _ => agio::ErrorType::Internal,
                     })
                     .unwrap_or(agio::ErrorType::Internal);
                 std::process::exit(ty.exit_code());

@@ -21,8 +21,8 @@ env 覆盖（测试）：AGINX_USAGE_DIR。"
 }
 
 fn num_flag(args: &[String], name: &str) -> Result<Option<u64>, String> {
-    let mut it = args.iter().zip(args.iter().skip(1));
-    while let Some((a, v)) = it.next() {
+    let it = args.iter().zip(args.iter().skip(1));
+    for (a, v) in it {
         if a == name {
             return v
                 .parse()

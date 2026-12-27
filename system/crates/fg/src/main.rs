@@ -326,7 +326,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
             // is incomplete stay resident and re-probe — exiting here burns
             // svcd's 5-crash breaker mid-charge, leaving nobody to write
             // the recovery when the gate finally opens at Full/Taper.
-            let seed = loop {
+            
+            loop {
                 match recover_from_zero(&dev_path) {
                     Ok(vbat) => {
                         eprintln!(
@@ -353,8 +354,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                         return ExitCode::from(3);
                     }
                 }
-            };
-            seed
+            }
         }
         Err(e) => {
             eprintln!("aginx-fg run: refusing start: {e}");

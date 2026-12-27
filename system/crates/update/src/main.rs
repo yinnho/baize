@@ -372,7 +372,7 @@ fn stage_state_tar() {
             st.code()
         ));
     }
-    let len = match std::fs::metadata(&tar_path) {
+    let len = match std::fs::metadata(tar_path) {
         Ok(m) => m.len(),
         Err(_) => die("state capture produced no tar — refusing to update (would be a factory reset)"),
     };
@@ -383,7 +383,7 @@ fn stage_state_tar() {
     let dst = OpenOptions::new().write(true).open(dev)
         .unwrap_or_else(|e| die(&format!("open {dev} rw: {e}")));
     let fd = dst.as_raw_fd();
-    let wrote = pwrite_file_at(fd, &tar_path, STATE_OFF + SWAP_HDR);
+    let wrote = pwrite_file_at(fd, tar_path, STATE_OFF + SWAP_HDR);
     if wrote != len {
         die(&format!("state tar wrote {wrote} != {len}"));
     }
@@ -399,7 +399,7 @@ fn stage_state_tar() {
     }
     unsafe { libc::fsync(fd) };
     println!("aginx-update: state tar staged at {STATE_OFF} ({len} bytes)");
-    let _ = std::fs::remove_file(&tar_path);
+    let _ = std::fs::remove_file(tar_path);
 }
 
 /// Verify the pre-staged body ON the block device (hash over
@@ -669,11 +669,10 @@ fn fetch_manifest(src: &str) -> Manifest {
 
 fn verify(img: &Image, path: &str) {
     let meta = std::fs::metadata(path).unwrap_or_else(|e| die(&format!("stat {path}: {e}")));
-    if let Some(sz) = img.size {
-        if meta.len() != sz {
+    if let Some(sz) = img.size
+        && meta.len() != sz {
             die(&format!("{path}: size {} != manifest {}", meta.len(), sz));
         }
-    }
     let got = sha256_hex_file(path);
     if !got.eq_ignore_ascii_case(&img.sha256) {
         die(&format!("{path}: sha256 {got} != manifest {}", img.sha256));
@@ -750,11 +749,10 @@ fn spool_busy_count(spool_dirs: &[&str]) -> usize {
             let p = ent.path();
             if p.is_file() {
                 n += 1;
-            } else if p.is_dir() {
-                if let Ok(sub) = std::fs::read_dir(&p) {
+            } else if p.is_dir()
+                && let Ok(sub) = std::fs::read_dir(&p) {
                     n += sub.flatten().filter(|e| e.path().is_file()).count();
                 }
-            }
         }
     }
     n
@@ -927,7 +925,7 @@ fn cmd_apply(src: &str, no_reboot: bool) {
     // D14 gate before any slot work: who am I comes from the same
     // single reader every crate uses, never a guess.
     let me = &hwd::load_or_exit().device.name;
-    device_matches(&m, &me).unwrap_or_else(|e| die(&e));
+    device_matches(&m, me).unwrap_or_else(|e| die(&e));
     let act = active_slot();
     let tgt = other(&act);
     println!("aginx-update: running {} → applying {} to slot {tgt}", current_version(), m.version);
@@ -1346,7 +1344,7 @@ mod tests {
             vendor_boot: None, dtbo: None, vbmeta: None, vbmeta_system: None, rootfs: None,
         };
         assert!(device_matches(&m, "deva").is_ok());
-        let err = device_matches(&m, "devb").err().expect("must refuse").to_string();
+        let err = device_matches(&m, "devb").expect_err("must refuse").to_string();
         assert!(err.contains("'deva'"), "message names the manifest's device: {err}");
         assert!(err.contains("'devb'"), "message names this machine: {err}");
     }
@@ -1400,8 +1398,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = require_trusted_bin(link.to_str().unwrap())
-            .err()
-            .expect("symlink must refuse");
+            .expect_err("symlink must refuse");
         assert!(err.contains("symlink"), "{err}");
         // regular file ok
         assert!(require_trusted_bin(target.to_str().unwrap()).is_ok());

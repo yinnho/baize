@@ -910,7 +910,7 @@ fn write_face_sidecar(p: &Paths, name: &str, meta: &PkgMeta) -> Result<(), Fail>
 fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     fn parts(s: &str) -> Vec<Result<u64, &str>> {
-        s.split(|c| c == '.' || c == '-')
+        s.split(['.', '-'])
             .filter(|p| !p.is_empty())
             .map(|p| p.parse::<u64>().map_err(|_| p))
             .collect()
@@ -1056,7 +1056,9 @@ pub fn seed_app(p: &Paths, name: &str) -> Result<(), Fail> {
 /// same law as a parse error, never silently drop self-heal. A dep
 /// that is named but missing from the manifest fails only its entry
 /// (resilient, like a network failure) and rides in `broken`.
-fn dep_order(entries: &[Entry]) -> Result<(Vec<&Entry>, Vec<(String, Fail)>), Fail> {
+type DepOrderResult<'a> = (Vec<&'a Entry>, Vec<(String, Fail)>);
+
+fn dep_order(entries: &[Entry]) -> Result<DepOrderResult<'_>, Fail> {
     // 0 = unvisited, 1 = on the current DFS path, 2 = emitted
     let mut state: std::collections::HashMap<&str, u8> = HashMap::new();
     let mut out: Vec<&Entry> = Vec::new();

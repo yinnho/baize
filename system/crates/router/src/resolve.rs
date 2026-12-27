@@ -33,11 +33,10 @@ pub fn cmd_path_env() -> String {
 /// reimplemented here so the router stays dependency-lean.
 pub fn home_dir() -> PathBuf {
     for var in ["AGINX_HOME", "AGINX_CARRIER_HOME"] {
-        if let Ok(h) = std::env::var(var) {
-            if !h.is_empty() {
+        if let Ok(h) = std::env::var(var)
+            && !h.is_empty() {
                 return PathBuf::from(h);
             }
-        }
     }
     PathBuf::from("/home")
 }

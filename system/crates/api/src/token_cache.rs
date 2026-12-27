@@ -58,8 +58,8 @@ pub fn put_cached(scope: &str, access_token: &str, expires_in: u64, margin_s: u6
     let _ = std::fs::create_dir_all(&dir);
     let path = entry_path(scope);
     let tmp = path.with_extension("json.tmp");
-    if let Ok(body) = serde_json::to_string(&ent) {
-        if std::fs::write(&tmp, body).is_ok() {
+    if let Ok(body) = serde_json::to_string(&ent)
+        && std::fs::write(&tmp, body).is_ok() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -67,16 +67,10 @@ pub fn put_cached(scope: &str, access_token: &str, expires_in: u64, margin_s: u6
             }
             let _ = std::fs::rename(&tmp, &path);
         }
-    }
 }
 
 pub fn invalidate(scope: &str) {
     let _ = std::fs::remove_file(entry_path(scope));
-}
-
-#[allow(dead_code)]
-pub fn cache_path_for(scope: &str) -> PathBuf {
-    entry_path(scope)
 }
 
 #[cfg(test)]

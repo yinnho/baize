@@ -90,27 +90,23 @@ fn dispatch(words: &[String]) -> i32 {
     // call (no trailing args) — that is the only dispatch shape whose
     // required-args guard needs the header, and bare calls are rare.
     if let Some((route, path, rest)) = resolve::resolve_fast(words) {
-        if rest.is_empty() {
-            if let Some(m) = meta::read_for(&path) {
-                if m.requires_args() {
+        if rest.is_empty()
+            && let Some(m) = meta::read_for(&path)
+                && m.requires_args() {
                     refuse_bare(&route, &path, &m);
                     return 2;
                 }
-            }
-        }
         exec(&path, &rest)
     } else {
         // Table tier: aginx:name= / aginx:alias= routes.
         let t = resolve::build_table();
         if let Some((e, rest)) = resolve::resolve_full(words, &t) {
-            if rest.is_empty() {
-                if let Some(m) = &e.meta {
-                    if m.requires_args() {
+            if rest.is_empty()
+                && let Some(m) = &e.meta
+                    && m.requires_args() {
                         refuse_bare(e.name(), &e.path, m);
                         return 2;
                     }
-                }
-            }
             exec(&e.path, &rest)
         } else {
             unknown(words)
@@ -352,15 +348,14 @@ fn lint() -> i32 {
                 eprintln!("aginx check: warning: group '{g}' not in groups.desc");
                 warned.push(g);
             }
-            if let Some(target) = &m.exec {
-                if !exec_target_exists(target) {
+            if let Some(target) = &m.exec
+                && !exec_target_exists(target) {
                     eprintln!(
                         "aginx check: {}: aginx:exec target missing: {target}",
                         e.path.display()
                     );
                     errs += 1;
                 }
-            }
         }
     }
     if errs == 0 {

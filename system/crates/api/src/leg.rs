@@ -159,11 +159,10 @@ pub fn scan_legs(only: Option<&str>) -> anyhow::Result<Vec<ApiLeg>> {
     };
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if let Some(only) = only {
-            if name != only {
+        if let Some(only) = only
+            && name != only {
                 continue;
             }
-        }
         if !ent.path().is_dir() {
             continue;
         }

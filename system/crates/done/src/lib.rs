@@ -11,7 +11,7 @@
 //! - 名字限 [A-Za-z0-9._-]+ —— 标记名是文件名，遍历类名字直接 usage 拒。
 //! - check 的退出码三值：0=已标记，3=未标记（查询的合法答案，不是
 //!   失败），1=io 故障。provision 侧的惯用法：
-//!     aginx-done check python-finalize || { pip install -r … && aginx-done mark python-finalize; }
+//!   `aginx-done check python-finalize || { pip install -r … && aginx-done mark python-finalize; }`
 //!   （ensure 不是这个用途：ensure 先盖戳再干活，步骤失败标记已在——
 //!   恰是本纪律要堵的洞。ensure 只给天然幂等的盖戳场景。）
 

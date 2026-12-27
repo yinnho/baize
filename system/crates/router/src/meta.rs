@@ -218,8 +218,10 @@ mod tests {
         let m = Meta::default();
         assert_eq!(m.group_or_derived("cam-shot"), "cam");
         assert_eq!(m.group_or_derived("solo"), "solo");
-        let mut g = Meta::default();
-        g.group = Some("vision".into());
+        let g = Meta {
+            group: Some("vision".into()),
+            ..Default::default()
+        };
         assert_eq!(g.group_or_derived("cam-shot"), "vision");
     }
 }

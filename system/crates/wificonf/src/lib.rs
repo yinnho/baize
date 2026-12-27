@@ -140,7 +140,7 @@ mod tests {
         assert!(out.contains("alt4_ssid=old"), "满表覆写最后一槽: {out}");
         assert!(!out.contains("alt4_ssid=f4"), "旧 alt4 让位: {out}");
         // 槽总数不超上限
-        let n = out.lines().filter(|l| l.starts_with("alt") && l.ends_with(&format!("=old"))).count();
+        let n = out.lines().filter(|l| l.starts_with("alt") && l.ends_with("=old")).count();
         assert_eq!(n, 1);
     }
 

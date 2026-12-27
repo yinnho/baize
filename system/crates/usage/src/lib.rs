@@ -184,11 +184,10 @@ pub fn aggregate(records: &[Record], engine_filter: Option<&str>) -> Vec<EngineT
     use std::collections::BTreeMap;
     let mut by: BTreeMap<String, EngineTotals> = BTreeMap::new();
     for r in records {
-        if let Some(want) = engine_filter {
-            if r.engine != want {
+        if let Some(want) = engine_filter
+            && r.engine != want {
                 continue;
             }
-        }
         let e = by.entry(r.engine.clone()).or_insert_with(|| EngineTotals { engine: r.engine.clone(), ..Default::default() });
         e.records += 1;
         e.input_tokens += r.input_tokens;

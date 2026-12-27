@@ -116,8 +116,8 @@ fn execute_with_token_retry(
     result.channel = leg.channel.clone();
     result.account_id = creds.meta.id.clone();
 
-    if let Some(chain) = chain {
-        if result.errcode == Some(chain.retry_on) {
+    if let Some(chain) = chain
+        && result.errcode == Some(chain.retry_on) {
             token_cache::invalidate(&creds.scope);
             let fresh = fetch_fresh_token(leg, chain, creds, opts)?;
             result = http_call(tool, creds, opts, Some(&fresh))?;
@@ -125,7 +125,6 @@ fn execute_with_token_retry(
             result.channel = leg.channel.clone();
             result.account_id = creds.meta.id.clone();
         }
-    }
 
     // token 工具：写缓存 + 可选打码
     if tool.name.contains("token") || tool.extract.contains_key("access_token") {
@@ -145,11 +144,10 @@ fn execute_with_token_retry(
             // 若本工具自己就是 token 工具，用 extract 写缓存
             token_cache::put_cached(&creds.scope, tok, exp, margin.max(1));
         }
-        if opts.redact_token {
-            if let Some(Value::String(tok)) = result.extracted.get_mut("access_token") {
+        if opts.redact_token
+            && let Some(Value::String(tok)) = result.extracted.get_mut("access_token") {
                 *tok = redact_prefix(tok);
             }
-        }
     }
 
     Ok(result)
@@ -291,13 +289,11 @@ fn http_call(
     let mut extracted = extract_fields(&parsed, tool);
 
     // 确保 expires_in 为数字
-    if let Some(v) = extracted.get("expires_in").cloned() {
-        if let Some(s) = v.as_str() {
-            if let Ok(n) = s.parse::<i64>() {
+    if let Some(v) = extracted.get("expires_in").cloned()
+        && let Some(s) = v.as_str()
+            && let Ok(n) = s.parse::<i64>() {
                 extracted.insert("expires_in".into(), json!(n));
             }
-        }
-    }
 
     Ok(RunResult {
         tool: tool.name.clone(),
