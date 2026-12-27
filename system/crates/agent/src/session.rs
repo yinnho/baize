@@ -72,8 +72,10 @@ impl SessionStore {
 
         let state_path = dir.join("state.json");
         let state = if state_path.exists() {
-            let text = fs::read_to_string(&state_path)?;
-            serde_json::from_str(&text).unwrap_or_else(|_| new_state(agent_id, conv_key))
+            fs::read_to_string(&state_path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_else(|| new_state(agent_id, conv_key))
         } else {
             new_state(agent_id, conv_key)
         };
@@ -120,14 +122,21 @@ impl SessionStore {
             return Ok(Vec::new());
         }
         let f = fs::File::open(p)?;
-        let reader = BufReader::new(f);
+        let mut reader = BufReader::new(f);
         let mut out = Vec::new();
-        for line in reader.lines() {
-            let l = line?;
-            if l.trim().is_empty() {
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let n = reader.read_until(b'\n', &mut raw)?;
+            if n == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&raw);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(entry) = serde_json::from_str::<SessionEntry>(&l) {
+            if let Ok(entry) = serde_json::from_str::<SessionEntry>(trimmed) {
                 out.push(entry);
             }
         }
@@ -382,4 +391,65 @@ pub fn count_quality_records(home_dir: &Path) -> usize {
         .map_while(Result::ok)
         .filter(|l| !l.trim().is_empty())
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_read_all_and_open_survive_corrupt_utf8_and_bad_state_json() {
+        let dir = std::env::temp_dir().join(format!("baize-sess-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = SessionStore::open(&dir, "system", "phone").unwrap();
+        store
+            .append(SessionEntry {
+                seq: 0,
+                ts: String::new(),
+                role: "user".into(),
+                content: Some("第一句正常消息".into()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                usage: None,
+            })
+            .unwrap();
+
+        // Negative: inject raw invalid UTF-8 torn bytes into log.jsonl AND corrupt state.json
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(store.log_path())
+            .unwrap();
+        f.write_all(b"\xff\xfe{\"seq\":99,\"role\":\"user\"\n").unwrap();
+        drop(f);
+
+        store
+            .append(SessionEntry {
+                seq: 0,
+                ts: String::new(),
+                role: "assistant".into(),
+                content: Some("第二句正常回复".into()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                usage: None,
+            })
+            .unwrap();
+
+        fs::write(store.dir().join("state.json"), b"\xff\xfe{not-utf8").unwrap();
+
+        // Positive: reopening must degrade cleanly (never Err) and read_all/assemble_messages recover both valid turns
+        let reopened = SessionStore::open(&dir, "system", "phone").expect("corrupt state must not brick open");
+        let all = reopened.read_all().expect("corrupt UTF-8 line must not brick read_all");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].content.as_deref(), Some("第一句正常消息"));
+        assert_eq!(all[1].content.as_deref(), Some("第二句正常回复"));
+
+        let msgs = reopened.assemble_messages("sys").expect("assemble succeeds");
+        assert_eq!(msgs.len(), 3); // system + user + assistant
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

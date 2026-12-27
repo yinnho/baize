@@ -4,7 +4,9 @@
 //! (NATIVE-AGENT.md §1 & SHELL.md §5). Streams `agent/event` notifications
 //! in real time as tokens and tool statuses arrive.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -19,6 +21,27 @@ use crate::session::SessionStore;
 use crate::workspace::Workspace;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/aginx-agent.sock";
+
+/// Per-`(agent_id, conversation)` async mutex registry so two concurrent UDS prompts
+/// targeting the same conversation serialize cleanly (preventing `last_seq` collisions,
+/// interleaved `log.jsonl` turns, and `state.json.tmp` rename races) while distinct
+/// conversations remain fully concurrent.
+type ConvMutexMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
+#[derive(Clone, Default)]
+struct SessionLocks {
+    inner: Arc<Mutex<ConvMutexMap>>,
+}
+
+impl SessionLocks {
+    fn lock_for(&self, agent_id: &str, conv: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (agent_id.to_string(), conv.to_string());
+        map.entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
 
 pub async fn run_server(
     socket_path: &Path,
@@ -37,6 +60,7 @@ pub async fn run_server(
         .with_context(|| format!("failed to bind UDS {}", socket_path.display()))?;
     let brain = BrainClient::new(brain_cfg)?;
     let preempt = PreemptSignal::new();
+    let session_locks = SessionLocks::default();
     tracing::info!("aginx-agent serve listening on {}", socket_path.display());
 
     loop {
@@ -44,8 +68,9 @@ pub async fn run_server(
         let home = home_dir.clone();
         let brain = brain.clone();
         let preempt = preempt.clone();
+        let locks = session_locks.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_client(stream, home, brain, preempt).await {
+            if let Err(e) = handle_client(stream, home, brain, preempt, locks).await {
                 tracing::warn!("client connection error: {e}");
             }
         });
@@ -57,6 +82,7 @@ async fn handle_client(
     home_dir: PathBuf,
     brain: BrainClient,
     preempt: PreemptSignal,
+    session_locks: SessionLocks,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -132,8 +158,10 @@ async fn handle_client(
                 let brain_clone = brain.clone();
                 let agent_clone = agent_id.clone();
                 let conv_clone = conv.clone();
+                let conv_lock = session_locks.lock_for(&agent_id, &conv);
 
                 let turn_handle = tokio::spawn(async move {
+                    let _session_guard = conv_lock.lock().await;
                     let ws = Workspace::load(&home_clone, &agent_clone);
                     let mut session = SessionStore::open(&home_clone, &agent_clone, &conv_clone)?;
                     run_turn(&brain_clone, &ws, &mut session, &message, |ev| {
@@ -328,5 +356,57 @@ impl UdsClient {
             return Err(anyhow!("daemon closed connection"));
         }
         Ok(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn session_locks_serialize_same_conv_and_allow_parallel_distinct_convs() {
+        let locks = SessionLocks::default();
+
+        // Positive: two concurrent tasks on the SAME (agent, conv) must never overlap
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let l1 = locks.lock_for("system", "phone");
+        let l2 = locks.lock_for("system", "phone");
+        assert!(Arc::ptr_eq(&l1, &l2));
+
+        let (a1, m1) = (active.clone(), max_seen.clone());
+        let t1 = tokio::spawn(async move {
+            let _g = l1.lock().await;
+            let cur = a1.fetch_add(1, Ordering::SeqCst) + 1;
+            m1.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            a1.fetch_sub(1, Ordering::SeqCst);
+        });
+        let (a2, m2) = (active.clone(), max_seen.clone());
+        let t2 = tokio::spawn(async move {
+            let _g = l2.lock().await;
+            let cur = a2.fetch_add(1, Ordering::SeqCst) + 1;
+            m2.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            a2.fetch_sub(1, Ordering::SeqCst);
+        });
+        let _ = tokio::join!(t1, t2);
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            1,
+            "same conversation must serialize strictly"
+        );
+
+        // Negative (non-blocking isolation): distinct conversations get independent locks
+        let la = locks.lock_for("system", "phone");
+        let lb = locks.lock_for("system", "weixin:alice");
+        assert!(!Arc::ptr_eq(&la, &lb));
+        let _ga = la.lock().await;
+        assert!(
+            lb.try_lock().is_ok(),
+            "distinct conversation must not be blocked by another conversation's lock"
+        );
     }
 }
