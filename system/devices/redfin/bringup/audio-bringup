@@ -139,8 +139,14 @@ fi
 # 6.4e6 with them set, 0.0 rms without. The routing mixer ctls read back
 # "1,0" after writing "1 1" — q6's put only consumes value[0], expected.
 mix() { /bin/snd-mixer "$1" $2 2>/dev/null | tail -1; }
+# NOTE: ALSA channel-count enums are 0-indexed (`0: One, 1: Two, 2: Three`!).
+# `QUIN_TDM_RX_0 Channels` MUST be `1` (Two) and `Format` MUST be `2` (S32_LE)
+# per vendor `/vendor/etc/mixer_paths_noextcodec_snd.xml` lines 344-416; writing
+# `2` previously configured 3-channel TDM causing severe stereo slot skew/distortion.
 mix "PRI_TDM_TX_0 Channels" 1
-mix "QUIN_TDM_RX_0 Channels" 2
+mix "QUIN_TDM_RX_0 Channels" 1
+mix "QUIN_TDM_RX_0 Format" 2
+mix "QUIN_TDM_RX_0 SampleRate" 3
 mix "QUIN_TDM_RX_0 Audio Mixer MultiMedia1" "1 1"
 mix "Main AMP Enable Switch" 1
 mix "R Main AMP Enable Switch" 1
@@ -148,6 +154,24 @@ mix "AMP PCM Gain" 17
 mix "R AMP PCM Gain" 17
 mix "Digital PCM Volume" 817
 mix "R Digital PCM Volume" 817
+# Vendor CS35L41 TDM slot mapping (L=slot 0, R=slot 1) + DSP RX1/RX2 -> ASPRX1
+mix "ASPRX1 Slot Position" 0
+mix "ASPRX2 Slot Position" 0
+mix "R ASPRX1 Slot Position" 1
+mix "R ASPRX2 Slot Position" 1
+mix "DSP RX1 Source" 1
+mix "DSP RX2 Source" 1
+mix "R DSP RX1 Source" 1
+mix "R DSP RX2 Source" 1
+mix "ASP TX1 Source" 7
+mix "R ASP TX1 Source" 7
+mix "ASP TX2 Source" 0
+mix "R ASP TX2 Source" 0
+mix "ASPTX1 Slot Position" 1
+mix "R ASPTX1 Slot Position" 0
+# Vendor VP brownout limiter (prevents battery-sag clipping distortion)
+mix "VPBR Enable" 1
+mix "R VPBR Enable" 1
 mix "MultiMedia1 Mixer PRI_TDM_TX_0" "1 1"
 mix "PRI_TDM_TX_0 Audio Mixer MultiMedia1" "1 1"
 # --- amp DSP engagement (M43, 2026-09-04) ------------------------------------
