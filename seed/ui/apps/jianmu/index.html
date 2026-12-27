@@ -1084,8 +1084,18 @@
   function stripMdPreview(s) {
     return String(s || "").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/^#+\s+/gm, "").replace(/\s+/g, " ").trim();
   }
+  function softBreakHtml(s) {
+    var clean = String(s || "").replace(/\u0000/g, "");
+    // Insert safe `<wbr>` opportunities after URL/path/code delimiters (keeps `://` intact)
+    clean = clean.replace(/([\/._\-?&=:;+])(?=[A-Za-z0-9])/g, "$1\u0000");
+    // Fallback wrap inside ultra-long unbroken alphanumeric tokens (>= 16 chars, e.g. hashes/IDs)
+    clean = clean.replace(/[A-Za-z0-9]{16,}/g, function (tok) {
+      return tok.replace(/([A-Za-z0-9]{12})(?=[A-Za-z0-9])/g, "$1\u0000");
+    });
+    return esc(clean).replace(/\u0000/g, "<wbr>");
+  }
   function formatBubbleHtml(s) {
-    var h = esc(s || "");
+    var h = softBreakHtml(s || "");
     h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
     h = h.replace(/(^|\n)[-*]\s+/g, "$1• ");
@@ -1629,9 +1639,9 @@
           }
           colHtml += '</div>';
         } else if (m.kind === "file" && m.saved_path) {
-          var fsp = esc(m.saved_path), ffn = esc(m.filename || "未命名文件");
+          var fsp = esc(m.saved_path), ffn = esc(m.filename || "未命名文件"), ffnDisp = softBreakHtml(m.filename || "未命名文件");
           colHtml += '<div class="wx-file-card"><div class="wfc-top"' + (m.file_exists ? (' data-act="file" data-path="' + fsp + '" data-name="' + ffn + '"') : '') + '>' +
-            '<div class="wfc-info"><div class="wfc-name">' + ffn + '</div><div class="wfc-size">' + (m.file_exists ? esc(fmtSize(m.size)) : "文件已清理") + '</div></div>' +
+            '<div class="wfc-info"><div class="wfc-name">' + ffnDisp + '</div><div class="wfc-size">' + (m.file_exists ? esc(fmtSize(m.size)) : "文件已清理") + '</div></div>' +
             '<div class="wfc-ico ' + fileIconClass(m.filename) + '">' + esc(extTag(m.filename)) + '</div></div>';
           if (m.file_exists) {
             colHtml += '<div class="wfc-foot"><span class="wfc-brand">会话文件</span><div class="wfc-acts"><span class="act-link green" data-act="save-file" data-path="' + fsp + '">另存到文件</span>' +
@@ -2060,7 +2070,7 @@
           ? (it.kind === "video" ? "video" : "image")
           : (it.is_video ? "video" : (it.is_image ? "image" : "file"));
         var meta = (kind === "video" ? "视频 · " : "") + fmtSize(it.size);
-        pparts.push('<div class="pick-item" data-pick-path="' + esc(it.path) + '" data-pick-name="' + esc(it.name) + '" data-pick-kind="' + kind + '"><div class="pick-name">' + esc(it.name) + '</div><div class="pick-meta">' + esc(meta) + '</div></div>');
+        pparts.push('<div class="pick-item" data-pick-path="' + esc(it.path) + '" data-pick-name="' + esc(it.name) + '" data-pick-kind="' + kind + '"><div class="pick-name">' + softBreakHtml(it.name) + '</div><div class="pick-meta">' + esc(meta) + '</div></div>');
       }
       list.innerHTML = pparts.join("");
     }).catch(function () {});
