@@ -17,16 +17,17 @@ mount -t tmpfs tmpfs /tmp 2>/dev/null
 /bin/busybox --install -s /bin 2>/dev/null
 mdev -s 2>/dev/null
 
-# USB Gadget 稳定性（2026-12-26 实机根因收据）：精简 Linux 无 Android
-# usb.gadget HAL 接管 sys.usb.ffs.ready；USB 控制器默认 runtime PM
-# control=auto (autosuspend 1000ms) 会每 10-30s 触发 FUNCTIONFS_SUSPEND ->
-# FUNCTIONFS_DISABLE，adbd 关 ep0 后永不再绑 UDC 且每分钟狂写 33MB 日志。
-# 机型盲遍历 /sys/class/udc/*，把控制器及父总线钉死 power/control=on。
+# USB Gadget 热插拔稳定性（2026-12-27 实机根因收据，推翻 12-26 的 power/control=on）：
+# 1) 高通 SM7250 dwc3-msm 拔线依赖 runtime suspend 进 LPM 并复位 QUSB2/QMP PHY；
+#    强行钉死 a600000.ssusb/power/control=on 会导致拔线永不进 LPM，重插时
+#    dwc3_msm_resume/Update TYPEC CTRL 不再触发，UDC 永久卡死 not attached。
+# 2) 连线态 dwc3-msm 自持 PM 引用，实测 control=auto 静置 12s SUSP_DELTA=0。
+# 3) 真正的掉线死循环根因在 adbd（断开后会自关重开 ep0 并只等 1.0s FUNCTIONFS_BIND），
+#    已由 /etc/init.d/adbd 的 50ms 伴生快绑环与 net-watch LPM 复位根治。
 for _u in /sys/class/udc/*; do
   [ -e "$_u" ] || continue
-  for _p in "$_u/device/power/control" "$_u/device/../power/control"; do
-    [ -w "$_p" ] && echo on > "$_p" 2>/dev/null || true
-  done
+  _p="$_u/device/../power/control"
+  [ -w "$_p" ] && echo auto > "$_p" 2>/dev/null || true
 done
 
 # 机器时区（#62）：device.toml 的 tz 是 POSIX TZ 串（镜像无 tzdata，

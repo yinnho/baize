@@ -1,46 +1,104 @@
 #!/bin/sh
-# Respawned by busybox init whenever adbd dies. adbd re-opens ep0 on the
-# ffs mount that survived the switch (bind-carried with /dev); its previous
-# death tore the UDC down, so re-bind it once ep1 appears (descriptors written).
-# Log to ext4 (bounded to <=128KB so a stuck bind loop can never fill /var).
+# Respawned by busybox init whenever adbd dies.
+#
+# 2026-12-27 实机根因收据：
+# 1) Android 14 adbd (usb.cpp:277) 打开 /dev/usb-ffs/adb/ep0 后仅等待 1.0s
+#    收取 FUNCTIONFS_BIND；且在任意 USB 断连/拔插收到 FUNCTIONFS_DISABLE 后，
+#    adbd 不会退出，而是自关重开 ep0（内核 configfs 随即将 g1/UDC 置空）并每秒
+#    轮回等待重新绑定。旧脚本既用了 sleep 1（恰好撞上 1.0s 超时悬崖），又是一次性
+#    子进程，导致拔插/微动后陷入每秒超时死循环。
+# 2) 高通 dwc3-msm 的父控制器 power/control 必须保持 auto，拔线才能进 LPM、重插
+#    才能触发 dwc3_msm_resume + Update TYPEC CTRL。
+#
+# 本脚本替代 Android init 的 `on property:sys.usb.ffs.ready=1`：伴生托管 adbd，
+# 零 fork 检测 g1/UDC，一旦为空就在 ep1 就绪后 50ms 内完成重绑；adbd 退出时及时
+# wait 回收，绝不留僵尸。
 export PATH=/system/bin:/sbin:/bin
 export LD_LIBRARY_PATH=/system/lib64
-G=/config/usb_gadget/g1
-LOG=/var/adbd.log
+
+G=${USB_GADGET_DIR:-/config/usb_gadget/g1}
+LOG=${ADBD_LOG:-/var/adbd.log}
+FFS_EP1=${USB_FFS_EP1:-/dev/usb-ffs/adb/ep1}
+UDC_ROOT=${USB_UDC_ROOT:-/sys/class/udc}
+ADBD_BIN=${ADBD_BIN:-/system/bin/adbd}
 
 # Keep log bounded (2026-12-26 receipt: unbounded adbd.log grew to 710MB).
 if [ -f "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt 131072 ]; then
   tail -n 200 "$LOG" >"$LOG.t" 2>/dev/null && mv "$LOG.t" "$LOG"
 fi
 
-# Prevent runtime autosuspend on USB gadget controller (FUNCTIONFS_SUSPEND ->
-# FUNCTIONFS_DISABLE kills adbd's ffs session when Android init is absent).
-for _u in /sys/class/udc/*; do
+# Keep parent USB controller runtime PM at auto so hot-unplug enters LPM cleanly
+# and hot-replug runs dwc3_msm_resume() + QMP PHY orientation update.
+for _u in "$UDC_ROOT"/*; do
   [ -e "$_u" ] || continue
-  for _p in "$_u/device/power/control" "$_u/device/../power/control" "$_u/device/gadget/power/control"; do
-    [ -w "$_p" ] && echo on > "$_p" 2>/dev/null || true
-  done
+  _p="$_u/device/../power/control"
+  [ -w "$_p" ] && echo auto > "$_p" 2>/dev/null || true
 done
 
-# Unbind any stale non-empty UDC handle first (read content — configfs st_size
-# is unreliable) so re-bind never fails with EBUSY after a USB wedge.
-[ -w "$G/UDC" ] && [ -n "$(cat "$G/UDC" 2>/dev/null)" ] && echo "" > "$G/UDC" 2>>"$LOG" || true
+# Unbind any stale UDC handle before spawning adbd so ep0 starts clean.
+CUR_UDC=""
+[ -r "$G/UDC" ] && read CUR_UDC < "$G/UDC" 2>/dev/null || true
+[ -w "$G/UDC" ] && [ -n "$CUR_UDC" ] && echo "" > "$G/UDC" 2>>"$LOG" || true
 
-# Bind UDC right after adbd opens ep0 and publishes ep1 (descriptors ready).
-# Double-fork so PID 1 (init) reaps the helper instead of leaving a zombie [adbd] child.
-( ( sleep 1
-    n=0
-    while [ $n -lt 10 ]; do
-      n=$((n+1))
-      [ -e /dev/usb-ffs/adb/ep1 ] && break
-      sleep 1
-    done
-    n=0
-    while [ $n -lt 5 ]; do
-      n=$((n+1))
-      UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
-      [ -n "$UDC" ] && echo "$UDC" > "$G/UDC" 2>>"$LOG" && break
-      sleep 1
-    done ) </dev/null >/dev/null 2>&1 & )
-exec >>"$LOG" 2>&1
-exec /system/bin/adbd
+# Resolve the UDC name once (machine-blind; re-checked if empty).
+resolve_udc() {
+  for _d in "$UDC_ROOT"/*; do
+    [ -e "$_d" ] || continue
+    printf '%s' "${_d##*/}"
+    return 0
+  done
+  return 1
+}
+
+# Zero-fork liveness check (also detects zombie 'Z' so we reap immediately).
+adbd_alive() {
+  [ -r "/proc/$ADBD_PID/stat" ] || return 1
+  _line=""
+  read _line < "/proc/$ADBD_PID/stat" 2>/dev/null || return 1
+  _rest="${_line##*) }"
+  case "$_rest" in
+    Z*|X*) return 1 ;;
+  esac
+  return 0
+}
+
+msleep() {
+  usleep "$1" 2>/dev/null || sleep 1
+}
+
+"$ADBD_BIN" >>"$LOG" 2>&1 &
+ADBD_PID=$!
+
+cleanup() {
+  kill "$ADBD_PID" 2>/dev/null || true
+  wait "$ADBD_PID" 2>/dev/null || true
+}
+trap 'cleanup; exit 0' TERM INT
+
+UDC="$(resolve_udc 2>/dev/null || true)"
+
+while adbd_alive; do
+  CUR_UDC=""
+  [ -r "$G/UDC" ] && read CUR_UDC < "$G/UDC" 2>/dev/null || true
+  if [ -n "$CUR_UDC" ]; then
+    # Bound and healthy: zero-fork 250ms watch (< 0.01% CPU), catches any
+    # disconnect/ep0-reopen well before adbd's 1000ms FUNCTIONFS_BIND timeout.
+    msleep 250000
+    continue
+  fi
+
+  # UDC is empty: fast-poll at 50ms until adbd publishes ep1, then bind immediately.
+  if [ -e "$FFS_EP1" ] && [ -w "$G/UDC" ]; then
+    [ -n "$UDC" ] || UDC="$(resolve_udc 2>/dev/null || true)"
+    if [ -n "$UDC" ]; then
+      printf '%s\n' "$UDC" > "$G/UDC" 2>>"$LOG" || true
+      # Brief settle check: if a racing ep0 close cleared UDC right after bind,
+      # next iteration immediately stays in 50ms mode and locks the fresh cycle.
+      msleep 150000
+      continue
+    fi
+  fi
+  msleep 50000
+done
+
+wait "$ADBD_PID" 2>/dev/null || true

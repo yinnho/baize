@@ -310,26 +310,50 @@ cpu_check() {
   [ -s "$CPU_STREAK" ] || rm -f "$WARN_CPU"
 }
 
-# ---- USB Gadget / UDC 热插拔守门腿（2026-12-26 收据）----
-# 拔插 USB 线或线材微动触发 DWC3 进/出 LPM 后，无 Android usbd 重绑 UDC 会停在
-# not attached，直到重启。本腿机型盲（无 /config/usb_gadget/g1/UDC 的服务器板直接
-# no-op）：
-# - configured 与正常节能挂起态 suspended 一律视为健康，绝不误杀。
-# - 当 extcon 报 USB=1（非 HOST）且 UDC 连续两拍未就绪时，清 UDC 并重启 adbd。
-# - 前 USB_MAX_TRIES(2) 次快速重试；若仍未枚举（如插着纯充电头或主机瞬忙），
-#   不永久放弃，而是切入慢速退避（每 USB_BACKOFF_PROBES 拍≈5分钟再试一次），
-#   既不刷日志又能在主机就绪后自动拉回；拔线或恢复后立即清零重回快档。
+# ---- USB Gadget / UDC 热插拔守门腿（2026-12-27 实机收据升级）----
+# 1) 保持父控制器 power/control=auto（禁止钉死 on，否则高通 dwc3-msm 拔线无法进 LPM、
+#    重插不跑 dwc3_msm_resume/Update TYPEC CTRL，会永久卡死 not attached）。
+# 2) configured 与正常节能挂起态 suspended 一律视为健康，绝不误杀。
+# 3) 当 extcon 报 USB=1（非 HOST）且 UDC 连续两拍仍为 not attached 时：
+#    清 UDC → 对父 USB 控制器做真实 LPM 复位（mode: none -> auto 等 suspended ->
+#    peripheral，强迫 QUSB2/QMP PHY 重新初始化）→ 重启 adbd 走 50ms 快绑。
+# 4) 前 USB_MAX_TRIES(2) 次快速重试；若仍未枚举（如纯充电头），退避至每
+#    USB_BACKOFF_PROBES(20) 拍（≈5 分钟）再试一次；拔线或恢复后立即清零。
 USB_GADGET_UDC=${USB_GADGET_UDC:-/config/usb_gadget/g1/UDC}
 USB_UDC_ROOT=${USB_UDC_ROOT:-/sys/class/udc}
 USB_EXTCON_ROOT=${USB_EXTCON_ROOT:-/sys/class/extcon}
 USB_MAX_TRIES=${USB_MAX_TRIES:-2}
-USB_BACKOFF_PROBES=${USB_BACKOFF_PROBES:-4}
+USB_BACKOFF_PROBES=${USB_BACKOFF_PROBES:-20}
 usb_stuck=0
 usb_tries=0
 usb_backoff=0
 
+usb_reset_controller_lpm() {
+  _udc="$1"
+  [ -n "$_udc" ] || return 0
+  _parent="$(cd "$USB_UDC_ROOT/$_udc/device/.." 2>/dev/null && pwd)"
+  [ -n "$_parent" ] || return 0
+  [ -w "$_parent/mode" ] || return 0
+  echo none >"$_parent/mode" 2>/dev/null || true
+  [ -w "$_parent/power/control" ] && echo auto >"$_parent/power/control" 2>/dev/null || true
+  if [ -r "$_parent/power/runtime_status" ]; then
+    _n=0
+    while [ "$_n" -lt 30 ]; do
+      [ "$(cat "$_parent/power/runtime_status" 2>/dev/null)" = "suspended" ] && break
+      usleep 100000 2>/dev/null || sleep 1
+      _n=$((_n + 1))
+    done
+  else
+    sleep 1
+  fi
+  echo peripheral >"$_parent/mode" 2>/dev/null || true
+  sleep 1
+}
+
 usb_rebind_adbd() {
+  _udc="$1"
   [ -w "$USB_GADGET_UDC" ] && echo "" >"$USB_GADGET_UDC" 2>/dev/null || true
+  usb_reset_controller_lpm "$_udc"
   if [ -n "${USB_RECOVERY_CMD:-}" ]; then
     $USB_RECOVERY_CMD >>"$LOG" 2>&1 || true
     return 0
@@ -347,21 +371,20 @@ usb_rebind_adbd() {
   fi
 }
 
-usb_keep_awake() {
+usb_ensure_lpm_auto() {
   for _u in "$USB_UDC_ROOT"/*; do
     [ -e "$_u" ] || continue
-    for _p in "$_u/device/power/control" "$_u/device/../power/control" "$_u/device/gadget/power/control"; do
-      [ -w "$_p" ] || continue
-      if [ "$(cat "$_p" 2>/dev/null)" != "on" ]; then
-        echo on >"$_p" 2>/dev/null && log "usb: pinned $_p=on"
-      fi
-    done
+    _p="$_u/device/../power/control"
+    [ -w "$_p" ] || continue
+    if [ "$(cat "$_p" 2>/dev/null)" != "auto" ]; then
+      echo auto >"$_p" 2>/dev/null && log "usb: restored $_p=auto (enable LPM hotplug)"
+    fi
   done
 }
 
 usb_check() {
   [ -e "$USB_GADGET_UDC" ] || return 0
-  usb_keep_awake
+  usb_ensure_lpm_auto
   udc=$(ls "$USB_UDC_ROOT" 2>/dev/null | head -n 1)
   [ -n "$udc" ] || return 0
   ust=$(cat "$USB_UDC_ROOT/$udc/state" 2>/dev/null)
@@ -397,8 +420,8 @@ usb_check() {
     fi
     usb_backoff=0
     usb_tries=$((usb_tries + 1))
-    log "usb: attached still udc=$udc state=${ust:-unknown} — backoff retry #$usb_tries"
-    usb_rebind_adbd
+    log "usb: attached still udc=$udc state=${ust:-unknown} — LPM reset & rebind retry #$usb_tries"
+    usb_rebind_adbd "$udc"
     return 0
   fi
   usb_stuck=$((usb_stuck + 1))
@@ -406,8 +429,8 @@ usb_check() {
     usb_tries=$((usb_tries + 1))
     usb_stuck=0
     usb_backoff=0
-    log "usb: attached but udc=$udc state=${ust:-unknown} — rebinding UDC & restarting adbd (try $usb_tries/$USB_MAX_TRIES)"
-    usb_rebind_adbd
+    log "usb: attached but udc=$udc state=${ust:-unknown} — LPM reset & rebinding adbd (try $usb_tries/$USB_MAX_TRIES)"
+    usb_rebind_adbd "$udc"
   fi
 }
 
