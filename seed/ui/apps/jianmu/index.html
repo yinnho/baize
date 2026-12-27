@@ -9,7 +9,7 @@
     --jm-bg: #ededed;
     --jm-surface: #ffffff;
     --jm-surface-pin: #f7f7f7;
-    --jm-bar: #f7f7f7;
+    --jm-bar: #f6f6f6;
     --jm-bubble-in: #ffffff;
     --jm-bubble-out: #95ec69;
     --jm-hairline: #e5e5e5;
@@ -534,11 +534,11 @@
   .act-link.green { color: var(--jm-green); }
   .act-link.done { color: var(--jm-dim); }
 
-  /* === Bottom Composer Bar === */
+  /* === Unified WeChat Composer Bar (Docks Flush Above Keyboard — Zero Duplicate Sheet!) === */
   .composer-wrap {
     background: var(--jm-bar);
-    border-top: 1px solid #e2e2e2;
-    padding: 16px 22px 22px;
+    border-top: 1px solid #e4e4e4;
+    padding: 16px 22px 24px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -550,7 +550,7 @@
     justify-content: space-between;
     gap: 14px;
     padding: 12px 20px;
-    border-radius: 12px;
+    border-radius: 14px;
     background: #ffffff;
     border: 1px solid #e5e5e5;
     color: var(--jm-green);
@@ -559,25 +559,42 @@
   }
   .attach-pill.show { display: flex; }
   .attach-x { color: var(--jm-ink-2); padding: 4px 12px; }
-  .composer { display: grid; grid-template-columns: 76px 1fr 76px; align-items: center; gap: 16px; width: 100%; }
-  .composer.can-send { grid-template-columns: 76px 1fr 140px; }
-  .c-ico-btn { width: 76px; height: 76px; display: flex; align-items: center; justify-content: center; color: var(--jm-ink); }
-  .fake-input {
+  .composer { display: grid; grid-template-columns: 74px 1fr 74px; align-items: center; gap: 16px; width: 100%; }
+  .composer.can-send { grid-template-columns: 74px 1fr 136px; }
+  .c-ico-btn { width: 74px; height: 74px; display: flex; align-items: center; justify-content: center; color: var(--jm-ink); }
+  .wx-input-box {
     width: 100%;
-    height: 86px;
-    border-radius: 14px;
+    height: 92px;
+    border-radius: 16px;
     background: #ffffff;
-    color: var(--jm-dim);
-    font-size: 33px;
-    padding: 0 24px;
+    padding: 0 14px 0 24px;
     display: flex;
     align-items: center;
-    overflow: hidden;
-    white-space: nowrap;
+    gap: 8px;
   }
-  .fake-input.has-text { color: var(--jm-ink); }
+  .wx-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: none;
+    background: transparent;
+    color: var(--jm-ink);
+    caret-color: var(--jm-green);
+    font-size: 35px;
+    outline: none;
+    user-select: text;
+  }
+  .wx-mic-btn {
+    width: 60px;
+    height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: #8a8a8e;
+  }
   .wx-send-btn {
-    width: 140px;
+    width: 136px;
     height: 82px;
     border-radius: 14px;
     background: var(--jm-green);
@@ -597,49 +614,6 @@
   .pt-btn { display: flex; flex-direction: column; align-items: center; gap: 14px; }
   .pt-ico { width: 148px; height: 148px; border-radius: 32px; background: #ffffff; display: flex; align-items: center; justify-content: center; }
   .pt-lbl { font-size: 26px; color: #6e6e73; text-align: center; }
-
-  /* === Native Minimal Composer Docked Flush Above Baize Keyboard (Zero duplicate 收起!) === */
-  .kb-sheet-bg { display: none; position: fixed; inset: 0; background: transparent; z-index: 80; }
-  .kb-sheet-bg.open { display: block; }
-  .kb-sheet {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 620px;
-    background: #f5f6f8;
-    border-top: 1px solid #dcdde2;
-    padding: 14px 20px;
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.07);
-  }
-  .kb-draft-btn {
-    height: 84px;
-    padding: 0 22px;
-    border-radius: 14px;
-    background: #e8f8ef;
-    color: #069c4c;
-    font-size: 27px;
-    font-weight: 600;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-  .msg-input {
-    flex: 1;
-    min-width: 0;
-    height: 84px;
-    border-radius: 14px;
-    background: #ffffff;
-    border: 1.5px solid #e0e2e7;
-    color: var(--jm-ink);
-    font-size: 34px;
-    padding: 0 22px;
-    outline: none;
-    user-select: text;
-  }
 
   /* === Sub-Pages (Chat Info / Chat Media) === */
   .sub-scroll { flex: 1; min-height: 0; overflow-y: auto; background: var(--jm-bg); padding-bottom: 44px; }
@@ -912,9 +886,9 @@
       </div>
     </div>
 
-    <div class="chat-shell">
+    <div class="chat-shell" id="chatShell">
       <div class="msg-scroll" id="msgScroll"></div>
-      <div class="composer-wrap">
+      <div class="composer-wrap" id="composerWrap">
         <div class="attach-pill" id="attachPill">
           <span id="attachLabel">已附加文件</span>
           <span class="attach-x" id="btnClearAttach">取消</span>
@@ -926,7 +900,15 @@
               <path d="M10.5 11.2 C12.2 12.6 12.2 15.4 10.5 16.8 M13.8 9.2 C16.6 11.8 16.6 16.2 13.8 18.8 M17.2 7.4 C20.8 11 20.8 17 17.2 20.6" stroke="#191919" stroke-width="1.8" stroke-linecap="round"/>
             </svg>
           </div>
-          <div id="fakeInput" class="fake-input">发消息…</div>
+          <div class="wx-input-box" id="wxInputBox">
+            <input id="msgInput" class="wx-input" type="text" placeholder="发消息…" />
+            <div class="wx-mic-btn" id="btnInlineMic">
+              <svg width="42" height="42" viewBox="0 0 24 24" fill="none">
+                <rect x="8.8" y="3.2" width="6.4" height="10.6" rx="3.2" stroke="#8A8A8E" stroke-width="1.75"/>
+                <path d="M5.6 11.4 C5.6 14.9 8.5 17.6 12 17.6 C15.5 17.6 18.4 14.9 18.4 11.4 M12 17.6 L12 20.8 M9.2 20.8 L14.8 20.8" stroke="#8A8A8E" stroke-width="1.75" stroke-linecap="round"/>
+              </svg>
+            </div>
+          </div>
           <div class="c-ico-btn" id="btnToggleTray">
             <svg width="52" height="52" viewBox="0 0 28 28" fill="none">
               <circle cx="14" cy="14" r="11.2" stroke="#191919" stroke-width="1.8"/>
@@ -997,15 +979,6 @@
         <span>我的白泽名片</span>
       </div>
     </div>
-  </div>
-</div>
-
-<!-- Native Minimal Floating Composer Flush Above Keyboard -->
-<div class="kb-sheet-bg" id="kbSheetBg">
-  <div class="kb-sheet" id="kbSheetBar">
-    <div class="kb-draft-btn" id="btnDraftInKb" style="display:none">帮拟</div>
-    <input id="msgInput" class="msg-input" type="text" placeholder="输入消息…" />
-    <div class="wx-send-btn" id="btnSendKb">发送</div>
   </div>
 </div>
 
@@ -1098,6 +1071,7 @@
   var chatMediaReturnView = "info";
   var initialAutoOpened = false;
   var kbSheetOpen = false;
+  var kbHeightPx = 806;
   var pendingRefreshAfterKb = false;
   var lastMsgRenderKey = "";
   var markedReadTs = {};
@@ -1519,14 +1493,11 @@
     } else {
       pill.style.display = "none";
     }
-    document.getElementById("btnDraftInKb").style.display = (t.transport === "local_agent") ? "none" : "flex";
   }
 
   function syncComposerButton() {
-    var v = (document.getElementById("msgInput").value || "").trim();
-    var fi = document.getElementById("fakeInput");
-    fi.textContent = v || "发消息…";
-    fi.className = v ? "fake-input has-text" : "fake-input";
+    var inp = document.getElementById("msgInput");
+    var v = (inp && inp.value ? inp.value : "").trim();
     var row = document.getElementById("composerRow");
     var plusBtn = document.getElementById("btnToggleTray");
     var sb = document.getElementById("btnSend");
@@ -1886,16 +1857,26 @@
     });
   }
 
-  function openKbSheet() {
+  function openKbSheet(doFocus) {
+    if (doFocus === undefined) doFocus = true;
     kbSheetOpen = true;
     document.getElementById("plusTray").className = "plus-tray";
-    document.getElementById("kbSheetBg").className = "kb-sheet-bg open";
-    setTimeout(function () { try { document.getElementById("msgInput").focus(); } catch (e) {} }, 30);
+    var cw = document.getElementById("composerWrap");
+    if (cw) cw.style.paddingBottom = (kbHeightPx + 18) + "px";
+    var sc = document.getElementById("msgScroll");
+    if (sc) setTimeout(function () { sc.scrollTop = sc.scrollHeight; }, 35);
+    if (doFocus) {
+      setTimeout(function () { try { document.getElementById("msgInput").focus(); } catch (e) {} }, 20);
+    }
   }
-  function closeKbSheet() {
+  function closeKbSheet(notifyHost) {
     try { document.getElementById("msgInput").blur(); } catch (e) {}
     kbSheetOpen = false;
-    document.getElementById("kbSheetBg").className = "kb-sheet-bg";
+    var cw = document.getElementById("composerWrap");
+    if (cw) cw.style.paddingBottom = "";
+    if (notifyHost && window.baize && window.baize.dismissIme) {
+      window.baize.dismissIme();
+    }
     syncComposerButton();
     if (pendingRefreshAfterKb) {
       pendingRefreshAfterKb = false;
@@ -1903,11 +1884,17 @@
       if (activeThreadId && curView === "chat") loadMessages(true);
     }
   }
+  function triggerComposerDictation() {
+    openKbSheet(true);
+    if (window.baize && window.baize.toggleDictation) {
+      setTimeout(function () { window.baize.toggleDictation(); }, 60);
+    }
+  }
   function submitComposer() {
     var inp = document.getElementById("msgInput"), txt = (inp.value || "").trim(), att = pendingAttach;
-    if (!txt && !att) { closeKbSheet(); return; }
+    if (!txt && !att) { closeKbSheet(true); return; }
     inp.value = "";
-    closeKbSheet();
+    closeKbSheet(true);
     clearAttachment();
     sendMessageText(txt, att);
   }
@@ -2140,7 +2127,7 @@
     if (b) setTab(b.getAttribute("data-tab") || "msgs");
   });
   document.getElementById("statusStrip").addEventListener("click", function () { openChannelCodeModal("weixin", true); });
-  document.getElementById("btnContactsSearch").addEventListener("click", function () { openThread("self:baize"); setTimeout(openKbSheet, 120); });
+  document.getElementById("btnContactsSearch").addEventListener("click", function () { openThread("self:baize"); setTimeout(function () { openKbSheet(true); }, 120); });
   document.getElementById("threadList").addEventListener("click", function (e) {
     var row = e.target && e.target.closest ? e.target.closest(".t-row") : null;
     if (row && row.getAttribute("data-tid")) openThread(row.getAttribute("data-tid"));
@@ -2199,7 +2186,7 @@
   document.getElementById("popScan").addEventListener("click", function () { popBg.className = "pop-bg"; if (window.baize && window.baize.scanQr) window.baize.scanQr(); });
   document.getElementById("popMyCard").addEventListener("click", function () { popBg.className = "pop-bg"; openChannelCodeModal("agent", false); });
 
-  document.getElementById("btnBackList").addEventListener("click", function () { closeKbSheet(); activeThreadId = null; setView("main"); refreshOverview(); });
+  document.getElementById("btnBackList").addEventListener("click", function () { closeKbSheet(true); activeThreadId = null; setView("main"); refreshOverview(); });
   document.getElementById("btnChatMore").addEventListener("click", openChatInfoPage);
   document.getElementById("btnBackFromInfo").addEventListener("click", function () {
     var inp = document.getElementById("ciAliasInput");
@@ -2210,8 +2197,13 @@
   document.getElementById("tabCmImages").addEventListener("click", function () { chatMediaTab = "image"; renderChatMediaPage(); });
   document.getElementById("tabCmFiles").addEventListener("click", function () { chatMediaTab = "file"; renderChatMediaPage(); });
 
-  document.getElementById("btnLeftQuick").addEventListener("click", function () { document.getElementById("plusTray").className = "plus-tray"; openKbSheet(); });
+  document.getElementById("btnLeftQuick").addEventListener("click", triggerComposerDictation);
+  document.getElementById("btnInlineMic").addEventListener("click", function (e) {
+    if (e && e.stopPropagation) e.stopPropagation();
+    triggerComposerDictation();
+  });
   document.getElementById("btnToggleTray").addEventListener("click", function () {
+    if (kbSheetOpen) closeKbSheet(true);
     var tr = document.getElementById("plusTray");
     tr.className = tr.className.indexOf("open") >= 0 ? "plus-tray" : "plus-tray open";
   });
@@ -2236,15 +2228,18 @@
   document.getElementById("ptInfo").addEventListener("click", function () { document.getElementById("plusTray").className = "plus-tray"; openChatInfoPage(); });
   document.getElementById("ptHome").addEventListener("click", function () { document.getElementById("plusTray").className = "plus-tray"; if (window.baize && window.baize.close) window.baize.close(); });
 
-  document.getElementById("fakeInput").addEventListener("click", openKbSheet);
-  document.getElementById("kbSheetBg").addEventListener("click", function (e) { if (e.target === this) closeKbSheet(); });
-  document.getElementById("btnDraftInKb").addEventListener("click", requestDraftReply);
-  document.getElementById("btnSendKb").addEventListener("click", submitComposer);
-  document.getElementById("msgInput").addEventListener("keydown", function (e) { if (e.key === "Enter") submitComposer(); });
+  document.getElementById("wxInputBox").addEventListener("click", function () { openKbSheet(true); });
+  document.getElementById("msgScroll").addEventListener("click", function () { if (kbSheetOpen) closeKbSheet(true); });
+  document.getElementById("msgInput").addEventListener("focus", function () { if (!kbSheetOpen) openKbSheet(false); });
+  document.getElementById("msgInput").addEventListener("input", syncComposerButton);
+  document.getElementById("msgInput").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") submitComposer();
+    else setTimeout(syncComposerButton, 20);
+  });
   document.getElementById("btnSend").addEventListener("click", function () {
     var inp = document.getElementById("msgInput");
     if ((inp.value || "").trim() || pendingAttach) submitComposer();
-    else openKbSheet();
+    else openKbSheet(true);
   });
   document.getElementById("btnClearAttach").addEventListener("click", clearAttachment);
 
@@ -2265,8 +2260,15 @@
   document.getElementById("btnClosePreview").addEventListener("click", function () { document.getElementById("modalPreview").className = "modal-bg"; });
 
   if (window.baize && window.baize.onEvent) {
-    window.baize.onEvent(function (type) {
-      if (type === "ime_dismissed") { if (kbSheetOpen) closeKbSheet(); return; }
+    window.baize.onEvent(function (type, payload) {
+      if (type === "ime_shown") {
+        if (payload && typeof payload.height === "number" && payload.height > 200) {
+          kbHeightPx = Math.round(payload.height);
+        }
+        if (curView === "chat") openKbSheet(false);
+        return;
+      }
+      if (type === "ime_dismissed") { if (kbSheetOpen) closeKbSheet(false); return; }
       if (type === "jianmu_updated") {
         var typingOpen = kbSheetOpen || curView === "info" || document.getElementById("modalQr").className.indexOf("open") >= 0;
         if (typingOpen) { pendingRefreshAfterKb = true; return; }

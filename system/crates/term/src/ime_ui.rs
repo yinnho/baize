@@ -1,4 +1,5 @@
-//! Modern glassmorphic 26-key mobile keyboard renderer, flowing multi-word candidate strip,
+//! iOS / WeChat-style 26-key mobile keyboard renderer, predictive candidate strip,
+//! antialiased SDF vector icon set (`⇧`, `⌫`, `🌐`, `🎤`, `∨`, `>`, `✕`, `↑`),
 //! and integrated voice dictation controller for `aginx-term`.
 //!
 //! Shared seamlessly by BOTH `diting` Web `<input>`/`<textarea>` surfaces (`KeyboardMode::Web`)
@@ -20,13 +21,18 @@ use crate::pinyin::Ime;
 pub const DICTATE_FILE: &str = "/run/aginx-voice/dictate";
 pub const DICTATED_FILE: &str = "/run/aginx-voice/dictated";
 
-/// Height of the flowing candidate & voice dictation bar above the keyboard.
-pub const STRIP_H: usize = 128;
+/// Height of the unified predictive/candidate strip seamlessly integrated at the top of the sheet.
+pub const STRIP_H: usize = 122;
+
+/// High-frequency Chinese starter words shown in the idle strip (matches iOS/WeChat Pinyin bar).
+const IDLE_QUICK_ZH: [&str; 8] = ["我", "好", "你", "是", "在", "不", "有", "这"];
+/// Quick starter words when switched to English mode.
+const IDLE_QUICK_EN: [&str; 5] = ["I", "the", "OK", "yes", "no"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyboardMode {
-    /// Clean mobile keyboard for Web `<input>`/`<textarea>` (no Termux extra-keys row).
-    Web { single_line: bool },
+    /// Clean iOS/WeChat mobile keyboard for Web `<input>`/`<textarea>` (no Termux extra-keys row).
+    Web { single_line: bool, has_text: bool },
     /// Full developer keyboard for native TUI apps (includes `ESC/TAB/CTL/Arrows` row).
     Tui,
 }
@@ -36,12 +42,17 @@ impl KeyboardMode {
         matches!(self, KeyboardMode::Tui)
     }
 
-    /// Top Y pixel of the entire keyboard assembly (including the candidate/voice bar).
+    /// Top Y pixel of the entire keyboard sheet (including predictive/candidate strip).
     pub fn top_y(self, kg: &KeyGeom) -> usize {
         self.strip_y(kg)
     }
 
-    /// Top Y pixel of the candidate/voice bar.
+    /// Total occupied height from `top_y` to the bottom of the screen.
+    pub fn total_height(self, screen_h: usize, kg: &KeyGeom) -> usize {
+        screen_h.saturating_sub(self.top_y(kg))
+    }
+
+    /// Top Y pixel of the predictive/candidate strip.
     pub fn strip_y(self, kg: &KeyGeom) -> usize {
         if self.show_extra_row() {
             kg.extra_y.saturating_sub(STRIP_H)
@@ -97,7 +108,7 @@ impl DictationController {
             .map(|(s, _)| s.as_str())
     }
 
-    /// Triggered when finger lands on the 🎤 button.
+    /// Triggered when finger lands on the 🎤 button (or inline WeChat input mic).
     pub fn on_mic_down(&mut self) {
         self.notice = None;
         if self.listening_since.is_some() {
@@ -169,7 +180,10 @@ impl DictationController {
             && t.elapsed() >= Duration::from_secs(18)
         {
             self.recognizing_since = None;
-            self.notice = Some(("语音识别超时，请重试".into(), Instant::now() + Duration::from_secs(3)));
+            self.notice = Some((
+                "语音识别超时，请重试".into(),
+                Instant::now() + Duration::from_secs(3),
+            ));
             changed = true;
         }
 
@@ -190,10 +204,7 @@ impl DictationController {
                     }
                 }
                 if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                    self.notice = Some((
-                        err.to_string(),
-                        Instant::now() + Duration::from_secs(3),
-                    ));
+                    self.notice = Some((err.to_string(), Instant::now() + Duration::from_secs(3)));
                 }
             }
         }
@@ -202,60 +213,61 @@ impl DictationController {
     }
 }
 
-/// Interactive hit result for the candidate & voice toolbar strip.
+/// Interactive hit result for the unified top predictive & candidate strip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StripHit {
     Candidate(usize),
+    QuickWord(String),
     NextPage(usize),
     ClearIme,
-    VoiceMic,
     DismissKb,
 }
 
 #[derive(Debug, Clone)]
 pub struct StripLayout {
     pub cand_rects: Vec<(usize, Rect)>,
+    pub quick_rects: Vec<(&'static str, Rect)>,
     pub visible_count: usize,
     pub next_page_rect: Option<Rect>,
     pub clear_rect: Option<Rect>,
-    pub voice_rect: Option<Rect>,
     pub dismiss_rect: Option<Rect>,
+    pub divider_x: usize,
 }
 
 impl StripLayout {
-    pub fn compute(w: usize, strip_y: usize, ime: &Ime) -> Self {
+    pub fn compute(w: usize, strip_y: usize, kb: &Kb, ime: &Ime) -> Self {
         let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
-        let pad = (18.0 * sf) as usize;
-        let gap = (12.0 * sf) as usize;
+        let pad = (20.0 * sf) as usize;
+        let gap = (10.0 * sf) as usize;
+        let right_w = (112.0 * sf).round() as usize;
+        let divider_x = w.saturating_sub(right_w);
 
         if ime.is_composing() {
             // Composing mode:
-            // Top sub-row (38px): segmented pinyin preview + `✕` clear pill on right
-            // Bottom sub-row (90px): flowing variable-width multi-word candidate pills + `›` next page
+            // Top micro-row (38px): segmented pinyin preview on left + `✕` clear button on right
+            // Main candidate row (78px): borderless horizontal candidates + `>` next page or `∨`
             let top_h = 38usize;
-            let clear_w = (96.0 * sf).round() as usize;
             let clear_rect = Some(Rect {
-                x: w.saturating_sub(pad + clear_w),
+                x: divider_x,
                 y: strip_y + 4,
-                w: clear_w,
-                h: top_h.saturating_sub(6),
+                w: right_w,
+                h: top_h.saturating_sub(2),
             });
 
             let cands = ime.candidates();
             let start = ime.page_start().min(cands.len());
-            let row_y = strip_y + top_h + 6;
-            let row_h = STRIP_H.saturating_sub(top_h + 14);
-            let next_w = (92.0 * sf).round() as usize;
-            let max_x = w.saturating_sub(pad + next_w + gap);
+            let row_y = strip_y + top_h + 4;
+            let row_h = STRIP_H.saturating_sub(top_h + 10);
+            let max_x = divider_x.saturating_sub(gap);
 
             let mut x = pad;
             let mut cand_rects = Vec::new();
-            let text_px = 31.0 * sf;
+            let text_px = 36.0 * sf;
             for (offset, cand) in cands[start..].iter().enumerate() {
                 let abs_idx = start + offset;
-                let tw = ui_measure(&cand.text, text_px, 0).max(28) as usize;
+                let tw = ui_measure(&cand.text, text_px, 0).max(34) as usize;
                 let pill_w = (tw + (44.0 * sf) as usize)
-                    .max((88.0 * sf) as usize)
+                    .max((82.0 * sf) as usize)
                     .min(max_x.saturating_sub(pad));
                 if !cand_rects.is_empty() && x + pill_w > max_x {
                     break;
@@ -276,47 +288,59 @@ impl StripLayout {
             }
             let visible_count = cand_rects.len().max(1);
             let has_paging = start > 0 || start + visible_count < cands.len();
-            let next_page_rect = if has_paging {
-                Some(Rect {
-                    x: w.saturating_sub(pad + next_w),
-                    y: row_y,
-                    w: next_w,
-                    h: row_h,
-                })
-            } else {
-                None
+            let right_rect = Rect {
+                x: divider_x,
+                y: row_y,
+                w: right_w,
+                h: row_h,
             };
             Self {
                 cand_rects,
+                quick_rects: Vec::new(),
                 visible_count,
-                next_page_rect,
+                next_page_rect: if has_paging { Some(right_rect) } else { None },
                 clear_rect,
-                voice_rect: None,
-                dismiss_rect: None,
+                dismiss_rect: if has_paging { None } else { Some(right_rect) },
+                divider_x,
             }
         } else {
-            // Idle toolbar: [ 🎤 语音听写 ] (left wide pill) | status | [ 收起 ] (right pill)
-            let pill_h = (82.0 * sf).round().min((STRIP_H - 20) as f32) as usize;
-            let pill_y = strip_y + (STRIP_H.saturating_sub(pill_h)) / 2;
-            let voice_w = (w * 36 / 100).clamp(260, 392);
-            let dismiss_w = (164.0 * sf).round() as usize;
+            // Idle predictive bar matching iOS/WeChat (`我 好 你 是 在 不 有 这 | ∨`)
+            let words: &[&'static str] = if kb.pinyin_on() {
+                &IDLE_QUICK_ZH
+            } else {
+                &IDLE_QUICK_EN
+            };
+            let usable_w = divider_x.saturating_sub(pad * 2);
+            let n = words.len().max(1);
+            let cell_w = usable_w / n;
+            let row_y = strip_y + 16;
+            let row_h = STRIP_H.saturating_sub(28);
+            let mut quick_rects = Vec::with_capacity(words.len());
+            for (i, &word) in words.iter().enumerate() {
+                quick_rects.push((
+                    word,
+                    Rect {
+                        x: pad + i * cell_w,
+                        y: row_y,
+                        w: cell_w,
+                        h: row_h,
+                    },
+                ));
+            }
+            let dismiss_rect = Some(Rect {
+                x: divider_x,
+                y: strip_y + 8,
+                w: right_w,
+                h: STRIP_H.saturating_sub(14),
+            });
             Self {
                 cand_rects: Vec::new(),
+                quick_rects,
                 visible_count: 0,
                 next_page_rect: None,
                 clear_rect: None,
-                voice_rect: Some(Rect {
-                    x: pad,
-                    y: pill_y,
-                    w: voice_w,
-                    h: pill_h,
-                }),
-                dismiss_rect: Some(Rect {
-                    x: w.saturating_sub(pad + dismiss_w),
-                    y: pill_y,
-                    w: dismiss_w,
-                    h: pill_h,
-                }),
+                dismiss_rect,
+                divider_x,
             }
         }
     }
@@ -332,44 +356,124 @@ impl StripLayout {
         {
             return Some(StripHit::NextPage(self.visible_count));
         }
-        for &(abs_idx, r) in &self.cand_rects {
-            if r.contains(x, y) {
-                return Some(StripHit::Candidate(abs_idx));
-            }
-        }
-        if let Some(r) = self.voice_rect
-            && r.contains(x, y)
-        {
-            return Some(StripHit::VoiceMic);
-        }
         if let Some(r) = self.dismiss_rect
             && r.contains(x, y)
         {
             return Some(StripHit::DismissKb);
         }
+        for &(abs_idx, r) in &self.cand_rects {
+            if r.contains(x, y) {
+                return Some(StripHit::Candidate(abs_idx));
+            }
+        }
+        // Forgiving nearest-candidate fallback so thumb taps landing on the 10px gap
+        // between two candidate pills never feel like dead touches.
+        if let Some(&(abs_idx, _)) = self
+            .cand_rects
+            .iter()
+            .filter(|&&(_, r)| y >= r.y.saturating_sub(6) && y <= r.y + r.h + 8)
+            .min_by_key(|&&(_, r)| {
+                let cx = r.x + r.w / 2;
+                x.abs_diff(cx)
+            })
+            && x < self.divider_x
+        {
+            return Some(StripHit::Candidate(abs_idx));
+        }
+        for &(word, r) in &self.quick_rects {
+            if r.contains(x, y) {
+                return Some(StripHit::QuickWord(word.to_string()));
+            }
+        }
         None
     }
 }
 
-/// Clean WeChat Keyboard (微信输入法) palette:
-/// - Light mode for Web surfaces (建木/相册/文件/网页输入框): soft cool-gray tray `#E6E8EC`,
-///   crisp pure-white elevated keycaps `#FFFFFF`, subtle `#B6BCC6` bottom lip, WeChat green `#07C160`
-///   send key, first candidate, and voice pulse.
-/// - Dark mode for native TUI apps (Claude Code / Grok / Codex / 终端): sleek iOS dark slate
-///   `#1C1C1E` tray + `#3A3A3C` keys + same WeChat green `#07C160` accents.
+/// Interactive hit result for the airy iOS bottom utility dock (`🌐` left, `🎤` right).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockHit {
+    ToggleLang,
+    VoiceMic,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DockLayout {
+    pub globe_rect: Rect,
+    pub mic_rect: Rect,
+    pub status_rect: Option<Rect>,
+}
+
+impl DockLayout {
+    pub fn compute(w: usize, kg: &KeyGeom, dictation_active: bool) -> Self {
+        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let side_w = (220.0 * sf).round() as usize;
+        let globe_rect = Rect {
+            x: 0,
+            y: kg.dock_y,
+            w: side_w,
+            h: kg.dock_h,
+        };
+        let mic_rect = Rect {
+            x: w.saturating_sub(side_w),
+            y: kg.dock_y,
+            w: side_w,
+            h: kg.dock_h,
+        };
+        let status_rect = if dictation_active {
+            let sw = w.saturating_sub(side_w * 2).min((440.0 * sf) as usize);
+            let sh = (64.0 * sf).round().min((kg.dock_h.saturating_sub(24)) as f32) as usize;
+            Some(Rect {
+                x: (w.saturating_sub(sw)) / 2,
+                y: kg.dock_y + (kg.dock_h.saturating_sub(sh)) / 2,
+                w: sw,
+                h: sh,
+            })
+        } else {
+            None
+        };
+        Self {
+            globe_rect,
+            mic_rect,
+            status_rect,
+        }
+    }
+
+    pub fn hit(&self, x: usize, y: usize) -> Option<DockHit> {
+        if self.globe_rect.contains(x, y) {
+            return Some(DockHit::ToggleLang);
+        }
+        if self.mic_rect.contains(x, y) {
+            return Some(DockHit::VoiceMic);
+        }
+        if let Some(r) = self.status_rect
+            && r.contains(x, y)
+        {
+            return Some(DockHit::VoiceMic);
+        }
+        None
+    }
+}
+
+/// iOS 26 / WeChat Keyboard palette:
+/// - Light mode for Web surfaces (建木/相册/文件): seamless `#E3E4E8` top-rounded sheet tucked
+///   flush beneath WeChat's `#F6F6F6` composer bar, crisp pure-white `#FFFFFF` squircle keycaps,
+///   whisper-subtle `#C7C9CF` drop lip, calm `#CFD1D7` Send pill turning WeChat Green `#07C160`.
+/// - Dark mode for native TUI apps (Claude Code / Grok / Codex / 终端): iOS 26 dark slate `#1C1C1E`
+///   sheet + `#3A3A3E` squircle keys + `#07C160` active accents.
 #[derive(Clone, Copy)]
 struct ImePalette {
-    deck_bg: u32,
-    strip_bg: u32,
-    divider: u32,
+    composer_bg: u32,
+    tray_bg: u32,
+    tray_top_edge: u32,
+    hairline: u32,
     key_bg: u32,
     key_pressed: u32,
     key_shadow: u32,
     func_bg: u32,
     func_pressed: u32,
     func_active_bg: u32,
-    pill_bg: u32,
-    pill_border: u32,
+    send_idle_bg: u32,
+    send_idle_ink: u32,
     green: u32,
     green_pressed: u32,
     ink: u32,
@@ -378,54 +482,59 @@ struct ImePalette {
     warn: u32,
     pop_bg: u32,
     pop_border: u32,
+    cand_hi_bg: u32,
 }
 
 impl ImePalette {
     fn wechat_light() -> Self {
         Self {
-            deck_bg: 0x00E6_E8EC,
-            strip_bg: 0x00F7_F8FA,
-            divider: 0x00D8_DCE3,
+            composer_bg: 0x00F6_F6F6,
+            tray_bg: 0x00E3_E4E8,
+            tray_top_edge: 0x00EE_EFF3,
+            hairline: 0x00C4_C6CC,
             key_bg: 0x00FF_FFFF,
-            key_pressed: 0x00DC_E0E7,
-            key_shadow: 0x00B6_BCC6,
-            func_bg: 0x00CD_D2DB,
-            func_pressed: 0x00B4_BBC6,
+            key_pressed: 0x00D4_D7DE,
+            key_shadow: 0x00C5_C8CE,
+            func_bg: 0x00FF_FFFF,
+            func_pressed: 0x00D4_D7DE,
             func_active_bg: 0x00FF_FFFF,
-            pill_bg: 0x00ED_EFF2,
-            pill_border: 0x00E0_E3E8,
+            send_idle_bg: 0x00CE_D0D6,
+            send_idle_ink: 0x008A_8D96,
             green: 0x0007_C160,
             green_pressed: 0x0006_AD56,
-            ink: 0x0019_1919,
-            ink_sub: 0x004B_505A,
-            ink_dim: 0x008A_8F99,
+            ink: 0x0018_181A,
+            ink_sub: 0x0026_272B,
+            ink_dim: 0x0096_9AA4,
             warn: 0x00FA_5151,
             pop_bg: 0x00FF_FFFF,
-            pop_border: 0x00C5_CBD6,
+            pop_border: 0x00C7_CAD1,
+            cand_hi_bg: 0x00F3_F4F7,
         }
     }
 
     fn wechat_dark() -> Self {
         Self {
-            deck_bg: 0x001C_1C1E,
-            strip_bg: 0x0024_2426,
-            divider: 0x0034_3438,
-            key_bg: 0x003A_3A3C,
-            key_pressed: 0x0054_5458,
-            key_shadow: 0x000F_0F11,
-            func_bg: 0x002C_2C2E,
-            func_pressed: 0x0044_4448,
-            func_active_bg: 0x0048_484A,
-            pill_bg: 0x0030_3034,
-            pill_border: 0x003E_3E42,
+            composer_bg: 0x000A_0D12,
+            tray_bg: 0x001C_1C1E,
+            tray_top_edge: 0x002E_2E32,
+            hairline: 0x003A_3A3E,
+            key_bg: 0x003A_3A3E,
+            key_pressed: 0x0056_565C,
+            key_shadow: 0x000E_0E10,
+            func_bg: 0x002C_2C30,
+            func_pressed: 0x0046_464C,
+            func_active_bg: 0x0048_484E,
+            send_idle_bg: 0x002C_2C30,
+            send_idle_ink: 0x0098_989E,
             green: 0x0007_C160,
             green_pressed: 0x0006_AD56,
-            ink: 0x00F2_F2F7,
-            ink_sub: 0x00C7_C7CC,
-            ink_dim: 0x008E_8E93,
+            ink: 0x00F4_F4F8,
+            ink_sub: 0x00D8_D8DE,
+            ink_dim: 0x008E_8E94,
             warn: 0x00FF_453A,
-            pop_bg: 0x0048_484A,
-            pop_border: 0x0063_6366,
+            pop_bg: 0x004C_4C52,
+            pop_border: 0x0066_666C,
+            cand_hi_bg: 0x002B_2B2F,
         }
     }
 }
@@ -444,8 +553,513 @@ fn fill_solid_rr(
     fill_glass_rect(pix, pitch, w, h, r, radius, fill, fill, border, border, 255, None);
 }
 
-/// Paint the WeChat-Keyboard-style 26-key mobile keyboard (clean top candidate/voice toolbar +
-/// optional TUI extra-keys row + elevated rounded keycaps + floating pressed key bubble).
+/// Fill the unified keyboard sheet with silky iOS 26 rounded top corners (`radius` px)
+/// blending into `outer_bg` (`#F6F6F6` WeChat composer bar) with a subtle 1px top highlight arc.
+#[allow(clippy::too_many_arguments)]
+fn fill_top_rounded_sheet(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    top_y: usize,
+    radius: usize,
+    sheet_bg: u32,
+    outer_bg: u32,
+    top_edge: u32,
+) {
+    let rad = radius.min(w / 2).min(h.saturating_sub(top_y));
+    let rf = rad as f32;
+    for dy in 0..rad {
+        let y = top_y + dy;
+        if y >= h {
+            break;
+        }
+        let row_off = y * pitch;
+        let cy = rf - (dy as f32 + 0.5);
+        for x in 0..w {
+            let inside_d = if x < rad {
+                let cx = rf - (x as f32 + 0.5);
+                rf - (cx * cx + cy * cy).sqrt()
+            } else if x >= w - rad {
+                let cx = (x as f32 + 0.5) - (w as f32 - rf);
+                rf - (cx * cx + cy * cy).sqrt()
+            } else {
+                dy as f32 + 0.5
+            };
+            let color = if inside_d <= -0.5 {
+                outer_bg
+            } else if inside_d < 0.75 {
+                let cov = ((inside_d + 0.5) / 1.25).clamp(0.0, 1.0);
+                blend_rgb(outer_bg, top_edge, (cov * 255.0) as u32)
+            } else if inside_d < 1.8 {
+                let t = ((inside_d - 0.75) / 1.05).clamp(0.0, 1.0);
+                blend_rgb(top_edge, sheet_bg, (t * 255.0) as u32)
+            } else {
+                sheet_bg
+            };
+            pix[row_off + x] = color;
+        }
+    }
+    let body_y = top_y + rad;
+    if body_y < h {
+        fill_rect(
+            pix,
+            pitch,
+            w,
+            h,
+            0,
+            body_y as i32,
+            w as i32,
+            (h - body_y) as i32,
+            sheet_bg,
+        );
+    }
+}
+
+// ==================== Antialiased SDF Vector Icon Primitives ====================
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn put_aa(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    color: u32,
+    alpha: f32,
+) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 || alpha <= 0.004 {
+        return;
+    }
+    let idx = y as usize * pitch + x as usize;
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    pix[idx] = if a >= 255 {
+        color
+    } else {
+        blend_rgb(pix[idx], color, a)
+    };
+}
+
+/// Antialiased round-capped line segment via exact point-to-segment SDF.
+#[allow(clippy::too_many_arguments)]
+fn draw_segment_aa(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    half_w: f32,
+    color: u32,
+    alpha: f32,
+) {
+    let pad = half_w + 1.5;
+    let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
+    let max_x = (x0.max(x1) + pad).ceil().min((w.saturating_sub(1)) as f32) as i32;
+    let min_y = (y0.min(y1) - pad).floor().max(0.0) as i32;
+    let max_y = (y0.max(y1) + pad).ceil().min((h.saturating_sub(1)) as f32) as i32;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len2 = dx * dx + dy * dy;
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let t = if len2 > 1e-6 {
+                (((fx - x0) * dx + (fy - y0) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = x0 + dx * t;
+            let cy = y0 + dy * t;
+            let d = ((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy)).sqrt();
+            let cov = (half_w + 0.65 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                put_aa(pix, pitch, w, h, px, py, color, cov * alpha);
+            }
+        }
+    }
+}
+
+/// Antialiased circular arc / full ring stroke (`y_clip`: optional `(y_min, y_max)`).
+#[allow(clippy::too_many_arguments)]
+fn draw_ring_aa(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    half_w: f32,
+    y_clip: Option<(f32, f32)>,
+    color: u32,
+    alpha: f32,
+) {
+    let pad = r + half_w + 1.5;
+    let min_x = (cx - pad).floor().max(0.0) as i32;
+    let max_x = (cx + pad).ceil().min((w.saturating_sub(1)) as f32) as i32;
+    let mut min_y = (cy - pad).floor().max(0.0) as i32;
+    let mut max_y = (cy + pad).ceil().min((h.saturating_sub(1)) as f32) as i32;
+    if let Some((yc0, yc1)) = y_clip {
+        min_y = min_y.max(yc0.floor() as i32);
+        max_y = max_y.min(yc1.ceil() as i32);
+    }
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let dist = ((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy)).sqrt();
+            let d = (dist - r).abs();
+            let cov = (half_w + 0.65 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                put_aa(pix, pitch, w, h, px, py, color, cov * alpha);
+            }
+        }
+    }
+}
+
+/// Antialiased ellipse stroke via gradient-normalized implicit distance (used for 🌐 meridian).
+#[allow(clippy::too_many_arguments)]
+fn draw_ellipse_ring_aa(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    half_w: f32,
+    color: u32,
+    alpha: f32,
+) {
+    let min_x = (cx - rx - half_w - 2.0).floor().max(0.0) as i32;
+    let max_x = (cx + rx + half_w + 2.0).ceil().min((w.saturating_sub(1)) as f32) as i32;
+    let min_y = (cy - ry - half_w - 2.0).floor().max(0.0) as i32;
+    let max_y = (cy + ry + half_w + 2.0).ceil().min((h.saturating_sub(1)) as f32) as i32;
+    let inv_rx2 = 1.0 / (rx * rx);
+    let inv_ry2 = 1.0 / (ry * ry);
+    for py in min_y..=max_y {
+        let dy = py as f32 + 0.5 - cy;
+        for px in min_x..=max_x {
+            let dx = px as f32 + 0.5 - cx;
+            let f = dx * dx * inv_rx2 + dy * dy * inv_ry2 - 1.0;
+            let gx = 2.0 * dx * inv_rx2;
+            let gy = 2.0 * dy * inv_ry2;
+            let g = (gx * gx + gy * gy).sqrt().max(1e-5);
+            let d = f.abs() / g;
+            let cov = (half_w + 0.65 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                put_aa(pix, pitch, w, h, px, py, color, cov * alpha);
+            }
+        }
+    }
+}
+
+/// Antialiased filled convex/simple polygon via half-plane/winding test (used for filled Shift).
+#[allow(clippy::too_many_arguments)]
+fn fill_poly_aa(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    pts: &[(f32, f32)],
+    color: u32,
+) {
+    if pts.len() < 3 {
+        return;
+    }
+    let min_x = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32;
+    let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max).ceil().min((w.saturating_sub(1)) as f32) as i32;
+    let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32;
+    let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max).ceil().min((h.saturating_sub(1)) as f32) as i32;
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let mut inside = false;
+            let mut j = pts.len() - 1;
+            for i in 0..pts.len() {
+                let (xi, yi) = pts[i];
+                let (xj, yj) = pts[j];
+                if ((yi > fy) != (yj > fy))
+                    && (fx < (xj - xi) * (fy - yi) / ((yj - yi) + 1e-6) + xi)
+                {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            if inside {
+                put_aa(pix, pitch, w, h, px, py, color, 1.0);
+            }
+        }
+    }
+}
+
+/// Draw crisp iOS Shift upward arrow `⇧` (hollow when off, solid filled when active).
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_shift(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sf: f32,
+    active: bool,
+    color: u32,
+) {
+    let s = sf;
+    let pts = [
+        (cx, cy - 19.0 * s),
+        (cx + 21.0 * s, cy + 2.0 * s),
+        (cx + 10.5 * s, cy + 2.0 * s),
+        (cx + 10.5 * s, cy + 17.5 * s),
+        (cx - 10.5 * s, cy + 17.5 * s),
+        (cx - 10.5 * s, cy + 2.0 * s),
+        (cx - 21.0 * s, cy + 2.0 * s),
+    ];
+    if active {
+        fill_poly_aa(pix, pitch, w, h, &pts, color);
+    }
+    let sw = 2.0 * s;
+    for i in 0..pts.len() {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % pts.len()];
+        draw_segment_aa(pix, pitch, w, h, x0, y0, x1, y1, sw, color, 1.0);
+    }
+}
+
+/// Draw crisp iOS Backspace `⌫` (pointed left pentagon + centered `×`).
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_backspace(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sf: f32,
+    color: u32,
+) {
+    let s = sf;
+    let sw = 1.9 * s;
+    let pts = [
+        (cx - 23.0 * s, cy),
+        (cx - 9.5 * s, cy - 15.5 * s),
+        (cx + 21.0 * s, cy - 15.5 * s),
+        (cx + 21.0 * s, cy + 15.5 * s),
+        (cx - 9.5 * s, cy + 15.5 * s),
+    ];
+    for i in 0..pts.len() {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % pts.len()];
+        draw_segment_aa(pix, pitch, w, h, x0, y0, x1, y1, sw, color, 1.0);
+    }
+    // Inner `×` slightly shifted right into the rectangular body
+    let xc = cx + 5.5 * s;
+    let xr = 6.5 * s;
+    draw_segment_aa(pix, pitch, w, h, xc - xr, cy - xr, xc + xr, cy + xr, sw, color, 1.0);
+    draw_segment_aa(pix, pitch, w, h, xc + xr, cy - xr, xc - xr, cy + xr, sw, color, 1.0);
+}
+
+/// Draw crisp downward chevron `∨` (top-right collapse button).
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_chevron_down(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sf: f32,
+    color: u32,
+) {
+    let s = sf;
+    let sw = 2.0 * s;
+    draw_segment_aa(
+        pix, pitch, w, h,
+        cx - 15.0 * s, cy - 7.0 * s,
+        cx, cy + 8.0 * s,
+        sw, color, 1.0,
+    );
+    draw_segment_aa(
+        pix, pitch, w, h,
+        cx, cy + 8.0 * s,
+        cx + 15.0 * s, cy - 7.0 * s,
+        sw, color, 1.0,
+    );
+}
+
+/// Draw crisp right chevron `>` (next candidate page).
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_chevron_right(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sf: f32,
+    color: u32,
+) {
+    let s = sf;
+    let sw = 2.0 * s;
+    draw_segment_aa(
+        pix, pitch, w, h,
+        cx - 6.0 * s, cy - 13.0 * s,
+        cx + 7.5 * s, cy,
+        sw, color, 1.0,
+    );
+    draw_segment_aa(
+        pix, pitch, w, h,
+        cx + 7.5 * s, cy,
+        cx - 6.0 * s, cy + 13.0 * s,
+        sw, color, 1.0,
+    );
+}
+
+/// Draw compact `✕` clear icon (composing bar top-right).
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_clear_x(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sf: f32,
+    color: u32,
+) {
+    let r = 7.5 * sf;
+    let sw = 1.8 * sf;
+    draw_segment_aa(pix, pitch, w, h, cx - r, cy - r, cx + r, cy + r, sw, color, 1.0);
+    draw_segment_aa(pix, pitch, w, h, cx + r, cy - r, cx - r, cy + r, sw, color, 1.0);
+}
+
+/// Draw crisp upward send arrow `↑` (empty Send pill, matching `wx_1798328213_10.jpg`).
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_arrow_up(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sf: f32,
+    color: u32,
+) {
+    let s = sf;
+    let sw = 2.2 * s;
+    draw_segment_aa(pix, pitch, w, h, cx, cy - 16.0 * s, cx, cy + 16.0 * s, sw, color, 1.0);
+    draw_segment_aa(
+        pix, pitch, w, h,
+        cx - 12.5 * s, cy - 4.0 * s,
+        cx, cy - 16.5 * s,
+        sw, color, 1.0,
+    );
+    draw_segment_aa(
+        pix, pitch, w, h,
+        cx, cy - 16.5 * s,
+        cx + 12.5 * s, cy - 4.0 * s,
+        sw, color, 1.0,
+    );
+}
+
+/// Draw crisp iOS Globe `🌐` icon in the bottom-left utility dock.
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_globe(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sf: f32,
+    color: u32,
+) {
+    let r = 27.0 * sf;
+    let sw = 1.65 * sf;
+    // Outer ring
+    draw_ring_aa(pix, pitch, w, h, cx, cy, r, sw, None, color, 1.0);
+    // Inner vertical meridian ellipse
+    draw_ellipse_ring_aa(pix, pitch, w, h, cx, cy, r * 0.52, r, sw * 0.92, color, 1.0);
+    // Vertical prime meridian + horizontal equator
+    draw_segment_aa(pix, pitch, w, h, cx, cy - r, cx, cy + r, sw * 0.88, color, 1.0);
+    draw_segment_aa(pix, pitch, w, h, cx - r, cy, cx + r, cy, sw * 0.88, color, 1.0);
+    // Upper & lower latitude chords inside the circle
+    let lat_y = r * 0.48;
+    let lat_x = (r * r - lat_y * lat_y).sqrt() - 1.0 * sf;
+    draw_segment_aa(pix, pitch, w, h, cx - lat_x, cy - lat_y, cx + lat_x, cy - lat_y, sw * 0.85, color, 1.0);
+    draw_segment_aa(pix, pitch, w, h, cx - lat_x, cy + lat_y, cx + lat_x, cy + lat_y, sw * 0.85, color, 1.0);
+}
+
+/// Draw crisp iOS Dictation Microphone `🎤` icon in the bottom-right utility dock.
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_mic(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    sf: f32,
+    filled_head: bool,
+    color: u32,
+) {
+    let s = sf;
+    let sw = 1.85 * s;
+    let head_r = 8.5 * s;
+    let head_top = cy - 17.5 * s;
+    let head_bot = cy + 0.5 * s;
+    if filled_head {
+        draw_segment_aa(pix, pitch, w, h, cx, head_top, cx, head_bot, head_r, color, 1.0);
+    } else {
+        // Capsule outline: left/right straight walls + top/bottom semicircles
+        draw_segment_aa(pix, pitch, w, h, cx - head_r, head_top, cx - head_r, head_bot, sw, color, 1.0);
+        draw_segment_aa(pix, pitch, w, h, cx + head_r, head_top, cx + head_r, head_bot, sw, color, 1.0);
+        draw_ring_aa(
+            pix, pitch, w, h,
+            cx, head_top, head_r, sw,
+            Some((head_top - head_r - 2.0, head_top)),
+            color, 1.0,
+        );
+        draw_ring_aa(
+            pix, pitch, w, h,
+            cx, head_bot, head_r, sw,
+            Some((head_bot, head_bot + head_r + 2.0)),
+            color, 1.0,
+        );
+    }
+    // U-shaped cradle arc around lower half of mic head
+    let u_r = 16.5 * s;
+    let u_cy = cy + 1.0 * s;
+    draw_ring_aa(
+        pix, pitch, w, h,
+        cx, u_cy, u_r, sw,
+        Some((u_cy, u_cy + u_r + 3.0)),
+        color, 1.0,
+    );
+    draw_segment_aa(pix, pitch, w, h, cx - u_r, u_cy - 3.5 * s, cx - u_r, u_cy, sw, color, 1.0);
+    draw_segment_aa(pix, pitch, w, h, cx + u_r, u_cy - 3.5 * s, cx + u_r, u_cy, sw, color, 1.0);
+    // Stand stem + flat base
+    let base_y = cy + 27.5 * s;
+    draw_segment_aa(pix, pitch, w, h, cx, u_cy + u_r, cx, base_y, sw, color, 1.0);
+    draw_segment_aa(pix, pitch, w, h, cx - 10.5 * s, base_y, cx + 10.5 * s, base_y, sw, color, 1.0);
+}
+
+/// Paint the iOS 26 / WeChat-style 26-key mobile keyboard:
+/// 1. Unified top-rounded sheet (`#E3E4E8` light / `#1C1C1E` dark)
+/// 2. Seamless predictive / candidate strip with `∨` collapse chevron
+/// 3. Optional Termux extra-keys row (TUI mode only)
+/// 4. Uniform iOS 4-row pure-white squircle keycaps (with Row 1 half-key indent & vector icons)
+/// 5. Airy bottom utility dock (`🌐 中/EN` left, `🎤` voice dictation right)
+/// 6. Floating pressed key preview bubble above thumb
 #[allow(clippy::too_many_arguments)]
 pub fn paint_keyboard(
     pix: &mut [u32],
@@ -466,46 +1080,24 @@ pub fn paint_keyboard(
     };
     let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
     let strip_y = mode.strip_y(kg);
+    let sheet_r = (36.0 * sf).round() as usize;
 
-    // 1. Top tool/candidate strip backdrop + main keyboard deck backdrop
-    fill_rect(
+    // 1. Unified top-rounded sheet backdrop (no harsh boxes or horizontal dividers!)
+    fill_top_rounded_sheet(
         pix,
         pitch,
         w,
         h,
-        0,
-        strip_y as i32,
-        w as i32,
-        STRIP_H as i32,
-        pal.strip_bg,
-    );
-    fill_rect(
-        pix,
-        pitch,
-        w,
-        h,
-        0,
-        (strip_y + STRIP_H) as i32,
-        w as i32,
-        h.saturating_sub(strip_y + STRIP_H) as i32,
-        pal.deck_bg,
-    );
-    fill_rect(pix, pitch, w, h, 0, strip_y as i32, w as i32, 1, pal.divider);
-    fill_rect(
-        pix,
-        pitch,
-        w,
-        h,
-        0,
-        (strip_y + STRIP_H).saturating_sub(1) as i32,
-        w as i32,
-        1,
-        pal.divider,
+        strip_y,
+        sheet_r,
+        pal.tray_bg,
+        pal.composer_bg,
+        pal.tray_top_edge,
     );
 
-    // 2. Top Candidate & Voice Dictation Bar (WeChat Keyboard clean horizontal style)
-    let strip = StripLayout::compute(w, strip_y, ime);
-    let pad = (18.0 * sf) as usize;
+    // 2. Seamless Top Predictive / Candidate Strip
+    let strip = StripLayout::compute(w, strip_y, kb, ime);
+    let pad = (32.0 * sf) as usize;
     if ime.is_composing() {
         // Segmented pinyin preview in WeChat green (e.g. `ni'hao'bai'ze`)
         ui_text(
@@ -514,8 +1106,8 @@ pub fn paint_keyboard(
             w,
             h,
             font,
-            (pad + 6) as i32,
-            (strip_y + 8) as i32,
+            pad as i32,
+            (strip_y + 11) as i32,
             ime.preedit(),
             23.0 * sf,
             0,
@@ -523,55 +1115,39 @@ pub fn paint_keyboard(
             pal.green,
         );
         if let Some(cr) = strip.clear_rect {
-            fill_solid_rr(pix, pitch, w, h, cr, cr.h / 2, pal.pill_bg, pal.pill_border);
-            ui_text_centered(
+            draw_icon_clear_x(
                 pix,
                 pitch,
                 w,
                 h,
-                font,
-                (cr.x + cr.w / 2) as i32,
-                (cr.y as f32 + (cr.h as f32 - 20.0 * sf) * 0.42) as i32,
-                "清空",
-                20.0 * sf,
-                0,
-                false,
-                pal.ink_sub,
+                (cr.x + cr.w / 2) as f32,
+                (cr.y + cr.h / 2) as f32,
+                sf,
+                pal.ink_dim,
             );
         }
 
-        // Borderless flowing WeChat candidate strip (first candidate WeChat green bold)
-        for (slot_i, &(abs_idx, r)) in strip.cand_rects.iter().enumerate() {
+        // Borderless flowing candidates directly on the unified tray
+        for &(abs_idx, r) in &strip.cand_rects {
             let Some(cand) = ime.candidates().get(abs_idx) else {
                 continue;
             };
             let is_top = abs_idx == 0;
-            if slot_i > 0 {
-                let div_h = r.h.saturating_sub(28).max(20);
-                let div_y = r.y + (r.h.saturating_sub(div_h)) / 2;
-                fill_rect(
-                    pix,
-                    pitch,
-                    w,
-                    h,
-                    r.x.saturating_sub(6) as i32,
-                    div_y as i32,
-                    1,
-                    div_h as i32,
-                    pal.divider,
-                );
-            }
             if is_top {
-                let hi_bg = blend_rgb(pal.strip_bg, pal.green, 28);
                 fill_solid_rr(
                     pix,
                     pitch,
                     w,
                     h,
-                    r,
-                    (14.0 * sf).round() as usize,
-                    hi_bg,
-                    hi_bg,
+                    Rect {
+                        x: r.x,
+                        y: r.y + 4,
+                        w: r.w,
+                        h: r.h.saturating_sub(8),
+                    },
+                    (16.0 * sf).round() as usize,
+                    pal.cand_hi_bg,
+                    pal.cand_hi_bg,
                 );
             }
             ui_text_centered(
@@ -581,160 +1157,114 @@ pub fn paint_keyboard(
                 h,
                 font,
                 (r.x + r.w / 2) as i32,
-                (r.y as f32 + (r.h as f32 - 32.0 * sf) * 0.44) as i32,
+                (r.y as f32 + (r.h as f32 - 36.0 * sf) * 0.45) as i32,
                 &cand.text,
-                32.0 * sf,
+                36.0 * sf,
                 0,
                 is_top,
                 if is_top { pal.green } else { pal.ink },
             );
         }
 
+        // Subtle vertical hairline + right chevron (`>` paging or `∨` collapse)
+        let div_h = (44.0 * sf).round() as usize;
+        let div_y = strip_y + 42 + (STRIP_H.saturating_sub(42 + div_h)) / 2;
+        fill_rect(
+            pix,
+            pitch,
+            w,
+            h,
+            strip.divider_x as i32,
+            div_y as i32,
+            2,
+            div_h as i32,
+            pal.hairline,
+        );
         if let Some(nr) = strip.next_page_rect {
-            fill_solid_rr(
+            draw_icon_chevron_right(
                 pix,
                 pitch,
                 w,
                 h,
-                nr,
-                (14.0 * sf).round() as usize,
-                pal.pill_bg,
-                pal.pill_border,
+                (nr.x + nr.w / 2) as f32,
+                (nr.y + nr.h / 2) as f32,
+                sf,
+                pal.ink_sub,
             );
-            ui_text_centered(
+        } else if let Some(dr) = strip.dismiss_rect {
+            draw_icon_chevron_down(
                 pix,
                 pitch,
                 w,
                 h,
-                font,
-                (nr.x + nr.w / 2) as i32,
-                (nr.y as f32 + (nr.h as f32 - 32.0 * sf) * 0.44) as i32,
-                ">",
-                32.0 * sf,
-                0,
-                true,
+                (dr.x + dr.w / 2) as f32,
+                (dr.y + dr.h / 2) as f32,
+                sf,
                 pal.ink_sub,
             );
         }
     } else {
-        // Idle toolbar: WeChat-style clean Voice Input pill + subtle mode label + 收起 pill
-        if let Some(vr) = strip.voice_rect {
-            let (bg_c, border_c, dot_c, label, text_c) = if dictation.is_listening() {
-                (
-                    pal.green,
-                    pal.green,
-                    0x00FF_FFFF,
-                    "正在听写 · 点此完成",
-                    0x00FF_FFFF,
-                )
-            } else if dictation.is_recognizing() {
-                (
-                    blend_rgb(pal.strip_bg, pal.green, 42),
-                    pal.green,
-                    pal.green,
-                    "语音转文字中…",
-                    pal.green,
-                )
-            } else {
-                (
-                    pal.pill_bg,
-                    pal.pill_border,
-                    pal.green,
-                    "语音听写",
-                    pal.ink,
-                )
-            };
-            fill_solid_rr(pix, pitch, w, h, vr, vr.h / 2, bg_c, border_c);
-            let dot_r = (11.0 * sf).round() as i32;
-            let dot_cx = (vr.x + (34.0 * sf) as usize) as i32;
-            let dot_cy = (vr.y + vr.h / 2) as i32;
-            fill_circle_aa(
-                pix,
-                pitch,
-                w,
-                h,
-                dot_cx as f32,
-                dot_cy as f32,
-                dot_r as f32,
-                dot_c,
-                255,
-            );
-            ui_text(
-                pix,
-                pitch,
-                w,
-                h,
-                font,
-                dot_cx + dot_r + (16.0 * sf) as i32,
-                (vr.y as f32 + (vr.h as f32 - 26.0 * sf) * 0.44) as i32,
-                label,
-                26.0 * sf,
-                0,
-                true,
-                text_c,
-            );
-        }
-
-        let mid_text = dictation.notice_text().unwrap_or(if kb.pinyin_on() {
-            "白泽拼音"
-        } else {
-            "英文 26键"
-        });
-        let mid_c = if dictation.notice_text().is_some() {
-            pal.warn
-        } else {
-            pal.ink_dim
-        };
-        if let (Some(vr), Some(dr)) = (strip.voice_rect, strip.dismiss_rect) {
-            let mid_cx = ((vr.x + vr.w + dr.x) / 2) as i32;
+        // Idle predictive bar: `我  好  你  是  在  不  有  这  |  ∨`
+        for &(word, r) in &strip.quick_rects {
             ui_text_centered(
                 pix,
                 pitch,
                 w,
                 h,
                 font,
-                mid_cx,
-                (strip_y as f32 + (STRIP_H as f32 - 23.0 * sf) * 0.44) as i32,
-                mid_text,
-                23.0 * sf,
+                (r.x + r.w / 2) as i32,
+                (r.y as f32 + (r.h as f32 - 38.0 * sf) * 0.44) as i32,
+                word,
+                38.0 * sf,
                 0,
                 false,
-                mid_c,
+                pal.ink,
             );
         }
 
+        // Subtle vertical hairline before `∨` collapse chevron
+        let div_h = (52.0 * sf).round() as usize;
+        let div_y = strip_y + (STRIP_H.saturating_sub(div_h)) / 2;
+        fill_rect(
+            pix,
+            pitch,
+            w,
+            h,
+            strip.divider_x as i32,
+            div_y as i32,
+            2,
+            div_h as i32,
+            pal.hairline,
+        );
         if let Some(dr) = strip.dismiss_rect {
-            fill_solid_rr(pix, pitch, w, h, dr, dr.h / 2, pal.pill_bg, pal.pill_border);
-            ui_text_centered(
+            draw_icon_chevron_down(
                 pix,
                 pitch,
                 w,
                 h,
-                font,
-                (dr.x + dr.w / 2) as i32,
-                (dr.y as f32 + (dr.h as f32 - 24.0 * sf) * 0.44) as i32,
-                "收起",
-                24.0 * sf,
-                0,
-                true,
+                (dr.x + dr.w / 2) as f32,
+                (dr.y + dr.h / 2) as f32 + 2.0 * sf,
+                sf,
                 pal.ink_sub,
             );
         }
     }
 
     let m = kg.x_off;
-    let gi = (kg.gap / 2).max(5);
-    let key_r = (13.0 * sf).round() as usize;
+    let hpad = (kg.gap / 2).clamp(4, 8);
+    let vpad = (kg.cell_h * 75 / 1000).clamp(5, 10);
+    let key_r = (22.0 * sf).round() as usize;
 
     // 3. Optional Termux extra-keys row (TUI mode only!)
     if mode.show_extra_row() {
         let ekw = (w - 2 * m) / kb::EXTRA_KEYS.len();
+        let ex_r = (16.0 * sf).round() as usize;
         for (i, kd) in kb::EXTRA_KEYS.iter().enumerate() {
             let r = Rect {
-                x: m + i * ekw + gi,
-                y: kg.extra_y + gi,
-                w: ekw.saturating_sub(gi * 2),
-                h: kg.extra_h.saturating_sub(gi * 2),
+                x: m + i * ekw + hpad,
+                y: kg.extra_y + 5,
+                w: ekw.saturating_sub(hpad * 2),
+                h: kg.extra_h.saturating_sub(10),
             };
             let active = matches!(kd.act, Act::Ctrl) && kb.ctrl_on();
             let pressed = kb.is_pressed(kb::AREA_EXTRA, 0, i as u8);
@@ -752,7 +1282,7 @@ pub fn paint_keyboard(
                 h,
                 font,
                 r,
-                key_r,
+                ex_r,
                 lbl,
                 if i >= 3 { 28.0 * sf } else { 22.0 * sf },
                 KeyTone::Func { active, pressed },
@@ -764,13 +1294,12 @@ pub fn paint_keyboard(
     // Track pressed letter key for floating iOS/WeChat preview bubble drawn last on top
     let mut pop_bubble: Option<(Rect, String)> = None;
 
-    // 4. Rows 0-1: 26-key letter / number / symbol grid
+    // 4. Rows 0-1: uniform 10-column iOS letter/number/symbol grid (Row 1 half-key indented!)
     let grids = kb.grids();
     for row in 0..2 {
         let s = grids[row];
         let n = s.len();
-        let cw = (w - 2 * m) / n;
-        let row_pad = (w - 2 * m).saturating_sub(cw * n) / 2;
+        let (cw, row_pad) = kg.grid_row_metrics(n);
         for (col, ch) in s.chars().enumerate() {
             let lbl = if kb.shift_on() && kb.page() == Page::Letters {
                 ch.to_ascii_uppercase().to_string()
@@ -778,10 +1307,10 @@ pub fn paint_keyboard(
                 ch.to_string()
             };
             let r = Rect {
-                x: m + row_pad + col * cw + gi,
-                y: kg.panel_y + row * kg.cell_h + gi,
-                w: cw.saturating_sub(gi * 2),
-                h: kg.cell_h.saturating_sub(gi * 2),
+                x: m + row_pad + col * cw + hpad,
+                y: kg.panel_y + row * kg.cell_h + vpad,
+                w: cw.saturating_sub(hpad * 2),
+                h: kg.cell_h.saturating_sub(vpad * 2),
             };
             let pressed = kb.is_pressed(kb::AREA_PANEL, row as u8, col as u8);
             paint_keycap(
@@ -793,7 +1322,7 @@ pub fn paint_keyboard(
                 r,
                 key_r,
                 &lbl,
-                36.0 * sf,
+                46.0 * sf,
                 KeyTone::Letter { pressed },
                 &pal,
             );
@@ -803,22 +1332,34 @@ pub fn paint_keyboard(
         }
     }
 
-    // 5. Rows 2-3: weighted keys (Shift/z..m/Del + 123/中/Space/。/发送|换行)
+    // 5. Rows 2-3: weighted keys (`⇧ z..m ⌫` + `123 ， [Space 拼] 。 发送/↑`)
+    let extra_inner_gap = (10.0 * sf).round() as usize;
     for (r_idx, row_defs) in [kb.row2(), kb.row3()].iter().enumerate() {
         let units: usize = row_defs.iter().map(|k| k.w).sum();
         let mut acc = 0usize;
+        let last_idx = row_defs.len().saturating_sub(1);
         for (idx, kd) in row_defs.iter().enumerate() {
-            let x0 = m + kg.span * acc / units + gi;
-            let kw = (kg.span * kd.w / units).saturating_sub(gi * 2);
+            let mut x0 = m + kg.span * acc / units + hpad;
+            let mut kw = (kg.span * kd.w / units).saturating_sub(hpad * 2);
             acc += kd.w;
+            // Subtle iOS breathing gap separating Shift (left) and Backspace (right) from z..m
+            if r_idx == 0 {
+                if idx == 0 {
+                    kw = kw.saturating_sub(extra_inner_gap);
+                } else if idx == last_idx {
+                    x0 += extra_inner_gap;
+                    kw = kw.saturating_sub(extra_inner_gap);
+                }
+            }
             let r = Rect {
                 x: x0,
-                y: kg.panel_y + (r_idx + 2) * kg.cell_h + gi,
+                y: kg.panel_y + (r_idx + 2) * kg.cell_h + vpad,
                 w: kw,
-                h: kg.cell_h.saturating_sub(gi * 2),
+                h: kg.cell_h.saturating_sub(vpad * 2),
             };
             let pressed = kb.is_pressed(kb::AREA_PANEL, (r_idx + 2) as u8, idx as u8);
-            let (lbl_owned, px, tone) = match &kd.act {
+
+            match &kd.act {
                 Act::Letter(c) => {
                     let s = if kb.shift_on() && kb.page() == Page::Letters {
                         c.to_ascii_uppercase().to_string()
@@ -828,84 +1369,284 @@ pub fn paint_keyboard(
                     if pressed {
                         pop_bubble = Some((r, s.clone()));
                     }
-                    (s, 36.0 * sf, KeyTone::Letter { pressed })
+                    paint_keycap(
+                        pix, pitch, w, h, font, r, key_r, &s, 46.0 * sf,
+                        KeyTone::Letter { pressed }, &pal,
+                    );
                 }
-                Act::Shift => (
-                    if kb.shift_on() { "大写" } else { "Aa" }.to_string(),
-                    26.0 * sf,
-                    KeyTone::Func {
-                        active: kb.shift_on(),
-                        pressed,
-                    },
-                ),
-                Act::Pinyin => (
-                    if kb.pinyin_on() { "中" } else { "英" }.to_string(),
-                    28.0 * sf,
-                    KeyTone::Func {
-                        active: kb.pinyin_on(),
-                        pressed,
-                    },
-                ),
+                Act::Shift => {
+                    paint_keycap(
+                        pix, pitch, w, h, font, r, key_r, "", 0.0,
+                        KeyTone::Func { active: kb.shift_on(), pressed }, &pal,
+                    );
+                    draw_icon_shift(
+                        pix,
+                        pitch,
+                        w,
+                        h,
+                        (r.x + r.w / 2) as f32,
+                        (r.y + r.h / 2) as f32,
+                        sf,
+                        kb.shift_on(),
+                        if kb.shift_on() { pal.green } else { pal.ink },
+                    );
+                }
+                Act::Ev(crate::input::InputEvent::Key(crate::input::KeyEvent::Backspace)) => {
+                    paint_keycap(
+                        pix, pitch, w, h, font, r, key_r, "", 0.0,
+                        KeyTone::Func { active: false, pressed }, &pal,
+                    );
+                    draw_icon_backspace(
+                        pix,
+                        pitch,
+                        w,
+                        h,
+                        (r.x + r.w / 2) as f32,
+                        (r.y + r.h / 2) as f32,
+                        sf,
+                        pal.ink,
+                    );
+                }
                 Act::Space => {
-                    let label = if ime.is_composing() {
-                        "空格 · 选首词"
+                    // Clean pure-white iOS spacebar with tiny subtle `拼` corner watermark!
+                    paint_keycap(
+                        pix, pitch, w, h, font, r, key_r, "", 0.0,
+                        KeyTone::Space { pressed }, &pal,
+                    );
+                    if ime.is_composing() {
+                        ui_text_centered(
+                            pix,
+                            pitch,
+                            w,
+                            h,
+                            font,
+                            (r.x + r.w / 2) as i32,
+                            (r.y as f32 + (r.h as f32 - 26.0 * sf) * 0.45) as i32,
+                            "选首词",
+                            26.0 * sf,
+                            0,
+                            false,
+                            pal.ink_dim,
+                        );
                     } else if kb.pinyin_on() {
-                        "中文"
+                        let tag = "拼";
+                        let tw = ui_measure(tag, 24.0 * sf, 0).max(20) as usize;
+                        ui_text(
+                            pix,
+                            pitch,
+                            w,
+                            h,
+                            font,
+                            r.x.saturating_add(r.w).saturating_sub(tw + (18.0 * sf) as usize) as i32,
+                            r.y.saturating_add(r.h).saturating_sub((34.0 * sf) as usize) as i32,
+                            tag,
+                            24.0 * sf,
+                            0,
+                            false,
+                            pal.ink_dim,
+                        );
                     } else {
-                        "space"
-                    };
-                    (
-                        label.to_string(),
-                        24.0 * sf,
-                        KeyTone::Space { pressed },
-                    )
+                        ui_text_centered(
+                            pix,
+                            pitch,
+                            w,
+                            h,
+                            font,
+                            (r.x + r.w / 2) as i32,
+                            (r.y as f32 + (r.h as f32 - 26.0 * sf) * 0.45) as i32,
+                            "space",
+                            26.0 * sf,
+                            0,
+                            false,
+                            pal.ink_dim,
+                        );
+                    }
                 }
-                Act::Period => (
-                    if kb.pinyin_on() { "。" } else { "." }.to_string(),
-                    32.0 * sf,
-                    KeyTone::Func {
-                        active: false,
-                        pressed,
-                    },
-                ),
-                Act::Ev(crate::input::InputEvent::Key(crate::input::KeyEvent::Backspace)) => (
-                    "退格".to_string(),
-                    26.0 * sf,
-                    KeyTone::Func {
-                        active: false,
-                        pressed,
-                    },
-                ),
+                Act::Comma => {
+                    paint_keycap(
+                        pix, pitch, w, h, font, r, key_r, "", 0.0,
+                        KeyTone::Func { active: false, pressed }, &pal,
+                    );
+                    let (lbl, ox, oy) = if kb.pinyin_on() {
+                        ("，", 10.0 * sf, -6.0 * sf)
+                    } else {
+                        (",", 0.0, -4.0 * sf)
+                    };
+                    let px = 42.0 * sf;
+                    ui_text_centered(
+                        pix, pitch, w, h, font,
+                        ((r.x + r.w / 2) as f32 + ox) as i32,
+                        (r.y as f32 + (r.h as f32 - px) * 0.42 + oy) as i32,
+                        lbl, px, 0, false, pal.ink,
+                    );
+                }
+                Act::Period => {
+                    paint_keycap(
+                        pix, pitch, w, h, font, r, key_r, "", 0.0,
+                        KeyTone::Func { active: false, pressed }, &pal,
+                    );
+                    let (lbl, ox, oy) = if kb.pinyin_on() {
+                        ("。", 10.0 * sf, -6.0 * sf)
+                    } else {
+                        (".", 0.0, -4.0 * sf)
+                    };
+                    let px = 42.0 * sf;
+                    ui_text_centered(
+                        pix, pitch, w, h, font,
+                        ((r.x + r.w / 2) as f32 + ox) as i32,
+                        (r.y as f32 + (r.h as f32 - px) * 0.42 + oy) as i32,
+                        lbl, px, 0, false, pal.ink,
+                    );
+                }
                 Act::Ev(crate::input::InputEvent::Key(crate::input::KeyEvent::Enter)) => {
-                    let label = match mode {
-                        KeyboardMode::Web { single_line: true } if !ime.is_composing() => "发送",
-                        _ if ime.is_composing() => "英文",
-                        _ => "换行",
-                    };
-                    (label.to_string(), 27.0 * sf, KeyTone::Primary { pressed })
+                    match mode {
+                        KeyboardMode::Web { single_line: true, has_text } => {
+                            if ime.is_composing() {
+                                paint_keycap(
+                                    pix, pitch, w, h, font, r, key_r, "英文", 30.0 * sf,
+                                    KeyTone::Primary { pressed }, &pal,
+                                );
+                            } else if has_text {
+                                paint_keycap(
+                                    pix, pitch, w, h, font, r, key_r, "发送", 32.0 * sf,
+                                    KeyTone::Primary { pressed }, &pal,
+                                );
+                            } else {
+                                // Matches `wx_1798328213_10.jpg`: calm neutral pill with `↑` when empty!
+                                paint_keycap(
+                                    pix, pitch, w, h, font, r, key_r, "", 0.0,
+                                    KeyTone::SendIdle { pressed }, &pal,
+                                );
+                                draw_icon_arrow_up(
+                                    pix,
+                                    pitch,
+                                    w,
+                                    h,
+                                    (r.x + r.w / 2) as f32,
+                                    (r.y + r.h / 2) as f32,
+                                    sf,
+                                    pal.send_idle_ink,
+                                );
+                            }
+                        }
+                        _ => {
+                            let label = if ime.is_composing() { "英文" } else { "换行" };
+                            paint_keycap(
+                                pix, pitch, w, h, font, r, key_r, label, 30.0 * sf,
+                                KeyTone::Primary { pressed }, &pal,
+                            );
+                        }
+                    }
                 }
-                Act::Text(_) => (kd.label.to_string(), 32.0 * sf, KeyTone::Letter { pressed }),
-                _ => (
-                    kd.label.to_string(),
-                    25.0 * sf,
-                    KeyTone::Func {
-                        active: false,
-                        pressed,
-                    },
-                ),
-            };
-            paint_keycap(pix, pitch, w, h, font, r, key_r, &lbl_owned, px, tone, &pal);
+                Act::Text(_) => {
+                    paint_keycap(
+                        pix, pitch, w, h, font, r, key_r, kd.label, 38.0 * sf,
+                        KeyTone::Letter { pressed }, &pal,
+                    );
+                }
+                _ => {
+                    paint_keycap(
+                        pix, pitch, w, h, font, r, key_r, kd.label, 34.0 * sf,
+                        KeyTone::Func { active: false, pressed }, &pal,
+                    );
+                }
+            }
         }
     }
 
-    // 6. Floating WeChat/iOS elevated pressed key preview bubble above thumb
+    // 6. Airy iOS Bottom Utility Dock (`🌐` bottom-left, `🎤` bottom-right, live dictation pill)
+    let dock = DockLayout::compute(w, kg, dictation.is_active());
+    let dock_cy = (kg.dock_y + kg.dock_h * 46 / 100) as f32;
+
+    // Bottom-left: crisp vector 🌐 Globe + subtle micro language tag (`中` / `EN`)
+    let globe_cx = (m + (76.0 * sf) as usize) as f32;
+    draw_icon_globe(pix, pitch, w, h, globe_cx, dock_cy, sf, pal.ink_sub);
+    ui_text(
+        pix,
+        pitch,
+        w,
+        h,
+        font,
+        (globe_cx + 36.0 * sf) as i32,
+        (dock_cy - 12.0 * sf) as i32,
+        if kb.pinyin_on() { "中" } else { "EN" },
+        22.0 * sf,
+        0,
+        false,
+        pal.ink_dim,
+    );
+
+    // Center: quiet unless dictation is listening / recognizing / reporting an error
+    if dictation.is_active() || dictation.notice_text().is_some() {
+        let (pill_bg, pill_border, pill_ink, label) = if dictation.is_listening() {
+            (pal.green, pal.green, 0x00FF_FFFF, "正在听写 · 点此结束")
+        } else if dictation.is_recognizing() {
+            (pal.key_bg, pal.green, pal.green, "语音转文字中…")
+        } else {
+            (
+                pal.key_bg,
+                pal.warn,
+                pal.warn,
+                dictation.notice_text().unwrap_or(""),
+            )
+        };
+        let pw = (ui_measure(label, 24.0 * sf, 0).max(160) as usize + (48.0 * sf) as usize)
+            .min(w.saturating_sub((360.0 * sf) as usize));
+        let ph = (58.0 * sf).round() as usize;
+        let pr = Rect {
+            x: (w.saturating_sub(pw)) / 2,
+            y: (dock_cy as usize).saturating_sub(ph / 2),
+            w: pw,
+            h: ph,
+        };
+        fill_solid_rr(pix, pitch, w, h, pr, ph / 2, pill_bg, pill_border);
+        ui_text_centered(
+            pix,
+            pitch,
+            w,
+            h,
+            font,
+            (pr.x + pr.w / 2) as i32,
+            (pr.y as f32 + (pr.h as f32 - 24.0 * sf) * 0.44) as i32,
+            label,
+            24.0 * sf,
+            0,
+            true,
+            pill_ink,
+        );
+    }
+
+    // Bottom-right: crisp vector 🎤 Microphone (glows WeChat green circle when listening!)
+    let mic_cx = (w.saturating_sub(m + (76.0 * sf) as usize)) as f32;
+    if dictation.is_listening() {
+        fill_circle_aa(pix, pitch, w, h, mic_cx, dock_cy, 40.0 * sf, pal.green, 255);
+        draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, sf, true, 0x00FF_FFFF);
+    } else if dictation.is_recognizing() {
+        fill_circle_aa(
+            pix,
+            pitch,
+            w,
+            h,
+            mic_cx,
+            dock_cy,
+            40.0 * sf,
+            blend_rgb(pal.tray_bg, pal.green, 56),
+            255,
+        );
+        draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, sf, true, pal.green);
+    } else {
+        let _ = dock.mic_rect;
+        draw_icon_mic(pix, pitch, w, h, mic_cx, dock_cy, sf, false, pal.ink_sub);
+    }
+
+    // 7. Floating WeChat/iOS elevated pressed key preview bubble above thumb
     if let Some((kr, label)) = pop_bubble {
-        let bw = (kr.w + (26.0 * sf) as usize).min(w.saturating_sub(16));
-        let bh = (kr.h + (16.0 * sf) as usize).max(98);
+        let bw = (kr.w + (28.0 * sf) as usize).min(w.saturating_sub(16));
+        let bh = (kr.h + (18.0 * sf) as usize).max(108);
         let bx = (kr.x + kr.w / 2)
             .saturating_sub(bw / 2)
             .min(w.saturating_sub(bw + 8));
-        let by = kr.y.saturating_sub(bh + 8);
+        let by = kr.y.saturating_sub(bh + 10);
         let pop_r = Rect {
             x: bx,
             y: by,
@@ -918,7 +1659,7 @@ pub fn paint_keyboard(
             w: bw,
             h: bh,
         };
-        let pr = (18.0 * sf).round() as usize;
+        let pr = (22.0 * sf).round() as usize;
         fill_solid_rr(pix, pitch, w, h, sh_r, pr, pal.key_shadow, pal.key_shadow);
         fill_solid_rr(pix, pitch, w, h, pop_r, pr, pal.pop_bg, pal.pop_border);
         ui_text_centered(
@@ -928,9 +1669,9 @@ pub fn paint_keyboard(
             h,
             font,
             (pop_r.x + pop_r.w / 2) as i32,
-            (pop_r.y as f32 + (pop_r.h as f32 - 48.0 * sf) * 0.42) as i32,
+            (pop_r.y as f32 + (pop_r.h as f32 - 54.0 * sf) * 0.42) as i32,
             &label,
-            48.0 * sf,
+            54.0 * sf,
             0,
             true,
             pal.ink,
@@ -943,6 +1684,7 @@ enum KeyTone {
     Letter { pressed: bool },
     Space { pressed: bool },
     Func { active: bool, pressed: bool },
+    SendIdle { pressed: bool },
     Primary { pressed: bool },
 }
 
@@ -977,9 +1719,14 @@ fn paint_keycap(
             } else if active {
                 (pal.func_active_bg, pal.green, pal.key_shadow)
             } else {
-                (pal.func_bg, pal.ink_sub, pal.key_shadow)
+                (pal.func_bg, pal.ink, pal.key_shadow)
             }
         }
+        KeyTone::SendIdle { pressed } => (
+            if pressed { pal.key_pressed } else { pal.send_idle_bg },
+            pal.send_idle_ink,
+            pal.key_shadow,
+        ),
         KeyTone::Primary { pressed } => (
             if pressed { pal.green_pressed } else { pal.green },
             0x00FF_FFFF,
@@ -987,7 +1734,7 @@ fn paint_keycap(
         ),
     };
 
-    // Subtle 2px bottom keycap elevation shadow (signature iOS / WeChat Keyboard tactile feel)
+    // Subtle 2px bottom keycap elevation lip (signature iOS / WeChat Keyboard tactile feel)
     if r.h > 8 {
         let sh = Rect {
             x: r.x,
@@ -1001,6 +1748,8 @@ fn paint_keycap(
 
     if !label.is_empty() {
         let bold = matches!(tone, KeyTone::Primary { .. } | KeyTone::Func { active: true, .. });
+        let is_lower = label.len() == 1 && label.as_bytes()[0].is_ascii_lowercase();
+        let y_bias = if is_lower { 0.35 } else { 0.43 };
         ui_text_centered(
             pix,
             pitch,
@@ -1008,7 +1757,7 @@ fn paint_keycap(
             h,
             font,
             (r.x + r.w / 2) as i32,
-            (r.y as f32 + (r.h as f32 - px) * 0.44) as i32,
+            (r.y as f32 + (r.h as f32 - px) * y_bias) as i32,
             label,
             px,
             0,
@@ -1024,30 +1773,64 @@ mod tests {
     use crate::input::InputEvent;
 
     #[test]
-    fn strip_layout_renders_flowing_candidates_and_idle_voice_toolbar() {
+    fn strip_and_dock_layouts_expose_wechat_predictive_bar_and_utility_dock() {
         let (w, h) = (1080usize, 2340usize); // D14-exempt: fixture panel geometry
         let kg = Kb::geom(w, h);
-        let strip_y = KeyboardMode::Web { single_line: true }.strip_y(&kg);
+        let mode = KeyboardMode::Web {
+            single_line: true,
+            has_text: false,
+        };
+        let strip_y = mode.strip_y(&kg);
+        let mut kb = Kb::new();
+        kb.set_pinyin(true);
         let mut ime = Ime::new();
 
-        // Idle strip exposes voice mic (left) + dismiss button (right)
-        let idle = StripLayout::compute(w, strip_y, &ime);
-        let vr = idle.voice_rect.expect("voice mic pill present");
-        let dr = idle.dismiss_rect.expect("dismiss pill present");
-        assert_eq!(idle.hit(vr.x + 20, vr.y + 20), Some(StripHit::VoiceMic));
+        // Idle strip exposes quick Chinese predictive words + right collapse chevron `∨`
+        let idle = StripLayout::compute(w, strip_y, &kb, &ime);
+        assert_eq!(idle.quick_rects.len(), IDLE_QUICK_ZH.len());
+        let (w0, r0) = idle.quick_rects[0];
+        assert_eq!(w0, "我");
+        assert_eq!(
+            idle.hit(r0.x + 12, r0.y + 12),
+            Some(StripHit::QuickWord("我".into()))
+        );
+        let dr = idle.dismiss_rect.expect("collapse chevron present");
         assert_eq!(idle.hit(dr.x + 20, dr.y + 20), Some(StripHit::DismissKb));
 
-        // Composing multi-word sentence exposes flowing candidate pills + clear + next page
+        // Bottom utility dock exposes 🌐 Globe (left) and 🎤 Mic (right), dead center idle
+        let dock_idle = DockLayout::compute(w, &kg, false);
+        assert_eq!(
+            dock_idle.hit(dock_idle.globe_rect.x + 60, dock_idle.globe_rect.y + 40),
+            Some(DockHit::ToggleLang)
+        );
+        assert_eq!(
+            dock_idle.hit(dock_idle.mic_rect.x + 60, dock_idle.mic_rect.y + 40),
+            Some(DockHit::VoiceMic)
+        );
+        // Negative: center of idle dock does not trigger voice or language switch
+        assert_eq!(dock_idle.hit(w / 2, kg.dock_y + 40), None);
+        // Positive: center status pill during active dictation stops dictation on tap
+        let dock_active = DockLayout::compute(w, &kg, true);
+        assert_eq!(dock_active.hit(w / 2, kg.dock_y + kg.dock_h / 2), Some(DockHit::VoiceMic));
+
+        // Composing multi-word sentence exposes flowing candidates + clear `✕` + next page `>`
         for ch in "jintiantianqi".chars() {
             ime.feed(&InputEvent::Text(ch.to_string()));
         }
-        let comp = StripLayout::compute(w, strip_y, &ime);
+        let comp = StripLayout::compute(w, strip_y, &kb, &ime);
         assert!(comp.cand_rects.len() >= 2);
-        let (idx0, r0) = comp.cand_rects[0];
+        let (idx0, cr0) = comp.cand_rects[0];
         assert_eq!(idx0, 0);
-        assert_eq!(comp.hit(r0.x + 16, r0.y + 16), Some(StripHit::Candidate(0)));
-        let cr = comp.clear_rect.expect("clear pill present");
+        assert_eq!(comp.hit(cr0.x + 16, cr0.y + 16), Some(StripHit::Candidate(0)));
+        // Positive: tapping the small gap right after candidate 0 falls back cleanly (no dead gap)
+        assert!(matches!(comp.hit(cr0.x + cr0.w + 4, cr0.y + 16), Some(StripHit::Candidate(_))));
+        let cr = comp.clear_rect.expect("clear button present");
         assert_eq!(comp.hit(cr.x + 10, cr.y + 10), Some(StripHit::ClearIme));
+        // Negative: tapping right of divider_x hits paging/dismiss, never a candidate
+        assert_ne!(
+            comp.hit(comp.divider_x + 20, cr0.y + 16),
+            Some(StripHit::Candidate(0))
+        );
     }
 
     #[test]

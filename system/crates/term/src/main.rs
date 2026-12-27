@@ -33,7 +33,7 @@ mod recorder;
 mod term;
 
 use drm::Drm;
-use ime_ui::{DictationController, KeyboardMode, StripHit, StripLayout};
+use ime_ui::{DictationController, DockHit, DockLayout, KeyboardMode, StripHit, StripLayout};
 use input::InputEvent;
 use kb::{Kb, KeyReader, Touch, TouchReader, KEY_POWER};
 use pty::{
@@ -1647,16 +1647,39 @@ fn host_ppm(out: &str) {
     }
 
     if let Ok(syl) = std::env::var("AGINX_TERM_IME_DEMO") {
+        let mut k_idle = Kb::new();
+        k_idle.set_pinyin(true);
+        let mut pix_web = vec![0x00F6_F6F6u32; pitch * h];
+        ime_ui::paint_keyboard(
+            &mut pix_web,
+            pitch,
+            w,
+            h,
+            &font,
+            &kg,
+            &k_idle,
+            &pinyin::Ime::new(),
+            &dictation,
+            &cfg,
+            KeyboardMode::Web {
+                single_line: true,
+                has_text: false,
+            },
+        );
+        let web_path = format!("{out}-web");
+        if let Err(e) = ppm_dump(&web_path, &pix_web, w, h, pitch) {
+            eprintln!("ppm: {e}");
+        } else {
+            println!("wrote {web_path}");
+        }
+
         let mut k = Kb::new();
         k.set_pinyin(true);
         let mut ime = pinyin::Ime::new();
         for c in syl.chars().filter(|c| c.is_ascii_lowercase() || *c == '\'') {
             ime.feed(&InputEvent::Text(c.to_string()));
         }
-        let mut pix_ime = vec![0u32; pitch * h];
-        fill_rect(&mut pix_ime, pitch, w, h, 0, 0, w as i32, h as i32, cfg.palette().bg);
-        r.tui_toolbar(&mut pix_ime, tui_bar_h, "白泽 · 输入法预览", true, &cfg);
-        r.terminal(&mut pix_ime, &t, area_top0, sc0, true, cg0);
+        let mut pix_ime = vec![0x00F6_F6F6u32; pitch * h];
         ime_ui::paint_keyboard(
             &mut pix_ime,
             pitch,
@@ -1668,7 +1691,10 @@ fn host_ppm(out: &str) {
             &ime,
             &dictation,
             &cfg,
-            KeyboardMode::Web { single_line: true },
+            KeyboardMode::Web {
+                single_line: true,
+                has_text: true,
+            },
         );
         let ime_path = format!("{out}-ime");
         if let Err(e) = ppm_dump(&ime_path, &pix_ime, w, h, pitch) {
@@ -2243,6 +2269,7 @@ fn main() {
                                             let web_ime_on = diting.ime_active();
                                             let kb_mode = KeyboardMode::Web {
                                                 single_line: diting.ime_input_type() != "textarea",
+                                                has_text: diting.ime_has_text(),
                                             };
                                             let kb_top = kb_mode.top_y(&kg);
                                             if web_ime_on && y >= kb_top {
@@ -2251,6 +2278,7 @@ fn main() {
                                                     let strip = StripLayout::compute(
                                                         w,
                                                         kb_mode.strip_y(&kg),
+                                                        &kb,
                                                         &ime,
                                                     );
                                                     match strip.hit(x, y) {
@@ -2261,19 +2289,35 @@ fn main() {
                                                                 diting.send_text_input(&txt, false);
                                                             }
                                                         }
+                                                        Some(StripHit::QuickWord(txt)) => {
+                                                            diting.send_text_input(&txt, false);
+                                                        }
                                                         Some(StripHit::NextPage(vis)) => {
                                                             ime.next_page_by(vis);
                                                         }
                                                         Some(StripHit::ClearIme) => {
                                                             ime.clear();
                                                         }
-                                                        Some(StripHit::VoiceMic) => {
-                                                            dictation.on_mic_down();
-                                                        }
                                                         Some(StripHit::DismissKb) => {
                                                             ime.clear();
                                                             dictation.cancel();
                                                             diting.clear_ime();
+                                                        }
+                                                        None => {}
+                                                    }
+                                                } else if y >= kg.dock_y {
+                                                    let dock = DockLayout::compute(
+                                                        w,
+                                                        &kg,
+                                                        dictation.is_active(),
+                                                    );
+                                                    match dock.hit(x, y) {
+                                                        Some(DockHit::ToggleLang) => {
+                                                            kb.toggle_pinyin();
+                                                            ime.clear();
+                                                        }
+                                                        Some(DockHit::VoiceMic) => {
+                                                            dictation.on_mic_down();
                                                         }
                                                         None => {}
                                                     }
@@ -2409,7 +2453,7 @@ fn main() {
                                             let kb_mode = KeyboardMode::Tui;
                                             let strip_top = kb_mode.top_y(&kg);
                                             if kb_visible && y >= strip_top && y < kg.extra_y {
-                                                let strip = StripLayout::compute(w, strip_top, &ime);
+                                                let strip = StripLayout::compute(w, strip_top, &kb, &ime);
                                                 match strip.hit(x, y) {
                                                     Some(StripHit::Candidate(idx)) => {
                                                         if let Some(txt) = ime.take_candidate_at(idx)
@@ -2422,14 +2466,19 @@ fn main() {
                                                             );
                                                         }
                                                     }
+                                                    Some(StripHit::QuickWord(txt)) => {
+                                                        inject_child(
+                                                            &mut sess.child,
+                                                            &mut term,
+                                                            &mut parser,
+                                                            &InputEvent::Text(txt),
+                                                        );
+                                                    }
                                                     Some(StripHit::NextPage(vis)) => {
                                                         ime.next_page_by(vis);
                                                     }
                                                     Some(StripHit::ClearIme) => {
                                                         ime.clear();
-                                                    }
-                                                    Some(StripHit::VoiceMic) => {
-                                                        dictation.on_mic_down();
                                                     }
                                                     Some(StripHit::DismissKb) => {
                                                         kb_visible = false;
@@ -2461,6 +2510,24 @@ fn main() {
                                                             (h - tui_bar_h) as i32,
                                                             BG,
                                                         );
+                                                    }
+                                                    None => {}
+                                                }
+                                                kb_dirty = true;
+                                                redraw = true;
+                                            } else if kb_visible && y >= kg.dock_y {
+                                                let dock = DockLayout::compute(
+                                                    w,
+                                                    &kg,
+                                                    dictation.is_active(),
+                                                );
+                                                match dock.hit(x, y) {
+                                                    Some(DockHit::ToggleLang) => {
+                                                        kb.toggle_pinyin();
+                                                        ime.clear();
+                                                    }
+                                                    Some(DockHit::VoiceMic) => {
+                                                        dictation.on_mic_down();
                                                     }
                                                     None => {}
                                                 }
@@ -3219,6 +3286,11 @@ fn main() {
                         }
                         redraw = true;
                     }
+                    diting_host::HostAction::ToggleDictation => {
+                        dictation.on_mic_down();
+                        kb_dirty = true;
+                        redraw = true;
+                    }
                     diting_host::HostAction::OpenTuiApp {
                         id: _,
                         title,
@@ -3369,9 +3441,15 @@ fn main() {
         }
         let web_ime_now = matches!(mode, Mode::Desktop) && diting.is_active() && diting.ime_active();
         if web_ime_now && !web_ime_was_active {
-            // Default Web inputs to full-sentence Chinese Pinyin (user can tap 中/英 anytime)
+            // Default Web inputs to full-sentence Chinese Pinyin (user can tap 🌐 anytime)
             kb.set_pinyin(true);
             ime.clear();
+            let kb_h = KeyboardMode::Web {
+                single_line: true,
+                has_text: false,
+            }
+            .total_height(h, &kg);
+            diting.notify_ime_shown(kb_h);
             redraw = true;
         } else if !web_ime_now && web_ime_was_active {
             ime.clear();
@@ -3417,6 +3495,7 @@ fn main() {
                         if diting.ime_active() {
                             let kb_mode = KeyboardMode::Web {
                                 single_line: diting.ime_input_type() != "textarea",
+                                has_text: diting.ime_has_text(),
                             };
                             ime_ui::paint_keyboard(
                                 buf,

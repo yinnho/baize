@@ -54,6 +54,8 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     ask: function(prompt){ return h.call("ask", { prompt: String(prompt || "") }); },
     dismissReply: function(){ return h.call("dismiss_reply", {}); },
     voiceHold: function(active){ return h.call("voice_hold", { active: !!active }); },
+    toggleDictation: function(){ return h.call("toggle_dictation", {}); },
+    dismissIme: function(){ return h.call("dismiss_ime", {}); },
     scanInstall: function(){ return h.call("scan_install", {}); },
     openSafeShell: function(){ return h.call("open_safe_shell", {}); },
     storage: {
@@ -262,6 +264,7 @@ pub fn draw_mini_capsule(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
     VoiceHold(bool),
+    ToggleDictation,
     ScanInstall {
         return_app: Option<(String, String)>,
     },
@@ -436,12 +439,34 @@ impl DitingHost {
             .unwrap_or_default()
     }
 
-    /// Dismiss the overlaid system keyboard locally (e.g. user tapped `收起` / `ESC` or submitted).
+    pub fn ime_has_text(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|s| s.active && s.ime_active && !s.ime_value.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Notify the active web surface of the exact overlaid keyboard height so its composer bar
+    /// docks pixel-flush above the keyboard on any display geometry (machine-blind, D14).
+    pub fn notify_ime_shown(&mut self, height: usize) {
+        let sess = self
+            .shared
+            .lock()
+            .ok()
+            .filter(|s| s.active && !s.session.is_empty())
+            .map(|s| s.session.clone());
+        if let Some(sess) = sess {
+            self.send_host_event(&sess, "ime_shown", &json!({ "height": height }));
+        }
+    }
+
+    /// Dismiss the overlaid system keyboard locally (e.g. user tapped `∨` / `ESC` or submitted).
     pub fn clear_ime(&mut self) {
         let mut notify_sess: Option<String> = None;
         if let Ok(mut st) = self.shared.lock() {
             if st.ime_active {
                 st.ime_active = false;
+                st.ime_value.clear();
                 st.dirty = true;
                 if st.active && !st.session.is_empty() {
                     notify_sess = Some(st.session.clone());
@@ -461,7 +486,14 @@ impl DitingHost {
         let session = self
             .shared
             .lock()
-            .map(|s| s.session.clone())
+            .map(|mut s| {
+                if submit {
+                    s.ime_value.clear();
+                } else if !text.is_empty() {
+                    s.ime_value.push_str(text);
+                }
+                s.session.clone()
+            })
             .unwrap_or_default();
         let _ = self.send_json(&json!({
             "op": "text_input",
@@ -479,7 +511,12 @@ impl DitingHost {
         let session = self
             .shared
             .lock()
-            .map(|s| s.session.clone())
+            .map(|mut s| {
+                if key == "Backspace" {
+                    s.ime_value.pop();
+                }
+                s.session.clone()
+            })
             .unwrap_or_default();
         let _ = self.send_json(&json!({
             "op": "key",
@@ -1083,6 +1120,15 @@ impl DitingHost {
                     .unwrap_or(false);
                 let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
                 (true, Some(HostAction::VoiceHold(active)), false, false)
+            }
+            "toggle_dictation" => {
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (true, Some(HostAction::ToggleDictation), false, false)
+            }
+            "dismiss_ime" => {
+                self.clear_ime();
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                (true, None, false, false)
             }
             "scan_install" => {
                 let return_app = if call.session == "app-jianmu" {

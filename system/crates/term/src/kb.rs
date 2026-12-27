@@ -48,15 +48,14 @@ pub enum Act {
     Text(char),
     /// Space — a Text event, composed at hit time (" ".into() is not const).
     Space,
+    /// ， while 拼 is on, , while off (iOS Chinese convention).
+    Comma,
     /// 。 while 拼 is on, . while off (iOS Chinese convention).
     Period,
     /// One-shot shift (next letter uppercased).
     Shift,
     /// One-shot ctrl (letter -> KeyEvent::Ctrl).
     Ctrl,
-    /// 拼 (M40): latching toggle for the pinyin IME. It stays on until
-    /// pressed again — an IME is a mode you type in, not a one-shot.
-    Pinyin,
     /// Switch the panel to this page.
     Page(Page),
 }
@@ -123,34 +122,32 @@ const R2_SYM: [KeyDef; 8] = [
     KeyDef { label: "DEL", act: Act::Ev(InputEvent::Key(KeyEvent::Backspace)), w: 3 },
 ];
 
-// Bottom row (same on every page except the left key): [123/ABC] 拼 ——
-// space —— 。/。 换行. 拼 sits in the iOS globe slot; the period shows 。
-// while the IME is on.
+// Bottom row (iOS 10-column grid alignment: 3 + 2 + 9 + 2 + 4 = 20 units):
+// [123/ABC] [，/,] [      space      ] [。/.] [发送/换行].
+// Language toggle (🌐 中/英) and voice dictation (🎤) live in the airy
+// bottom utility dock directly underneath, matching iOS / WeChat Keyboard.
 const R3: [KeyDef; 5] = [
     KeyDef { label: "123", act: Act::Page(Page::Num), w: 3 },
-    KeyDef { label: "拼", act: Act::Pinyin, w: 2 },
-    KeyDef { label: "", act: Act::Space, w: 8 },
+    KeyDef { label: ",", act: Act::Comma, w: 2 },
+    KeyDef { label: "", act: Act::Space, w: 9 },
     KeyDef { label: ".", act: Act::Period, w: 2 },
-    KeyDef { label: "换行", act: Act::Ev(InputEvent::Key(KeyEvent::Enter)), w: 3 },
+    KeyDef { label: "换行", act: Act::Ev(InputEvent::Key(KeyEvent::Enter)), w: 4 },
 ];
 const R3_NUM: [KeyDef; 5] = [
     KeyDef { label: "ABC", act: Act::Page(Page::Letters), w: 3 },
-    KeyDef { label: "拼", act: Act::Pinyin, w: 2 },
-    KeyDef { label: "", act: Act::Space, w: 8 },
+    KeyDef { label: ",", act: Act::Comma, w: 2 },
+    KeyDef { label: "", act: Act::Space, w: 9 },
     KeyDef { label: ".", act: Act::Period, w: 2 },
-    KeyDef { label: "换行", act: Act::Ev(InputEvent::Key(KeyEvent::Enter)), w: 3 },
+    KeyDef { label: "换行", act: Act::Ev(InputEvent::Key(KeyEvent::Enter)), w: 4 },
 ];
 const R3_SYM: [KeyDef; 5] = R3_NUM;
 
-pub const KB_M: usize = 28; // side margin (px)
-pub const KB_B: usize = 24; // bottom margin (px)
-// Rows in the letter block (grid, grid, weighted, bottom) — the M40b iOS
-// layout; the pre-iOS layout had a fifth specials row.
+pub const KB_M: usize = 16; // side margin (px)
+pub const KB_DOCK_H: usize = 148; // bottom utility dock height (Globe + Mic) on 2340px panel
+// Rows in the letter block (grid, grid, weighted, bottom) — iOS 26 layout.
 const KB_ROWS: usize = 4;
-// Row height cap: keeps the terminal area identical to the pre-grid
-// layout on the first target panel — the h/2 height budget would allow
-// far taller caps.
-const KB_ROW_H: usize = 118;
+// Row pitch cap: 134px pitch -> 114px tall keycaps + 20px vertical air gap.
+const KB_ROW_H: usize = 134;
 
 pub struct Kb {
     shift: bool,
@@ -171,10 +168,23 @@ pub struct KeyGeom {
     pub panel_y: usize, // letter panel top edge (px)
     pub extra_y: usize, // extra-keys row top edge (px)
     pub extra_h: usize,
-    pub x_off: usize, // side margin
-    pub gap: usize, // uniform keycap gap, H+V (≈0.8% of span)
+    pub dock_y: usize,  // bottom utility dock top edge (px)
+    pub dock_h: usize,  // bottom utility dock height (px)
+    pub x_off: usize,   // side margin
+    pub gap: usize,     // horizontal keycap gap (px)
     pub span: usize,
     pub cell_h: usize,
+}
+
+impl KeyGeom {
+    /// Uniform 10-column cell width + centering inset for grid rows 0 (10 keys) & 1 (9 keys).
+    /// Matches iPhone keyboard geometry: row 1 (`a..l`) shares row 0's exact key width and is
+    /// indented half a key on both left and right edges.
+    pub fn grid_row_metrics(&self, n: usize) -> (usize, usize) {
+        let cw = (self.span / 10).max(1);
+        let pad = self.span.saturating_sub(cw * n) / 2;
+        (cw, pad)
+    }
 }
 
 impl Kb {
@@ -183,15 +193,19 @@ impl Kb {
     }
 
     pub fn geom(w: usize, h: usize) -> KeyGeom {
-        let span = w - 2 * KB_M;
-        let cell_h = (h / 2 / 5).min(KB_ROW_H);
-        let gap = span / 128; // ≈0.8% of span
-        let panel_y = h - KB_B - cell_h * KB_ROWS;
-        let extra_h = cell_h * 3 / 4;
+        let span = w.saturating_sub(2 * KB_M);
+        let cell_h = (h * 58 / 1000).clamp(76, KB_ROW_H);
+        let dock_h = (h * 64 / 1000).clamp(88, KB_DOCK_H);
+        let gap = (span / 76).clamp(8, 16);
+        let panel_y = h.saturating_sub(dock_h + cell_h * KB_ROWS);
+        let dock_y = panel_y + cell_h * KB_ROWS;
+        let extra_h = (cell_h * 64 / 100).max(56);
         KeyGeom {
             panel_y,
-            extra_y: panel_y - extra_h - 8,
+            extra_y: panel_y.saturating_sub(extra_h + 8),
             extra_h,
+            dock_y,
+            dock_h: h.saturating_sub(dock_y),
             x_off: KB_M,
             gap,
             span,
@@ -251,7 +265,7 @@ impl Kb {
     /// compositing) come back as TextInputEvent; DEL/换行 as KeyEvent.
     /// Modifier toggles and page switches return empty Text (consumed).
     pub fn key_at(&mut self, g: &KeyGeom, x: usize, y: usize) -> Option<InputEvent> {
-        if y < g.panel_y || x < g.x_off {
+        if y < g.panel_y || y >= g.dock_y || x < g.x_off {
             return None;
         }
         let xr = x - g.x_off;
@@ -260,7 +274,8 @@ impl Kb {
             0 | 1 => {
                 let s = self.grids()[row];
                 let n = s.len();
-                let col = (xr / (g.span / n)).min(n - 1);
+                let (cw, pad) = g.grid_row_metrics(n);
+                let col = (xr.saturating_sub(pad) / cw).min(n - 1);
                 let ch = s.as_bytes()[col] as char;
                 self.compose_letter(ch)
             }
@@ -290,6 +305,7 @@ impl Kb {
         match kd.act.clone() {
             Act::Letter(ch) => self.compose_letter(ch),
             Act::Text(ch) => Some(InputEvent::Text(ch.to_string())),
+            Act::Comma => Some(InputEvent::Text(if self.pinyin { "，" } else { "," }.into())),
             Act::Period => Some(InputEvent::Text(if self.pinyin { "。" } else { "." }.into())),
             Act::Space => Some(InputEvent::Text(" ".into())),
             Act::Shift => {
@@ -298,10 +314,6 @@ impl Kb {
             }
             Act::Ctrl => {
                 self.ctrl = !self.ctrl;
-                Some(InputEvent::Text(String::new()))
-            }
-            Act::Pinyin => {
-                self.pinyin = !self.pinyin;
                 Some(InputEvent::Text(String::new()))
             }
             Act::Page(p) => {
@@ -342,7 +354,7 @@ impl Kb {
             let k = ((x - g.x_off) / kw).min(EXTRA_KEYS.len() - 1);
             return Some((AREA_EXTRA, 0, k as u8));
         }
-        if y < g.panel_y {
+        if y < g.panel_y || y >= g.dock_y {
             return None;
         }
         let row = (y - g.panel_y) / g.cell_h;
@@ -351,7 +363,8 @@ impl Kb {
             0 | 1 => {
                 let s = self.grids()[row];
                 let n = s.len();
-                let col = (xr / (g.span / n)).min(n - 1);
+                let (cw, pad) = g.grid_row_metrics(n);
+                let col = (xr.saturating_sub(pad) / cw).min(n - 1);
                 Some((AREA_PANEL, row as u8, col as u8))
             }
             2 | 3 => {
@@ -381,6 +394,12 @@ impl Kb {
     /// Host --ppm demo path (AGINX_TERM_IME_DEMO): latch 拼 without a touch.
     pub fn set_pinyin(&mut self, on: bool) {
         self.pinyin = on;
+    }
+
+    /// Toggle Chinese Pinyin / English mode (triggered by bottom-left 🌐 Globe key).
+    pub fn toggle_pinyin(&mut self) -> bool {
+        self.pinyin = !self.pinyin;
+        self.pinyin
     }
 }
 
@@ -709,9 +728,11 @@ mod tests {
         // row 0: 10 uniform keys, q at the left edge
         assert_eq!(text_of(kb.key_at(&g, g.x_off + 10, g.panel_y + 10)), "q");
         assert_eq!(text_of(kb.key_at(&g, g.x_off + g.span - 10, g.panel_y + 10)), "p");
-        // row 1: 9 keys centered — 'a' is inset from the left edge
-        let cw1 = g.span / 9;
-        assert_eq!(text_of(kb.key_at(&g, g.x_off + cw1 / 2, g.panel_y + g.cell_h + 10)), "a");
+        // row 1: 9 keys centered using uniform 10-col width — 'a' is half-key inset
+        let (cw1, pad1) = g.grid_row_metrics(9);
+        assert!(pad1 >= cw1 / 3, "row 1 must be half-key inset like iOS");
+        assert_eq!(text_of(kb.key_at(&g, g.x_off + pad1 + cw1 / 2, g.panel_y + g.cell_h + 10)), "a");
+        assert_eq!(text_of(kb.key_at(&g, g.x_off + 2, g.panel_y + g.cell_h + 10)), "a"); // left edge slop
         // row 2: shift (3/20) then z x c v b n m then DEL
         let z_x = g.x_off + g.span * 3 / 20 + g.span / 10 / 2;
         assert_eq!(text_of(kb.key_at(&g, z_x, g.panel_y + 2 * g.cell_h + 10)), "z");
@@ -722,8 +743,11 @@ mod tests {
         ));
         // bottom row center is space
         assert_eq!(text_of(kb.key_at(&g, 540, g.panel_y + 3 * g.cell_h + 10)), " ");
-        // 4 rows in the block (the pre-iOS layout had 5)
-        assert_eq!(g.panel_y + 4 * g.cell_h + KB_B, 2340); // D14-exempt: fixture panel bottom edge
+        // 4 rows sit cleanly above the bottom utility dock (Globe + Mic)
+        assert_eq!(g.panel_y + 4 * g.cell_h, g.dock_y);
+        assert_eq!(g.dock_y + g.dock_h, 2340); // D14-exempt: fixture panel bottom edge
+        // Negative: touches inside bottom utility dock do not emit letter keys
+        assert!(kb.key_at(&g, 540, g.dock_y + 20).is_none());
     }
 
     #[test]
@@ -765,13 +789,16 @@ mod tests {
     }
 
     #[test]
-    fn period_follows_ime_state() {
+    fn comma_and_period_follow_ime_state() {
         let g = g();
         let mut kb = Kb::new();
-        let period_x = g.x_off + g.span * 13 / 18; // after space (3+2+8 of 18)
+        let comma_x = g.x_off + g.span * 4 / 20;  // slot 1 (3..5 of 20)
+        let period_x = g.x_off + g.span * 15 / 20; // slot 3 (14..16 of 20)
         let y = g.panel_y + 3 * g.cell_h + 10;
+        assert_eq!(text_of(kb.key_at(&g, comma_x, y)), ",");
         assert_eq!(text_of(kb.key_at(&g, period_x, y)), ".");
-        kb.set_pinyin(true);
+        assert!(kb.toggle_pinyin());
+        assert_eq!(text_of(kb.key_at(&g, comma_x, y)), "，");
         assert_eq!(text_of(kb.key_at(&g, period_x, y)), "。");
     }
 
