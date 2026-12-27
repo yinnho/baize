@@ -33,6 +33,10 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 IF=${IF:-wlan0}
 CONF=${CONF:-/etc/wifi.conf}
 NETJOIN=${NETJOIN:-/usr/bin/aginx-net-join}
+UDHCPC=${UDHCPC:-udhcpc}
+WLAN_CON_MODE=${WLAN_CON_MODE:-/sys/module/wlan/parameters/con_mode}
+SYS_NET_ROOT=${SYS_NET_ROOT:-/sys/class/net}
+REJOIN_LOCK=${REJOIN_LOCK:-/run/net-rejoin.lock}
 MAXALT=4
 
 [ -f "$CONF" ] || { echo "net-rejoin: no $CONF" >&2; exit 2; }
@@ -47,10 +51,34 @@ SSID=$(printf '%s' "$SSID" | tr -d '\r')
 PSK=$(printf '%s' "$PSK" | tr -d '\r')
 [ -n "$SSID" ] && [ -n "$PSK" ] || { echo "net-rejoin: $CONF incomplete" >&2; exit 2; }
 
+# Serialize concurrent callers (net-watch + manual/pair) so a second rejoin
+# never flushes a freshly leased IP mid-handshake (2026-12-27 live receipt).
+acquire_lock() {
+  if mkdir "$REJOIN_LOCK" 2>/dev/null; then
+    echo "$$" >"$REJOIN_LOCK/pid" 2>/dev/null || true
+    return 0
+  fi
+  _holder=$(cat "$REJOIN_LOCK/pid" 2>/dev/null || true)
+  if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
+    rm -rf "$REJOIN_LOCK" 2>/dev/null || true
+    if mkdir "$REJOIN_LOCK" 2>/dev/null; then
+      echo "$$" >"$REJOIN_LOCK/pid" 2>/dev/null || true
+      return 0
+    fi
+  fi
+  echo "net-rejoin: another rejoin (pid=${_holder:-?}) is already active — skipping" >&2
+  return 1
+}
+
+acquire_lock || exit 1
+trap 'rm -rf "$REJOIN_LOCK" 2>/dev/null || true' EXIT INT TERM
+
 # alt_get <slot> <ssid|psk> — first matching line, CR stripped.
 alt_get() {
   sed -n "s/^alt$1_$2=//p" "$CONF" | head -n 1 | tr -d '\r'
 }
+
+saw_eapol_timeout=0
 
 # try_one <ssid> <psk> — flush + join + lease; 0 only on a lease.
 # NB the join rc is captured explicitly: after a no-else `if` some
@@ -61,8 +89,11 @@ try_one() {
   ip link set "$IF" up 2>/dev/null
   AGINX_WIFI_PSK="$2" "$NETJOIN" "$IF" "$1"
   jrc=$?
+  if [ "$jrc" -eq 3 ]; then
+    saw_eapol_timeout=1
+  fi
   [ "$jrc" -eq 0 ] || { echo "net-rejoin: join failed on '$1' (rc=$jrc)"; return 1; }
-  if udhcpc -i "$IF" -n -q -t 6 -T 3 >/dev/null 2>&1; then
+  if "$UDHCPC" -i "$IF" -n -q -t 6 -T 3 >/dev/null 2>&1; then
     # NB: plain `ip addr` — busybox ip does not take -4 and fails
     # silently; sed not awk — this busybox's awk applet segfaults.
     echo "net-rejoin: lease ok on '$1' ($(ip addr show "$IF" 2>/dev/null | sed -n 's/^ *inet \([0-9.][0-9.]*\)\/.*/\1/p' | head -n 1))"
@@ -92,30 +123,68 @@ swap_persist() {
   mv "$CONF.t" "$CONF"
 }
 
-attempt=0
-while [ $attempt -lt 2 ]; do
-  attempt=$((attempt+1))
-  echo "net-rejoin: attempt $attempt — flush + join '$SSID'"
-  if try_one "$SSID" "$PSK"; then
+# qcacld-3.0 RX-ring self-heal (2026-12-27 live receipt): repeated
+# ol_rx_in_order_indication_handler pop failures can exhaust the HTT RX ring
+# so auth/assoc still succeed via WMI while zero RX data frames (EAPOL M1)
+# ever reach userspace. Cycling con_mode 4 -> 0 triggers hdd_wlan_shutdown +
+# hdd_wlan_re_init in-place without a reboot. Machine-blind: no-op where
+# WLAN_CON_MODE is absent.
+reset_wlan_rx_ring() {
+  [ -w "$WLAN_CON_MODE" ] || return 1
+  echo "net-rejoin: EAPOL RX stall detected — resetting WLAN driver (con_mode 4 -> 0)"
+  ip link set "$IF" down 2>/dev/null || true
+  echo 4 >"$WLAN_CON_MODE" 2>/dev/null || return 1
+  sleep 2
+  echo 0 >"$WLAN_CON_MODE" 2>/dev/null || return 1
+  sleep 2
+  _w=0
+  while [ ! -e "$SYS_NET_ROOT/$IF" ] && [ "$_w" -lt 20 ]; do
+    usleep 500000 2>/dev/null || sleep 1
+    _w=$((_w + 1))
+  done
+  ip link set "$IF" up 2>/dev/null || true
+  sleep 1
+  return 0
+}
+
+walk_once() {
+  _max_cur=$1
+  attempt=0
+  while [ "$attempt" -lt "$_max_cur" ]; do
+    attempt=$((attempt+1))
+    echo "net-rejoin: attempt $attempt — flush + join '$SSID'"
+    if try_one "$SSID" "$PSK"; then
+      return 0
+    fi
+  done
+
+  # --- fallback walk (#64): one attempt per alt slot, numeric order ------
+  s=1
+  while [ "$s" -le "$MAXALT" ]; do
+    A_SSID=$(alt_get "$s" ssid)
+    A_PSK=$(alt_get "$s" psk)
+    if [ -n "$A_SSID" ] && [ -n "$A_PSK" ] && [ "$A_SSID" != "$SSID" ]; then
+      echo "net-rejoin: fallback slot $s — '$A_SSID'"
+      if try_one "$A_SSID" "$A_PSK"; then
+        swap_persist "$s" "$A_SSID" "$A_PSK"
+        echo "net-rejoin: '$A_SSID' promoted to current (old '$SSID' -> alt$s)"
+        return 0
+      fi
+    fi
+    s=$((s+1))
+  done
+  return 1
+}
+
+if walk_once 2; then
+  exit 0
+fi
+
+if [ "$saw_eapol_timeout" -eq 1 ] && reset_wlan_rx_ring; then
+  if walk_once 1; then
     exit 0
   fi
-done
-
-# --- fallback walk (#64): one attempt per alt slot, numeric order ------
-s=1
-while [ "$s" -le "$MAXALT" ]; do
-  A_SSID=$(alt_get "$s" ssid)
-  A_PSK=$(alt_get "$s" psk)
-  if [ -n "$A_SSID" ] && [ -n "$A_PSK" ] && [ "$A_SSID" != "$SSID" ]; then
-    echo "net-rejoin: fallback slot $s — '$A_SSID'"
-    if try_one "$A_SSID" "$A_PSK"; then
-      swap_persist "$s" "$A_SSID" "$A_PSK"
-      echo "net-rejoin: '$A_SSID' promoted to current (old '$SSID' -> alt$s)"
-      exit 0
-    fi
-  fi
-  s=$((s+1))
-done
+fi
 
 echo "net-rejoin: gave up (current x$attempt + fallback slots)" >&2
 exit 1
