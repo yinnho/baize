@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SND_CAP: &str = "/bin/snd-cap";
 pub const SND_PLAY: &str = "/bin/snd-play";
@@ -1129,6 +1129,7 @@ struct VoiceServer {
     child: Child,
     stdin: ChildStdin,
     reader: BufReader<std::process::ChildStdout>,
+    last_used: Instant,
 }
 
 impl VoiceServer {
@@ -1146,6 +1147,7 @@ impl VoiceServer {
             child,
             stdin,
             reader,
+            last_used: Instant::now(),
         })
     }
 
@@ -1154,6 +1156,7 @@ impl VoiceServer {
     /// 给足。
     fn roundtrip(&mut self, req: &str, timeout: Duration) -> Result<String, String> {
         use std::os::fd::AsRawFd;
+        self.last_used = Instant::now();
         writeln!(self.stdin, "{req}").map_err(|e| format!("write: {e}"))?;
         self.stdin.flush().map_err(|e| format!("flush: {e}"))?;
         let mut pfd = libc::pollfd {
@@ -1176,12 +1179,23 @@ impl VoiceServer {
         if n == 0 {
             return Err("eof".into()); // server 死了
         }
+        self.last_used = Instant::now();
         Ok(line.trim_end().to_string())
+    }
+
+    fn is_idle(&self, now: Instant, ttl: Duration) -> bool {
+        now.saturating_duration_since(self.last_used) >= ttl
     }
 
     fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for VoiceServer {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -1199,19 +1213,73 @@ fn asr_server() -> &'static Mutex<Option<VoiceServer>> {
     S.get_or_init(|| Mutex::new(None))
 }
 
-/// 开机预载（M42e）：daemon 起来就 spawn 两个 --serve，模型在开机尾巴上
-/// 后台加载完，第一次说话即热路径。spawn 即返回，装载在子进程里，不挡环。
-/// 起不来（bin 不在位）就留 None——真调用时还会再试。
-pub fn warm_local_voice() {
-    let mut slot = lock(tts_server());
-    if slot.is_none() {
-        *slot = VoiceServer::spawn(AG_TTS, &["--serve", TTS_WAV]).ok();
-    }
-    drop(slot);
+/// Decide whether local `aginx-asr --serve` (~310 MB RSS) should stay pre-warmed at boot:
+/// only when continuous wake-word mode is active OR no cloud ASR backend is configured.
+/// In PTT mode with cloud ASR available, local ASR stays lazy and spawns on-demand on offline fallback.
+pub fn should_warm_local_asr(
+    cfg: &crate::wake::VoiceConfig,
+    has_cloud_asr: bool,
+    local_asr_installed: bool,
+) -> bool {
+    local_asr_installed && (cfg.mode == crate::wake::VoiceMode::Wake || !has_cloud_asr)
+}
+
+/// Decide whether local `aginx-tts --serve` (~285 MB RSS) should stay pre-warmed at boot:
+/// only when `auto_speak` is explicitly enabled; otherwise lazy-spawn on explicit speak requests.
+pub fn should_warm_local_tts(cfg: &crate::wake::VoiceConfig, local_tts_installed: bool) -> bool {
+    local_tts_installed && cfg.auto_speak
+}
+
+/// Pre-warm local `aginx-asr --serve` in the background (non-blocking).
+pub fn warm_local_asr() {
     let mut slot = lock(asr_server());
     if slot.is_none() {
         *slot = VoiceServer::spawn(AG_ASR, &["--serve"]).ok();
     }
+}
+
+/// Pre-warm local `aginx-tts --serve` in the background (non-blocking).
+pub fn warm_local_tts() {
+    let mut slot = lock(tts_server());
+    if slot.is_none() {
+        *slot = VoiceServer::spawn(AG_TTS, &["--serve", TTS_WAV]).ok();
+    }
+}
+
+/// Immediately terminate any resident `aginx-asr --serve` to reclaim ~310 MB RSS.
+pub fn stop_local_asr() -> bool {
+    let mut slot = lock(asr_server());
+    slot.take().is_some()
+}
+
+/// Immediately terminate any resident `aginx-tts --serve` to reclaim ~285 MB RSS.
+pub fn stop_local_tts() -> bool {
+    let mut slot = lock(tts_server());
+    slot.take().is_some()
+}
+
+fn reap_slot_if_idle(slot: &mut Option<VoiceServer>, now: Instant, ttl: Option<Duration>) -> bool {
+    let Some(ttl) = ttl else {
+        return false;
+    };
+    if slot.as_ref().is_some_and(|s| s.is_idle(now, ttl)) {
+        let _ = slot.take(); // Drop kills & reaps child cleanly
+        return true;
+    }
+    false
+}
+
+/// Reap idle lazy-spawned local ASR/TTS daemons after `ttl` of inactivity.
+/// Passing `None` keeps that daemon resident (e.g. `Wake` mode or `auto_speak = true`).
+/// Returns `(reaped_asr, reaped_tts)`.
+pub fn reap_idle_local_voice(
+    asr_idle_ttl: Option<Duration>,
+    tts_idle_ttl: Option<Duration>,
+) -> (bool, bool) {
+    let now = Instant::now();
+    let reaped_asr = reap_slot_if_idle(&mut lock(asr_server()), now, asr_idle_ttl);
+    let reaped_tts = reap_slot_if_idle(&mut lock(tts_server()), now, tts_idle_ttl);
+    (reaped_asr, reaped_tts)
 }
 
 /// 常驻合成一句到 TTS_WAV。Err = 常驻不可用（调用方落一次性路径）。
@@ -2378,5 +2446,47 @@ mod tests {
         assert!(err.contains("http 401"), "unexpected err: {err}");
         assert!(!err.contains(secret), "secret leaked in error: {err}");
         srv2.join().unwrap();
+    }
+
+    #[test]
+    fn lazy_local_voice_warm_policy_and_idle_reap() {
+        let mut cfg = crate::wake::VoiceConfig::default();
+        cfg.mode = crate::wake::VoiceMode::Ptt;
+        cfg.auto_speak = false;
+
+        // Negative: PTT + cloud ASR + auto_speak=false must NOT pre-warm 596MB daemons at boot
+        assert!(!should_warm_local_asr(&cfg, true, true));
+        assert!(!should_warm_local_tts(&cfg, true));
+
+        // Positive: PTT without cloud ASR warms local ASR as primary; Wake mode always warms ASR
+        assert!(should_warm_local_asr(&cfg, false, true));
+        assert!(!should_warm_local_asr(&cfg, false, false));
+        cfg.mode = crate::wake::VoiceMode::Wake;
+        assert!(should_warm_local_asr(&cfg, true, true));
+
+        // Positive: auto_speak=true warms TTS only when installed
+        cfg.auto_speak = true;
+        assert!(should_warm_local_tts(&cfg, true));
+        assert!(!should_warm_local_tts(&cfg, false));
+
+        // Positive & Negative: VoiceServer idle reap kills expired server and preserves active one
+        let mut slot = Some(VoiceServer::spawn("/bin/cat", &[]).expect("spawn cat"));
+        let created = slot.as_ref().unwrap().last_used;
+        // Negative: None TTL never reaps; before TTL never reaps
+        assert!(!reap_slot_if_idle(&mut slot, created + Duration::from_secs(600), None));
+        assert!(slot.is_some());
+        assert!(!reap_slot_if_idle(
+            &mut slot,
+            created + Duration::from_secs(60),
+            Some(Duration::from_secs(300)),
+        ));
+        assert!(slot.is_some());
+        // Positive: past TTL reaps child and clears slot
+        assert!(reap_slot_if_idle(
+            &mut slot,
+            created + Duration::from_secs(301),
+            Some(Duration::from_secs(300)),
+        ));
+        assert!(slot.is_none());
     }
 }

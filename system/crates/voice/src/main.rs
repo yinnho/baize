@@ -440,12 +440,6 @@ fn daemon() {
             .map(|p| p.devs())
             .unwrap_or_else(|| "none".into())
     );
-    // M42e: 预载常驻嘴耳模型（spawn 即返回，加载在子进程里）——第一次
-    // 说话不再等 ~4s/侧 的装载。
-    if audio::local_voice_ready() {
-        audio::warm_local_voice();
-    }
-
     // #282 开机等网：光标面上「正在联网…」→ internet ok → 问候。
     let mut boot_net = boot_net_arm();
 
@@ -458,7 +452,8 @@ fn daemon() {
     {
         let cfg = voice_cfg_watch.config();
         let chain = audio::CloudAsrConfig::resolve_chain(cfg);
-        let cloud_desc = if chain.is_empty() {
+        let has_cloud = !chain.is_empty();
+        let cloud_desc = if !has_cloud {
             "none".to_string()
         } else {
             chain
@@ -467,15 +462,27 @@ fn daemon() {
                 .collect::<Vec<_>>()
                 .join(" -> ")
         };
+        // 按需预载：仅在 Wake 常驻唤醒 / 无云端 ASR 时预热本地 aginx-asr（~310MB），
+        // 仅在 auto_speak=true 时预热本地 aginx-tts（~285MB）；其余一律按需懒起 + 空闲回收。
+        let warm_asr = audio::should_warm_local_asr(cfg, has_cloud, audio::local_asr_ready());
+        let warm_tts = audio::should_warm_local_tts(cfg, audio::local_tts_ready());
+        if warm_asr {
+            audio::warm_local_asr();
+        }
+        if warm_tts {
+            audio::warm_local_tts();
+        }
         eprintln!(
-            "aginx-voice: wake mode={} wake_words={:?} awake_window={}s auto_speak={} asr_provider={} cloud_asr={} local_asr={}",
+            "aginx-voice: wake mode={} wake_words={:?} awake_window={}s auto_speak={} asr_provider={} cloud_asr={} local_asr={} warm=(asr:{},tts:{})",
             cfg.mode.as_str(),
             cfg.wake_words,
             cfg.awake_window_secs,
             cfg.auto_speak,
             cfg.asr_provider,
             cloud_desc,
-            audio::local_asr_ready()
+            audio::local_asr_ready(),
+            warm_asr,
+            warm_tts
         );
         sync_voice_state(cfg, wake_router.is_awake(Instant::now()), false, false, false);
     }
@@ -497,6 +504,9 @@ fn daemon() {
 
     // 面法B：口令等待的心跳基准（真实流逝喂进状态机，超时由协议判）
     let mut last_tick = Instant::now();
+    // 懒启动的本地 aginx-asr / aginx-tts 空闲 5 分钟后自动回收，避免长期空占 ~596MB 内存。
+    const IDLE_LOCAL_VOICE_TTL: Duration = Duration::from_secs(300);
+    let mut last_reap = Instant::now();
 
     loop {
         // ---- 热重载 /home/ui/voice.toml（用户改唤醒词或切回 PTT 秒级生效）----
@@ -509,9 +519,20 @@ fn daemon() {
                 cfg.wake_aliases,
                 cfg.awake_window_secs
             );
+            let has_cloud = !audio::CloudAsrConfig::resolve_chain(cfg).is_empty();
             if cfg.mode != wake::VoiceMode::Wake {
                 pause_wake_cap(&mut wake_cap, &mut wake_in_speech);
                 wake_router.reset();
+            }
+            if audio::should_warm_local_asr(cfg, has_cloud, audio::local_asr_ready()) {
+                audio::warm_local_asr();
+            } else if audio::stop_local_asr() {
+                eprintln!("aginx-voice: stopped resident aginx-asr (ptt/cloud mode)");
+            }
+            if audio::should_warm_local_tts(cfg, audio::local_tts_ready()) {
+                audio::warm_local_tts();
+            } else if audio::stop_local_tts() {
+                eprintln!("aginx-voice: stopped resident aginx-tts (auto_speak=false)");
             }
             sync_voice_state(
                 cfg,
@@ -520,6 +541,30 @@ fn daemon() {
                 false,
                 false,
             );
+        }
+
+        // ---- 定期回收空闲的懒启动本地 ASR/TTS 进程 ----
+        if last_reap.elapsed() >= Duration::from_secs(30) {
+            last_reap = Instant::now();
+            let cfg = voice_cfg_watch.config();
+            let has_cloud = !audio::CloudAsrConfig::resolve_chain(cfg).is_empty();
+            let asr_ttl = if audio::should_warm_local_asr(cfg, has_cloud, audio::local_asr_ready()) {
+                None
+            } else {
+                Some(IDLE_LOCAL_VOICE_TTL)
+            };
+            let tts_ttl = if audio::should_warm_local_tts(cfg, audio::local_tts_ready()) {
+                None
+            } else {
+                Some(IDLE_LOCAL_VOICE_TTL)
+            };
+            let (reaped_asr, reaped_tts) = audio::reap_idle_local_voice(asr_ttl, tts_ttl);
+            if reaped_asr {
+                eprintln!("aginx-voice: reaped idle local aginx-asr");
+            }
+            if reaped_tts {
+                eprintln!("aginx-voice: reaped idle local aginx-tts");
+            }
         }
 
         // 唤醒窗口过期回收
