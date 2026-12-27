@@ -357,6 +357,15 @@ fn archive_inbound_message(
     msg: &PluginMessage,
 ) -> Option<QueuedReply> {
     let home = home_dir();
+    archive_inbound_message_in(&home, channel_type, root, msg)
+}
+
+fn archive_inbound_message_in(
+    home: &Path,
+    channel_type: &str,
+    root: &Path,
+    msg: &PluginMessage,
+) -> Option<QueuedReply> {
     let thread_id = format!("{channel_type}:{}", msg.sender_id);
     let transport = baize_common::jianmu::transport_for_channel(channel_type);
     let peer_uri = if channel_type == "weixin" {
@@ -366,7 +375,7 @@ fn archive_inbound_message(
     } else {
         format!("{channel_type}://{}/{}", msg.bot_id, msg.sender_id)
     };
-    let jm_profile = baize_common::jianmu::read_profile(&home);
+    let jm_profile = baize_common::jianmu::read_profile(home);
 
     let (contact_mode, sender_label) = if channel_type == "weixin" {
         let mut sender_ids: Vec<String> = std::fs::read_dir(root.join("senders"))
@@ -384,24 +393,24 @@ fn archive_inbound_message(
             .unwrap_or(0);
         let is_primary = acc_idx == 0;
         let m = baize_common::jianmu::effective_weixin_mode(
-            &home,
+            home,
             &jm_profile,
             &msg.sender_id,
             is_primary,
         )
         .to_string();
-        let lbl = baize_common::jianmu::effective_weixin_alias(&home, &msg.sender_id, acc_idx);
+        let lbl = baize_common::jianmu::effective_weixin_alias(home, &msg.sender_id, acc_idx);
         (m, lbl)
     } else {
         let _ = baize_common::jianmu::ensure_channel_chat_meta(
-            &home,
+            home,
             channel_type,
             &msg.bot_id,
             &msg.sender_id,
             &msg.sender_name,
         );
         let m = baize_common::jianmu::effective_channel_mode(
-            &home,
+            home,
             &jm_profile,
             channel_type,
             &msg.sender_id,
@@ -409,7 +418,7 @@ fn archive_inbound_message(
         )
         .to_string();
         let lbl = baize_common::jianmu::effective_channel_alias(
-            &home,
+            home,
             channel_type,
             &msg.sender_id,
             &msg.sender_name,
@@ -437,7 +446,7 @@ fn archive_inbound_message(
         ),
         PluginContent::Image { caption, data, .. } => {
             let saved = data.as_deref().and_then(|b| {
-                baize_common::jianmu::save_chat_image(&home, &thread_id, img_tag, b).ok()
+                baize_common::jianmu::save_chat_image(home, &thread_id, img_tag, b).ok()
             });
             match saved {
                 Some((path, fname)) => {
@@ -474,7 +483,7 @@ fn archive_inbound_message(
             }
         }
         PluginContent::File { filename, data, .. } => {
-            match save_inbound_chat_file(&home, &thread_id, filename, data.as_deref()) {
+            match save_inbound_chat_file(home, &thread_id, filename, data.as_deref()) {
                 Some((path, fname)) => {
                     let sz = data.as_deref().map_or(0, <[u8]>::len) as u64;
                     (
@@ -499,13 +508,51 @@ fn archive_inbound_message(
                 ),
             }
         }
-        PluginContent::Video { .. } => (
-            "（收到视频消息：暂不支持自动下载）".to_string(),
-            "text",
-            None,
-            None,
-            None,
-        ),
+        PluginContent::Video {
+            duration_seconds,
+            caption,
+            data,
+            ..
+        } => {
+            let saved = data.as_deref().and_then(|b| {
+                baize_common::jianmu::save_chat_video(home, &thread_id, img_tag, b).ok()
+            });
+            match saved {
+                Some((path, fname)) => {
+                    let sz = data.as_deref().map_or(0, <[u8]>::len) as u64;
+                    let dur_note = duration_seconds
+                        .filter(|&d| d > 0)
+                        .map(|d| format!("，{d}s"))
+                        .unwrap_or_default();
+                    let cap = caption.as_deref().unwrap_or("").trim();
+                    let prompt = if cap.is_empty() {
+                        format!(
+                            "收到{chan_label}视频 {fname}（{sz} B{dur_note}），已存入建木会话目录 {}",
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "收到{chan_label}视频 {fname}（{sz} B{dur_note}，附言：{cap}），已存入建木会话目录 {}",
+                            path.display()
+                        )
+                    };
+                    (
+                        prompt,
+                        "video",
+                        Some(path.to_string_lossy().to_string()),
+                        Some(fname),
+                        Some(sz),
+                    )
+                }
+                None => (
+                    "（收到视频：下载失败，未能落盘，请重发）".to_string(),
+                    "video",
+                    None,
+                    None,
+                    None,
+                ),
+            }
+        }
         other => (
             format!("（暂不支持的消息类型 {other:?}）"),
             "text",
@@ -516,17 +563,23 @@ fn archive_inbound_message(
     };
 
     let display_text = match inbound_kind {
-        "image" => match &msg.content {
+        "image" if saved_path.is_some() => match &msg.content {
             PluginContent::Image {
                 caption: Some(c), ..
             } if !c.trim().is_empty() => c.clone(),
             _ => String::new(),
         },
-        "file" => String::new(),
+        "video" if saved_path.is_some() => match &msg.content {
+            PluginContent::Video {
+                caption: Some(c), ..
+            } if !c.trim().is_empty() => c.clone(),
+            _ => String::new(),
+        },
+        "file" if saved_path.is_some() => String::new(),
         _ => text.clone(),
     };
     let _ = baize_common::jianmu::append_message(
-        &home,
+        home,
         &baize_common::jianmu::JianmuMessage {
             id: baize_common::jianmu::new_msg_id(),
             thread_id: thread_id.clone(),
@@ -843,6 +896,94 @@ mod tests {
         assert!(merged.contains("连续发来 2 条消息"));
         assert!(merged.contains("1. 图 1"));
         assert!(merged.contains("2. 图 2"));
+    }
+
+    #[test]
+    fn inbound_video_archives_and_respects_direct_vs_proxy_mode() {
+        let home = std::env::temp_dir().join(format!(
+            "baize-ch-vid-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = home.join("channels/weixin");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(root.join("senders/u_direct")).unwrap();
+        std::fs::write(root.join("senders/u_direct/session.json"), "{}").unwrap();
+        baize_common::jianmu::set_weixin_contact(
+            &home,
+            "u_direct",
+            "我的微信",
+            baize_common::jianmu::WX_MODE_DIRECT,
+            "",
+        )
+        .unwrap();
+
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41viddata".to_vec();
+        let msg_ok = PluginMessage {
+            channel_type: "weixin".into(),
+            platform_message_id: "100".into(),
+            sender_id: "u_direct".into(),
+            sender_name: "u_direct".into(),
+            bot_id: String::new(),
+            content: PluginContent::Video {
+                url: String::new(),
+                duration_seconds: Some(9),
+                caption: None,
+                data: Some(mp4.clone()),
+            },
+            timestamp_ms: 1798369000000,
+            is_group: false,
+            thread_id: None,
+            metadata: Default::default(),
+        };
+        // Positive: direct mode archives MP4 into Video/ and MUST suppress auto-reply (None)
+        let queued = archive_inbound_message_in(&home, "weixin", &root, &msg_ok);
+        assert!(queued.is_none(), "direct mode must never queue auto-reply");
+        let msgs = baize_common::jianmu::read_chat_messages(&home, "weixin:u_direct", 10);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].kind, "video");
+        assert!(msgs[0].text.is_empty());
+        let saved = msgs[0].saved_path.as_deref().expect("video saved_path");
+        assert!(saved.contains("/Video/") && saved.ends_with(".mp4"));
+        assert_eq!(std::fs::read(saved).unwrap(), mp4);
+
+        // Negative: CDN download failure (data: None) records honest error notice & still suppresses reply
+        let msg_fail = PluginMessage {
+            content: PluginContent::Video {
+                url: String::new(),
+                duration_seconds: Some(9),
+                caption: None,
+                data: None,
+            },
+            ..msg_ok.clone()
+        };
+        assert!(archive_inbound_message_in(&home, "weixin", &root, &msg_fail).is_none());
+        let msgs2 = baize_common::jianmu::read_chat_messages(&home, "weixin:u_direct", 10);
+        assert_eq!(msgs2.len(), 2);
+        assert_eq!(msgs2[1].kind, "video");
+        assert!(msgs2[1].saved_path.is_none());
+        assert!(msgs2[1].text.contains("下载失败"));
+
+        // Positive: proxy mode archives AND queues reply referencing saved video
+        baize_common::jianmu::set_weixin_contact(
+            &home,
+            "u_proxy",
+            "好友",
+            baize_common::jianmu::WX_MODE_PROXY,
+            "",
+        )
+        .unwrap();
+        let msg_proxy = PluginMessage {
+            sender_id: "u_proxy".into(),
+            ..msg_ok
+        };
+        let queued_p = archive_inbound_message_in(&home, "weixin", &root, &msg_proxy)
+            .expect("proxy mode should queue reply");
+        assert!(queued_p.prompt.contains("视频") && queued_p.prompt.contains(".mp4"));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
 

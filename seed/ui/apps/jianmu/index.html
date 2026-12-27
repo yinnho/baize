@@ -73,6 +73,7 @@
     flex-shrink: 0;
   }
   .ai-pill.green { background: var(--jm-green); }
+  .ai-pill.muted { background: #e5e7eb; color: #64748b; }
   .nav-right { display: flex; align-items: center; justify-content: flex-end; gap: 16px; min-width: 110px; z-index: 2; }
   .nav-back {
     display: flex;
@@ -413,6 +414,64 @@
     background: #dcdcdc;
     border: 1px solid rgba(0, 0, 0, 0.08);
     display: block;
+  }
+  .vid-card {
+    position: relative;
+    width: 380px;
+    height: 490px;
+    border-radius: 16px;
+    overflow: hidden;
+    background: #14171c;
+    border: 1px solid rgba(0, 0, 0, 0.10);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vid-thumb {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .vid-play-btn {
+    position: absolute;
+    width: 112px;
+    height: 112px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.50);
+    border: 3px solid rgba(255, 255, 255, 0.92);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+  .vid-meta-pill {
+    position: absolute;
+    right: 14px;
+    bottom: 14px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.62);
+    color: #ffffff;
+    font-size: 23px;
+    font-weight: 600;
+    pointer-events: none;
+  }
+  .cm-vid-play {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    margin-top: -36px;
+    margin-left: -36px;
+    width: 72px;
+    height: 72px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.52);
+    border: 2.5px solid rgba(255, 255, 255, 0.92);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
   }
   .img-missing {
     width: 380px;
@@ -1062,6 +1121,12 @@
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
     return (n / (1024 * 1024)).toFixed(2) + " MB";
   }
+  function fmtDur(secs) {
+    var s = Math.floor(Number(secs) || 0);
+    if (s <= 0) return "";
+    var m = Math.floor(s / 60), r = s % 60;
+    return m + ":" + (r < 10 ? "0" : "") + r;
+  }
   function fmtTime(ts, shortOnly) {
     if (!ts) return "";
     var d = new Date((ts + 8 * 3600) * 1000);
@@ -1447,6 +1512,10 @@
       pill.textContent = "代聊";
       pill.className = "ai-pill green";
       pill.style.display = "inline-block";
+    } else if (isExternalChannel(t.transport) && t.mode === "direct") {
+      pill.textContent = "直聊";
+      pill.className = "ai-pill muted";
+      pill.style.display = "inline-block";
     } else {
       pill.style.display = "none";
     }
@@ -1485,7 +1554,12 @@
     if (!el) { setTimeout(function () { drainMediaQueue(gen); }, 10); return; }
     var ck = job.path + "@" + (job.dim || 360);
     if (mediaCache[ck]) {
-      el.src = mediaCache[ck];
+      var cached = mediaCache[ck];
+      el.src = typeof cached === "string" ? cached : cached.url;
+      if (job.metaId && cached && cached.dur > 0) {
+        var mb0 = document.getElementById(job.metaId);
+        if (mb0) mb0.textContent = fmtDur(cached.dur);
+      }
       if (job.onDone) job.onDone();
       setTimeout(function () { drainMediaQueue(gen); }, 35);
       return;
@@ -1494,16 +1568,20 @@
       if (gen !== mediaQueueGen) return;
       var targetEl = document.getElementById(job.imgId);
       if (r && r.data_url && targetEl) {
-        mediaCache[ck] = r.data_url;
+        mediaCache[ck] = { url: r.data_url, dur: Number(r.duration_secs) || 0 };
         targetEl.src = r.data_url;
+        if (job.metaId && r.duration_secs > 0) {
+          var mb = document.getElementById(job.metaId);
+          if (mb) mb.textContent = fmtDur(r.duration_secs);
+        }
         if (job.onDone) setTimeout(job.onDone, 30);
       }
       setTimeout(function () { drainMediaQueue(gen); }, 70);
     }).catch(function () { if (gen === mediaQueueGen) setTimeout(function () { drainMediaQueue(gen); }, 70); });
   }
-  function queueLazyImageById(imgId, path, dim, onDone, front) {
+  function queueLazyImageById(imgId, path, dim, onDone, front, metaId) {
     if (!path || !window.baize) return;
-    var job = { imgId: imgId, path: path, dim: dim || 360, onDone: onDone };
+    var job = { imgId: imgId, path: path, dim: dim || 360, onDone: onDone, metaId: metaId || "" };
     if (front) mediaQueue.unshift(job); else mediaQueue.push(job);
   }
   function flushMediaQueue() { if (!mediaQueueActive && mediaQueue.length > 0) drainMediaQueue(mediaQueueGen); }
@@ -1539,7 +1617,7 @@
       for (var i = 0; i < viewMsgs.length; i++) {
         var m = viewMsgs[i];
         // Skip empty text placeholders so blank white bubbles never render
-        if (m.kind !== "image" && m.kind !== "file" && !(m.text || "").trim()) continue;
+        if (m.kind !== "image" && m.kind !== "video" && m.kind !== "file" && !(m.text || "").trim()) continue;
         if (m.ts && (lastShownTs === 0 || (m.ts - lastShownTs) >= 300)) {
           lastShownTs = m.ts;
           parts.push('<div class="time-pill">' + esc(fmtTime(m.ts, false)) + '</div>');
@@ -1554,11 +1632,27 @@
           colHtml += '<div class="img-msg">';
           if (m.file_exists) {
             colHtml += '<img id="' + imgId + '" class="img-thumb" alt="' + fn + '" data-act="img" data-path="' + sp + '" data-name="' + fn + '" />';
-            pendingImgs.push({ id: imgId, path: m.saved_path });
+            pendingImgs.push({ id: imgId, path: m.saved_path, dim: 360, metaId: "" });
             colHtml += '<div class="sub-acts"><span class="act-link green" data-act="save-img" data-path="' + sp + '">保存到相册</span>' +
               (activeThreadId !== "self:baize" ? ('<span class="act-link" data-act="ask-img" data-path="' + sp + '">问白泽</span>') : '') + '</div>';
           } else {
             colHtml += '<div class="img-missing">图片已清理</div>';
+          }
+          colHtml += '</div>';
+        } else if (m.kind === "video" && m.saved_path) {
+          var vidId = "jm_vid_" + i, vmetaId = "jm_vmeta_" + i, vsp = esc(m.saved_path), vfn = esc(m.filename || "微信视频");
+          colHtml += '<div class="img-msg">';
+          if (m.file_exists) {
+            colHtml += '<div class="vid-card" data-act="video" data-path="' + vsp + '" data-name="' + vfn + '">' +
+              '<img id="' + vidId + '" class="vid-thumb" alt="' + vfn + '" />' +
+              '<div class="vid-play-btn"><svg width="46" height="46" viewBox="0 0 24 24" fill="none"><polygon points="8,5 19,12 8,19" fill="#FFFFFF"/></svg></div>' +
+              '<div class="vid-meta-pill" id="' + vmetaId + '">' + esc(fmtSize(m.size) || "视频") + '</div>' +
+              '</div>';
+            pendingImgs.push({ id: vidId, path: m.saved_path, dim: 480, metaId: vmetaId });
+            colHtml += '<div class="sub-acts"><span class="act-link green" data-act="save-img" data-path="' + vsp + '">保存到相册</span>' +
+              '<span class="act-link" data-act="video" data-path="' + vsp + '" data-name="' + vfn + '">播放</span></div>';
+          } else {
+            colHtml += '<div class="img-missing">视频已清理</div>';
           }
           colHtml += '</div>';
         } else if (m.kind === "file" && m.saved_path) {
@@ -1587,10 +1681,10 @@
 
     box.innerHTML = parts.join("");
     for (var p = 0; p < pendingImgs.length; p++) {
-      queueLazyImageById(pendingImgs[p].id, pendingImgs[p].path, 360, scrollBottom ? function () {
+      queueLazyImageById(pendingImgs[p].id, pendingImgs[p].path, pendingImgs[p].dim || 360, scrollBottom ? function () {
         var sc = document.getElementById("msgScroll");
         if (sc) sc.scrollTop = 999999;
-      } : null, true);
+      } : null, true, pendingImgs[p].metaId || "");
     }
     if (scrollBottom) {
       box.scrollTop = 999999;
@@ -1706,20 +1800,22 @@
 
   function renderChatMediaPage() {
     var body = document.getElementById("cmBody");
-    var imgs = chatMediaItems.filter(function (x) { return x.kind === "image"; });
-    var files = chatMediaItems.filter(function (x) { return x.kind !== "image"; });
-    document.getElementById("tabCmImages").textContent = "图片（" + imgs.length + "）";
+    var imgs = chatMediaItems.filter(function (x) { return x.kind === "image" || x.kind === "video"; });
+    var files = chatMediaItems.filter(function (x) { return x.kind !== "image" && x.kind !== "video"; });
+    document.getElementById("tabCmImages").textContent = "图片与视频（" + imgs.length + "）";
     document.getElementById("tabCmFiles").textContent = "文件（" + files.length + "）";
     document.getElementById("tabCmImages").className = chatMediaTab === "image" ? "seg-tab on" : "seg-tab";
     document.getElementById("tabCmFiles").className = chatMediaTab === "file" ? "seg-tab on" : "seg-tab";
     body.innerHTML = "";
     if (chatMediaTab === "image") {
-      if (imgs.length === 0) { body.innerHTML = '<div style="padding:120px 40px;text-align:center;color:#9b9b9b;font-size:28px">本会话暂无图片</div>'; return; }
+      if (imgs.length === 0) { body.innerHTML = '<div style="padding:120px 40px;text-align:center;color:#9b9b9b;font-size:28px">本会话暂无图片或视频</div>'; return; }
       resetMediaQueue();
       var gparts = ['<div class="cm-grid">'];
       for (var i = 0; i < imgs.length; i++) {
-        var it = imgs[i];
-        gparts.push('<div class="cm-tile"><img id="jm_cm_' + i + '" alt="' + esc(it.name) + '" data-cm-act="img" data-path="' + esc(it.path) + '" data-name="' + esc(it.name) + '" /><div class="cm-save-chip" data-cm-act="save-img" data-path="' + esc(it.path) + '">存相册</div></div>');
+        var it = imgs[i], isVid = it.kind === "video";
+        gparts.push('<div class="cm-tile"><img id="jm_cm_' + i + '" alt="' + esc(it.name) + '" data-cm-act="' + (isVid ? "video" : "img") + '" data-path="' + esc(it.path) + '" data-name="' + esc(it.name) + '" />' +
+          (isVid ? '<div class="cm-vid-play"><svg width="32" height="32" viewBox="0 0 24 24" fill="none"><polygon points="8,5 19,12 8,19" fill="#FFFFFF"/></svg></div>' : '') +
+          '<div class="cm-save-chip" data-cm-act="save-img" data-path="' + esc(it.path) + '">存相册</div></div>');
       }
       gparts.push('</div>');
       body.innerHTML = gparts.join("");
@@ -1745,7 +1841,7 @@
     setView("media");
     window.baize.jianmuChatMedia(tid).then(function (r) {
       chatMediaItems = (r && Array.isArray(r.items)) ? r.items : [];
-      if (chatMediaItems.filter(function (x) { return x.kind === "image"; }).length === 0 && chatMediaItems.length > 0) chatMediaTab = "file";
+      if (chatMediaItems.filter(function (x) { return x.kind === "image" || x.kind === "video"; }).length === 0 && chatMediaItems.length > 0) chatMediaTab = "file";
       renderChatMediaPage();
     }).catch(function () { chatMediaItems = []; renderChatMediaPage(); });
   }
@@ -1762,7 +1858,8 @@
     pendingAttach = att;
     var pill = document.getElementById("attachPill");
     if (att) {
-      document.getElementById("attachLabel").textContent = (att.kind === "image" ? "已选照片：" : "已选文件：") + att.name;
+      var lbl = att.kind === "video" ? "已选视频：" : (att.kind === "image" ? "已选照片：" : "已选文件：");
+      document.getElementById("attachLabel").textContent = lbl + att.name;
       pill.className = "attach-pill show";
     } else {
       pill.className = "attach-pill";
@@ -1969,8 +2066,12 @@
       if (items.length === 0) { list.innerHTML = '<div style="padding:56px 20px;text-align:center;color:#9b9b9b;font-size:28px">' + (pickTab === "photos" ? "相册暂无照片" : "文件库暂无文件") + '</div>'; return; }
       var pparts = [];
       for (var i = 0; i < items.length; i++) {
-        var it = items[i], kind = pickTab === "photos" ? "image" : (it.is_image ? "image" : "file");
-        pparts.push('<div class="pick-item" data-pick-path="' + esc(it.path) + '" data-pick-name="' + esc(it.name) + '" data-pick-kind="' + kind + '"><div class="pick-name">' + esc(it.name) + '</div><div class="pick-meta">' + esc(fmtSize(it.size)) + '</div></div>');
+        var it = items[i];
+        var kind = pickTab === "photos"
+          ? (it.kind === "video" ? "video" : "image")
+          : (it.is_video ? "video" : (it.is_image ? "image" : "file"));
+        var meta = (kind === "video" ? "视频 · " : "") + fmtSize(it.size);
+        pparts.push('<div class="pick-item" data-pick-path="' + esc(it.path) + '" data-pick-name="' + esc(it.name) + '" data-pick-kind="' + kind + '"><div class="pick-name">' + esc(it.name) + '</div><div class="pick-meta">' + esc(meta) + '</div></div>');
       }
       list.innerHTML = pparts.join("");
     }).catch(function () {});
@@ -2050,6 +2151,11 @@
     var act = el.getAttribute("data-act") || "", path = el.getAttribute("data-path") || "", name = el.getAttribute("data-name") || "";
     if (act === "quick") sendMessageText(el.getAttribute("data-q") || "", null);
     else if (act === "img" && path) openImagePreview(path, name);
+    else if (act === "video" && path) {
+      if (window.baize && window.baize.playVideo) {
+        window.baize.playVideo(path, name || "微信视频").catch(function (err) { toast("无法播放视频：" + err); });
+      }
+    }
     else if (act === "file" && path) openFilePreview(path, name);
     else if (act === "save-img" && path) {
       el.textContent = "保存中…";
@@ -2065,6 +2171,11 @@
     if (!el) return;
     var act = el.getAttribute("data-cm-act") || "", path = el.getAttribute("data-path") || "", name = el.getAttribute("data-name") || "";
     if (act === "img" && path) openImagePreview(path, name);
+    else if (act === "video" && path) {
+      if (window.baize && window.baize.playVideo) {
+        window.baize.playVideo(path, name || "微信视频").catch(function (err) { toast("无法播放视频：" + err); });
+      }
+    }
     else if (act === "file" && path) openFilePreview(path, name);
     else if (act === "save-img" && path) {
       el.textContent = "…";

@@ -58,8 +58,18 @@ fn content_snippet(content: &PluginContent) -> String {
         }
         PluginContent::File { filename, .. } => format!("file:{filename}"),
         PluginContent::Voice { .. } => "voice".into(),
-        PluginContent::Video { caption, .. } => {
-            format!("vid:{}", caption.as_deref().unwrap_or(""))
+        PluginContent::Video {
+            duration_seconds,
+            caption,
+            data,
+            ..
+        } => {
+            format!(
+                "vid:{}:{}:{}",
+                duration_seconds.unwrap_or(0),
+                data.as_ref().map_or(0, Vec::len),
+                caption.as_deref().unwrap_or("")
+            )
         }
         PluginContent::Location { lat, lon } => format!("loc:{lat}:{lon}"),
         PluginContent::Command { name, args } => format!("cmd:{name}:{}", args.len()),
@@ -228,6 +238,7 @@ async fn poll_loop_inner(
                                     item_type = item.type_.unwrap_or(-1i32 as u32),
                                     has_file = item.file_item.is_some(),
                                     has_image = item.image_item.is_some(),
+                                    has_video = item.video_item.is_some(),
                                     has_text = item.text_item.is_some(),
                                     "Raw WeChat item"
                                 );
@@ -305,21 +316,90 @@ async fn poll_loop_inner(
     }
 }
 
-/// Download a CDN media file, AES-decrypt it, and return raw bytes.
-async fn download_cdn_raw(http: &reqwest::Client, media: &CDNMedia) -> CarrierResult<Vec<u8>> {
+fn looks_like_media(kind: &str, bytes: &[u8]) -> bool {
+    match kind {
+        "video" => {
+            (bytes.len() >= 12 && &bytes[4..8] == b"ftyp")
+                || (bytes.len() >= 4 && bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]))
+                || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI ")
+        }
+        "image" => {
+            (bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF])
+                || (bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]))
+                || (bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")))
+                || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+                || (bytes.len() >= 2 && &bytes[0..2] == b"BM")
+        }
+        _ => false,
+    }
+}
+
+fn resolve_cdn_download_url(media: &CDNMedia) -> CarrierResult<String> {
+    if let Some(full) = media.full_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(full.to_string());
+    }
     let eqp = media
         .encrypt_query_param
         .as_deref()
-        .ok_or_else(|| CarrierError::InvalidInput("No encrypt_query_param".to_string()))?;
-    let aes_key_b64 = media
-        .aes_key
-        .as_deref()
-        .ok_or_else(|| CarrierError::InvalidInput("No aes_key".to_string()))?;
-    let key = crypto::parse_aes_key(aes_key_b64)
-        .ok_or_else(|| CarrierError::Internal("Invalid AES key".to_string()))?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CarrierError::InvalidInput("No full_url or encrypt_query_param".to_string()))?;
+    Ok(crypto::cdn_download_url(eqp))
+}
 
-    let url = crypto::cdn_download_url(eqp);
-    crypto::cdn_download(http, &url, &key).await
+fn decrypt_cdn_payload(
+    raw: Vec<u8>,
+    media: &CDNMedia,
+    alt_aeskey: Option<&str>,
+    media_kind: &str,
+) -> CarrierResult<Vec<u8>> {
+    let media_key_str = media.aes_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let alt_key_str = alt_aeskey.map(str::trim).filter(|s| !s.is_empty());
+
+    let k_media = media_key_str.and_then(crypto::parse_aes_key_any);
+    let k_alt = alt_key_str.and_then(crypto::parse_aes_key_any);
+
+    let mut candidates: Vec<[u8; 16]> = Vec::with_capacity(2);
+    let ordered = if media_kind == "image" {
+        [k_alt, k_media]
+    } else {
+        [k_media, k_alt]
+    };
+    for k in ordered.into_iter().flatten() {
+        if !candidates.contains(&k) {
+            candidates.push(k);
+        }
+    }
+
+    if candidates.is_empty() {
+        if media_key_str.is_some() || alt_key_str.is_some() {
+            return Err(CarrierError::Internal("Invalid AES key".to_string()));
+        }
+        // Unencrypted CDN payload (no key provided or encrypt_type == 0)
+        return Ok(raw);
+    }
+
+    let first = crypto::aes_128_ecb_decrypt(&raw, &candidates[0]);
+    if candidates.len() == 1 || looks_like_media(media_kind, &first) {
+        return Ok(first);
+    }
+    let second = crypto::aes_128_ecb_decrypt(&raw, &candidates[1]);
+    if looks_like_media(media_kind, &second) {
+        return Ok(second);
+    }
+    Ok(first)
+}
+
+/// Download a CDN media file, AES-decrypt it, and return raw bytes.
+async fn download_cdn_raw(
+    http: &reqwest::Client,
+    media: &CDNMedia,
+    alt_aeskey: Option<&str>,
+    media_kind: &str,
+) -> CarrierResult<Vec<u8>> {
+    let url = resolve_cdn_download_url(media)?;
+    let raw = crypto::cdn_download_raw_bytes(http, &url).await?;
+    decrypt_cdn_payload(raw, media, alt_aeskey, media_kind)
 }
 
 async fn process_inbound_message(
@@ -364,8 +444,10 @@ async fn process_inbound_message(
                 ITEM_TYPE_IMAGE => {
                     // Download image bytes for local save. Do NOT embed base64 in
                     // `url` — vision will use a public view_url after save.
-                    let image_data = match item.image_item.as_ref().and_then(|i| i.media.as_ref()) {
-                        Some(media) => match download_cdn_raw(http, media).await {
+                    let img_item = item.image_item.as_ref();
+                    let alt_key = img_item.and_then(|i| i.aeskey.as_deref());
+                    let image_data = match img_item.and_then(|i| i.media.as_ref()) {
+                        Some(media) => match download_cdn_raw(http, media, alt_key, "image").await {
                             Ok(bytes) => Some(bytes),
                             Err(e) => {
                                 warn!(error = %e, "Failed to download WeChat image from CDN");
@@ -405,7 +487,7 @@ async fn process_inbound_message(
                         .unwrap_or_default();
                     info!(filename = %filename, has_media = file_item.and_then(|f| f.media.as_ref()).is_some(), "WeChat file message received");
                     let data = match file_item.and_then(|f| f.media.as_ref()) {
-                        Some(media) => match download_cdn_raw(http, media).await {
+                        Some(media) => match download_cdn_raw(http, media, None, "file").await {
                             Ok(bytes) => {
                                 info!(filename = %filename, size = bytes.len(), "WeChat file downloaded from CDN");
                                 Some(bytes)
@@ -423,15 +505,52 @@ async fn process_inbound_message(
                         data,
                     }
                 }
-                ITEM_TYPE_VIDEO => PluginContent::Video {
-                    url: String::new(),
-                    duration_seconds: item
-                        .video_item
-                        .as_ref()
+                ITEM_TYPE_VIDEO => {
+                    let video_item = item.video_item.as_ref();
+                    let duration_seconds = video_item
                         .and_then(|v| v.play_length)
-                        .map(|d| d as u32),
-                    caption: None,
-                },
+                        .map(|d| d as u32);
+                    let media = video_item.and_then(|v| v.media.as_ref());
+                    let alt_key = video_item.and_then(|v| v.aeskey.as_deref());
+                    info!(
+                        has_media = media.is_some(),
+                        video_size = ?video_item.and_then(|v| v.video_size),
+                        play_length = ?duration_seconds,
+                        has_full_url = media.and_then(|m| m.full_url.as_deref()).map(|s| !s.is_empty()).unwrap_or(false),
+                        has_eqp = media.and_then(|m| m.encrypt_query_param.as_deref()).map(|s| !s.is_empty()).unwrap_or(false),
+                        has_aes_key = media.and_then(|m| m.aes_key.as_deref()).map(|s| !s.is_empty()).unwrap_or(false),
+                        has_alt_key = alt_key.map(|s| !s.is_empty()).unwrap_or(false),
+                        "WeChat video message received"
+                    );
+                    let video_data = match media {
+                        Some(m) => match download_cdn_raw(http, m, alt_key, "video").await {
+                            Ok(bytes) => {
+                                let valid_magic = looks_like_media("video", &bytes);
+                                if valid_magic {
+                                    info!(size = bytes.len(), play_length = ?duration_seconds, "WeChat video downloaded from CDN");
+                                } else {
+                                    let head = hex::encode(&bytes[..bytes.len().min(16)]);
+                                    warn!(size = bytes.len(), head = %head, "WeChat video downloaded but header did not match MP4/WebM magic");
+                                }
+                                Some(bytes)
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "Failed to download WeChat video from CDN");
+                                None
+                            }
+                        },
+                        None => {
+                            warn!("WeChat video item missing media descriptor");
+                            None
+                        }
+                    };
+                    PluginContent::Video {
+                        url: String::new(),
+                        duration_seconds,
+                        caption: None,
+                        data: video_data,
+                    }
+                }
                 _ => {
                     warn!(
                         item_type,
@@ -849,5 +968,75 @@ mod dedup_tests {
         let s = content_snippet(&c);
         assert!(s.starts_with("t"), "{s}");
         assert!(s.contains('4') || s.contains("你好"), "{s}");
+    }
+
+    #[test]
+    fn cdn_url_prefers_full_url_and_rejects_empty() {
+        let with_full = CDNMedia {
+            encrypt_query_param: Some("eqp123".into()),
+            aes_key: None,
+            encrypt_type: None,
+            full_url: Some("https://cdn.example/direct.mp4".into()),
+        };
+        assert_eq!(
+            resolve_cdn_download_url(&with_full).unwrap(),
+            "https://cdn.example/direct.mp4"
+        );
+        let only_eqp = CDNMedia {
+            encrypt_query_param: Some("abc=1".into()),
+            aes_key: None,
+            encrypt_type: None,
+            full_url: None,
+        };
+        assert!(resolve_cdn_download_url(&only_eqp)
+            .unwrap()
+            .contains("encrypted_query_param=abc%3D1"));
+        // Negative: neither full_url nor encrypt_query_param must error
+        let empty = CDNMedia {
+            encrypt_query_param: None,
+            aes_key: None,
+            encrypt_type: None,
+            full_url: None,
+        };
+        assert!(resolve_cdn_download_url(&empty).is_err());
+    }
+
+    #[test]
+    fn cdn_video_decrypt_handles_media_key_hex_fallback_and_rejects_bad_key() {
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41hello_video".to_vec();
+        let real_key = [0x11u8; 16];
+        let wrong_key = [0x22u8; 16];
+        let ct = crypto::aes_128_ecb_encrypt(&mp4, &real_key);
+
+        // Positive 1: standard CDNMedia.aes_key (base64 of hex)
+        let m1 = CDNMedia {
+            encrypt_query_param: Some("p".into()),
+            aes_key: Some(crypto::aes_key_to_media_b64(&real_key)),
+            encrypt_type: Some(1),
+            full_url: None,
+        };
+        assert_eq!(decrypt_cdn_payload(ct.clone(), &m1, None, "video").unwrap(), mp4);
+
+        // Positive 2: media.aes_key mismatches, top-level hex aeskey decrypts to valid MP4 magic
+        let m2 = CDNMedia {
+            encrypt_query_param: Some("p".into()),
+            aes_key: Some(crypto::aes_key_to_media_b64(&wrong_key)),
+            encrypt_type: Some(1),
+            full_url: None,
+        };
+        let alt_hex = crypto::aes_key_hex(&real_key);
+        assert_eq!(
+            decrypt_cdn_payload(ct.clone(), &m2, Some(&alt_hex), "video").unwrap(),
+            mp4
+        );
+
+        // Negative: malformed AES key string must error instead of passing through corrupt ciphertext
+        let bad = CDNMedia {
+            encrypt_query_param: Some("p".into()),
+            aes_key: Some("not-a-valid-key!!!".into()),
+            encrypt_type: Some(1),
+            full_url: None,
+        };
+        assert!(decrypt_cdn_payload(ct, &bad, None, "video").is_err());
     }
 }

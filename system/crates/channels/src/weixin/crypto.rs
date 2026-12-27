@@ -12,12 +12,17 @@ use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyIn
 use base64::Engine;
 use rand::RngCore;
 use reqwest::Client;
+use std::time::Duration;
 
 use crate::vocab::{CarrierError, CarrierResult};
 
 use super::models::CDN_BASE_URL;
 
 type Aes128 = aes::Aes128;
+
+/// Safety cap for inbound CDN media (images, files, videos) so a huge blob cannot OOM Pixel 5.
+pub const MAX_CDN_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+const CDN_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Predict AES-128-ECB ciphertext size with PKCS7 padding.
 pub fn aes_ecb_padded_size(plaintext_size: usize) -> usize {
@@ -140,10 +145,35 @@ pub fn parse_aes_key(aes_key_b64: &str) -> Option<[u8; 16]> {
     }
 }
 
-/// Download and decrypt a file from CDN.
-pub async fn cdn_download(http: &Client, url: &str, key: &[u8; 16]) -> CarrierResult<Vec<u8>> {
+/// Parse a raw 32-char ASCII hex AES-128 key (used by top-level `image_item.aeskey` / `video_item.aeskey`).
+pub fn parse_aes_key_hex(aeskey_hex: &str) -> Option<[u8; 16]> {
+    let s = aeskey_hex.trim();
+    if s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        let mut key = [0u8; 16];
+        hex::decode_to_slice(s, &mut key).ok()?;
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// Parse an AES-128 key in any iLink representation:
+/// - base64(raw 16 bytes)
+/// - base64(32 ASCII hex chars)
+/// - raw 32 ASCII hex chars
+pub fn parse_aes_key_any(raw: &str) -> Option<[u8; 16]> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    parse_aes_key(trimmed).or_else(|| parse_aes_key_hex(trimmed))
+}
+
+/// Download raw bytes from CDN with timeout and safety size cap (without decrypting).
+pub async fn cdn_download_raw_bytes(http: &Client, url: &str) -> CarrierResult<Vec<u8>> {
     let resp = http
         .get(url)
+        .timeout(CDN_DOWNLOAD_TIMEOUT)
         .send()
         .await
         .map_err(|e| CarrierError::Network(format!("CDN download failed: {e}")))?;
@@ -156,12 +186,25 @@ pub async fn cdn_download(http: &Client, url: &str, key: &[u8; 16]) -> CarrierRe
         )));
     }
 
-    let ciphertext = resp
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_CDN_DOWNLOAD_BYTES {
+            return Err(CarrierError::InvalidInput(format!(
+                "CDN media too large: {len} bytes (cap {MAX_CDN_DOWNLOAD_BYTES})"
+            )));
+        }
+    }
+
+    let bytes = resp
         .bytes()
         .await
         .map_err(|e| CarrierError::Network(format!("CDN download read error: {e}")))?;
-
-    Ok(aes_128_ecb_decrypt(&ciphertext, key))
+    if bytes.len() > MAX_CDN_DOWNLOAD_BYTES {
+        return Err(CarrierError::InvalidInput(format!(
+            "CDN media exceeded cap: {} bytes",
+            bytes.len()
+        )));
+    }
+    Ok(bytes.to_vec())
 }
 
 /// Build CDN download URL from encrypt_query_param.

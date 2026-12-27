@@ -789,6 +789,7 @@ impl DitingHost {
                         let prof = baize_common::jianmu::read_profile(home_dir);
                         let preview = match m.kind.as_str() {
                             "image" => "[图片]".to_string(),
+                            "video" => "[视频]".to_string(),
                             "file" => format!("[文件] {}", m.filename.as_deref().unwrap_or("")),
                             _ => m.text.chars().take(28).collect(),
                         };

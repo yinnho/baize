@@ -16,6 +16,7 @@ use baize_common::send_agent_prompt;
 use serde_json::{json, Value};
 
 use crate::media_host::{is_image_filename, list_files, list_photos, resolve_jailed_file};
+use crate::media_player::is_video_filename;
 
 pub const JIANMU_QR_STATE_PATH: &str = "/run/aginx-channels/login.json";
 
@@ -397,6 +398,7 @@ fn thread_preview(home: &Path, tid: &str, fallback: &str) -> (String, u64, usize
     if let Some(m) = jianmu::read_chat_messages(home, tid, 1).pop() {
         let p = match m.kind.as_str() {
             "image" => format!("[图片] {}", m.filename.as_deref().unwrap_or("照片")),
+            "video" => format!("[视频] {}", m.filename.as_deref().unwrap_or("视频")),
             "file" => format!("[文件] {}", m.filename.as_deref().unwrap_or("附件")),
             "voice" => {
                 if m.text.trim().is_empty() {
@@ -1031,11 +1033,13 @@ pub fn jianmu_send_blocking(
         let size = fs::metadata(p).ok().map(|m| m.len());
         let k = match kind_hint {
             Some("image") => "image",
+            Some("video") => "video",
             Some("file") => "file",
             _ if is_image_filename(&orig_name) => "image",
+            _ if is_video_filename(&orig_name) => "video",
             _ => "file",
         };
-        // Archive an isolated copy inside this chat's `{Image,File}/YYYY-MM/` if sending from
+        // Archive an isolated copy inside this chat's `{Image,Video,File}/YYYY-MM/` if sending from
         // `/home/photos`, `/home/files`, or another chat so this chat's "聊天图片与文件" stays
         // self-contained and clearing chat never touches `/home/photos` or `/home/files`.
         let chat_root = jianmu::chat_dir(home, thread_id);
@@ -1047,6 +1051,9 @@ pub fn jianmu_send_blocking(
         } else if let Ok(bytes) = fs::read(p) {
             if k == "image" {
                 jianmu::save_chat_image(home, thread_id, "sent", &bytes)
+                    .unwrap_or_else(|_| (p.clone(), orig_name.clone()))
+            } else if k == "video" {
+                jianmu::save_chat_video(home, thread_id, "sent", &bytes)
                     .unwrap_or_else(|_| (p.clone(), orig_name.clone()))
             } else {
                 jianmu::save_chat_file(home, thread_id, &orig_name, &bytes)
@@ -1083,7 +1090,11 @@ pub fn jianmu_send_blocking(
         let _ = jianmu::append_message(home, &out_msg);
 
         let agent_prompt = if let Some(ref sp) = saved_str {
-            let tag = if msg_kind == "image" { "照片" } else { "文件" };
+            let tag = match msg_kind.as_str() {
+                "image" => "照片",
+                "video" => "视频",
+                _ => "文件",
+            };
             if text.is_empty() {
                 format!("用户在建木中向你发送了本地{tag}：{sp}。请结合路径与文件信息进行查看、分析或询问下一步需要如何处理。")
             } else {
@@ -1144,7 +1155,11 @@ pub fn jianmu_send_blocking(
             return Err("微信 iLink 尚未绑定，请先扫码绑定".into());
         }
         if let Some(ref p) = media_checked {
-            let flag = if msg_kind == "image" { "--image" } else { "--file" };
+            let flag = match msg_kind.as_str() {
+                "image" => "--image",
+                "video" => "--video",
+                _ => "--file",
+            };
             let out = Command::new("/var/bin/aginx-channels")
                 .args(["send", "weixin", uid, flag, &p.to_string_lossy()])
                 .output()
@@ -1574,6 +1589,13 @@ mod tests {
             &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9],
         )
         .unwrap();
+        let (chat_vid, chat_vid_name) = jianmu::save_chat_video(
+            &h,
+            "weixin:u1",
+            "wx",
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41",
+        )
+        .unwrap();
         let (chat_pdf, _) = jianmu::save_chat_file(&h, "weixin:u1", "plan.pdf", b"%PDF-1.7").unwrap();
 
         // Negative: escape outside photos/files/chats MUST fail
@@ -1589,25 +1611,52 @@ mod tests {
         // Positive: preview & media_read work across /home/photos, /home/files, AND /home/jianmu/chats
         assert_eq!(list_files(&h).len(), 1);
         assert_eq!(list_photos(&h).len(), 1);
-        assert_eq!(chat_media_rpc(&h, "weixin:u1")["items"].as_array().unwrap().len(), 2);
+        assert_eq!(chat_media_rpc(&h, "weixin:u1")["items"].as_array().unwrap().len(), 3);
         let prev = preview_file(&h, &file.to_string_lossy()).unwrap();
         assert_eq!(prev["kind"], "text");
         assert_eq!(prev["category"], "credential");
         let img = read_media_data_url(&h, &chat_img.to_string_lossy(), Some(480), false).unwrap();
         assert!(img["data_url"].as_str().unwrap().starts_with("data:image/png;base64,"));
 
-        // Positive: explicit Save-As exports chat media to /home/photos & /home/files
+        // Positive: explicit Save-As exports chat image & video to /home/photos, and file to /home/files
         let exp_p = save_to_photos_rpc(&h, &chat_img.to_string_lossy()).unwrap();
+        let exp_v = save_to_photos_rpc(&h, &chat_vid.to_string_lossy()).unwrap();
         let exp_f = save_to_files_rpc(&h, &chat_pdf.to_string_lossy()).unwrap();
-        assert_eq!(list_photos(&h).len(), 2);
+        assert_eq!(exp_v["name"].as_str().unwrap(), chat_vid_name);
+        let photos_now = list_photos(&h);
+        assert_eq!(photos_now.len(), 3);
+        assert!(photos_now.iter().any(|p| p["kind"] == "video" && p["name"] == chat_vid_name));
         assert_eq!(list_files(&h).len(), 2);
         assert!(Path::new(exp_p["path"].as_str().unwrap()).is_file());
+        assert!(Path::new(exp_v["path"].as_str().unwrap()).is_file());
         assert!(Path::new(exp_f["path"].as_str().unwrap()).is_file());
 
-        // Clearing chat removes chat files, leaves explicitly exported photos/files intact!
+        // Positive: video message preview renders as "[视频] ..."
+        jianmu::append_message(
+            &h,
+            &JianmuMessage {
+                id: "jm_vid_1".into(),
+                thread_id: "weixin:u1".into(),
+                transport: TRANSPORT_WEIXIN_ILINK.into(),
+                peer_uri: "weixin://u1".into(),
+                direction: "in".into(),
+                sender: "好友".into(),
+                ts: 1798369100,
+                kind: "video".into(),
+                text: String::new(),
+                saved_path: Some(chat_vid.to_string_lossy().to_string()),
+                filename: Some(chat_vid_name.clone()),
+                size: Some(24),
+            },
+        )
+        .unwrap();
+        let (vprev, _, _) = thread_preview(&h, "weixin:u1", "");
+        assert!(vprev.starts_with("[视频] "), "{vprev}");
+
+        // Clearing chat removes chat files (incl. Video/), leaves explicitly exported photos/files intact!
         clear_chat_rpc(&h, "weixin:u1").unwrap();
-        assert!(!chat_img.exists() && !chat_pdf.exists());
-        assert_eq!(list_photos(&h).len(), 2);
+        assert!(!chat_img.exists() && !chat_vid.exists() && !chat_pdf.exists());
+        assert_eq!(list_photos(&h).len(), 3);
         assert_eq!(list_files(&h).len(), 2);
 
         delete_jailed_file(&h, &file.to_string_lossy()).unwrap();

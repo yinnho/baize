@@ -165,6 +165,7 @@ pub struct TextItem {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImageItem {
     pub media: Option<CDNMedia>,
+    pub aeskey: Option<String>,
     pub mid_size: Option<u64>,
 }
 
@@ -187,6 +188,8 @@ pub struct FileItem {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VideoItem {
     pub media: Option<CDNMedia>,
+    pub aeskey: Option<String>,
+    pub thumb_media: Option<CDNMedia>,
     pub video_size: Option<u64>,
     pub play_length: Option<u64>,
 }
@@ -197,6 +200,7 @@ pub struct CDNMedia {
     pub encrypt_query_param: Option<String>,
     pub aes_key: Option<String>,
     pub encrypt_type: Option<u32>,
+    pub full_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

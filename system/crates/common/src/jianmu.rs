@@ -12,6 +12,7 @@
 //!         ├── chat.json                # remark alias, mode, pinned, last_read_ts, transport metadata
 //!         ├── messages.jsonl           # per-chat NDJSON message log
 //!         ├── Image/YYYY-MM/           # per-chat received/sent images (NOT auto-dumped to /home/photos)
+//!         ├── Video/YYYY-MM/           # per-chat received/sent videos (NOT auto-dumped to /home/photos)
 //!         ├── File/YYYY-MM/            # per-chat received/sent files  (NOT auto-dumped to /home/files)
 //!         └── Voice/YYYY-MM/           # reserved for voice messages
 //! ```
@@ -60,7 +61,7 @@ pub struct JianmuMessage {
     pub direction: String,
     pub sender: String,
     pub ts: u64,
-    /// `"text"` | `"image"` | `"file"` | `"voice"`
+    /// `"text"` | `"image"` | `"video"` | `"file"` | `"voice"`
     pub kind: String,
     #[serde(default)]
     pub text: String,
@@ -242,10 +243,10 @@ fn default_peer_mode() -> String {
     "agent_proxy".to_string()
 }
 
-/// Metadata for a media item inside a chat's `Image/` or `File/` bucket.
+/// Metadata for a media item inside a chat's `Image/`, `Video/`, or `File/` bucket.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMediaItem {
-    pub kind: String, // "image" | "file"
+    pub kind: String, // "image" | "video" | "file"
     pub name: String,
     pub path: String,
     pub month: String,
@@ -733,7 +734,7 @@ pub fn scan_all_chats_unread_and_latest_external(home: &Path) -> (usize, Option<
     (total, newest_ext)
 }
 
-/// Clear all messages & per-chat cached `Image/` + `File/` + `Voice/` for ONE chat partner.
+/// Clear all messages & per-chat cached `Image/` + `Video/` + `File/` + `Voice/` for ONE chat partner.
 /// NEVER touches `/home/photos/` or `/home/files/` (user's explicitly saved assets stay intact!).
 pub fn clear_chat_history(home: &Path, thread_id: &str) -> Result<(), String> {
     let dir = chat_dir(home, thread_id);
@@ -741,7 +742,7 @@ pub fn clear_chat_history(home: &Path, thread_id: &str) -> Result<(), String> {
         return Ok(());
     }
     let _ = fs::remove_file(dir.join("messages.jsonl"));
-    for sub in ["Image", "File", "Voice"] {
+    for sub in ["Image", "Video", "File", "Voice"] {
         let p = dir.join(sub);
         if p.is_dir() {
             let _ = fs::remove_dir_all(&p);
@@ -818,6 +819,20 @@ fn unique_dest_path(dir: &Path, filename: &str) -> (PathBuf, String) {
     (dir.join(&fallback), fallback)
 }
 
+/// Sniff video container extension from leading magic bytes.
+pub fn detect_video_ext(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        if &bytes[8..10] == b"qt" {
+            return "mov";
+        }
+        return "mp4";
+    }
+    if bytes.len() >= 4 && bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return "webm";
+    }
+    "mp4"
+}
+
 /// Save a chat image into `/home/jianmu/chats/<slug>/Image/<YYYY-MM>/<tag>_<ts>_<seq>.<ext>`.
 /// Does NOT write to `/home/photos/` — user explicitly taps "保存到相册" to export.
 pub fn save_chat_image(
@@ -846,6 +861,37 @@ pub fn save_chat_image(
     let tmp = dir.join(format!(".{filename}.tmp"));
     fs::write(&tmp, bytes).map_err(|e| format!("write chat image tmp: {e}"))?;
     fs::rename(&tmp, &path).map_err(|e| format!("rename chat image: {e}"))?;
+    Ok((path, filename))
+}
+
+/// Save a chat video into `/home/jianmu/chats/<slug>/Video/<YYYY-MM>/<tag>_<ts>_<seq>.<ext>`.
+/// Does NOT write to `/home/photos/` — user explicitly taps "保存到相册" to export.
+pub fn save_chat_video(
+    home: &Path,
+    thread_id: &str,
+    source_tag: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String), String> {
+    if bytes.is_empty() {
+        return Err("empty video data".into());
+    }
+    let ts = now_unix_secs();
+    let month = year_month_cst(ts);
+    let dir = chat_dir(home, thread_id).join("Video").join(month);
+    fs::create_dir_all(&dir).map_err(|e| format!("create chat Video dir: {e}"))?;
+    let ext = detect_video_ext(bytes);
+    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tag: String = source_tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(16)
+        .collect();
+    let tag = if tag.is_empty() { "vid" } else { tag.as_str() };
+    let filename = format!("{tag}_{ts}_{seq}.{ext}");
+    let path = dir.join(&filename);
+    let tmp = dir.join(format!(".{filename}.tmp"));
+    fs::write(&tmp, bytes).map_err(|e| format!("write chat video tmp: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("rename chat video: {e}"))?;
     Ok((path, filename))
 }
 
@@ -898,11 +944,12 @@ pub fn save_system_photo(
     Ok((path, filename))
 }
 
-/// Explicitly export ("保存到相册") a verified source image into `/home/photos/`.
+/// Explicitly export ("保存到相册") a verified source image or video into `/home/photos/`.
+/// Streams via `fs::copy` + atomic rename so multi-MB videos use minimal RAM.
 pub fn copy_to_system_photos(home: &Path, src: &Path) -> Result<(PathBuf, String), String> {
-    let bytes = fs::read(src).map_err(|e| format!("读取原图失败: {e}"))?;
-    if bytes.is_empty() {
-        return Err("图片为空".into());
+    let md = fs::metadata(src).map_err(|e| format!("读取媒体失败: {e}"))?;
+    if !md.is_file() || md.len() == 0 {
+        return Err("媒体文件为空".into());
     }
     let dir = photos_dir(home);
     fs::create_dir_all(&dir).map_err(|e| format!("创建相册目录失败: {e}"))?;
@@ -910,17 +957,37 @@ pub fn copy_to_system_photos(home: &Path, src: &Path) -> Result<(PathBuf, String
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(sanitize_filename)
-        .unwrap_or_else(|| format!("jm_{}.{}", now_unix_secs(), detect_image_ext(&bytes)));
+        .unwrap_or_else(|| {
+            let mut hdr = [0u8; 16];
+            let n = fs::File::open(src)
+                .and_then(|mut f| std::io::Read::read(&mut f, &mut hdr))
+                .unwrap_or(0);
+            let ext = if n >= 8 && &hdr[4..8] == b"ftyp" {
+                detect_video_ext(&hdr[..n])
+            } else {
+                detect_image_ext(&hdr[..n])
+            };
+            format!("jm_{}.{ext}", now_unix_secs())
+        });
     let (dest, final_name) = unique_dest_path(&dir, &raw_name);
     let tmp = dir.join(format!(".{final_name}.tmp"));
-    fs::write(&tmp, &bytes).map_err(|e| format!("写入相册失败: {e}"))?;
-    fs::rename(&tmp, &dest).map_err(|e| format!("保存相册失败: {e}"))?;
+    if let Err(e) = fs::copy(src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入相册失败: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存相册失败: {e}"));
+    }
     Ok((dest, final_name))
 }
 
 /// Explicitly export ("另存到文件") a verified source file into `/home/files/`.
 pub fn copy_to_system_files(home: &Path, src: &Path) -> Result<(PathBuf, String), String> {
-    let bytes = fs::read(src).map_err(|e| format!("读取原文件失败: {e}"))?;
+    let md = fs::metadata(src).map_err(|e| format!("读取原文件失败: {e}"))?;
+    if !md.is_file() {
+        return Err("原文件无效".into());
+    }
     let dir = files_dir(home);
     fs::create_dir_all(&dir).map_err(|e| format!("创建文件目录失败: {e}"))?;
     let raw_name = src
@@ -930,17 +997,23 @@ pub fn copy_to_system_files(home: &Path, src: &Path) -> Result<(PathBuf, String)
         .unwrap_or_else(|| format!("file_{}", now_unix_secs()));
     let (dest, final_name) = unique_dest_path(&dir, &raw_name);
     let tmp = dir.join(format!(".{final_name}.tmp"));
-    fs::write(&tmp, &bytes).map_err(|e| format!("写入文件库失败: {e}"))?;
-    fs::rename(&tmp, &dest).map_err(|e| format!("保存文件失败: {e}"))?;
+    if let Err(e) = fs::copy(src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入文件库失败: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("保存文件失败: {e}"));
+    }
     Ok((dest, final_name))
 }
 
-/// List all images and files archived inside ONE chat's `Image/` and `File/` directories,
-/// newest-first (powers WeChat-style "聊天图片与文件").
+/// List all images, videos, and files archived inside ONE chat's `Image/`, `Video/`, and `File/`
+/// directories, newest-first (powers WeChat-style "聊天图片与文件").
 pub fn list_chat_media(home: &Path, thread_id: &str) -> Vec<ChatMediaItem> {
     let base = chat_dir(home, thread_id);
     let mut out = Vec::new();
-    for (bucket, kind) in [("Image", "image"), ("File", "file")] {
+    for (bucket, kind) in [("Image", "image"), ("Video", "video"), ("File", "file")] {
         let bdir = base.join(bucket);
         let Ok(months) = fs::read_dir(&bdir) else {
             continue;
@@ -1382,6 +1455,14 @@ pub fn classify_file_category(name: &str) -> &'static str {
     {
         return "image";
     }
+    if lower.ends_with(".mp4")
+        || lower.ends_with(".m4v")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mkv")
+    {
+        return "video";
+    }
     if lower.ends_with(".pdf")
         || lower.ends_with(".md")
         || lower.ends_with(".txt")
@@ -1530,11 +1611,20 @@ mod tests {
         assert_eq!(effective_weixin_mode(&h, &p_off, "u1@im.wechat", true), WX_MODE_ASSISTANT);
         assert_eq!(effective_weixin_alias(&h, "u2@im.wechat", 1), "老王");
 
-        // Save chat image & PDF into老王's isolated chat dir — MUST NOT pollute /home/photos or /home/files!
+        // Save chat image, video & PDF into老王's isolated chat dir — MUST NOT pollute /home/photos or /home/files!
         let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
         let (img_p, _) = save_chat_image(&h, "weixin:u2@im.wechat", "wx", &png).unwrap();
         assert!(img_p.starts_with(chat_dir(&h, "weixin:u2@im.wechat").join("Image")));
         assert!(!photos_dir(&h).exists());
+
+        let fake_mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41";
+        let (vid_p, vid_name) =
+            save_chat_video(&h, "weixin:u2@im.wechat", "wx", fake_mp4).unwrap();
+        assert!(vid_name.ends_with(".mp4"));
+        assert!(vid_p.starts_with(chat_dir(&h, "weixin:u2@im.wechat").join("Video")));
+        assert!(!photos_dir(&h).exists());
+        // Negative: empty video payload rejected
+        assert!(save_chat_video(&h, "weixin:u2@im.wechat", "wx", &[]).is_err());
 
         let (pdf_p, pdf_name) =
             save_chat_file(&h, "weixin:u2@im.wechat", "../../plan.pdf", b"%PDF-1.7").unwrap();
@@ -1548,21 +1638,33 @@ mod tests {
         assert_eq!(pdf_name2, "plan_2.pdf");
         assert!(pdf_p2.is_file());
 
-        // Chat media list returns ONLY that partner's files
-        assert_eq!(list_chat_media(&h, "weixin:u2@im.wechat").len(), 3);
+        // Chat media list returns ONLY that partner's files (image + video + 2 pdfs)
+        let listed = list_chat_media(&h, "weixin:u2@im.wechat");
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().any(|x| x.kind == "video" && x.category == "video"));
         assert_eq!(list_chat_media(&h, "weixin:u1@im.wechat").len(), 0);
 
-        // Explicit Save-As copies into /home/photos and /home/files
+        // Explicit Save-As copies into /home/photos (both image and video) and /home/files
         let (exported_img, _) = copy_to_system_photos(&h, &img_p).unwrap();
+        let (exported_vid, exported_vid_name) = copy_to_system_photos(&h, &vid_p).unwrap();
         let (exported_pdf, _) = copy_to_system_files(&h, &pdf_p).unwrap();
         assert!(exported_img.starts_with(photos_dir(&h)) && exported_img.is_file());
+        assert!(exported_vid.starts_with(photos_dir(&h)) && exported_vid_name.ends_with(".mp4"));
+        assert_eq!(fs::read(&exported_vid).unwrap(), fake_mp4);
         assert!(exported_pdf.starts_with(files_dir(&h)) && exported_pdf.is_file());
 
-        // Clearing chat removes chat files, leaves explicitly saved system assets untouched!
+        // Negative: empty source file cannot be exported to photos
+        let empty_p = h.join("empty.mp4");
+        fs::write(&empty_p, b"").unwrap();
+        assert!(copy_to_system_photos(&h, &empty_p).is_err());
+
+        // Clearing chat removes chat files (incl. Video/), leaves explicitly saved system assets untouched!
         clear_chat_history(&h, "weixin:u2@im.wechat").unwrap();
         assert!(!img_p.exists());
+        assert!(!vid_p.exists());
         assert!(!pdf_p.exists());
         assert!(exported_img.is_file());
+        assert!(exported_vid.is_file());
         assert!(exported_pdf.is_file());
 
         let _ = fs::remove_dir_all(&h);

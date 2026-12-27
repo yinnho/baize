@@ -66,6 +66,8 @@ pub enum PluginContent {
         url: String,
         duration_seconds: Option<u32>,
         caption: Option<String>,
+        #[serde(default)]
+        data: Option<Vec<u8>>,
     },
     Location {
         lat: f64,
