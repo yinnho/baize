@@ -26,6 +26,7 @@ mod font;
 mod gfx;
 mod ppm_tool;
 mod tui_render;
+mod ime_icons;
 mod ime_ui;
 mod input;
 mod jianmu_host;
@@ -37,6 +38,7 @@ mod phone_ui;
 mod pinyin;
 mod pty;
 mod recorder;
+mod safe_shell;
 mod term;
 mod ui_config;
 

@@ -359,9 +359,8 @@ fn top_word_for_key(
     best_word.map(|w| (w, best_score))
 }
 
-/// Enumerate syllable chains of length `1..=MAX_PHRASE_SYLS` starting at byte `start`.
+/// Enumerate syllable chains of length `1..=MAX_PHRASE_SYLS` starting at byte `cur_pos`.
 fn collect_chains(
-    start: usize,
     adj: &[Vec<SylEdge>],
     cur_syls: &mut Vec<String>,
     cur_pos: usize,
@@ -380,7 +379,7 @@ fn collect_chains(
             continue;
         }
         cur_syls.push(edge.syl.clone());
-        collect_chains(start, adj, cur_syls, edge.end, edge.full, out);
+        collect_chains(adj, cur_syls, edge.end, edge.full, out);
         cur_syls.pop();
     }
 }
@@ -438,7 +437,7 @@ fn decode_candidates(buf: &str, d: &Dict, user: &UserLexicon) -> (String, Vec<Ca
     // Also capture exact phrase matches starting at byte 0 for rich candidate diversity
     let mut start_chains: Vec<(usize, Vec<String>, bool)> = Vec::new();
     let mut tmp = Vec::new();
-    collect_chains(0, &adj, &mut tmp, 0, true, &mut start_chains);
+    collect_chains(&adj, &mut tmp, 0, true, &mut start_chains);
 
     for i in 0..clean_len {
         let Some(prev) = dp[i].clone() else {
@@ -449,7 +448,7 @@ fn decode_candidates(buf: &str, d: &Dict, user: &UserLexicon) -> (String, Vec<Ca
         } else {
             let mut c = Vec::new();
             let mut t = Vec::new();
-            collect_chains(i, &adj, &mut t, i, true, &mut c);
+            collect_chains(&adj, &mut t, i, true, &mut c);
             c
         };
         for (end, syls, all_full) in chains {

@@ -889,40 +889,36 @@ pub fn play_notify_chime() {
         };
         let rate = dev.audio.rate.max(16_000) as usize;
         let chans = dev.audio.playback_channels.max(1) as usize;
-        let dup_mono = dev.quirks.playback_dup_mono;
         let dur_ms = 180usize;
         let total_frames = rate * dur_ms / 1000;
-        let mut pcm = Vec::with_capacity(total_frames * chans * 2);
-        let split = total_frames * 45 / 100;
-        for i in 0..total_frames {
-            let t = i as f32 / rate as f32;
-            let (freq, local_pos, local_len) = if i < split {
-                (880.0f32, i as f32, split as f32)
-            } else {
-                (1174.66f32, (i - split) as f32, (total_frames - split) as f32)
-            };
-            // Smooth raised-cosine attack + exponential decay for gentle glass-chime timbre
-            let env = (local_pos / (rate as f32 * 0.008)).min(1.0)
-                * (-3.8f32 * (local_pos / local_len.max(1.0))).exp();
-            let s = (2.0 * std::f32::consts::PI * freq * t).sin() * env * 9000.0;
-            let sample = (s.clamp(-32767.0, 32767.0)) as i16;
-            let bytes = sample.to_le_bytes();
-            if dup_mono || chans == 1 {
+        let expected_len = (total_frames * chans * 2) as u64;
+        let raw_path = "/tmp/aginx-jianmu-chime.raw";
+        let cached_ok = fs::metadata(raw_path).is_ok_and(|m| m.len() == expected_len);
+        if !cached_ok {
+            let mut pcm = Vec::with_capacity(expected_len as usize);
+            let split = total_frames * 45 / 100;
+            for i in 0..total_frames {
+                let t = i as f32 / rate as f32;
+                let (freq, local_pos, local_len) = if i < split {
+                    (880.0f32, i as f32, split as f32)
+                } else {
+                    (1174.66f32, (i - split) as f32, (total_frames - split) as f32)
+                };
+                // Smooth raised-cosine attack + exponential decay for gentle glass-chime timbre
+                let env = (local_pos / (rate as f32 * 0.008)).min(1.0)
+                    * (-3.8f32 * (local_pos / local_len.max(1.0))).exp();
+                let s = (2.0 * std::f32::consts::PI * freq * t).sin() * env * 9000.0;
+                let sample = (s.clamp(-32767.0, 32767.0)) as i16;
+                let bytes = sample.to_le_bytes();
                 for _ in 0..chans {
                     pcm.extend_from_slice(&bytes);
                 }
-            } else {
-                pcm.extend_from_slice(&bytes);
-                for _ in 1..chans {
-                    pcm.extend_from_slice(&bytes);
-                }
+            }
+            if fs::write(raw_path, &pcm).is_err() {
+                return;
             }
         }
-        let raw_path = "/tmp/aginx-jianmu-chime.raw";
-        if fs::write(raw_path, &pcm).is_err() {
-            return;
-        }
-        let vol = dev.audio.volume_min.max(55).min(80).to_string();
+        let vol = dev.audio.volume_min.clamp(55, 72).to_string();
         let _ = Command::new("/bin/snd-play")
             .args([
                 dev.audio.playback_pcm.as_str(),
