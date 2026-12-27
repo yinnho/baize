@@ -2052,9 +2052,14 @@ static const char *g_jpeg_out;
  * the kernel's ~19-packet pool). */
 static int g_forever;
 static volatile sig_atomic_t g_stop;
+static volatile sig_atomic_t g_af_retrigger;
+static volatile sig_atomic_t g_snap_req;
 static uint32_t g_aspect_w, g_aspect_h;
 static uint32_t g_preview_w;
 static int g_vf_window = 8;
+static int g_mirror;
+static int g_quiet;
+static const char *g_capture_out;
 /* M49a 刀C video-call feed: --yuv-out mirrors the published frame as raw
  * yuv420p on stdout for the venc consumer (aginx-video stream-cam), one
  * write() per frame — pipe backpressure is the pacing. fd 1 is dup'd to
@@ -2076,6 +2081,16 @@ static void on_stop(int sig)
 {
     (void)sig;
     g_stop = 1;
+}
+static void on_af_trigger(int sig)
+{
+    (void)sig;
+    g_af_retrigger = 1;
+}
+static void on_snap_req(int sig)
+{
+    (void)sig;
+    g_snap_req = 1;
 }
 /* --frames N: queue N requests back-to-back before START (burst). Each
  * frame gets its own pixel buffer + fence; fences are waited in order
@@ -2982,11 +2997,38 @@ static void yuv_out_frame(const uint8_t *rgb, uint32_t ow, uint32_t oh)
     }
 }
 
-static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
-                      uint32_t stride, const char *raw_path)
+static void hflip_rgb24(uint8_t *buf, uint32_t w, uint32_t h)
+{
+    for (uint32_t y = 0; y < h; y++) {
+        uint8_t *row = buf + (size_t)y * w * 3;
+        for (uint32_t x = 0; x < w / 2; x++) {
+            uint8_t *a = row + (size_t)x * 3;
+            uint8_t *b = row + (size_t)(w - 1 - x) * 3;
+            uint8_t t0 = a[0], t1 = a[1], t2 = a[2];
+            a[0] = b[0]; a[1] = b[1]; a[2] = b[2];
+            b[0] = t0; b[1] = t1; b[2] = t2;
+        }
+    }
+}
+
+static void hflip_rgb565(uint16_t *buf, uint32_t w, uint32_t h)
+{
+    for (uint32_t y = 0; y < h; y++) {
+        uint16_t *row = buf + (size_t)y * w;
+        for (uint32_t x = 0; x < w / 2; x++) {
+            uint16_t t = row[x];
+            row[x] = row[w - 1 - x];
+            row[w - 1 - x] = t;
+        }
+    }
+}
+
+static void dump_jpeg_ex(const uint8_t *rdi, uint32_t w, uint32_t h,
+                         uint32_t stride, const char *raw_path, int is_snap,
+                         double snap_gain, double snap_dgain)
 {
     char def[512];
-    const char *path = g_jpeg_out;
+    const char *path = (is_snap && g_capture_out) ? g_capture_out : g_jpeg_out;
     if (!path) {
         snprintf(def, sizeof def, "%s", raw_path);
         char *dot = strrchr(def, '.');
@@ -2999,10 +3041,7 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
 
     /* full frame by default; --aspect (with --rot) center-crops to the
      * display aspect in sensor orientation, --preview scales the output.
-     * First receipt geometry: term's eye box is 1080x1456 (0.7418); the
-     * sensor landscape 2016x1136 rotated 90 gives 1136x2016 (0.5635) —
-     * too narrow — so crop sensor-side to 1530x1136 (1456/1080 reciprocal)
-     * and the rotated output is 1136x1530, aspect-exact. */
+     * On is_snap (--capture-out + SIGUSR2), keep FULL native sensor resolution! */
     uint32_t x0 = 0, y0 = 0, cw = w, ch = h;
     if (g_aspect_w && g_aspect_h &&
         (g_rot == 90 || g_rot == 270)) {
@@ -3013,18 +3052,13 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
             if (cw > w) cw = w;
             if (cw & 1) cw--;
             x0 = (w - cw) / 2;
-            /* Bayer phase: an odd x0 flips every crop column's parity, so
-             * the site classifier reads G sites as R/B and the R/B mix as G
-             * -> gray-world boosts the wrong channel (green tint, seen on
-             * device 2026-09-05: wb g=1.78 on a neutral scene). Keep x0 on
-             * the sensor's even grid. */
             if (x0 & 1) x0--;
         } else if (sa < ta) {
             ch = (uint32_t)((double)w / ta + 0.5);
             if (ch > h) ch = h;
             if (ch & 1) ch--;
             y0 = (h - ch) / 2;
-            if (y0 & 1) y0--;   /* same Bayer-phase rule as x0 */
+            if (y0 & 1) y0--;
         }
     }
     uint8_t lin[256], gam[256], disp[256];
@@ -3032,18 +3066,9 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
     cp_lut_gamma(gam, g_gamma);
     cp_lut_compose(lin, gam, disp);
 
-    /* gray in the LINEAR domain — stats and WB live here (the crop region:
-     * viewfinder AEC meters what the user sees) */
     uint8_t *g = malloc((size_t)cw * ch);
     if (!g) { fprintf(stderr, "jpeg: no mem for gray\n"); return; }
     double t0 = mono();
-    /* M47⑤e: the CDM mapping reads UNCACHED (~27 ns/B — the byte-wise LUT
-     * walk over the 2.3 MB crop measured 64 ms, 70% of the frame budget,
-     * 2026-09-05). memcpy the crop into a cached staging buffer first
-     * (burst reads), then extract at RAM speed. Row start = byte group
-     * x0/4; cp_raw10_gray gets the sub-group remainder as its x0.
-     * M47⑤i: both halves of this (staging memcpy + LUT walk) fan out over
-     * g_vf_threads row ranges. */
     uint8_t *stage = NULL;
     const uint8_t *src = rdi;
     uint32_t sstride = stride, sx0 = x0, sy0 = y0;
@@ -3071,27 +3096,16 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
     uint32_t fw = (g_rot == 90 || g_rot == 270) ? ch : cw;
     uint32_t fh = (g_rot == 90 || g_rot == 270) ? cw : ch;
     uint32_t ow = fw, oh = fh;
-    if (g_preview_w && ow > g_preview_w) {
+    if (!is_snap && g_preview_w && ow > g_preview_w) {
         oh = (uint32_t)((double)oh * g_preview_w / ow + 0.5);
         ow = g_preview_w;
     }
-    if (g_yuv_out) {
-        /* H264 4:2:0 chroma needs even dims (yuv420p halves them) */
+    if (g_yuv_out && !is_snap) {
         ow &= ~1u;
         oh &= ~1u;
     }
-    /* M47⑤e: decide the JPEG throttle UP FRONT — a display-only frame then
-     * needs neither the encode buffer nor the RGB888 plane (the debayer
-     * pass emits 565 only), roughly halving its cost. First frame always
-     * encodes (g_last_jpeg_t==0). */
-    int want_jpeg = !(g_jpeg_every_ms && g_last_jpeg_t > 0 &&
+    int want_jpeg = is_snap || !(g_jpeg_every_ms && g_last_jpeg_t > 0 &&
                       mono() - g_last_jpeg_t < (double)g_jpeg_every_ms / 1000.0);
-    /* M47⑤k: every per-frame plane below is a CACHED grow-only static
-     * (single-threaded caller). Fresh 2 MB mallocs each frame meant
-     * mmap/munmap churn — ~500 zero-fill page faults per buffer under
-     * musl mallocng — measured as the bulk of the first ⑤k post-pass
-     * cost on device 2026-09-05 (post 29 ms with passes worth ~10).
-     * Never freed; geometry changes just grow them. */
     static uint8_t *plane_out, *plane_rgb, *plane_scr;
     static uint16_t *plane5, *plane5f;
     static size_t plane_out_cap, plane_rgb_cap, plane_scr_cap, plane5_cap,
@@ -3114,11 +3128,6 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
     if (g_jpeg_color) {
         float wb[3] = { g_wb_r, g_wb_g, g_wb_b };
         if (g_wb_auto) {
-            /* M47⑤j: quad means (dark-floor gated, emissive soft-weighted)
-             * -> bayes CT search on Google's imx363 curve -> EMA the CT
-             * (libcamera law) -> gains + CCM as pure functions of the
-             * smoothed CT. Legacy --no-ccm keeps the gray-world gain law
-             * (cp_wb_gains_gray), unsmoothed. */
             double means[3];
             if (g_tone_on)
                 memset(g_hist, 0, sizeof g_hist);
@@ -3131,11 +3140,12 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
             } else {
                 cp_wb_gains_gray(means, wb);
             }
-            printf("wb: auto r=%.2f g=%.2f b=%.2f ct=%.0fK%s\n",
-                   wb[0], wb[1], wb[2],
-                   g_ccm ? g_ct_smooth.ct : 0.0,
-                   g_ccm ? (g_ct_smooth.primed ? "" : " (unprimed)")
-                         : (ct_raw > 0 ? " (gray)" : ""));
+            if (!g_quiet || is_snap)
+                printf("wb: auto r=%.2f g=%.2f b=%.2f ct=%.0fK%s\n",
+                       wb[0], wb[1], wb[2],
+                       g_ccm ? g_ct_smooth.ct : 0.0,
+                       g_ccm ? (g_ct_smooth.primed ? "" : " (unprimed)")
+                             : (ct_raw > 0 ? " (gray)" : ""));
         } else {
             yavg = cp_yavg(g, (size_t)cw * ch);
         }
@@ -3145,10 +3155,6 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
             cp_ccm_for_ct(g_ct_smooth.ct, ccm);
             ccm_p = ccm;
         }
-        /* M47⑤k tone: quantile stretch + manual contrast composed onto the
-         * gamma LUT (RPi contrast law, campix.h) — the histogram rode the WB
-         * measure above; the composed LUT replaces gam at rot_init. Neutral
-         * stays neutral: one curve for all channels. */
         struct cp_tone tone;
         const uint8_t *lutp = gam;
         if (g_tone_on) {
@@ -3157,41 +3163,26 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
             lutp = tone.lut;
         }
         double t2 = mono();
-        /* RGB888 plane on encode frames AND on post-pass frames — the ⑤k
-         * denoise/sharpen run on the packed RGB888; a display-only frame
-         * with the look off still reads nothing but the 565 (M47⑤e).
-         * Sharpen is a stills-only pass (see the post block below), so it
-         * only forces the post-pack path on the frames that run it. */
-        int post565 = g_raw_out[0] && (g_nr_on || (g_sharp_s > 0.0 && want_jpeg));
-        /* g_yuv_out: the RGB888 plane every frame — the video feed ignores
-         * the JPEG throttle (want_jpeg) and reads the same `final` buffer */
-        int want_rgb = want_jpeg || post565 || g_yuv_out;
+        int emit_raw = !is_snap && g_raw_out[0];
+        int post565 = emit_raw && (g_nr_on || (g_sharp_s > 0.0 && want_jpeg));
+        int want_rgb = want_jpeg || post565 || (!is_snap && g_yuv_out);
         if (want_rgb && need3 > plane_rgb_cap) {
             free(plane_rgb);
             plane_rgb = malloc(need3);
             plane_rgb_cap = plane_rgb ? need3 : 0;
         }
         uint8_t *rgb = want_rgb ? plane_rgb : NULL;
-        if (g_raw_out[0] && (size_t)ow * oh > plane5_cap) {
+        if (emit_raw && (size_t)ow * oh > plane5_cap) {
             free(plane5);
             plane5 = malloc((size_t)ow * oh * 2);
             plane5_cap = plane5 ? (size_t)ow * oh : 0;
         }
-        uint16_t *px5 = g_raw_out[0] ? plane5 : NULL;
-        if ((want_rgb && !rgb) || (g_raw_out[0] && !px5)) {
+        uint16_t *px5 = emit_raw ? plane5 : NULL;
+        if ((want_rgb && !rgb) || (emit_raw && !px5)) {
             fprintf(stderr, "jpeg: no mem for rgb/565\n");
             free(g);
             return;
         }
-        /* ⑤v fold (default): debayer at native res, rotate, area-average and
-         * apply the color transform all in ONE pass — the linear-domain
-         * integer mean runs BEFORE the xform (one cp_apply_xform per OUTPUT
-         * pixel), killing the full-res 565 plane's DDR round-trip and the
-         * 1.9M full-res xform applications that made the ⑤o two-stage
-         * chain cost ~56 ms/frame (the ⑤u 可怜感 receipt). Bin law is
-         * cp_box's exactly (same floor/ceil spans, same (s+cnt/2)/cnt mean)
-         * — the √area noise cut is unchanged; campix_test pins identity ==
-         * the one-stage walk bit-exact. */
         if (g_fold) {
             struct fold_job fj = { .g = g, .out = rgb, .o565 = px5 };
             if (!cp_fold_init(&fj.F, cw, ch, wb, ccm_p, lutp, g_rot, ow, oh)) {
@@ -3204,117 +3195,85 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
             run_rows(fold_rows, &fj, oh, g_vf_threads);
             cp_fold_free(&fj.F);
             free(g);
-        } else
-        /* ⑤o two-stage geometry (--fold 0): debayer at NATIVE resolution
-         * (scale-1 centroid map = the exact pixel lattice, so the
-         * bilinear-in-Bayer reconstruction runs on true neighbors — no
-         * point-sampling), then the area-average box down to the preview
-         * dims. The old single scaled walk point-sampled the bayer, which
-         * keeps every bit of per-pixel sensor noise in the 0.7 MP preview
-         * (no √area averaging ever happens) — the 颗粒 receipt,
-         * 2026-09-06. The 565 pack rides the box pass now; on post-pass
-         * frames the ⑤k re-pack overwrites px5 after denoise, same as
-         * before. */
-        {
-        if ((size_t)fw * fh > plane5f_cap) {
-            free(plane5f);
-            plane5f = malloc((size_t)fw * fh * 2);
-            plane5f_cap = plane5f ? (size_t)fw * fh : 0;
-        }
-        if (!plane5f) {
-            fprintf(stderr, "jpeg: no mem for full-res 565\n");
+        } else {
+            if ((size_t)fw * fh > plane5f_cap) {
+                free(plane5f);
+                plane5f = malloc((size_t)fw * fh * 2);
+                plane5f_cap = plane5f ? (size_t)fw * fh : 0;
+            }
+            if (!plane5f) {
+                fprintf(stderr, "jpeg: no mem for full-res 565\n");
+                free(g);
+                return;
+            }
+            struct rot_job rj = { .g = g, .out = NULL, .out565 = plane5f };
+            if (!cp_rot_init(&rj.R, cw, ch, wb, ccm_p, lutp, g_rot, fw, fh)) {
+                fprintf(stderr, "jpeg: rot_init failed\n");
+                free(g);
+                return;
+            }
+            if (g_sat > 0.0)
+                rj.R.xf.sat = (int)(g_sat * 256.0 + 0.5);
+            run_rows(debayer_rows, &rj, fh, g_vf_threads);
+            cp_rot_free(&rj.R);
             free(g);
-            return;
-        }
-        struct rot_job rj = { .g = g, .out = NULL, .out565 = plane5f };
-        if (!cp_rot_init(&rj.R, cw, ch, wb, ccm_p, lutp, g_rot, fw, fh)) {
-            fprintf(stderr, "jpeg: rot_init failed\n");
-            free(g);
-            return;
-        }
-        if (g_sat > 0.0)
-            rj.R.xf.sat = (int)(g_sat * 256.0 + 0.5);
-        run_rows(debayer_rows, &rj, fh, g_vf_threads);
-        cp_rot_free(&rj.R);
-        free(g);
-        struct cp_box bx;
-        if (!cp_box_init(&bx, fw, fh, ow, oh)) {
-            fprintf(stderr, "jpeg: box init failed\n");
-            return;
-        }
-        struct box_job bj = {
-            .B = &bx,
-            .src = plane5f,
-            .o5 = px5,
-            .o8 = rgb,
-        };
-        run_rows(box_rows, &bj, oh, g_vf_threads);
-        cp_box_free(&bx);
+            struct cp_box bx;
+            if (!cp_box_init(&bx, fw, fh, ow, oh)) {
+                fprintf(stderr, "jpeg: box init failed\n");
+                return;
+            }
+            struct box_job bj = { .B = &bx, .src = plane5f, .o5 = px5, .o8 = rgb };
+            run_rows(box_rows, &bj, oh, g_vf_threads);
+            cp_box_free(&bx);
         }
         double t3 = mono();
-        /* M47⑤k post-pass on the packed display frame: temporal denoise
-         * (banded, frame_ant state carries across frames) then out-of-place
-         * sharpen; 565 re-packs AFTER so the raw file and the JPEG carry
-         * one look. `final` is what downstream consumes (scratch when
-         * sharpened, rgb otherwise — rgb NULL only on display-only frames
-         * with the whole look off). */
         uint8_t *scratch = NULL;
-        const uint8_t *final = rgb;
-        if (rgb && g_nr_on) {
+        uint8_t *final_mut = rgb;
+        if (rgb && is_snap) {
+            /* Full-resolution still capture: dedicated spatial hqdn3d (no temporal ghosting,
+             * never clobbers the live preview's temporal NR state!) */
+            static struct cp_nr s_nr;
+            static int s_nr_ready;
+            if (!s_nr_ready || s_nr.w != ow || s_nr.h != oh) {
+                if (s_nr_ready) cp_nr_free(&s_nr);
+                s_nr_ready = cp_nr_init(&s_nr, ow, oh, 4.0, 3.0, 0.0, 0.0);
+            }
+            if (s_nr_ready) {
+                double nf = cp_noise_factor(snap_gain, snap_dgain);
+                if (nf > 4.0) nf = 4.0;
+                cp_nr_adapt(&s_nr, 4.0 * nf, 3.0 * nf);
+                cp_nr_frame(&s_nr, rgb);
+            }
+        } else if (rgb && g_nr_on) {
             if (!g_nr_ready || g_nr.w != ow || g_nr.h != oh) {
                 if (g_nr_ready)
-                    cp_nr_free(&g_nr); /* geometry moved: state is dead */
+                    cp_nr_free(&g_nr);
                 g_nr_ready = cp_nr_init(&g_nr, ow, oh, g_nr_s[0], g_nr_s[1],
                                         g_nr_s[2], g_nr_s[3]);
-                g_nr_nf = 0.0;      /* fresh tables: force the first adapt */
+                g_nr_nf = 0.0;
             }
             if (g_nr_ready) {
-                /* ⑤m: re-knee the SPATIAL tables when the AEC moved the
-                 * noise floor (cp_nr_adapt / sdn semantics). send_sensor_req
-                 * mirrors the applied rung gains into g_gain/g_dgain, so
-                 * this tracks the sensor's actual state with a window-frame
-                 * lag — irrelevant for a slow trend. Cap at 4: past that
-                 * the knee starts eating real edges (deep-dark smearing).
-                 */
-                double nf = cp_noise_factor(g_gain, g_dgain);
+                double nf = cp_noise_factor(snap_gain, snap_dgain);
                 if (nf > 4.0)
                     nf = 4.0;
                 if (nf != g_nr_nf) {
                     g_nr_nf = nf;
                     cp_nr_adapt(&g_nr, g_nr_s[0] * nf, g_nr_s[1] * nf);
                 }
-                cp_nr_prime(&g_nr, rgb); /* first frame only */
+                cp_nr_prime(&g_nr, rgb);
                 if (g_nr_s[0] > 0.0)
-                    cp_nr_frame(&g_nr, rgb); /* spatial: whole-plane law */
+                    cp_nr_frame(&g_nr, rgb);
                 else {
                     struct nr_job nj = { .n = &g_nr, .rgb = rgb };
                     run_rows(nr_rows, &nj, oh, g_vf_threads);
                 }
             }
         }
-        /* the 565 re-pack rides the sharpen band walk when it runs (each
-         * band packs its own output rows — no separate full-frame pass);
-         * otherwise (NR-only look, or sharpen OOM) it is its own banded
-         * pass. Either way it is never the old single-threaded full-frame
-         * walk (2026-09-05 device: post 29 ms was malloc churn + that
-         * walk).
-         *
-         * Sharpen runs on STILL frames only (want_jpeg): the live 565
-         * frame gets a 1.5x bilinear upscale in term (⑤l), and
-         * sharpening BEFORE that upscale is half-eaten by the stretch —
-         * while its ~8 ms/frame scalar cost was 40% of the whole chain
-         * budget (2026-09-05 device: post 19 = NR 6.5 + sharpen+pack
-         * 12.5; -O3/A76 tuning bought nothing, the loops are stride-3
-         * interleaved + LUT-gather and do not vectorize). Stills keep the
-         * FULL look — sharpen folds into their band walk and the JPEG
-         * carries it; the live view rides NR + tone + saturation. */
         int packed = 0;
-        int sq8 = (int)(g_sharp_s * 256.0 + 0.5); /* 0.001 rounds to 0: off */
+        int sq8 = (int)(g_sharp_s * 256.0 + 0.5);
         if (rgb && want_jpeg && sq8 > 0) {
-            /* ⑤l: sharpen parameters track the noise floor (RPi
-             * cp_sharp_adapt) — a dark frame must not sharpen its grain */
             int thr = g_sharp_thr, lim = g_sharp_lim;
-            cp_sharp_adapt(cp_noise_factor(g_gain, g_dgain), &sq8, &thr, &lim);
+            cp_sharp_adapt(cp_noise_factor(snap_gain, snap_dgain), &sq8, &thr, &lim);
             if (need3 > plane_scr_cap) {
                 free(plane_scr);
                 plane_scr = malloc(need3);
@@ -3324,63 +3283,63 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
             if (scratch) {
                 struct sharp_job sj = {
                     .src = rgb, .dst = scratch, .w = ow, .h = oh,
-                    .s = sq8,
-                    .t = thr, .l = lim,
-                    .p5 = (post565 && px5) ? px5 : NULL,
+                    .s = sq8, .t = thr, .l = lim,
+                    .p5 = (!g_mirror && post565 && px5) ? px5 : NULL,
                 };
                 run_rows(sharp_rows, &sj, oh, g_vf_threads);
-                final = scratch;
+                final_mut = scratch;
                 packed = sj.p5 != NULL;
             }
         }
-        if (post565 && px5 && final && !packed) {
-            struct pack_job pj = { .src = final, .dst = px5, .w = ow };
+        if (g_mirror) {
+            if (final_mut) hflip_rgb24(final_mut, ow, oh);
+            if (px5 && !post565) hflip_rgb565(px5, ow, oh);
+        }
+        if (post565 && px5 && final_mut && !packed) {
+            struct pack_job pj = { .src = final_mut, .dst = px5, .w = ow };
             run_rows(pack_rows, &pj, oh, g_vf_threads);
         }
+        const uint8_t *final = final_mut;
         double t3b = mono();
-        chain_ms[5] += t3b - t3;
-        /* M47⑤c: the display frame rides the raw file every pass; JPEG is
-         * a throttled side product when --jpeg-every-ms is set (QR reads
-         * it at 2 Hz). First frame always encodes (g_last_jpeg_t==0). */
+        if (!is_snap) chain_ms[5] += t3b - t3;
         if (px5)
             dump_raw565(px5, ow, oh);
         double t4 = mono();
-        chain_ms[0] += t1 - t0;
-        chain_ms[1] += t2 - t1;
-        chain_ms[2] += t3 - t2;
-        chain_ms[3] += t4 - t3b;
-        chain_n++;
-        /* M49a 刀C: feed the pipe BEFORE the JPEG-only early return — the
-         * video consumer gets every frame regardless of the JPEG throttle */
-        if (g_yuv_out && final)
+        if (!is_snap) {
+            chain_ms[0] += t1 - t0;
+            chain_ms[1] += t2 - t1;
+            chain_ms[2] += t3 - t2;
+            chain_ms[3] += t4 - t3b;
+            chain_n++;
+        }
+        if (!is_snap && g_yuv_out && final)
             yuv_out_frame(final, ow, oh);
         if (!want_jpeg) {
-            printf("yavg: %.1f (linear, bl=%d gamma=%.2f rot=%d)\n",
-                   yavg, g_bl, g_gamma, g_rot);
+            if (!g_quiet)
+                printf("yavg: %.1f (linear, bl=%d gamma=%.2f rot=%d)\n",
+                       yavg, g_bl, g_gamma, g_rot);
             return;
         }
-        n = jpeg_encode_rgb24(final, (int)ow, (int)oh, (int)ow * 3, g_jpeg_q,
+        int q_use = is_snap ? (g_jpeg_q < 92 ? 92 : g_jpeg_q) : g_jpeg_q;
+        n = jpeg_encode_rgb24(final, (int)ow, (int)oh, (int)ow * 3, q_use,
                               out, cap);
-        g_last_jpeg_t = mono();
-        chain_ms[4] += mono() - t4;
-        enc_n++;
+        if (!is_snap) {
+            g_last_jpeg_t = mono();
+            chain_ms[4] += mono() - t4;
+            enc_n++;
+        }
     } else {
         yavg = cp_yavg(g, (size_t)cw * ch);
-        /* g is already linear (extracted through `lin`): only `gam` rides
-         * here — `disp` would subtract the black level twice */
         for (size_t i = 0; i < (size_t)cw * ch; i++)
             g[i] = gam[g[i]];
         n = jpeg_encode_gray8(g, (int)cw, (int)ch, (int)cw, g_jpeg_q,
                               out, (size_t)cw * ch + 65536);
         free(g);
     }
-    /* linear-domain luminance: the number M47③'s AEC drives at ~65 (AEC_TGT) */
-    printf("yavg: %.1f (linear, bl=%d gamma=%.2f rot=%d)\n",
-           yavg, g_bl, g_gamma, g_rot);
+    if (!g_quiet || is_snap)
+        printf("yavg: %.1f (linear, bl=%d gamma=%.2f rot=%d)\n",
+               yavg, g_bl, g_gamma, g_rot);
     if (n < 0) { fprintf(stderr, "jpeg: encode overflow\n"); return; }
-    /* atomic publish: tmp + rename(2). The old O_TRUNC write raced every
-     * mtime-polling reader (term's eye view, and M47④'s resident loop
-     * would hit it ~10x/s). */
     char tmp[560];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -3397,9 +3356,18 @@ static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
     clock_gettime(CLOCK_MONOTONIC, &b);
     double t = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
     if (bad) { fprintf(stderr, "jpeg: write failed\n"); return; }
-    printf("jpeg: %ux%u %s q%d -> %zd B (%.2f bpp) in %.3f s -> %s\n",
-           ow, oh, g_jpeg_color ? "color" : "gray", g_jpeg_q, n,
-           (double)n * 8 / ((double)ow * oh), t, path);
+    if (!g_quiet || is_snap)
+        printf("%s: %ux%u %s q%d -> %zd B (%.2f bpp) in %.3f s -> %s\n",
+               is_snap ? "capture" : "jpeg",
+               ow, oh, g_jpeg_color ? "color" : "gray",
+               is_snap ? (g_jpeg_q < 92 ? 92 : g_jpeg_q) : g_jpeg_q,
+               n, (double)n * 8 / ((double)ow * oh), t, path);
+}
+
+static void dump_jpeg(const uint8_t *rdi, uint32_t w, uint32_t h,
+                      uint32_t stride, const char *raw_path)
+{
+    dump_jpeg_ex(rdi, w, h, stride, raw_path, 0, g_gain, g_dgain);
 }
 
 /* numbered output path for frame `frameno` of `total` (suffix -<n>
@@ -3659,9 +3627,9 @@ static void fill_out_io(struct cam_buf_io_cfg *io, uint32_t buf_handle,
     io->fence = (int32_t)fence;
     io->direction = CAM_BUF_OUTPUT;
     io->subsample_pattern = 1;
-    io->subsample_period = 1;
+    io->subsample_period = 0;
     io->framedrop_pattern = 1;
-    io->framedrop_period = 1;
+    io->framedrop_period = 0;
     if (g_pixraw) {
         /* RAW_DUMP tap: single plane, 2 B/px, upstream of the YUV chain */
         io->mem_handle[0] = (int32_t)buf_handle;
@@ -3834,14 +3802,11 @@ static int g_ois_fd = -1;      /* teardown closes it (state + cam_vaf ref) */
  * --af-grace adds a grace window) and freezes it while measuring — the
  * contrast metric would otherwise read an exposure walk as a focus move. */
 #define AF_SCAN_SKIP 2
-#define AF_SCAN_MEAS 2
-#define AF_SCAN_NCOARSE 16
-#define AF_SCAN_NFINE 9
-/* phase 3 stability gate: rung unchanged this many frames. A ladder step
- * lands `window` frames after its write, so > window catches in-flight
- * steps; 8 frames (~0.5 s at viewfinder pace) also rides out the trim
- * dither around the target. */
-#define AF_AEC_STABLE 8
+#define AF_SCAN_MEAS 1
+#define AF_SCAN_NCOARSE 12
+#define AF_SCAN_NFINE 7
+/* phase 3 stability gate: rung unchanged this many frames. */
+#define AF_AEC_STABLE 6
 struct af_scan_st {
     int phase;      /* 3=aec-wait 1=coarse 2=fine 0=done/idle */
     int step;       /* index within the phase */
@@ -3853,7 +3818,57 @@ struct af_scan_st {
     double base;    /* coarse step-0 mean (drift sanity line) */
     int last_rung;  /* aec rung one frame back (phase 3 stability watch) */
     int stable;     /* consecutive frames holding that rung */
+    double lock_sharp; /* locked focus sharpness for CAF scene-change watch */
+    double lock_y;     /* locked brightness for CAF scene-change watch */
+    int caf_drift;     /* consecutive drifted samples */
+    int caf_ticks;     /* locked frame counter */
 };
+
+/* Background async encoder for --forever mode: decouples 50-80ms JPEG/NR
+ * encoding from the 33ms Qualcomm cam_req_mgr hardware ring loop so SOF
+ * scheduling never stalls and AEC/AF run at native 30fps without congestion! */
+struct async_enc {
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int started;
+    int busy;
+    int quit;
+    int is_snap;
+    uint8_t *raw;
+    size_t raw_len;
+    uint32_t w, h, stride;
+    const char *out_path;
+    double gain, dgain;
+};
+
+static void *async_enc_worker(void *arg)
+{
+    struct async_enc *e = arg;
+    for (;;) {
+        pthread_mutex_lock(&e->mu);
+        while (!e->busy && !e->quit)
+            pthread_cond_wait(&e->cv, &e->mu);
+        if (e->quit && !e->busy) {
+            pthread_mutex_unlock(&e->mu);
+            break;
+        }
+        int snap = e->is_snap;
+        double gn = e->gain, dgn = e->dgain;
+        pthread_mutex_unlock(&e->mu);
+
+        dump_jpeg_ex(e->raw, e->w, e->h, e->stride, e->out_path, snap, gn, dgn);
+
+        pthread_mutex_lock(&e->mu);
+        e->busy = 0;
+        if (e->quit) {
+            pthread_mutex_unlock(&e->mu);
+            break;
+        }
+        pthread_mutex_unlock(&e->mu);
+    }
+    return NULL;
+}
 static int g_af_scan;
 static int g_af_hold;         /* --af-grace: grace frames before the sweep */
 static struct af_scan_st g_afs;
@@ -3937,6 +3952,8 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
         ring = 1;
         signal(SIGTERM, on_stop);
         signal(SIGINT, on_stop);
+        signal(SIGUSR1, on_af_trigger);
+        signal(SIGUSR2, on_snap_req);
         /* big-core residency: floor cpu6/cpu7 at their capped max (idle
          * cores park at 300-800 MHz and a 20 ms burst finishes inside the
          * ramp window otherwise) and confine the whole process — chain,
@@ -4464,16 +4481,14 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
     /* #227: OIS subdev vendor INIT FIRST — stock HAL order (ois before
      * actuator at camera open). The fd is held to teardown: closing runs
      * cam_ois_shutdown, resetting the very state the A/B is testing. */
-    if (g_ois) {
+    /* Only slot 0 (rear main IMX363) has the LC898129 OIS/VCM actuator;
+     * never touch actuator/OIS on slot 1 (uw) or slot 2 (front)! */
+    if (slot == 0 && g_ois) {
         if (run_ois_init(video_fd, kmsg, &kt,
                          g_af_addr ? g_af_addr : 0x76, &g_ois_fd) != 0)
             fprintf(stderr, "ois: INIT failed — see kmsg above\n");
     }
-    /* #227: in-stream AF write — power_up ran on this CONFIG (sensor
-     * rails up, LC898129 core alive); the actuator INIT adds cam_vaf and
-     * pushes the regs while the bus is quiet (pre-STREAMON, HAL order).
-     * fd held to teardown: closing drops cam_vaf and the lens parks. */
-    if (g_af_nregs > 0 || g_af_nrd > 0) {
+    if (slot == 0 && (g_af_nregs > 0 || g_af_nrd > 0)) {
         if (run_af_probe(video_fd, kmsg, &kt, g_af_addr, g_af_regs,
                          g_af_nregs, 0, 0, -1, slot, 0,
                          &g_af_act_fd, g_af_rd, g_af_nrd,
@@ -4685,7 +4700,7 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
          * RDI Error STATUS_1=0x4, frame 2 zero). Observed/fixed 2026-09-01. */
         hfr.port[0].subsample_period = 0;
         hfr.port[0].framedrop_pattern = 1;
-        hfr.port[0].framedrop_period = 1;
+        hfr.port[0].framedrop_period = 0;
         bl += blob_add(blob + bl, CAM_ISP_GENERIC_BLOB_TYPE_HFR_CONFIG,
                        &hfr, sizeof(hfr));
         struct cam_isp_sensor_config_blob dim;
@@ -4886,6 +4901,26 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
     int frames_ok = 0, frames_empty = 0;
     int timeouts = 0; /* M47④: consecutive fence timeouts under --forever */
     double fps_t0 = mono();
+    struct async_enc aenc;
+    memset(&aenc, 0, sizeof(aenc));
+    if (ring && g_forever && !g_yuv_out && g_jpeg_q > 0) {
+        aenc.raw = malloc((size_t)pixbuf_len);
+        if (aenc.raw) {
+            aenc.raw_len = (size_t)pixbuf_len;
+            aenc.w = width;
+            aenc.h = height;
+            aenc.stride = stride;
+            aenc.out_path = out_path;
+            pthread_mutex_init(&aenc.mu, NULL);
+            pthread_cond_init(&aenc.cv, NULL);
+            if (pthread_create(&aenc.th, NULL, async_enc_worker, &aenc) == 0)
+                aenc.started = 1;
+            else {
+                free(aenc.raw);
+                aenc.raw = NULL;
+            }
+        }
+    }
     for (int fi = 0; fi < nframes; fi++) {
         int slot = fi % window;
         /* resident: SIGTERM (or a wait that straddled one) leaves through
@@ -4895,8 +4930,9 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
             rc = 0;
             goto out;
         }
-        printf("[t=%.3f] waiting for frame %d/%d (fence %d, slot %d, %d ms)...\n",
-               mono(), fi + 1, nframes, sync_obj[slot], slot, wait_ms);
+        if (!g_quiet)
+            printf("[t=%.3f] waiting for frame %d/%d (fence %d, slot %d, %d ms)...\n",
+                   mono(), fi + 1, nframes, sync_obj[slot], slot, wait_ms);
         struct cam_sync_wait sw;
         memset(&sw, 0, sizeof(sw));
         sw.sync_obj = (int32_t)sync_obj[slot];
@@ -4906,14 +4942,13 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
         sarg.size = sizeof(sw);
         sarg.ioctl_ptr = (uint64_t)(uintptr_t)&sw;
         int wrc = ioctl(sync_fd, VIDIOC_CAM_CONTROL, &sarg);
-        /* cam_sync_wait reports its own status through sarg.result even
-         * when the ioctl returns 0 (observed: rc=0, result=-110 ETIMEDOUT
-         * together with CAM_ERR "timed out for sync obj" in dmesg). */
         int32_t wres = (int32_t)sarg.result;
-        printf("[t=%.3f] SYNC_WAIT[%d] rc=%d result=%d (%s)\n", mono(), fi + 1, wrc, wres,
-            wrc ? strerror(errno)
-                : (wres ? "timed out" : "signaled"));
-        kt = stream_kmsg(kmsg, kt);
+        if (!g_quiet || wrc < 0 || wres < 0)
+            printf("[t=%.3f] SYNC_WAIT[%d] rc=%d result=%d (%s)\n", mono(), fi + 1, wrc, wres,
+                wrc ? strerror(errno)
+                    : (wres ? "timed out" : "signaled"));
+        if (!g_quiet || wrc < 0 || wres < 0)
+            kt = stream_kmsg(kmsg, kt);
         if (wrc < 0 || wres < 0) {
             /* resident: a timed-out fence is retried on the SAME slot (the
              * request may still land); three in a row means the pipeline
@@ -4973,16 +5008,24 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
             fps_t0 = mono();
         }
 
-        /* #227 --af-scan: frame-paced contrast AF. Phase 3 first (only
-         * with --aec): hold at the INIT code while the ladder settles —
-         * start when the rung has held AF_AEC_STABLE frames AND the
-         * --af-grace grace window is past; step 0 IS the INIT code, so the
-         * sweep just starts measuring. Then: fr counts frames since the
-         * step's write; SKIP are settle, MEAS accumulate the step's
-         * sharpness. On the last measured frame the verdict prints and the
-         * NEXT code goes out — it takes effect under the following SKIP
-         * frames, so every MEAS window sees a settled lens. */
-        if (g_af_scan && g_afs.phase == 3) {
+        /* #227 --af-scan + CAF + SIGUSR1 tap-to-refocus (slot 0 only) */
+        if (g_af_scan && g_af_act_fd >= 0 && g_af_retrigger) {
+            g_af_retrigger = 0;
+            if (af_scan_move(g_af_act_session, g_af_act_hdl, video_fd, 0) == 0) {
+                g_afs.phase = 1;
+                g_afs.step = 0;
+                g_afs.fr = 0;
+                g_afs.acc = 0.0;
+                g_afs.nacc = 0;
+                g_afs.best = 0.0;
+                g_afs.best_code = 0;
+                g_afs.base = 0.0;
+                g_afs.caf_drift = 0;
+                af_state_write("scan\n");
+                printf("af: tap-to-focus triggered\n");
+            }
+        }
+        if (g_af_scan && g_af_act_fd >= 0 && g_afs.phase == 3) {
             if (aec.rung != g_afs.last_rung) {
                 g_afs.last_rung = aec.rung;
                 g_afs.stable = 0;
@@ -4990,16 +5033,21 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                 g_afs.stable++;
             }
             g_afs.fr++;
-            if (g_afs.fr > g_af_hold && g_afs.stable >= AF_AEC_STABLE) {
-                printf("af: scan start (aec rung %d, held %d frames)\n",
-                       aec.rung, g_afs.fr);
+            /* Never lock AF onto a black/covered lens (yavg < 4.0) */
+            if (g_afs.fr > g_af_hold && g_afs.stable >= AF_AEC_STABLE &&
+                (!g_aec || aec.last_y >= 4.0)) {
+                printf("af: scan start (aec rung %d yavg %.1f, held %d frames)\n",
+                       aec.rung, aec.last_y, g_afs.fr);
+                af_state_write("scan\n");
                 g_afs.phase = 1;
                 g_afs.step = 0;
                 g_afs.fr = 0;
                 g_afs.acc = 0.0;
                 g_afs.nacc = 0;
+                g_afs.best = 0.0;
+                g_afs.best_code = 0;
             }
-        } else if (g_af_scan && g_afs.phase) {
+        } else if (g_af_scan && g_af_act_fd >= 0 && g_afs.phase) {
             double s = frame_sharp(pix_map[slot], width, height, stride);
             g_afs.fr++;
             if (g_afs.fr > AF_SCAN_SKIP && g_afs.fr <= AF_SCAN_SKIP + AF_SCAN_MEAS) {
@@ -5010,9 +5058,10 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                 double v = g_afs.acc / (g_afs.nacc ? g_afs.nacc : 1);
                 int code = af_scan_code(g_afs.phase, g_afs.step,
                                         g_afs.best_code);
-                printf("af: scan %s step %2d code=0x%03x sharp=%.2f%s\n",
-                       g_afs.phase == 1 ? "coarse" : "fine  ", g_afs.step,
-                       code, v, v > g_afs.best ? " <" : "");
+                if (!g_quiet)
+                    printf("af: scan %s step %2d code=0x%03x sharp=%.2f%s\n",
+                           g_afs.phase == 1 ? "coarse" : "fine  ", g_afs.step,
+                           code, v, v > g_afs.best ? " <" : "");
                 if (g_afs.phase == 1 && g_afs.step == 0)
                     g_afs.base = v;
                 if (v > g_afs.best) {
@@ -5026,12 +5075,9 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                 if (g_afs.phase == 1 && g_afs.step >= AF_SCAN_NCOARSE) {
                     g_afs.phase = 2;
                     g_afs.step = 0;
-                    printf("af: scan coarse peak 0x%03x (%.2f) — fine pass\n",
-                           g_afs.best_code, g_afs.best);
-                    /* the else-if below is skipped on this transition, so
-                     * issue the first fine move here — without it fine
-                     * step 0 measured the stale coarse-end code (0x3fc)
-                     * while printing the planned fine code */
+                    if (!g_quiet)
+                        printf("af: scan coarse peak 0x%03x (%.2f) — fine pass\n",
+                               g_afs.best_code, g_afs.best);
                     if (af_scan_move(g_af_act_session, g_af_act_hdl,
                                      video_fd,
                                      (uint16_t)af_scan_code(g_afs.phase,
@@ -5054,12 +5100,16 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                                g_afs.base > 0.01
                                    ? 100.0 * (g_afs.best / g_afs.base - 1.0)
                                    : 0.0);
+                        g_afs.lock_sharp = g_afs.best;
+                        g_afs.lock_y = aec.last_y;
+                        g_afs.caf_drift = 0;
+                        g_afs.caf_ticks = 0;
                     } else {
                         af_state_write("fail\n");
                         fprintf(stderr, "af: final move to 0x%03x failed\n",
                                 g_afs.best_code);
                     }
-                    g_afs.phase = 0;   /* tail frames ride the best code */
+                    g_afs.phase = 0;
                 } else if (af_scan_move(g_af_act_session, g_af_act_hdl,
                                         video_fd,
                                         (uint16_t)af_scan_code(g_afs.phase,
@@ -5068,6 +5118,37 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                     fprintf(stderr, "af: scan move failed — scan aborted\n");
                     af_state_write("fail\n");
                     g_afs.phase = 0;
+                }
+            }
+        } else if (g_af_scan && g_af_act_fd >= 0 && g_afs.phase == 0 && g_forever) {
+            /* CAF: monitor scene sharpness/brightness every 4 frames and
+             * automatically re-focus when aimed at a new subject/distance */
+            if ((++g_afs.caf_ticks & 3) == 0 && (!g_aec || aec.last_y >= 4.0)) {
+                double cs = frame_sharp(pix_map[slot], width, height, stride);
+                int s_drop = g_afs.lock_sharp > 0.5 &&
+                             (cs < g_afs.lock_sharp * 0.68 || cs > g_afs.lock_sharp * 1.65);
+                int y_jump = fabs(aec.last_y - g_afs.lock_y) >
+                             (g_afs.lock_y * 0.45 + 10.0);
+                if (s_drop || y_jump) {
+                    g_afs.caf_drift++;
+                    if (g_afs.caf_drift >= 5) {
+                        printf("af: CAF scene shift (sharp %.2f->%.2f, y %.1f->%.1f) — refocusing\n",
+                               g_afs.lock_sharp, cs, g_afs.lock_y, aec.last_y);
+                        if (af_scan_move(g_af_act_session, g_af_act_hdl, video_fd, 0) == 0) {
+                            g_afs.phase = 3;
+                            g_afs.fr = g_af_hold;
+                            g_afs.stable = 0;
+                            g_afs.last_rung = aec.rung;
+                            g_afs.best = 0.0;
+                            g_afs.best_code = 0;
+                            g_afs.caf_drift = 0;
+                            af_state_write("scan\n");
+                        } else {
+                            g_afs.caf_drift = 0;
+                        }
+                    }
+                } else {
+                    g_afs.caf_drift = 0;
                 }
             }
         }
@@ -5096,9 +5177,10 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                     else if (fi == window + 7) upd_rung = 5;
                 } else if (ring) {
                     int nr = aec_step(&aec, y, fi, window);
-                    printf("aec: frame %d yavg %.1f rung %d trim %.2f%s\n",
-                           fi + 1, y, aec.rung, aec.trim,
-                           nr >= 0 ? " (stepped)" : "");
+                    if (!g_quiet || nr >= 0)
+                        printf("aec: frame %d yavg %.1f rung %d trim %.2f%s\n",
+                               fi + 1, y, aec.rung, aec.trim,
+                               nr >= 0 ? " (stepped)" : "");
                     if (nr >= 0) {
                         upd_rung = nr;
                         upd_trim = aec.trim;
@@ -5157,15 +5239,32 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
         }
 
         if (ring && g_forever) {
-            /* resident viewfinder: crop+rotate+scale+encode, then atomic
-             * tmp+rename publish (the voice side mtime-polls eye.jpg — a
-             * torn read would decode a half-written JPEG). The slot stays
-             * ours until this pass returns — the recycle below hands it
-             * back to the pipeline only after extract, its last reader,
-             * is done. First 3 frames are stats only (AEC bracketing
-             * from aec.state). */
-            if (fi >= 3 && g_jpeg_q > 0)
-                dump_jpeg(pix_map[slot], width, height, stride, out_path);
+            if ((fi >= 3 || g_snap_req) && g_jpeg_q > 0) {
+                if (aenc.started) {
+                    int snap = g_snap_req ? 1 : 0;
+                    int due = snap || g_raw_out[0] || !g_jpeg_every_ms ||
+                              g_last_jpeg_t == 0.0 ||
+                              (mono() - g_last_jpeg_t) >= (double)g_jpeg_every_ms / 1000.0;
+                    if (due) {
+                        pthread_mutex_lock(&aenc.mu);
+                        if (!aenc.busy) {
+                            memcpy(aenc.raw, pix_map[slot], (size_t)pixbuf_len);
+                            aenc.is_snap = snap;
+                            aenc.gain = g_gain;
+                            aenc.dgain = g_dgain;
+                            aenc.busy = 1;
+                            if (snap) g_snap_req = 0;
+                            pthread_cond_signal(&aenc.cv);
+                        }
+                        pthread_mutex_unlock(&aenc.mu);
+                    }
+                } else {
+                    int snap = g_snap_req ? 1 : 0;
+                    if (snap) g_snap_req = 0;
+                    dump_jpeg_ex(pix_map[slot], width, height, stride, out_path,
+                                 snap, g_gain, g_dgain);
+                }
+            }
         } else if (ring && !g_probe_op7) {
             /* spill the frame to disk and move on — the encode pass runs
              * after the burst (0.17 s/frame would stall this loop past the
@@ -5381,6 +5480,19 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
     goto out;
 
 out:
+    /* teardown: join async encoder first so no thread touches static/raw bufs */
+    if (aenc.started) {
+        pthread_mutex_lock(&aenc.mu);
+        aenc.quit = 1;
+        pthread_cond_signal(&aenc.cv);
+        pthread_mutex_unlock(&aenc.mu);
+        pthread_join(aenc.th, NULL);
+        pthread_mutex_destroy(&aenc.mu);
+        pthread_cond_destroy(&aenc.cv);
+        aenc.started = 0;
+    }
+    free(aenc.raw);
+    aenc.raw = NULL;
     /* teardown: streamoff -> stop (isp, csiphy, sensor) -> unlink -> release
      * -> destroy session. Best effort; the kernel also tears down on close. */
     printf("== teardown ==\n");
@@ -5946,16 +6058,14 @@ static int af_scan_move(uint32_t session, uint32_t act_hdl, int video_fd,
 
 static int af_scan_code(int phase, int step, int peak)
 {
-    if (phase == 1)
-        return step * 68;
-    /* fine: 9 samples across a 64-code span centred on the coarse peak —
-     * but never let the span clamp at a rail: peak=0 spent 5 of 9 steps
-     * re-measuring code 0 (2026-09-10 far-scene trace). Slide the whole
-     * window inside [0, 0x3ff] so every step grades a distinct code. */
-    int lo = peak - 32;
+    if (phase == 1) {
+        int c = step * 92;
+        return c > 0x3ff ? 0x3ff : c;
+    }
+    int lo = peak - 36;
     if (lo < 0) lo = 0;
-    if (lo > 0x3ff - 64) lo = 0x3ff - 64;
-    int c = lo + step * 8;
+    if (lo > 0x3ff - 72) lo = 0x3ff - 72;
+    int c = lo + step * 12;
     if (c > 0x3ff) c = 0x3ff;
     return c;
 }
@@ -6259,6 +6369,12 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--jpeg-out") == 0 && i + 1 < argc)
             g_jpeg_out = argv[++i];
+        else if (strcmp(argv[i], "--capture-out") == 0 && i + 1 < argc)
+            g_capture_out = argv[++i];
+        else if (strcmp(argv[i], "--mirror") == 0)
+            g_mirror = 1;
+        else if (strcmp(argv[i], "--quiet") == 0)
+            g_quiet = 1;
         else if (strcmp(argv[i], "--af-state") == 0 && i + 1 < argc)
             g_af_state = argv[++i];
         else if (strcmp(argv[i], "--wb") == 0 && i + 1 < argc) {
@@ -6427,6 +6543,8 @@ int main(int argc, char **argv)
             only_slot = 0;   /* rear imx363: vendor-bin tables, 4-lane */
         else if (strcmp(argv[i], "--uw") == 0)
             only_slot = 1;   /* rear ultra-wide imx481: vendor-bin mode3 */
+        else if (strcmp(argv[i], "--front") == 0)
+            only_slot = 2;   /* front selfie imx355: vendor-bin 4-lane */
         else if (strcmp(argv[i], "--tpg") == 0)
             g_tpg = 1;
         else if (strcmp(argv[i], "--railhelper") == 0)
@@ -6564,6 +6682,12 @@ int main(int argc, char **argv)
                         "(the VCM's CCI address)\n");
         return 1;
     }
+    if (af_scan && (only_slot >= 0 ? only_slot : 2) != 0) {
+        printf("af: slot %d is fixed-focus — skipping AF scan\n",
+               only_slot >= 0 ? only_slot : 2);
+        af_scan = 0;
+        if (g_af_state) af_state_write("fixed\n");
+    }
     if (af_scan) {
         /* #227: contrast AF sweep — rides the ring capture loop. Synthesizes
          * the in-stream INIT write (code 0 = coarse step 0, pre-STREAMON) so
@@ -6596,7 +6720,7 @@ int main(int argc, char **argv)
                    need, g_frames, need);
             g_frames = need;
         }
-        printf("af: scan armed (%d coarse x68 + %d fine, "
+        printf("af: scan armed (%d coarse x92 + %d fine, "
                "skip %d meas %d, addr 0x%02x, grace %d, %s)\n",
                AF_SCAN_NCOARSE, AF_SCAN_NFINE, AF_SCAN_SKIP, AF_SCAN_MEAS,
                g_af_addr, af_grace,

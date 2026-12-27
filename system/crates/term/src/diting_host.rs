@@ -77,6 +77,7 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     scanQr: function(){ return h.call("scan_install", {}); },
     cameraStart: function(lens){ return h.call("camera_start", { lens: String(lens || "rear") }); },
     cameraFrame: function(sinceMs){ return h.call("camera_frame", { since_ms: Number(sinceMs || 0) }); },
+    cameraFocus: function(){ return h.call("camera_focus", {}); },
     cameraCapture: function(){ return h.call("camera_capture", {}); },
     cameraStop: function(){ return h.call("camera_stop", {}); },
     photosList: function(){ return h.call("photos_list", {}); },
@@ -976,6 +977,7 @@ impl DitingHost {
             | "jianmu_clear_chat"
             | "camera_start"
             | "camera_frame"
+            | "camera_focus"
             | "camera_capture"
             | "camera_stop"
             | "photos_list"
@@ -1295,6 +1297,16 @@ impl DitingHost {
                         let since = call.params.get("since_ms").and_then(|v| v.as_u64()).unwrap_or(0);
                         let v = crate::jianmu_host::camera_frame(since);
                         let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                    }
+                    "camera_focus" => {
+                        match crate::jianmu_host::camera_focus() {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
                     }
                     "camera_capture" => {
                         match crate::jianmu_host::camera_capture(home_dir) {
