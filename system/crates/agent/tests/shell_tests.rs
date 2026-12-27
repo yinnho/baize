@@ -147,11 +147,10 @@ async fn uds_daemon_streams_events_to_terminal_client() {
     let mut chunks = Vec::new();
     let summary = client
         .prompt("system", "term-test", "打个招呼", |ev| {
-            if ev.get("event").and_then(|e| e.as_str()) == Some("chunk") {
-                if let Some(t) = ev.get("text").and_then(|x| x.as_str()) {
+            if ev.get("event").and_then(|e| e.as_str()) == Some("chunk")
+                && let Some(t) = ev.get("text").and_then(|x| x.as_str()) {
                     chunks.push(t.to_string());
                 }
-            }
         })
         .await
         .unwrap();

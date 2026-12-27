@@ -152,7 +152,10 @@ struct Raster {
     cov: Vec<u8>,
 }
 
-static CACHE: OnceLock<Mutex<HashMap<(char, u32), Arc<Raster>>>> = OnceLock::new();
+type RasterCache = Mutex<HashMap<(char, u32), Arc<Raster>>>;
+type PropCache = Mutex<HashMap<(char, u32), Arc<PropGlyph>>>;
+
+static CACHE: OnceLock<RasterCache> = OnceLock::new();
 
 fn lock_cache<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -207,6 +210,7 @@ fn raster(ch: char, px: f32) -> Option<Arc<Raster>> {
 /// the box, alpha-blended over whatever is already there (the row bg).
 /// Returns false when the glyph can't render (no font / not in subset) —
 /// the caller then draws the bitmap '?' fallback.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     pix: &mut [u32],
     pitch: usize,
@@ -263,7 +267,7 @@ struct PropGlyph {
     cov: Vec<u8>,
 }
 
-static PROP_CACHE: OnceLock<Mutex<HashMap<(char, u32), Arc<PropGlyph>>>> = OnceLock::new();
+static PROP_CACHE: OnceLock<PropCache> = OnceLock::new();
 
 pub fn has_font() -> bool {
     font().is_some()
@@ -390,6 +394,7 @@ pub fn measure_prop(s: &str, px: f32, tracking: i32) -> i32 {
 
 /// Draw anti-aliased proportional text (ASCII + digits + CJK on unified baseline).
 /// Set `bold = true` for crisp faux-semibold weight on titles and hero numbers.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_prop(
     pix: &mut [u32],
     pitch: usize,

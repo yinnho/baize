@@ -76,6 +76,7 @@ pub struct WidgetCard {
 }
 
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct UiConfig {
     pub theme: ThemeConfig,
     pub actions: Vec<QuickAction>,
@@ -85,17 +86,6 @@ pub struct UiConfig {
     pub warnings: Vec<String>,
 }
 
-impl Default for UiConfig {
-    fn default() -> Self {
-        Self {
-            theme: ThemeConfig::default(),
-            actions: Vec::new(),
-            widgets: Vec::new(),
-            fell_back: false,
-            warnings: Vec::new(),
-        }
-    }
-}
 
 impl UiConfig {
     /// Load `/home/ui/{theme.toml, actions.toml, widgets/*.toml}`.
@@ -142,8 +132,8 @@ impl UiConfig {
 
         // 3. widgets/*.toml
         let widgets_dir = ui_dir.join("widgets");
-        if widgets_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&widgets_dir) {
+        if widgets_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&widgets_dir) {
                 let mut paths: Vec<_> = entries
                     .flatten()
                     .map(|e| e.path())
@@ -175,7 +165,6 @@ impl UiConfig {
                     }
                 }
             }
-        }
 
         cfg
     }
@@ -190,17 +179,15 @@ impl UiConfig {
 
     /// Convert hex accent (`#RRGGBB`) to ANSI 24-bit foreground escape code, falling back to cyan.
     pub fn ansi_accent(&self) -> String {
-        if let Some(hex) = self.theme.accent.strip_prefix('#') {
-            if hex.len() == 6 {
-                if let (Ok(r), Ok(g), Ok(b)) = (
+        if let Some(hex) = self.theme.accent.strip_prefix('#')
+            && hex.len() == 6
+                && let (Ok(r), Ok(g), Ok(b)) = (
                     u8::from_str_radix(&hex[0..2], 16),
                     u8::from_str_radix(&hex[2..4], 16),
                     u8::from_str_radix(&hex[4..6], 16),
                 ) {
                     return format!("\x1b[38;2;{r};{g};{b}m");
                 }
-            }
-        }
         "\x1b[36m".to_string()
     }
 }

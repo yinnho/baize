@@ -35,8 +35,8 @@ fn write_bmp(path: &std::path::Path, modules: &QrCode, scale: i32, quiet: i32) {
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&54u32.to_le_bytes());
     out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(dim as i32).to_le_bytes());
-    out.extend_from_slice(&(dim as i32).to_le_bytes());
+    out.extend_from_slice(&dim.to_le_bytes());
+    out.extend_from_slice(&dim.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&24u16.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());

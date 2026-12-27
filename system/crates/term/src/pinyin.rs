@@ -564,13 +564,13 @@ fn decode_candidates(buf: &str, d: &Dict, user: &UserLexicon) -> (String, Vec<Ca
     }
 
     // C. Initials (`简拼`, e.g. `bz` -> `白泽`, `nh` -> `你好`, `xbz` -> `小白泽`, `srf` -> `输入法`)
-    if !buf.contains('\'') && (2..=4).contains(&clean_len) {
-        if let Some(init_list) = d.initials.get(buf) {
+    if !buf.contains('\'') && (2..=4).contains(&clean_len)
+        && let Some(init_list) = d.initials.get(buf) {
             let mut scored: Vec<(i32, &InitialEntry)> = init_list
                 .iter()
                 .map(|e| (e.weight as i32 + user.boost(&e.py_key, &e.word), e))
                 .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
             // When full-buffer isn't a valid single Chinese syllable (e.g. `bz`, `nh`, `xbz`, `srf`),
             // initials ARE the primary intent — insert right at the front!
             let promote_front = dp[clean_len].is_none()
@@ -586,7 +586,6 @@ fn decode_candidates(buf: &str, d: &Dict, user: &UserLexicon) -> (String, Vec<Ca
                 push_cand(&mut out, &mut seen, e.word.clone(), clean_len, e.py_key.clone());
             }
         }
-    }
 
     // D. Progressive partial-prefix phrases (e.g. for `nihaobaize`, offer `你好` consuming 5 bytes)
     let mut partial: Vec<(usize, i32, String, String)> = Vec::new();

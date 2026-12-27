@@ -432,8 +432,8 @@ impl PhoneUiConfig {
         // (newest first) so newly created games/tools are ALWAYS visible on screen
         // even if `actions.toml` was not manually updated.
         let apps_dir = ui_dir.join("apps");
-        if apps_dir.is_dir() {
-            if let Ok(rd) = fs::read_dir(&apps_dir) {
+        if apps_dir.is_dir()
+            && let Ok(rd) = fs::read_dir(&apps_dir) {
                 let mut found: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
                 for entry in rd.flatten() {
                     let p = entry.path();
@@ -469,11 +469,10 @@ impl PhoneUiConfig {
                     });
                 }
             }
-        }
 
         let widgets_dir = ui_dir.join("widgets");
-        if widgets_dir.is_dir() {
-            if let Ok(rd) = fs::read_dir(&widgets_dir) {
+        if widgets_dir.is_dir()
+            && let Ok(rd) = fs::read_dir(&widgets_dir) {
                 let mut paths: Vec<_> = rd
                     .flatten()
                     .map(|e| e.path())
@@ -503,7 +502,6 @@ impl PhoneUiConfig {
                     }
                 }
             }
-        }
         cfg
     }
 
@@ -707,17 +705,16 @@ impl DeviceTelemetry {
                 t.model_tag = trimmed.to_ascii_uppercase();
             }
         }
-        if let Ok(cap) = fs::read_to_string("/sys/class/power_supply/battery/capacity") {
-            if let Ok(v) = cap.trim().parse::<u8>() {
+        if let Ok(cap) = fs::read_to_string("/sys/class/power_supply/battery/capacity")
+            && let Ok(v) = cap.trim().parse::<u8>() {
                 t.battery_pct = Some(v.min(100));
             }
-        }
         if let Ok(st) = fs::read_to_string("/sys/class/power_supply/battery/status") {
             let s = st.trim();
             t.charging = s.eq_ignore_ascii_case("charging") || s.eq_ignore_ascii_case("full");
         }
-        if let Ok(up) = fs::read_to_string("/proc/uptime") {
-            if let Some(secs) = up.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+        if let Ok(up) = fs::read_to_string("/proc/uptime")
+            && let Some(secs) = up.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
                 let mins = (secs as u64) / 60;
                 if mins >= 60 {
                     t.uptime_label = format!("在线 {}h{}m", mins / 60, mins % 60);
@@ -725,7 +722,6 @@ impl DeviceTelemetry {
                     t.uptime_label = format!("在线 {}m", mins.max(1));
                 }
             }
-        }
         let kdir = home_dir.join("knowledge");
         if let Ok(rd) = fs::read_dir(&kdir) {
             t.knowledge_count = rd

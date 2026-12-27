@@ -117,15 +117,14 @@ impl CloudAsrConfig {
                         pick(&vcfg.asr_model, "BAIZE_ASR_MODEL", SILICONFLOW_ASR_MODEL),
                         k,
                     )
-                } else if let Some(k) = groq_key {
+                } else {
+                    let k = groq_key?;
                     (
                         "groq".to_string(),
                         pick(&vcfg.asr_url, "BAIZE_ASR_URL", GROQ_ASR_URL),
                         pick(&vcfg.asr_model, "BAIZE_ASR_MODEL", GROQ_ASR_MODEL),
                         k,
                     )
-                } else {
-                    return None;
                 }
             }
         };
@@ -171,8 +170,8 @@ impl CloudAsrConfig {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             };
-            if primary_prov != "groq" {
-                if let Some(k) = clean("GROQ_API_KEY") {
+            if primary_prov != "groq"
+                && let Some(k) = clean("GROQ_API_KEY") {
                     chain.push(CloudAsrConfig {
                         provider: "groq".into(),
                         url: GROQ_ASR_URL.into(),
@@ -181,9 +180,8 @@ impl CloudAsrConfig {
                         language: vcfg.asr_language.trim().to_string(),
                     });
                 }
-            }
-            if primary_prov != "siliconflow" {
-                if let Some(k) = clean("SILICONFLOW_API_KEY") {
+            if primary_prov != "siliconflow"
+                && let Some(k) = clean("SILICONFLOW_API_KEY") {
                     chain.push(CloudAsrConfig {
                         provider: "siliconflow".into(),
                         url: SILICONFLOW_ASR_URL.into(),
@@ -192,7 +190,6 @@ impl CloudAsrConfig {
                         language: vcfg.asr_language.trim().to_string(),
                     });
                 }
-            }
         }
         chain
     }
@@ -295,11 +292,10 @@ pub(crate) fn cached_proxied_agent(proxy_uri: &str) -> Option<(ureq::Agent, bool
     static PROXIED: OnceLock<Mutex<Option<(String, ureq::Agent)>>> = OnceLock::new();
     let slot = PROXIED.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached_uri, agent)) = guard.as_ref() {
-        if cached_uri == proxy_uri {
+    if let Some((cached_uri, agent)) = guard.as_ref()
+        && cached_uri == proxy_uri {
             return Some((agent.clone(), true));
         }
-    }
     let proxy = ureq::Proxy::new(proxy_uri).ok()?;
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -313,11 +309,10 @@ pub(crate) fn cached_proxied_agent(proxy_uri: &str) -> Option<(ureq::Agent, bool
 }
 
 fn asr_http_agent_for(cfg: &CloudAsrConfig) -> ureq::Agent {
-    if let Some(proxy_uri) = resolve_asr_proxy_uri(cfg) {
-        if let Some((agent, _hit)) = cached_proxied_agent(&proxy_uri) {
+    if let Some(proxy_uri) = resolve_asr_proxy_uri(cfg)
+        && let Some((agent, _hit)) = cached_proxied_agent(&proxy_uri) {
             return agent;
         }
-    }
     asr_http_agent_direct().clone()
 }
 
@@ -489,24 +484,21 @@ mod tests {
                     break;
                 }
                 req.extend_from_slice(&buf[..n]);
-                if hdr_end.is_none() {
-                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                if hdr_end.is_none()
+                    && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
                         hdr_end = Some(pos + 4);
                         let hdr_s = String::from_utf8_lossy(&req[..pos]);
                         for line in hdr_s.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length") {
                                     content_len = v.trim().parse().unwrap_or(0);
                                 }
-                            }
                         }
                     }
-                }
-                if let Some(he) = hdr_end {
-                    if req.len() >= he + content_len {
+                if let Some(he) = hdr_end
+                    && req.len() >= he + content_len {
                         break;
                     }
-                }
             }
             let req_str = String::from_utf8_lossy(&req);
             let req_low = req_str.to_ascii_lowercase();

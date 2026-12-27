@@ -324,14 +324,12 @@ pub async fn run_terminal_shell(mut opts: ShellOptions) -> Result<()> {
 }
 
 async fn connect_transport(socket_path: Option<&Path>) -> Result<(Transport, String)> {
-    if let Some(p) = socket_path {
-        if p.exists() {
-            if let Ok(mut client) = UdsClient::connect(p).await {
+    if let Some(p) = socket_path
+        && p.exists()
+            && let Ok(mut client) = UdsClient::connect(p).await {
                 let _ = client.initialize().await;
                 return Ok((Transport::Daemon(client), format!("uds:{}", p.display())));
             }
-        }
-    }
     let brain = BrainClient::new(BrainConfig::from_env())?;
     Ok((Transport::Local(brain), "local".to_string()))
 }

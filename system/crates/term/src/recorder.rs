@@ -74,14 +74,13 @@ impl ScreenRecorder {
     }
 
     pub fn push_frame(&mut self, buf: &[u32], min_gap_ms: u64) {
-        if let Some(rec) = self.active.as_mut() {
-            if rec.last_push.elapsed() >= Duration::from_millis(min_gap_ms) {
+        if let Some(rec) = self.active.as_mut()
+            && rec.last_push.elapsed() >= Duration::from_millis(min_gap_ms) {
                 let ms = rec.started.elapsed().as_millis().min(u32::MAX as u128) as u32;
                 if rec.tx.try_send((ms, buf.to_vec())).is_ok() {
                     rec.last_push = Instant::now();
                 }
             }
-        }
     }
 
     pub fn poll_control(&mut self, w: usize, h: usize, pitch: usize) {

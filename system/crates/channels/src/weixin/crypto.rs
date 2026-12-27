@@ -6,6 +6,7 @@
 //! Key encoding (openclaw-weixin / qwen-code dual form):
 //! - `getuploadurl.aeskey`: hex of raw 16 bytes
 //! - `CDNMedia.aes_key`: base64(ASCII hex string) — not base64(raw bytes)
+//!
 //! Inbound `parse_aes_key` accepts both base64(raw16) and base64(hex32).
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
@@ -33,7 +34,7 @@ fn pkcs7_pad(data: &[u8]) -> Vec<u8> {
     let pad = 16 - (data.len() % 16);
     let mut out = Vec::with_capacity(data.len() + pad);
     out.extend_from_slice(data);
-    out.extend(std::iter::repeat(pad as u8).take(pad));
+    out.extend(std::iter::repeat_n(pad as u8, pad));
     out
 }
 
@@ -186,13 +187,12 @@ pub async fn cdn_download_raw_bytes(http: &Client, url: &str) -> CarrierResult<V
         )));
     }
 
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_CDN_DOWNLOAD_BYTES {
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_CDN_DOWNLOAD_BYTES {
             return Err(CarrierError::InvalidInput(format!(
                 "CDN media too large: {len} bytes (cap {MAX_CDN_DOWNLOAD_BYTES})"
             )));
         }
-    }
 
     let bytes = resp
         .bytes()

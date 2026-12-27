@@ -24,8 +24,8 @@ static CAMERA_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 /// Stop any active in-app camera stream cleanly (`SIGTERM` + grace) so camera hardware
 /// is unconditionally released when leaving `app-camera`.
 pub fn camera_stop() {
-    if let Ok(mut guard) = CAMERA_CHILD.lock() {
-        if let Some(mut child) = guard.take() {
+    if let Ok(mut guard) = CAMERA_CHILD.lock()
+        && let Some(mut child) = guard.take() {
             let pid = child.id() as i32;
             if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
                 let deadline = std::time::Instant::now() + Duration::from_millis(1500);
@@ -40,7 +40,6 @@ pub fn camera_stop() {
             let _ = child.kill();
             let _ = child.wait();
         }
-    }
     let _ = fs::remove_file(CAMERA_PREVIEW_JPG);
     let _ = fs::remove_file(CAMERA_CAPTURE_JPG);
     let _ = fs::remove_file(CAMERA_AF_STATE);
@@ -146,15 +145,14 @@ pub fn camera_focus(nx: Option<f64>, ny: Option<f64>) -> Result<Value, String> {
     } else {
         let _ = fs::remove_file(CAMERA_AF_ROI);
     }
-    if let Ok(guard) = CAMERA_CHILD.lock() {
-        if let Some(child) = guard.as_ref() {
+    if let Ok(guard) = CAMERA_CHILD.lock()
+        && let Some(child) = guard.as_ref() {
             let pid = child.id() as i32;
             unsafe {
                 libc::kill(pid, libc::SIGUSR1);
             }
             return Ok(json!({ "ok": true }));
         }
-    }
     Err("相机未运行".into())
 }
 
@@ -198,24 +196,22 @@ pub fn camera_capture(home: &Path) -> Result<Value, String> {
     let cap_p = Path::new(CAMERA_CAPTURE_JPG);
     let _ = fs::remove_file(cap_p);
     let mut signaled = false;
-    if let Ok(guard) = CAMERA_CHILD.lock() {
-        if let Some(child) = guard.as_ref() {
+    if let Ok(guard) = CAMERA_CHILD.lock()
+        && let Some(child) = guard.as_ref() {
             let pid = child.id() as i32;
             if unsafe { libc::kill(pid, libc::SIGUSR2) } == 0 {
                 signaled = true;
             }
         }
-    }
     let mut hq_bytes: Option<Vec<u8>> = None;
     if signaled {
         let deadline = std::time::Instant::now() + Duration::from_millis(1400);
         while std::time::Instant::now() < deadline {
-            if let Ok(b) = fs::read(cap_p) {
-                if b.len() >= 1024 && b.starts_with(&[0xFF, 0xD8]) {
+            if let Ok(b) = fs::read(cap_p)
+                && b.len() >= 1024 && b.starts_with(&[0xFF, 0xD8]) {
                     hq_bytes = Some(b);
                     break;
                 }
-            }
             std::thread::sleep(Duration::from_millis(35));
         }
     }

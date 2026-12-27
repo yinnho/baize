@@ -147,8 +147,8 @@ pub fn extract_media_markers(text: &str) -> (String, Vec<AcpMedia>) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"[[aginx-media:") {
-            if let Some(end) = text[i..].find("]]") {
+        if bytes[i..].starts_with(b"[[aginx-media:")
+            && let Some(end) = text[i..].find("]]") {
                 let inner = &text[i + "[[aginx-media:".len()..i + end];
                 let (kind_s, path) = if let Some((k, rest)) = inner.split_once('|') {
                     (k.trim(), rest.trim())
@@ -157,8 +157,8 @@ pub fn extract_media_markers(text: &str) -> (String, Vec<AcpMedia>) {
                 } else {
                     ("", "")
                 };
-                if let Some(kind) = AcpMediaKind::parse(kind_s) {
-                    if !path.is_empty() && std::path::Path::new(path).is_file() {
+                if let Some(kind) = AcpMediaKind::parse(kind_s)
+                    && !path.is_empty() && std::path::Path::new(path).is_file() {
                         media.push(AcpMedia {
                             kind,
                             path: path.to_string(),
@@ -166,9 +166,7 @@ pub fn extract_media_markers(text: &str) -> (String, Vec<AcpMedia>) {
                         i += end + 2;
                         continue;
                     }
-                }
             }
-        }
         // One Unicode scalar, not one byte — preserves CJK / emoji intact.
         let ch = text[i..].chars().next().expect("i on char boundary");
         out.push(ch);
@@ -283,11 +281,10 @@ impl AcpClient {
                 continue;
             }
             if let Some(result) = frame.get("result") {
-                if let Some(sid) = result.get("sessionId").and_then(|s| s.as_str()) {
-                    if !sid.is_empty() {
+                if let Some(sid) = result.get("sessionId").and_then(|s| s.as_str())
+                    && !sid.is_empty() {
                         session_id = Some(sid.to_string());
                     }
-                }
                 let (text, marker_media) = extract_media_markers(&text);
                 media.extend(marker_media);
                 return Ok(AcpReply {

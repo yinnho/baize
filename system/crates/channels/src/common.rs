@@ -28,11 +28,10 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = CarrierResult<(String, u64)>>,
 {
-    if let Some(ref cached) = *slot.lock().unwrap_or_else(|e| e.into_inner()) {
-        if Instant::now() + refresh_ahead < cached.expires_at {
+    if let Some(ref cached) = *slot.lock().unwrap_or_else(|e| e.into_inner())
+        && Instant::now() + refresh_ahead < cached.expires_at {
             return Ok(cached.token.clone());
         }
-    }
     let (token, expire_secs) = fetch().await?;
     let ttl = Duration::from_secs(expire_secs.max(60));
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedToken {
@@ -66,11 +65,10 @@ impl InboundDedup {
         }
         let now = Instant::now();
         let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&ts) = map.get(key) {
-            if now.duration_since(ts) < self.ttl {
+        if let Some(&ts) = map.get(key)
+            && now.duration_since(ts) < self.ttl {
                 return false;
             }
-        }
         if map.len() >= self.max_entries {
             map.retain(|_, ts| now.duration_since(*ts) < self.ttl);
             if map.len() >= self.max_entries {

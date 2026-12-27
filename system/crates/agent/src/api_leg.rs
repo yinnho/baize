@@ -222,11 +222,10 @@ pub async fn try_execute_api_tool(
         .env_remove("ANTHROPIC_API_KEY");
 
     if let Some(obj) = args.as_object() {
-        if let Some(acct) = obj.get("account").and_then(|v| v.as_str()) {
-            if !acct.trim().is_empty() {
+        if let Some(acct) = obj.get("account").and_then(|v| v.as_str())
+            && !acct.trim().is_empty() {
                 cmd.arg("--account").arg(acct.trim());
             }
-        }
         let mut keys: Vec<&String> = obj.keys().filter(|k| k.as_str() != "account").collect();
         keys.sort();
         for k in keys {
@@ -257,11 +256,10 @@ pub async fn try_execute_api_tool(
 }
 
 fn resolve_aginx_api_bin() -> PathBuf {
-    if let Ok(p) = std::env::var("AGINX_API_BIN") {
-        if !p.trim().is_empty() {
+    if let Ok(p) = std::env::var("AGINX_API_BIN")
+        && !p.trim().is_empty() {
             return PathBuf::from(p);
         }
-    }
     for cand in ["/var/bin/aginx-api", "/usr/bin/aginx-api"] {
         if Path::new(cand).is_file() {
             return PathBuf::from(cand);

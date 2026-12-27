@@ -87,11 +87,10 @@ fn write_doc(eye: bool, result: bool) {
         line: BOOT_LINE.lock().unwrap().clone(),
     };
     let tmp = format!("{FACE_FILE}.tmp");
-    if let Ok(json) = serde_json::to_vec(&doc) {
-        if fs::write(&tmp, &json).is_ok() {
+    if let Ok(json) = serde_json::to_vec(&doc)
+        && fs::write(&tmp, &json).is_ok() {
             let _ = fs::rename(&tmp, FACE_FILE);
         }
-    }
 }
 
 pub fn write(eye: bool) {
@@ -161,11 +160,10 @@ fn next_seq() -> u64 {
 fn write_heard_doc(val: serde_json::Value) {
     let _ = fs::create_dir_all(FACE_DIR);
     let tmp = format!("{HEARD_FILE}.tmp");
-    if let Ok(bytes) = serde_json::to_vec(&val) {
-        if fs::write(&tmp, &bytes).is_ok() {
+    if let Ok(bytes) = serde_json::to_vec(&val)
+        && fs::write(&tmp, &bytes).is_ok() {
             let _ = fs::rename(&tmp, HEARD_FILE);
         }
-    }
 }
 
 /// 原子发布 ASR 识别句给 Phone Shell。
@@ -189,11 +187,10 @@ fn write_dictated_doc_to(path: &Path, val: serde_json::Value) {
         let _ = fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("tmp");
-    if let Ok(bytes) = serde_json::to_vec(&val) {
-        if fs::write(&tmp, &bytes).is_ok() {
+    if let Ok(bytes) = serde_json::to_vec(&val)
+        && fs::write(&tmp, &bytes).is_ok() {
             let _ = fs::rename(&tmp, path);
         }
-    }
 }
 
 /// 原子发布键盘纯听写文本（直接注入焦点输入框或终端，不触发白泽对话）。

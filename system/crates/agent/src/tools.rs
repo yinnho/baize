@@ -586,11 +586,10 @@ fn execute_ui_write(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
             ),
             ui_reload: true,
         });
-    } else if rel.ends_with(".html") {
-        if content.trim().is_empty() {
+    } else if rel.ends_with(".html")
+        && content.trim().is_empty() {
             bail!("invalid HTML for /home/ui/{rel}: content cannot be empty");
         }
-    }
 
     let ui_root = ws.home_dir.join("ui");
     let target = ui_root.join(rel);

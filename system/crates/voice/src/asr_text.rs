@@ -134,9 +134,9 @@ fn tidy_asr_text_with_file(raw: &str, hotwords_path: Option<&std::path::Path>) -
         "变形换脸".into(),
     ];
     // 同步吸纳用户自定义唤醒词（/home/ui/voice.toml 的 wake_words），确保 3~6 字自定义唤醒词也享受模糊吸附
-    if let Some(hw_path) = hotwords_path {
-        if let Some(ui_dir) = hw_path.parent() {
-            if let Some(home_dir) = ui_dir.parent() {
+    if let Some(hw_path) = hotwords_path
+        && let Some(ui_dir) = hw_path.parent()
+            && let Some(home_dir) = ui_dir.parent() {
                 let vcfg = crate::wake::VoiceConfig::load(home_dir);
                 for w in vcfg.wake_words {
                     if !hotwords.iter().any(|h| h == &w) {
@@ -144,10 +144,8 @@ fn tidy_asr_text_with_file(raw: &str, hotwords_path: Option<&std::path::Path>) -
                     }
                 }
             }
-        }
-    }
-    if let Some(p) = hotwords_path {
-        if let Ok(content) = fs::read_to_string(p) {
+    if let Some(p) = hotwords_path
+        && let Ok(content) = fs::read_to_string(p) {
             for line in content.lines() {
                 let l = line.trim();
                 if l.is_empty() || l.starts_with('#') {
@@ -163,7 +161,6 @@ fn tidy_asr_text_with_file(raw: &str, hotwords_path: Option<&std::path::Path>) -
                 }
             }
         }
-    }
 
     // 3..=6 字中文热词高相似度窗口吸附（≥75% 字一致且非完全相同，同 dsh-skydive-win nearby）
     for term in hotwords.iter().filter(|t| !t.is_ascii()) {

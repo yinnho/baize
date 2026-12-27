@@ -171,12 +171,11 @@ fn write_session_file(path: &std::path::Path, tf: &BotTokenFile) {
         warn!("Failed to serialize bot token");
         return;
     };
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent) {
             warn!(dir = %parent.display(), "Failed to create sender directory: {e}");
             return;
         }
-    }
     let tmp = path.with_extension("json.tmp");
     if let Err(e) = std::fs::write(&tmp, &json) {
         warn!(path = %tmp.display(), "Failed to write session file: {e}");
@@ -551,12 +550,11 @@ impl WeixinState {
     /// Best-effort — failures only warn (tmpfs full / early boot).
     pub fn publish_live_status(&self) {
         let path = live_status_path();
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent) {
                 warn!(path = %parent.display(), "live status mkdir: {e}");
                 return;
             }
-        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -601,8 +599,7 @@ pub fn read_live_status(max_age_secs: u64) -> Option<Vec<serde_json::Value>> {
         }
     }
     v.get("sessions")
-        .and_then(|s| s.as_array())
-        .map(|a| a.clone())
+        .and_then(|s| s.as_array()).cloned()
 }
 
 /// Global singleton for iLink state management.

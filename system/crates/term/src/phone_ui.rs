@@ -136,7 +136,7 @@ impl PhoneShellRuntime {
         }
         let due = self
             .voice_marker_at
-            .map_or(true, |t| t.elapsed() >= Duration::from_secs(10));
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
         if due {
             self.voice_marker_at = Some(Instant::now());
             let marker = self.voice_dir.join("phone_ui");
@@ -146,12 +146,11 @@ impl PhoneShellRuntime {
     }
 
     pub fn show_notice(&mut self, msg: &str) {
-        if let Ok(mut st) = self.shared.lock() {
-            if !st.busy {
+        if let Ok(mut st) = self.shared.lock()
+            && !st.busy {
                 st.live_line = Some(msg.to_string());
                 st.dirty = true;
             }
-        }
         self.voice_notice_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
@@ -226,7 +225,7 @@ impl PhoneShellRuntime {
     fn poll_voice_state(&mut self) -> bool {
         let due = self
             .last_voice_state_check
-            .map_or(true, |t| t.elapsed() >= Duration::from_millis(120));
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(120));
         if !due {
             return false;
         }
@@ -287,26 +286,23 @@ impl PhoneShellRuntime {
             return false;
         };
         self.recognizing_until = None;
-        if let Some(text) = v.get("text").and_then(|s| s.as_str()).map(str::trim) {
-            if !text.is_empty() {
+        if let Some(text) = v.get("text").and_then(|s| s.as_str()).map(str::trim)
+            && !text.is_empty() {
                 self.voice_notice_until = None;
                 self.screen_wake_pending = true;
                 self.trigger_voice_prompt(text);
                 return true;
             }
-        }
-        if let Some(err) = v.get("error").and_then(|s| s.as_str()).map(str::trim) {
-            if !err.is_empty() {
-                if let Ok(mut st) = self.shared.lock() {
-                    if !st.busy {
+        if let Some(err) = v.get("error").and_then(|s| s.as_str()).map(str::trim)
+            && !err.is_empty() {
+                if let Ok(mut st) = self.shared.lock()
+                    && !st.busy {
                         st.live_line = Some(err.to_string());
                         st.dirty = true;
                     }
-                }
                 self.voice_notice_until = Some(Instant::now() + Duration::from_secs(3));
                 return true;
             }
-        }
         false
     }
 
@@ -331,31 +327,27 @@ impl PhoneShellRuntime {
             self.trigger_voice_prompt(&prompt);
             changed = true;
         }
-        if let Some(until) = self.recognizing_until {
-            if Instant::now() >= until {
+        if let Some(until) = self.recognizing_until
+            && Instant::now() >= until {
                 self.recognizing_until = None;
-                if let Ok(mut st) = self.shared.lock() {
-                    if !st.busy && st.live_line.as_deref() == Some("识别语音中…") {
+                if let Ok(mut st) = self.shared.lock()
+                    && !st.busy && st.live_line.as_deref() == Some("识别语音中…") {
                         st.live_line = Some("语音服务未响应，请重试".into());
                         st.dirty = true;
                     }
-                }
                 self.voice_notice_until = Some(Instant::now() + Duration::from_secs(3));
                 changed = true;
             }
-        }
-        if let Some(until) = self.voice_notice_until {
-            if Instant::now() >= until {
+        if let Some(until) = self.voice_notice_until
+            && Instant::now() >= until {
                 self.voice_notice_until = None;
-                if let Ok(mut st) = self.shared.lock() {
-                    if !st.busy && st.reply_body.is_none() {
+                if let Ok(mut st) = self.shared.lock()
+                    && !st.busy && st.reply_body.is_none() {
                         st.live_line = None;
                         st.dirty = true;
                     }
-                }
                 changed = true;
             }
-        }
         let mut need_reload = false;
         let mut need_chat = false;
         if let Ok(mut st) = self.shared.lock() {
@@ -441,15 +433,14 @@ impl PhoneShellRuntime {
         if self.is_reply_overlay_open() {
             return None;
         }
-        if let Ok(st) = self.shared.lock() {
-            if st.busy {
+        if let Ok(st) = self.shared.lock()
+            && st.busy {
                 return None;
             }
-        }
         let layout = self.last_layout.as_ref()?;
         for (i, r) in layout.widget_rects.iter().enumerate() {
-            if r.contains(x, y) {
-                if let Some(w) = self.cfg.widgets.get(i) {
+            if r.contains(x, y)
+                && let Some(w) = self.cfg.widgets.get(i) {
                     let prompt = if !w.action_prompt.trim().is_empty() {
                         w.action_prompt.clone()
                     } else {
@@ -462,7 +453,6 @@ impl PhoneShellRuntime {
                         app: String::new(),
                     });
                 }
-            }
         }
         None
     }
@@ -477,7 +467,7 @@ impl PhoneShellRuntime {
         if !self.is_reply_overlay_open() {
             return false;
         }
-        let hit_dismiss = self.last_layout.as_ref().map_or(false, |l| {
+        let hit_dismiss = self.last_layout.as_ref().is_some_and(|l| {
             let pad = 28usize;
             let x0 = l.dismiss_pill.x.saturating_sub(pad);
             let y0 = l.dismiss_pill.y.saturating_sub(pad);
@@ -486,14 +476,13 @@ impl PhoneShellRuntime {
                 && y >= y0
                 && y <= l.dismiss_pill.y + l.dismiss_pill.h + pad
         });
-        if let Ok(mut st) = self.shared.lock() {
-            if st.reply_body.is_some() && (hit_dismiss || !st.busy) {
+        if let Ok(mut st) = self.shared.lock()
+            && st.reply_body.is_some() && (hit_dismiss || !st.busy) {
                 st.reply_body = None;
                 st.prompt_echo = None;
                 st.live_line = None;
                 st.dirty = true;
             }
-        }
         true
     }
 
@@ -513,23 +502,21 @@ impl PhoneShellRuntime {
         self.recognizing_until = None;
         self.voice_notice_until = None;
         let _ = fs::remove_file(self.voice_dir.join("speak"));
-        if let Ok(mut st) = self.shared.lock() {
-            if !st.busy {
+        if let Ok(mut st) = self.shared.lock()
+            && !st.busy {
                 st.live_line = Some("正在聆听，松开即可发送…".into());
                 st.dirty = true;
             }
-        }
     }
 
     pub fn on_voice_released(&mut self) {
         self.voice_notice_until = None;
         self.recognizing_until = Some(Instant::now() + Duration::from_secs(12));
-        if let Ok(mut st) = self.shared.lock() {
-            if !st.busy {
+        if let Ok(mut st) = self.shared.lock()
+            && !st.busy {
                 st.live_line = Some("识别语音中…".into());
                 st.dirty = true;
             }
-        }
     }
 
     pub fn trigger_action(&mut self, idx: Option<usize>, act: &QuickAction) {
@@ -570,15 +557,14 @@ impl PhoneShellRuntime {
             }
             return;
         }
-        if let Ok(mut st) = self.shared.lock() {
-            if st.busy {
+        if let Ok(mut st) = self.shared.lock()
+            && st.busy {
                 st.queued_voice_prompt = Some(trimmed.to_string());
                 let preview: String = trimmed.chars().take(14).collect();
                 st.live_line = Some(format!("已排队：{preview}"));
                 st.dirty = true;
                 return;
             }
-        }
         let short: String = trimmed.chars().take(18).collect();
         let label = if trimmed.chars().count() > 18 {
             format!("「{short}…」")
@@ -653,11 +639,10 @@ impl PhoneShellRuntime {
         let _ = fs::create_dir_all(&ui_dir);
         let tmp = ui_dir.join(".open_app.tmp");
         let dst = ui_dir.join(".open_app");
-        if let Ok(s) = serde_json::to_string(payload) {
-            if fs::write(&tmp, s.as_bytes()).is_ok() {
+        if let Ok(s) = serde_json::to_string(payload)
+            && fs::write(&tmp, s.as_bytes()).is_ok() {
                 let _ = fs::rename(&tmp, &dst);
             }
-        }
     }
 
     /// 0-LLM 本地快车道：仅匹配独立短指令（≤14 字且不含多步连接词），直接修改
@@ -743,49 +728,42 @@ impl PhoneShellRuntime {
         } else {
             None
         };
-        if let Some((style_key, style_cn)) = style_hit {
-            if clean.contains("切") || clean.contains("换") || clean.contains("模式") || clean.contains("风格") {
-                if self.patch_toml_kv("theme.toml", "style", toml::Value::String(style_key.into())).is_ok() {
-                    let _ = self.patch_toml_kv("layout.toml", "style", toml::Value::String(style_key.into()));
-                    self.cfg = PhoneUiConfig::load(&self.home_dir);
-                    return Some((format!("已切换为{style_cn}风格。"), true));
-                }
-            }
+        if let Some((style_key, style_cn)) = style_hit
+            && (clean.contains("切") || clean.contains("换") || clean.contains("模式") || clean.contains("风格"))
+            && self.patch_toml_kv("theme.toml", "style", toml::Value::String(style_key.into())).is_ok()
+        {
+            let _ = self.patch_toml_kv("layout.toml", "style", toml::Value::String(style_key.into()));
+            self.cfg = PhoneUiConfig::load(&self.home_dir);
+            return Some((format!("已切换为{style_cn}风格。"), true));
         }
-        if matches!(clean.as_str(), "浅色模式" | "亮色模式" | "切浅色模式" | "换成浅色模式" | "白色主题") {
-            if self.patch_toml_kv("theme.toml", "mode", toml::Value::String("light".into())).is_ok() {
+        if matches!(clean.as_str(), "浅色模式" | "亮色模式" | "切浅色模式" | "换成浅色模式" | "白色主题")
+            && self.patch_toml_kv("theme.toml", "mode", toml::Value::String("light".into())).is_ok() {
                 self.cfg = PhoneUiConfig::load(&self.home_dir);
                 return Some(("已切换为浅色模式。".into(), true));
             }
-        }
-        if matches!(clean.as_str(), "深色模式" | "暗色模式" | "切深色模式" | "换成深色模式" | "黑色主题") {
-            if self.patch_toml_kv("theme.toml", "mode", toml::Value::String("dark".into())).is_ok() {
+        if matches!(clean.as_str(), "深色模式" | "暗色模式" | "切深色模式" | "换成深色模式" | "黑色主题")
+            && self.patch_toml_kv("theme.toml", "mode", toml::Value::String("dark".into())).is_ok() {
                 self.cfg = PhoneUiConfig::load(&self.home_dir);
                 return Some(("已切换为深色模式。".into(), true));
             }
-        }
 
         // 5. 语音开关秒切（/home/ui/voice.toml 热重载）
-        if matches!(clean.as_str(), "关闭自动朗读" | "关闭语音播报" | "静音播报" | "不要朗读") {
-            if self.patch_toml_kv("voice.toml", "auto_speak", toml::Value::Boolean(false)).is_ok() {
+        if matches!(clean.as_str(), "关闭自动朗读" | "关闭语音播报" | "静音播报" | "不要朗读")
+            && self.patch_toml_kv("voice.toml", "auto_speak", toml::Value::Boolean(false)).is_ok() {
                 return Some(("已关闭语音自动朗读。".into(), false));
             }
-        }
-        if matches!(clean.as_str(), "开启自动朗读" | "打开自动朗读" | "开启语音播报") {
-            if self.patch_toml_kv("voice.toml", "auto_speak", toml::Value::Boolean(true)).is_ok() {
+        if matches!(clean.as_str(), "开启自动朗读" | "打开自动朗读" | "开启语音播报")
+            && self.patch_toml_kv("voice.toml", "auto_speak", toml::Value::Boolean(true)).is_ok() {
                 return Some(("已开启语音自动朗读。".into(), true));
             }
-        }
-        if matches!(clean.as_str(), "切回按住说话" | "关闭语音唤醒" | "关闭唤醒模式") {
-            if self.patch_toml_kv("voice.toml", "mode", toml::Value::String("ptt".into())).is_ok() {
+        if matches!(clean.as_str(), "切回按住说话" | "关闭语音唤醒" | "关闭唤醒模式")
+            && self.patch_toml_kv("voice.toml", "mode", toml::Value::String("ptt".into())).is_ok() {
                 return Some(("已切回按住说话模式。".into(), true));
             }
-        }
-        if matches!(clean.as_str(), "开启语音唤醒" | "打开语音唤醒" | "切回唤醒模式") {
-            if self.patch_toml_kv("voice.toml", "mode", toml::Value::String("wake".into())).is_ok() {
+        if matches!(clean.as_str(), "开启语音唤醒" | "打开语音唤醒" | "切回唤醒模式")
+            && self.patch_toml_kv("voice.toml", "mode", toml::Value::String("wake".into())).is_ok() {
                 return Some(("已开启免手触语音唤醒。".into(), true));
             }
-        }
 
         None
     }

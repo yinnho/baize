@@ -25,11 +25,10 @@ fn ilink_headers(bot_token: Option<&str>) -> HeaderMap {
     let encoded = base64::engine::general_purpose::STANDARD.encode(uin.to_string());
     h.insert("X-WECHAT-UIN", encoded.parse().unwrap());
 
-    if let Some(token) = bot_token {
-        if !token.is_empty() {
+    if let Some(token) = bot_token
+        && !token.is_empty() {
             h.insert("Authorization", format!("Bearer {token}").parse().unwrap());
         }
-    }
 
     h
 }
@@ -661,6 +660,7 @@ pub async fn send_video_file(
 }
 
 /// Send a file attachment via CDN refs.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_file(
     http: &Client,
     bot_token: &str,
@@ -720,6 +720,7 @@ pub async fn send_file(
 }
 
 /// Token-policy wrapper around [`send_file`].
+#[allow(clippy::too_many_arguments)]
 pub async fn send_file_auto(
     http: &Client,
     bot_token: &str,

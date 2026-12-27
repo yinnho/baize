@@ -725,7 +725,7 @@ fn call_target(t: &str) -> Option<String> {
 fn ends_with_stop(s: &str) -> bool {
     s.chars()
         .next_back()
-        .map_or(false, |c| "。！？；…!?;".contains(c))
+        .is_some_and(|c| "。！？；…!?;".contains(c))
 }
 
 /// 行首列表符：•·-— 项目符，或 1. / 2) / 3） / (4) 编号起。裸数字
@@ -773,8 +773,8 @@ fn join_reading(lines: &[String]) -> String {
         hard_break = false;
         match segs.last_mut() {
             Some(prev) if !boundary => {
-                let sep = if prev.chars().next_back().map_or(false, |c| c.is_ascii_alphanumeric())
-                    && l.chars().next().map_or(false, |c| c.is_ascii_alphanumeric())
+                let sep = if prev.chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric())
+                    && l.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
                 {
                     " "
                 } else {

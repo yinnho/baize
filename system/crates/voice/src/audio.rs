@@ -805,11 +805,10 @@ fn speak_streamed(clauses: &[String]) -> Result<(), String> {
         resident_tts(c)?;
         let wav = fs::read(TTS_WAV).map_err(|e| format!("tts read: {e}"))?;
         let samples = stage_wav(&wav)?;
-        if let Some((mut prev, budget)) = playing.take() {
-            if wait_play_interruptible(&mut prev, budget)? {
+        if let Some((mut prev, budget)) = playing.take()
+            && wait_play_interruptible(&mut prev, budget)? {
                 return Ok(());
             }
-        }
         if std::path::Path::new(crate::face::HOLD_FILE).exists() {
             return Ok(());
         }
@@ -875,7 +874,7 @@ fn stage_wav(wav: &[u8]) -> Result<usize, String> {
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn b64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b = [
             chunk[0],
@@ -965,9 +964,11 @@ mod tests {
 
     #[test]
     fn lazy_local_voice_warm_policy_and_idle_reap() {
-        let mut cfg = crate::wake::VoiceConfig::default();
-        cfg.mode = crate::wake::VoiceMode::Ptt;
-        cfg.auto_speak = false;
+        let mut cfg = crate::wake::VoiceConfig {
+            mode: crate::wake::VoiceMode::Ptt,
+            auto_speak: false,
+            ..Default::default()
+        };
 
         // Negative: PTT + cloud ASR + auto_speak=false must NOT pre-warm 596MB daemons at boot
         assert!(!should_warm_local_asr(&cfg, true, true));

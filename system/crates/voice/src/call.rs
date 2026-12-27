@@ -46,9 +46,9 @@ pub(crate) fn call_lookup(name: &str) -> Option<String> {
 /// spawn 拨出腿（刀5b章程：`aginx-call talk <uri>`）。AGINX_CALL_BIND
 /// 钉本机 wlan0 IP——Config::local 把 127.0.0.1 烧进 local_ip/bind_addr/
 /// local_uri，回环套接字连 LAN 对端都发不出去（刀3 收据）。
-pub(crate) fn call_spawn(
-    uri: &str,
-) -> Result<(std::process::Child, std::sync::Arc<std::sync::Mutex<Vec<u8>>>), String> {
+pub(crate) type CallSpawned = (std::process::Child, std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+pub(crate) fn call_spawn(uri: &str) -> Result<CallSpawned, String> {
     let bind = wlan0_ip().ok_or("wlan0 没地址")?;
     let log = std::fs::File::create(CALL_LOG).ok();
     let mut child = Command::new(CALL_BIN)

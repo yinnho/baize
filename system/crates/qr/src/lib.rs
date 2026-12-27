@@ -240,12 +240,12 @@ pub fn parse_wifi_payload(p: &str) -> Option<WifiQr> {
         match c {
             '\\' => {
                 // 取转义目标；行尾孤立反斜杠按字面收
-                if let Some(&n) = chars.peek() {
-                    if matches!(n, ';' | ',' | '"' | '\\') {
-                        cur.push(n);
-                        chars.next();
-                        continue;
-                    }
+                if let Some(&n) = chars.peek()
+                    && matches!(n, ';' | ',' | '"' | '\\')
+                {
+                    cur.push(n);
+                    chars.next();
+                    continue;
                 }
                 cur.push('\\');
             }

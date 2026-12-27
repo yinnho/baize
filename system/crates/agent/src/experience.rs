@@ -142,11 +142,10 @@ impl ExperienceStore {
 
         all.into_iter()
             .filter(|e| {
-                if let Some(d) = &dom {
-                    if !d.is_empty() && e.domain.to_ascii_lowercase() != *d {
+                if let Some(d) = &dom
+                    && !d.is_empty() && e.domain.to_ascii_lowercase() != *d {
                         return false;
                     }
-                }
                 if q.is_empty() {
                     return true;
                 }

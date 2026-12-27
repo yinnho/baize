@@ -536,7 +536,7 @@ impl TouchReader {
             Err(_) => return Touch::None,
         };
         let mut out = Touch::None;
-        for chunk in buf[..n].chunks_exact(24) {
+        for chunk in buf[..n].as_chunks::<24>().0 {
             let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const input_event) };
             match (ev.type_, ev.code) {
                 (EV_ABS, ABS_MT_SLOT) => {
@@ -707,7 +707,7 @@ impl KeyReader {
             Err(_) => return Vec::new(),
         };
         let mut out = Vec::new();
-        for chunk in buf[..n].chunks_exact(24) {
+        for chunk in buf[..n].as_chunks::<24>().0 {
             let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const input_event) };
             if ev.type_ == EV_KEY && (ev.value == 0 || ev.value == 1) {
                 out.push((ev.code, ev.value == 1));

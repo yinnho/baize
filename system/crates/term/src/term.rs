@@ -522,13 +522,12 @@ impl Term {
         if crate::cjk::char_width(self.grid[y * self.cols + x].ch) == 2 && x + 1 < self.cols {
             self.grid[y * self.cols + x + 1] = self.blank_cell();
         }
-        if wide && x + 1 < self.cols {
-            if crate::cjk::char_width(self.grid[y * self.cols + x + 1].ch) == 2
+        if wide && x + 1 < self.cols
+            && crate::cjk::char_width(self.grid[y * self.cols + x + 1].ch) == 2
                 && x + 2 < self.cols
             {
                 self.grid[y * self.cols + x + 2] = self.blank_cell();
             }
-        }
 
         self.grid[y * self.cols + x] = cell;
         self.row_dirty[y] = true;
@@ -648,7 +647,7 @@ impl Term {
 
         // Private / non-standard CSI sequences (`?`, `>`, `<`, `!`, `=`)
         if !intermediates.is_empty() {
-            if intermediates == [b'?'] && (action == 'h' || action == 'l') {
+            if intermediates == *b"?" && (action == 'h' || action == 'l') {
                 let on = action == 'h';
                 for sub in params.iter() {
                     for &v in sub {

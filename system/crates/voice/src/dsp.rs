@@ -15,7 +15,7 @@ pub(crate) fn dup_to_playback(mono: &[u8]) -> Vec<u8> {
         return mono.to_vec();
     }
     let mut out = Vec::with_capacity(mono.len() * n);
-    for s in mono.chunks_exact(2) {
+    for s in mono.as_chunks::<2>().0 {
         for _ in 0..n {
             out.extend_from_slice(s);
         }
@@ -120,8 +120,7 @@ pub fn preprocess_for_asr(raw: &[u8], src_rate: u32, chans: u32) -> Option<(Vec<
     let cur_peak = ds.iter().fold(1.0f32, |m, &x| m.max(x.abs()));
     let gain = (5000.0 / cur_rms)
         .min(28_000.0 / cur_peak)
-        .min(16.0)
-        .max(1.0);
+        .clamp(1.0, 16.0);
 
     let mut out = Vec::with_capacity(ds.len() * 2);
     for &x in &ds {
@@ -141,7 +140,7 @@ pub fn preprocess_for_asr(raw: &[u8], src_rate: u32, chans: u32) -> Option<(Vec<
 }
 
 pub(crate) fn pcm_has_signal(raw: &[u8]) -> bool {
-    raw.chunks_exact(2).any(|c| {
+    raw.as_chunks::<2>().0.iter().any(|c| {
         i16::from_le_bytes([c[0], c[1]]).unsigned_abs() > 64
     })
 }
@@ -430,7 +429,7 @@ mod tests {
         for (from, to) in [(44_100u32, 48_000u32), (24_000, 48_000), (48_000, 16_000)] {
             let out = resample(&raw, from, to).unwrap();
             let s: Vec<i16> = out
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
                 .collect();
             assert_eq!(s.len(), n * to as usize / from as usize);
@@ -453,25 +452,24 @@ mod tests {
         let rate = 48_000u32;
         let sine = |f: f64, n: usize| -> Vec<u8> {
             (0..n)
-                .map(|i| {
+                .flat_map(|i| {
                     let v = (8000.0
                         * (2.0 * std::f64::consts::PI * f * i as f64 / rate as f64).sin())
                         as i16;
                     v.to_le_bytes().to_vec()
                 })
-                .flatten()
                 .collect::<Vec<u8>>()
         };
         let out = lowpass(&sine(12_000.0, 1000), rate, 7_500.0);
         let s: Vec<i16> = out
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         let hf_peak = s[200..800].iter().map(|v| v.abs()).max().unwrap();
         assert!(hf_peak < 80, "12k leaked through: {hf_peak}");
         let out = lowpass(&sine(440.0, 1000), rate, 7_500.0);
         let s: Vec<i16> = out
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         let sp_peak = s[200..800].iter().map(|v| v.abs()).max().unwrap();
@@ -512,7 +510,7 @@ mod tests {
         let (clean, out_rate) = preprocess_for_asr(&raw, 48_000, 1).expect("quiet speech kept");
         assert_eq!(out_rate, 16_000);
         let samples: Vec<f32> = clean
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32)
             .collect();
         let mean = samples.iter().sum::<f32>() / samples.len() as f32;

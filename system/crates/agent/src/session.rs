@@ -184,9 +184,9 @@ impl SessionStore {
             let msg = entry_to_openai_message(&e);
             // Coalesce consecutive user messages left by interrupted/restarted turns
             // so strict OpenAI/Anthropic upstreams never reject or stall on user->user.
-            if msg["role"] == "user" {
-                if let Some(prev) = msgs.last_mut() {
-                    if prev["role"] == "user" {
+            if msg["role"] == "user"
+                && let Some(prev) = msgs.last_mut()
+                    && prev["role"] == "user" {
                         let prev_txt = prev["content"].as_str().unwrap_or("");
                         let cur_txt = msg["content"].as_str().unwrap_or("");
                         if prev_txt == cur_txt {
@@ -195,8 +195,6 @@ impl SessionStore {
                         prev["content"] = Value::String(format!("{prev_txt}\n{cur_txt}"));
                         continue;
                     }
-                }
-            }
             msgs.push(msg);
         }
         Ok(msgs)
@@ -275,15 +273,14 @@ pub fn find_orphan_tool_call_ids(entries: &[SessionEntry]) -> Vec<(String, Strin
 
     let mut orphans = Vec::new();
     for e in entries {
-        if e.role == "assistant" {
-            if let Some(tcs) = &e.tool_calls {
+        if e.role == "assistant"
+            && let Some(tcs) = &e.tool_calls {
                 for tc in tcs {
                     if !answered.contains(tc.id.as_str()) {
                         orphans.push((tc.id.clone(), tc.function.name.clone()));
                     }
                 }
             }
-        }
     }
     orphans
 }
@@ -297,11 +294,10 @@ fn entry_to_openai_message(e: &SessionEntry) -> Value {
                 "role": "assistant",
                 "content": e.content,
             });
-            if let Some(tcs) = &e.tool_calls {
-                if !tcs.is_empty() {
+            if let Some(tcs) = &e.tool_calls
+                && !tcs.is_empty() {
                     obj["tool_calls"] = serde_json::to_value(tcs).unwrap_or(Value::Null);
                 }
-            }
             obj
         }
         "tool" => serde_json::json!({

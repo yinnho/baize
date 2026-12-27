@@ -71,11 +71,10 @@ pub fn parse_tui_app_spec(id: &str, meta: &Value) -> Option<TuiAppSpec> {
             if kt.is_empty() || kt.contains('\0') || kt.contains('=') {
                 continue;
             }
-            if let Some(vs) = v.as_str() {
-                if !vs.contains('\0') {
+            if let Some(vs) = v.as_str()
+                && !vs.contains('\0') {
                     env.push((kt.to_string(), vs.to_string()));
                 }
-            }
         }
     }
     Some(TuiAppSpec {
@@ -487,11 +486,10 @@ pub fn delete_app_jailed(home_dir: &Path, id: &str) -> Result<Vec<Value>, String
         if let (Ok(bin_dir_canon), Ok(bin_canon)) = (
             std::fs::canonicalize(&bin_dir),
             std::fs::canonicalize(&managed_bin),
-        ) {
-            if bin_canon.parent() == Some(bin_dir_canon.as_path()) && bin_canon.is_file() {
+        )
+            && bin_canon.parent() == Some(bin_dir_canon.as_path()) && bin_canon.is_file() {
                 let _ = std::fs::remove_file(&bin_canon);
             }
-        }
     }
 
     std::fs::remove_dir_all(&target_canon)
@@ -515,11 +513,10 @@ fn prune_action_entry(actions_path: &Path, app_id: &str) {
             changed = true;
         }
     }
-    if changed {
-        if let Ok(out) = toml::to_string_pretty(&doc) {
+    if changed
+        && let Ok(out) = toml::to_string_pretty(&doc) {
             let _ = std::fs::write(actions_path, out);
         }
-    }
 }
 
 /// Returns true when a scanned QR payload represents a shareable `baize` mini-app.
@@ -627,9 +624,9 @@ fn run_diting_ui_check(entry: &Path, app_root: &Path) -> Result<(), String> {
     baize_common::run_diting_ui_check(entry, app_root, w, h, Duration::from_secs(12))
 }
 
-fn parse_install_url(
-    raw: &str,
-) -> Result<(String, Option<String>, Option<String>, Option<String>), String> {
+type ParsedInstallUrl = (String, Option<String>, Option<String>, Option<String>);
+
+fn parse_install_url(raw: &str) -> Result<ParsedInstallUrl, String> {
     if raw.starts_with("http://") || raw.starts_with("https://") {
         return Ok((raw.to_string(), None, None, None));
     }

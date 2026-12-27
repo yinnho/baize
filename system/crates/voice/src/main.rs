@@ -305,7 +305,7 @@ fn daemon() {
             && !screen_dictate
             && !std::path::Path::new(face::HOLD_FILE).exists()
             && !std::path::Path::new(face::DICTATE_FILE).exists()
-            && wake_resume_at.map_or(true, |t| Instant::now() >= t);
+            && wake_resume_at.is_none_or(|t| Instant::now() >= t);
         if want_wake_cap && wake_cap.is_none() {
             wake_resume_at = None;
             wake_cap = Some(audio::WakeCapture::start());
@@ -694,8 +694,8 @@ fn daemon() {
         }
 
         // ---- Phone Shell TTS 回播请求（/run/aginx-voice/speak） ----
-        if capturing.is_none() && call.is_none() && !screen_hold {
-            if let Some(req) = face::take_speak_request() {
+        if capturing.is_none() && call.is_none() && !screen_hold
+            && let Some(req) = face::take_speak_request() {
                 let clean = clean_for_tts(&req);
                 let cfg = voice_cfg_watch.config().clone();
                 if !clean.is_empty() && cfg.auto_speak {
@@ -719,7 +719,6 @@ fn daemon() {
                     );
                 }
             }
-        }
 
         // ---- 眼取景（M47⑤：常驻子进程 + 命中轮询）----
         let mut eye_exit: Option<EyeExit> = None;
@@ -773,7 +772,7 @@ fn daemon() {
                                 // 扫描被掐死（09-10 用户收据「很快就断了」）。
                                 if eye_exit.is_none()
                                     && eye_af_ready()
-                                    && ev.ocr_last.map_or(true, |t| {
+                                    && ev.ocr_last.is_none_or(|t| {
                                         t.elapsed()
                                             >= Duration::from_secs(OCR_EYE_SPACING_SECS)
                                     })

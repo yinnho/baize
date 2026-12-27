@@ -1482,14 +1482,13 @@ mod tests {
                 if r.read_line(&mut line).unwrap_or(0) == 0 {
                     break;
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if v.get("op").and_then(|o| o.as_str()) == Some("host_reply") {
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && v.get("op").and_then(|o| o.as_str()) == Some("host_reply") {
                         replies.push(v);
                         if replies.len() == 3 {
                             break;
                         }
                     }
-                }
             }
             assert_eq!(replies.len(), 3);
             assert_eq!(replies[0]["id"], 1);
@@ -2015,11 +2014,9 @@ mod tests {
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
                     if v.get("op").and_then(|o| o.as_str()) == Some("host_event")
                         && v.get("type").and_then(|t| t.as_str()) == Some("swipe_page")
-                    {
-                        if let Some(d) = v["payload"]["delta"].as_i64() {
+                        && let Some(d) = v["payload"]["delta"].as_i64() {
                             swipe_deltas.push(d);
                         }
-                    }
                     if v.get("op").and_then(|o| o.as_str()) == Some("close") {
                         break;
                     }

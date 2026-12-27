@@ -81,13 +81,11 @@ impl EvolveEngine {
 
     fn load_rate_state(home_dir: &Path) -> EvolveRateState {
         let today = Utc::now().format("%Y-%m-%d").to_string();
-        if let Ok(raw) = fs::read_to_string(Self::rate_state_path(home_dir)) {
-            if let Ok(st) = serde_json::from_str::<EvolveRateState>(&raw) {
-                if st.date == today {
+        if let Ok(raw) = fs::read_to_string(Self::rate_state_path(home_dir))
+            && let Ok(st) = serde_json::from_str::<EvolveRateState>(&raw)
+                && st.date == today {
                     return st;
                 }
-            }
-        }
         EvolveRateState {
             date: today,
             adopted_today: 0,
@@ -118,11 +116,10 @@ impl EvolveEngine {
 
         let mut out = Vec::new();
         for f in files {
-            if let Ok(raw) = fs::read_to_string(&f) {
-                if let Some(exam) = parse_ruling_exam(&raw) {
+            if let Ok(raw) = fs::read_to_string(&f)
+                && let Some(exam) = parse_ruling_exam(&raw) {
                     out.push(exam);
                 }
-            }
         }
         out
     }
@@ -386,11 +383,10 @@ fn parse_json_payload<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T> {
         return Ok(v);
     }
     // Strip optional ```json ... ``` fences or locate outer `{ ... }`
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if end > start {
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && end > start {
             return serde_json::from_str::<T>(&trimmed[start..=end])
                 .map_err(|e| anyhow!("JSON parse failed: {e}"));
         }
-    }
     Err(anyhow!("no JSON object found in model output"))
 }

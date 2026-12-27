@@ -231,11 +231,10 @@ fn write_qr_state(path: &str, val: serde_json::Value) {
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = p.with_extension("json.tmp");
-    if let Ok(body) = serde_json::to_string(&val) {
-        if std::fs::write(&tmp, body).is_ok() {
+    if let Ok(body) = serde_json::to_string(&val)
+        && std::fs::write(&tmp, body).is_ok() {
             let _ = std::fs::rename(&tmp, p);
         }
-    }
 }
 
 /// 终端二维码（qrcodegen EcLevel M，两模块一格半块字符；暗底终端

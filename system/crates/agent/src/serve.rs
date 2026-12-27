@@ -28,11 +28,10 @@ pub async fn run_server(
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
-    }
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("failed to bind UDS {}", socket_path.display()))?;

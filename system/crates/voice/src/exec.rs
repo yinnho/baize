@@ -359,14 +359,13 @@ pub(crate) fn wlan0_ip() -> Option<String> {
         .output()
         .ok()?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(rest) = line.trim().strip_prefix("inet ") {
-            if let Some(ip) = rest.split_whitespace().next() {
+        if let Some(rest) = line.trim().strip_prefix("inet ")
+            && let Some(ip) = rest.split_whitespace().next() {
                 let ip = ip.split('/').next().unwrap_or(ip);
                 if ip != "127.0.0.1" {
                     return Some(ip.to_string());
                 }
             }
-        }
     }
     None
 }

@@ -27,16 +27,14 @@ static INBOUND_DEDUP: std::sync::LazyLock<DashMap<String, Instant>> =
 /// Any previously claimed key → drop. Prefer platform ids; fall back to content.
 fn inbound_dedup_keys(bot_id: &str, msg: &ILnkMessage, content: &PluginContent) -> Vec<String> {
     let mut keys = Vec::with_capacity(3);
-    if let Some(id) = msg.message_id {
-        if id != 0 {
+    if let Some(id) = msg.message_id
+        && id != 0 {
             keys.push(format!("mid:{bot_id}:{id}"));
         }
-    }
-    if let Some(seq) = msg.seq {
-        if seq != 0 {
+    if let Some(seq) = msg.seq
+        && seq != 0 {
             keys.push(format!("seq:{bot_id}:{seq}"));
         }
-    }
     // Content fingerprint catches redeliveries when mid/seq are missing or
     // unstable. Include create_time_ms when present so legitimate repeats of
     // short texts ("好的") still work if sent as separate messages later.
@@ -208,8 +206,8 @@ async fn poll_loop_inner(
                     continue;
                 }
 
-                if let Some(ret) = resp.ret {
-                    if ret != 0 {
+                if let Some(ret) = resp.ret
+                    && ret != 0 {
                         warn!(
                             session_key = session_key,
                             ret, "getUpdates returned non-zero ret"
@@ -217,16 +215,13 @@ async fn poll_loop_inner(
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                         continue;
                     }
-                }
 
-                if let Some(new_cursor) = &resp.get_updates_buf {
-                    if !new_cursor.is_empty() {
-                        if let Some(state) = WEIXIN_STATE.bots.get(session_key) {
+                if let Some(new_cursor) = &resp.get_updates_buf
+                    && !new_cursor.is_empty()
+                        && let Some(state) = WEIXIN_STATE.bots.get(session_key) {
                             *state.cursor.lock().unwrap_or_else(|e| e.into_inner()) =
                                 new_cursor.clone();
                         }
-                    }
-                }
 
                 if let Some(msgs) = resp.msgs {
                     // Log raw item types for debugging
@@ -296,8 +291,8 @@ async fn poll_loop_inner(
                 // Recreate on the 3rd failure, then every 10th — sheds DNS /
                 // half-open sockets left over from a Wi-Fi flap without
                 // thrashing on every blip.
-                if consecutive_net_errs == 3 || consecutive_net_errs % 10 == 0 {
-                    if let Some(state) = WEIXIN_STATE.bots.get(session_key) {
+                if (consecutive_net_errs == 3 || consecutive_net_errs % 10 == 0)
+                    && let Some(state) = WEIXIN_STATE.bots.get(session_key) {
                         state.refresh_http();
                         warn!(
                             session_key = session_key,
@@ -305,7 +300,6 @@ async fn poll_loop_inner(
                             "Recreated iLink HTTP client after network errors"
                         );
                     }
-                }
                 // Backoff 2/4/8/16/30s — recovers quickly after a short flap,
                 // backs off when the upstream is truly gone.
                 let shift = consecutive_net_errs.saturating_sub(1).min(4);
@@ -421,11 +415,10 @@ async fn process_inbound_message(
         _ => return,
     };
 
-    if let Some(ctx_token) = &msg.context_token {
-        if let Some(state) = WEIXIN_STATE.bots.get(session_key) {
+    if let Some(ctx_token) = &msg.context_token
+        && let Some(state) = WEIXIN_STATE.bots.get(session_key) {
             state.store_context_token(&from_user_id, ctx_token);
         }
-    }
 
     // Build content from the first item in item_list
     let content = match msg.item_list.as_ref() {

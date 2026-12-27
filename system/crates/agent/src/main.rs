@@ -100,16 +100,14 @@ fn resolve_home(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(p) = explicit {
         return p;
     }
-    if let Ok(v) = std::env::var("BAIZE_HOME") {
-        if !v.trim().is_empty() {
+    if let Ok(v) = std::env::var("BAIZE_HOME")
+        && !v.trim().is_empty() {
             return PathBuf::from(v);
         }
-    }
-    if let Ok(v) = std::env::var("AGINX_HOME") {
-        if !v.trim().is_empty() {
+    if let Ok(v) = std::env::var("AGINX_HOME")
+        && !v.trim().is_empty() {
             return PathBuf::from(v);
         }
-    }
     PathBuf::from("/home")
 }
 

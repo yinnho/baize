@@ -239,12 +239,16 @@ fn decode_png_scaled(bytes: &[u8], max_w: u32, max_h: u32) -> Option<Bitmap> {
     let written = out.buffer_size();
     let pix: Vec<u32> = match (info.color_type, info.bit_depth) {
         (png::ColorType::Rgb, png::BitDepth::Eight) => frame[..written]
-            .chunks_exact(3)
-            .map(|c| 0xFF000000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[r, g, b]| 0xFF000000 | (r as u32) << 16 | (g as u32) << 8 | b as u32)
             .collect(),
         (png::ColorType::Rgba, png::BitDepth::Eight) => frame[..written]
-            .chunks_exact(4)
-            .map(|c| 0xFF000000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, _]| 0xFF000000 | (r as u32) << 16 | (g as u32) << 8 | b as u32)
             .collect(),
         (png::ColorType::Grayscale, png::BitDepth::Eight) => frame[..written]
             .iter()
@@ -283,7 +287,7 @@ mod tests {
 
     #[test]
     fn full_size_decode() {
-        let b = decode_scaled(&FIX[..], 64, 48).expect("decode");
+        let b = decode_scaled(FIX, 64, 48).expect("decode");
         assert_eq!((b.w, b.h), (64, 48));
         assert_eq!(b.pix.len(), 64 * 48);
     }
@@ -291,7 +295,7 @@ mod tests {
     #[test]
     fn dct_scaled_decode() {
         // 64x48 through a 16x12 box = exactly the 1/4 DCT scale
-        let b = decode_scaled(&FIX[..], 16, 16).expect("decode");
+        let b = decode_scaled(FIX, 16, 16).expect("decode");
         assert_eq!((b.w, b.h), (16, 12));
     }
 
@@ -301,7 +305,7 @@ mod tests {
         // ends only need to land in the right quarter of the cube. (The X
         // byte of JCS_EXT_BGRX is undefined — 0xff here — and DRM XRGB8888
         // scanout ignores it, so we only ever mask RGB out of the u32.)
-        let b = decode_scaled(&FIX[..], 64, 48).expect("decode");
+        let b = decode_scaled(FIX, 64, 48).expect("decode");
         let px = |x: u32, y: u32| b.pix[y as usize * b.w as usize + x as usize];
         let (l, r) = (px(2, 24), px(61, 24));
         assert!(l & 0xFF > 180, "left should be blue-ish: {l:08x}");
@@ -383,7 +387,7 @@ mod tests {
 
     #[test]
     fn encode_jpeg_thumb_downscales_and_emits_valid_jpeg() {
-        let thumb = encode_jpeg_thumb(&FIX[..], 32, 32, 75).expect("thumb");
+        let thumb = encode_jpeg_thumb(FIX, 32, 32, 75).expect("thumb");
         assert!(thumb.starts_with(&[0xFF, 0xD8]));
         let decoded = decode_scaled(&thumb, 64, 64).expect("decode thumb");
         assert!(decoded.w <= 32 && decoded.h <= 32);
@@ -392,7 +396,7 @@ mod tests {
     #[test]
     fn encode_jpeg_thumb_sized_square_crops_and_preserves_aspect() {
         // FIX is 64x48 (4:3 landscape). Square crop -> exact 32x32!
-        let sq = encode_jpeg_thumb_sized(&FIX[..], 32, 32, 80, true).expect("sq thumb");
+        let sq = encode_jpeg_thumb_sized(FIX, 32, 32, 80, true).expect("sq thumb");
         assert_eq!((sq.w, sq.h), (32, 32));
         let dec_sq = decode_scaled(&sq.bytes, 64, 64).expect("decode sq");
         assert_eq!((dec_sq.w, dec_sq.h), (32, 32));

@@ -72,11 +72,10 @@ impl HarnessManager {
         if WHITELIST_FILES.contains(&clean_str.as_ref()) {
             return Ok(clean);
         }
-        if let Some(first) = clean.components().next().and_then(|c| c.as_os_str().to_str()) {
-            if WHITELIST_DIRS.contains(&first) {
+        if let Some(first) = clean.components().next().and_then(|c| c.as_os_str().to_str())
+            && WHITELIST_DIRS.contains(&first) {
                 return Ok(clean);
             }
-        }
         bail!(
             "PermissionDenied: '{}' is outside the evolvable harness whitelist (allowed: AGENTS.md, policy.toml, workflows/, ui/, policies/, experience/)",
             clean_str
@@ -155,11 +154,10 @@ impl HarnessManager {
         let mut metas = Vec::new();
         for entry in rd.flatten() {
             let meta_path = entry.path().join("meta.json");
-            if let Ok(raw) = fs::read_to_string(meta_path) {
-                if let Ok(m) = serde_json::from_str::<SnapshotMeta>(&raw) {
+            if let Ok(raw) = fs::read_to_string(meta_path)
+                && let Ok(m) = serde_json::from_str::<SnapshotMeta>(&raw) {
                     metas.push(m);
                 }
-            }
         }
         metas.sort_by(|a, b| a.id.cmp(&b.id));
         metas
@@ -290,10 +288,9 @@ fn collect_recursive(base: &Path, dir: &Path, out: &mut Vec<String>) {
         let p = entry.path();
         if p.is_dir() {
             collect_recursive(base, &p, out);
-        } else if p.is_file() {
-            if let Ok(rel) = p.strip_prefix(base) {
+        } else if p.is_file()
+            && let Ok(rel) = p.strip_prefix(base) {
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             }
-        }
     }
 }

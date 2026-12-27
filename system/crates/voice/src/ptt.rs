@@ -83,8 +83,8 @@ impl Ptt {
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         let mut out = Vec::new();
         if rc > 0 {
-            for i in 0..pfds.len() {
-                if pfds[i].revents & libc::POLLIN != 0 {
+            for (i, pfd) in pfds.iter().enumerate() {
+                if pfd.revents & libc::POLLIN != 0 {
                     out.extend(self.drain(i));
                 }
             }

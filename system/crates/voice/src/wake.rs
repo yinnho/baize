@@ -130,7 +130,7 @@ impl VoiceConfig {
         if all.is_empty() {
             all.push(DEFAULT_WAKE_WORD.to_string());
         }
-        all.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+        all.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
         all
     }
 
@@ -337,12 +337,11 @@ impl WakeRouter {
 
     /// 过期检查：若刚过期返回 `true`（供主环同步刷新 Phone Shell 状态回 standby）。
     pub fn expire_if_due(&mut self, now: Instant) -> bool {
-        if let Some(until) = self.awake_until {
-            if now >= until {
+        if let Some(until) = self.awake_until
+            && now >= until {
                 self.awake_until = None;
                 return true;
             }
-        }
         false
     }
 
@@ -387,7 +386,7 @@ impl WakeRouter {
 }
 
 pub fn is_stop_word(clean: &str) -> bool {
-    !clean.is_empty() && STOP_WORDS.iter().any(|&w| clean == w)
+    !clean.is_empty() && STOP_WORDS.contains(&clean)
 }
 
 fn strip_punct_and_space(s: &str) -> String {
@@ -439,11 +438,10 @@ pub fn match_wake_prefix(raw: &str, cfg: &VoiceConfig) -> Option<(String, String
     for &lead in WAKE_LEADINS {
         if let Some(after) = strip_prefix_ci(work, lead) {
             let next = trim_leading_seps(after);
-            if !next.is_empty() {
-                if let Some(hit) = match_trigger_at_start(next, cfg, true) {
+            if !next.is_empty()
+                && let Some(hit) = match_trigger_at_start(next, cfg, true) {
                     return Some(hit);
                 }
-            }
         }
     }
     // 2. 句首直接匹配
@@ -500,8 +498,8 @@ fn match_trigger_at_offset(text: &str, cfg: &VoiceConfig) -> Option<(String, Str
         if n < 3 || !tchars.iter().all(|&c| is_cjk(c)) {
             continue;
         }
-        if let Some((prefix_chars, byte_end)) = take_n_nonsep_chars(text, n) {
-            if prefix_chars.iter().all(|&c| is_cjk(c)) {
+        if let Some((prefix_chars, byte_end)) = take_n_nonsep_chars(text, n)
+            && prefix_chars.iter().all(|&c| is_cjk(c)) {
                 let same = prefix_chars
                     .iter()
                     .zip(tchars.iter())
@@ -512,7 +510,6 @@ fn match_trigger_at_offset(text: &str, cfg: &VoiceConfig) -> Option<(String, Str
                     return Some((trig.clone(), rest));
                 }
             }
-        }
     }
     None
 }
@@ -556,8 +553,8 @@ fn match_trigger_at_start(
         if !allow_fuzzy {
             continue;
         }
-        if let Some((prefix_chars, byte_end)) = take_n_nonsep_chars(text, n) {
-            if prefix_chars.iter().all(|&c| is_cjk(c)) {
+        if let Some((prefix_chars, byte_end)) = take_n_nonsep_chars(text, n)
+            && prefix_chars.iter().all(|&c| is_cjk(c)) {
                 let same = prefix_chars
                     .iter()
                     .zip(tchars.iter())
@@ -573,7 +570,6 @@ fn match_trigger_at_start(
                     return Some((trig.clone(), rest));
                 }
             }
-        }
     }
 
     None
@@ -593,13 +589,11 @@ fn consume_exact_prefix(text: &str, tchars: &[char]) -> Option<usize> {
         let byte_end = idx + ch.len_utf8();
         if ti == tchars.len() {
             // 若唤醒词以 ASCII 字母结尾，要求后面不是紧跟字母（防止 "ba" 误吃 "backup"）
-            if tchars.last().is_some_and(|c| c.is_ascii_alphanumeric()) {
-                if let Some(next_ch) = text[byte_end..].chars().next() {
-                    if next_ch.is_ascii_alphanumeric() {
+            if tchars.last().is_some_and(|c| c.is_ascii_alphanumeric())
+                && let Some(next_ch) = text[byte_end..].chars().next()
+                    && next_ch.is_ascii_alphanumeric() {
                         return None;
                     }
-                }
-            }
             return Some(byte_end);
         }
     }
@@ -844,8 +838,7 @@ fn finalize_vad_wav(samples: &[f32], rate: u32) -> Option<Vec<u8>> {
     let cur_peak = samples.iter().fold(1.0f32, |m, &x| m.max(x.abs()));
     let gain = (5000.0 / cur_rms)
         .min(28_000.0 / cur_peak)
-        .min(20.0)
-        .max(1.0);
+        .clamp(1.0, 20.0);
     let mut pcm = Vec::with_capacity(samples.len() * 2);
     for &x in samples {
         let v = (x * gain).round().clamp(-32767.0, 32767.0) as i16;

@@ -76,7 +76,7 @@ impl PhoneLayout {
                 "widgets" => {
                     let count = cfg.widgets.len().min(4);
                     let cols = b.cols.unwrap_or(1).clamp(1, 2);
-                    let rows = if count == 0 { 0 } else { (count + cols - 1) / cols };
+                    let rows = if count == 0 { 0 } else { count.div_ceil(cols) };
                     let per_row = (h * 90 / 1000).clamp(108, 214);
                     let natural = if rows == 0 {
                         0
@@ -89,7 +89,7 @@ impl PhoneLayout {
                 "action_grid" => {
                     let cols = b.cols.unwrap_or(3).clamp(1, 3);
                     let count = cfg.actions.len().min(9);
-                    let rows = if count == 0 { 0 } else { (count + cols - 1) / cols };
+                    let rows = if count == 0 { 0 } else { count.div_ceil(cols) };
                     let row_h = match b.size.as_str() {
                         "large" => (h * 82 / 1000).clamp(110, 194),
                         "compact" => (h * 36 / 1000).clamp(54, 84),
@@ -191,7 +191,7 @@ impl PhoneLayout {
                 "widgets" => {
                     let count = cfg.widgets.len().min(4);
                     let cols = b.cols.unwrap_or(1).clamp(1, 2);
-                    let rows = if count == 0 { 0 } else { (count + cols - 1) / cols };
+                    let rows = if count == 0 { 0 } else { count.div_ceil(cols) };
                     if rows > 0 {
                         let max_row_h = if rows == 1 {
                             (h * 150 / 1000).clamp(140, 340)
@@ -217,9 +217,8 @@ impl PhoneLayout {
                 "action_grid" => {
                     let cols = b.cols.unwrap_or(3).clamp(1, 3);
                     let count = cfg.actions.len().min(9);
-                    let rows = if count == 0 { 0 } else { (count + cols - 1) / cols };
-                    if rows > 0 {
-                        let each_h = bh.saturating_sub(gap * (rows - 1)) / rows;
+                    let rows = if count == 0 { 0 } else { count.div_ceil(cols) };
+                    if let Some(each_h) = bh.saturating_sub(gap * rows.saturating_sub(1)).checked_div(rows) {
                         for ai in 0..count {
                             let row = ai / cols;
                             let col = ai % cols;
@@ -376,6 +375,7 @@ fn paint_cyber_grid(pix: &mut [u32], pitch: usize, w: usize, h: usize, accent: u
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_radial_glow(
     pix: &mut [u32],
     pitch: usize,
@@ -808,11 +808,11 @@ pub fn render_phone_shell(
             }
             "widgets" => {
                 let count = cfg.widgets.len().min(4);
-                for wi in 0..count {
+                for (wi, widget) in cfg.widgets.iter().enumerate().take(count) {
                     if let Some(&wrect) = layout.widget_rects.get(widget_cursor) {
                         widget_cursor += 1;
                         render_widget_card(
-                            pix, pitch, w, h, font, &pal, wrect, &cfg.widgets[wi], wi, card_r, text_sf,
+                            pix, pitch, w, h, font, &pal, wrect, widget, wi, card_r, text_sf,
                         );
                     }
                 }
@@ -827,11 +827,11 @@ pub fn render_phone_shell(
                 } else {
                     (32.0 * sf).round() as usize
                 };
-                for ai in 0..count {
+                for (ai, action) in cfg.actions.iter().enumerate().take(count) {
                     if let Some(&arect) = layout.action_rects.get(action_cursor) {
                         action_cursor += 1;
                         render_action_pill(
-                            pix, pitch, w, h, font, meta, &pal, arect, &cfg.actions[ai],
+                            pix, pitch, w, h, font, meta, &pal, arect, action,
                             ai, &block.size, pill_r, text_sf,
                         );
                     }
@@ -843,13 +843,13 @@ pub fn render_phone_shell(
                     primary_glow, secondary_glow, text_sf,
                 );
             }
-            "spacer" | _ => {}
+            _ => {}
         }
     }
 
     // 3. Full Modal Floating Reply Sheet (when layout does NOT have an inline `chat_feed`)
-    if show_reply_overlay {
-        if let Some(reply) = meta.reply_body {
+    if show_reply_overlay
+        && let Some(reply) = meta.reply_body {
             let (scrim_tint, scrim_alpha) = if pal.is_light {
                 (0x000F_172A, 150)
             } else {
@@ -861,7 +861,6 @@ pub fn render_phone_shell(
                 layout.reply_sheet, layout.dismiss_pill, reply, primary_glow, text_sf,
             );
         }
-    }
 
     // 4. Subtle flagship home indicator bar
     let ind_w = (w * 20 / 100).clamp(120, 220);
@@ -1192,7 +1191,7 @@ fn render_metric_row(
     let px_val = if compact { 32.0 * sf } else { 44.0 * sf };
     let px_sub = if compact { 17.0 * sf } else { 20.0 * sf };
 
-    for i in 0..cols {
+    for (i, item) in items.iter().enumerate().take(cols) {
         let cr = Rect {
             x: rect.x + i * (col_w + gap),
             y: rect.y,
@@ -1200,7 +1199,7 @@ fn render_metric_row(
             h: rect.h,
         };
         let tint = if i % 2 == 0 { pal.accent } else { pal.accent2 };
-        let (label, val, sub, pct) = resolve_metric(&items[i], meta);
+        let (label, val, sub, pct) = resolve_metric(item, meta);
         fill_glass_rect(
             pix, pitch, w, h, cr, card_r,
             pal.card_top, pal.card_bot,
@@ -1220,7 +1219,7 @@ fn render_metric_row(
             &val, px_val, 0, true, pal.ink,
         );
 
-        if items[i].bar && cr.h >= 130 {
+        if item.bar && cr.h >= 130 {
             let bar_y = cr.y + cr.h.saturating_sub((58.0 * sf) as usize);
             let bar_w = cr.w.saturating_sub((44.0 * sf) as usize);
             let bar_h = (7.0 * sf).round().max(4.0) as usize;
@@ -1289,11 +1288,10 @@ fn render_chat_feed(
 
     // Combine persisted history + active live prompt/reply into visible chat stream
     let mut msgs: Vec<ChatMessage> = meta.chat_history.to_vec();
-    if let Some(pe) = meta.prompt_echo {
-        if msgs.last().map(|m| !m.is_user || m.text != pe).unwrap_or(true) {
+    if let Some(pe) = meta.prompt_echo
+        && msgs.last().map(|m| !m.is_user || m.text != pe).unwrap_or(true) {
             msgs.push(ChatMessage { is_user: true, text: pe.to_string() });
         }
-    }
     if let Some(rb) = meta.reply_body {
         msgs.push(ChatMessage { is_user: false, text: rb.to_string() });
     }
@@ -1764,6 +1762,7 @@ fn beast_frames() -> &'static [aginx_img::Bitmap; 3] {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blit_beast_smooth(
     pix: &mut [u32],
     pitch: usize,
@@ -1856,6 +1855,7 @@ fn blit_beast_smooth(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_beast_smooth(
     pix: &mut [u32],
     pitch: usize,

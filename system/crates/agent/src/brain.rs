@@ -231,14 +231,13 @@ impl SseAccumulator {
         let v: Value = serde_json::from_str(data)
             .with_context(|| format!("invalid SSE JSON chunk: {data}"))?;
 
-        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-            if let Ok(parsed) = serde_json::from_value::<Usage>(u.clone()) {
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null())
+            && let Ok(parsed) = serde_json::from_value::<Usage>(u.clone()) {
                 self.usage = Some(parsed);
             }
-        }
 
-        if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
-            if let Some(c0) = choices.first() {
+        if let Some(choices) = v.get("choices").and_then(|c| c.as_array())
+            && let Some(c0) = choices.first() {
                 if let Some(fr) = c0.get("finish_reason").and_then(|x| x.as_str()) {
                     self.finish_reason = Some(fr.to_string());
                 }
@@ -246,40 +245,35 @@ impl SseAccumulator {
                     if let Some(rc) = delta.get("reasoning_content").and_then(|x| x.as_str()) {
                         self.reasoning.push_str(rc);
                     }
-                    if let Some(text) = delta.get("content").and_then(|x| x.as_str()) {
-                        if !text.is_empty() {
+                    if let Some(text) = delta.get("content").and_then(|x| x.as_str())
+                        && !text.is_empty() {
                             self.content.push_str(text);
                             on_chunk(text);
                         }
-                    }
                     if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
                         for tc in tcs {
                             let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                             let slot = self.tool_slots.entry(idx).or_default();
-                            if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
-                                if !id.is_empty() {
+                            if let Some(id) = tc.get("id").and_then(|x| x.as_str())
+                                && !id.is_empty() {
                                     slot.id = id.to_string();
                                 }
-                            }
-                            if let Some(kind) = tc.get("type").and_then(|x| x.as_str()) {
-                                if !kind.is_empty() {
+                            if let Some(kind) = tc.get("type").and_then(|x| x.as_str())
+                                && !kind.is_empty() {
                                     slot.kind = kind.to_string();
                                 }
-                            }
                             if let Some(func) = tc.get("function") {
-                                if let Some(name) = func.get("name").and_then(|x| x.as_str()) {
-                                    if !name.is_empty() {
+                                if let Some(name) = func.get("name").and_then(|x| x.as_str())
+                                    && !name.is_empty() {
                                         if slot.name.is_empty() || name.starts_with(&slot.name) {
                                             slot.name = name.to_string();
                                         } else {
                                             slot.name.push_str(name);
                                         }
                                     }
-                                }
                                 if let Some(args_delta) =
                                     func.get("arguments").and_then(|x| x.as_str())
-                                {
-                                    if !args_delta.is_empty() {
+                                    && !args_delta.is_empty() {
                                         if !slot.arguments.is_empty()
                                             && args_delta.starts_with(&slot.arguments)
                                         {
@@ -289,13 +283,11 @@ impl SseAccumulator {
                                             slot.arguments.push_str(args_delta);
                                         }
                                     }
-                                }
                             }
                         }
                     }
                 }
             }
-        }
         Ok(())
     }
 }
@@ -357,11 +349,10 @@ impl BrainClient {
     /// Replace the pooled HTTP client with a fresh instance to discard
     /// stale/half-open TCP sockets after a Wi-Fi or upstream hiccup.
     pub fn refresh_http(&self) {
-        if let Ok(fresh) = build_http_client(&self.config) {
-            if let Ok(mut guard) = self.http.write() {
+        if let Ok(fresh) = build_http_client(&self.config)
+            && let Ok(mut guard) = self.http.write() {
                 *guard = fresh;
             }
-        }
     }
 
     /// Stream a chat completion from `aginxbrain`.
@@ -378,28 +369,29 @@ impl BrainClient {
         F: FnMut(&str),
     {
         const BACKOFF_MS: [u64; 2] = [500, 1500];
-        let mut last_err = None;
-        for attempt in 0..=BACKOFF_MS.len() {
+        for (attempt, &delay_ms) in BACKOFF_MS.iter().enumerate() {
             match self
                 .stream_chat_once(messages, tools, model_override, &mut on_chunk)
                 .await
             {
                 Ok(resp) => return Ok(resp),
-                Err(AttemptError::Retryable(e)) if attempt < BACKOFF_MS.len() => {
+                Err(AttemptError::Retryable(e)) => {
                     tracing::warn!(
                         "brain transport/timeout error on attempt {}, refreshing http client & retrying in {}ms: {e}",
                         attempt + 1,
-                        BACKOFF_MS[attempt]
+                        delay_ms
                     );
                     self.refresh_http();
-                    tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt])).await;
-                    last_err = Some(e);
-                    continue;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
-                Err(AttemptError::Retryable(e)) | Err(AttemptError::Fatal(e)) => return Err(e),
+                Err(AttemptError::Fatal(e)) => return Err(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("stream_chat failed")))
+        self.stream_chat_once(messages, tools, model_override, &mut on_chunk)
+            .await
+            .map_err(|e| match e {
+                AttemptError::Retryable(err) | AttemptError::Fatal(err) => err,
+            })
     }
 
     async fn stream_chat_once<F>(

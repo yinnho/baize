@@ -120,13 +120,11 @@ impl ResearchEngine {
     /// Read today's budget state (auto-resets on a new UTC date).
     pub fn load_budget(home_dir: &Path) -> ResearchBudgetState {
         let today = Utc::now().format("%Y-%m-%d").to_string();
-        if let Ok(raw) = fs::read_to_string(Self::budget_path(home_dir)) {
-            if let Ok(st) = serde_json::from_str::<ResearchBudgetState>(&raw) {
-                if st.date == today {
+        if let Ok(raw) = fs::read_to_string(Self::budget_path(home_dir))
+            && let Ok(st) = serde_json::from_str::<ResearchBudgetState>(&raw)
+                && st.date == today {
                     return st;
                 }
-            }
-        }
         ResearchBudgetState {
             date: today,
             rounds_used: 0,
@@ -157,14 +155,13 @@ impl ResearchEngine {
                 let Some(topic) = d.file_name().and_then(|s| s.to_str()).map(String::from) else {
                     continue;
                 };
-                if let Some(f) = topic_filter {
-                    if f != topic {
+                if let Some(f) = topic_filter
+                    && f != topic {
                         continue;
                     }
-                }
                 let agenda_path = d.join("agenda.toml");
-                if let Ok(raw) = fs::read_to_string(&agenda_path) {
-                    if let Ok(af) = toml::from_str::<AgendaFile>(&raw) {
+                if let Ok(raw) = fs::read_to_string(&agenda_path)
+                    && let Ok(af) = toml::from_str::<AgendaFile>(&raw) {
                         for q in af.question {
                             let q = q.trim();
                             if !q.is_empty() {
@@ -177,7 +174,6 @@ impl ResearchEngine {
                             }
                         }
                     }
-                }
             }
         }
 
@@ -192,8 +188,8 @@ impl ResearchEngine {
                     .collect();
                 files.sort();
                 for f in files {
-                    if let Ok(raw) = fs::read_to_string(&f) {
-                        if let Some(gap_q) = extract_gap_question(&raw) {
+                    if let Ok(raw) = fs::read_to_string(&f)
+                        && let Some(gap_q) = extract_gap_question(&raw) {
                             items.push(ResearchItem {
                                 topic: "gaps".to_string(),
                                 question: gap_q,
@@ -201,7 +197,6 @@ impl ResearchEngine {
                                 depth: 0,
                             });
                         }
-                    }
                 }
             }
         }
@@ -374,11 +369,10 @@ impl ResearchEngine {
                 continue;
             }
             let tname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if let Some(tf) = topic {
-                if !tf.is_empty() && tf != tname {
+            if let Some(tf) = topic
+                && !tf.is_empty() && tf != tname {
                     continue;
                 }
-            }
             let notes_file = p.join("notes.jsonl");
             if let Ok(f) = fs::File::open(notes_file) {
                 for line in BufReader::new(f).lines().map_while(Result::ok) {

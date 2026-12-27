@@ -298,8 +298,8 @@ impl DingTalkWsClient {
 
         match frame_type {
             "SYSTEM" => {
-                if topic == "ping" {
-                    if let Ok(ack) = serde_json::to_string(&serde_json::json!({
+                if topic == "ping"
+                    && let Ok(ack) = serde_json::to_string(&serde_json::json!({
                         "code": 200,
                         "headers": frame.headers,
                         "message": "OK",
@@ -307,7 +307,6 @@ impl DingTalkWsClient {
                     })) {
                         let _ = write.send(Message::Text(ack)).await;
                     }
-                }
             }
             "CALLBACK" => {
                 if !message_id.is_empty() {

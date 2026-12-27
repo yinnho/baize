@@ -48,13 +48,12 @@ impl VoiceView {
         self.mtime = mtime;
         match mtime {
             Some(_) => {
-                if let Ok(s) = std::fs::read_to_string(VOICE_FACE) {
-                    if let Ok(d) = serde_json::from_str::<FaceDoc>(&s) {
+                if let Ok(s) = std::fs::read_to_string(VOICE_FACE)
+                    && let Ok(d) = serde_json::from_str::<FaceDoc>(&s) {
                         self.doc = d;
                         self.alive = true;
                         return true;
                     }
-                }
                 false
             }
             None => {
@@ -96,12 +95,11 @@ impl VoiceView {
             return false;
         }
         self.eye_mtime = mtime;
-        if let Ok(bytes) = std::fs::read(VOICE_EYE) {
-            if let Some(b) = aginx_img::decode_scaled(&bytes, max_w, max_h) {
+        if let Ok(bytes) = std::fs::read(VOICE_EYE)
+            && let Some(b) = aginx_img::decode_scaled(&bytes, max_w, max_h) {
                 self.eye_img = Some(b);
                 return true;
             }
-        }
         false
     }
 
@@ -154,6 +152,7 @@ pub fn lut565() -> &'static [u32; 65536] {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn upscale565(
     pix: &mut [u32],
     pitch: usize,
