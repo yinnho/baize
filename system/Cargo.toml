@@ -106,9 +106,11 @@ base64 = "0.22"
 urlencoding = "2"
 zeroize = { version = "1", features = ["derive"] }
 
-# ilink channel deps
+# ilink & outbound WS channel deps
 md-5 = "0.10"
 aes = "0.8"
+sha2 = "0.10"
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 
 [profile.release]
 lto = true

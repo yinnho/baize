@@ -13,10 +13,14 @@
 //! - `send <名> <uid> --image|--video|--file <path>`  CDN 富媒体出站
 
 mod acp;
+mod common;
 mod config;
 mod daemon;
+mod dingtalk;
+mod feishu;
 #[allow(dead_code)] // 词表=频道体系契约面：给后续腿（telegram/email…）留的变体与方法
 mod vocab;
+mod wecom;
 mod weixin;
 
 use anyhow::{anyhow, Context, Result};
@@ -42,7 +46,7 @@ fn main() {
                        aginx-channels bind <名> <agent> | bind <名> <uid> <agent>\n\
                        aginx-channels send <名> <uid> <text>\n\
                        aginx-channels send <名> <uid> --image|--video|--file <path>\n\
-                 词表频道：weixin。数据家 /home/channels/<名>/（AGINX_HOME 下）。\n\
+                 词表频道：weixin / wecom / feishu / dingtalk。数据家 /home/channels/<名>/（AGINX_HOME 下）。\n\
                  环境变量：AGINX_HOME（默认 /home）、AGINX_CHANNELS_ACP_ADDR（默认 {addr}）、AGINX_CHANNELS_ACP_TIMEOUT_SECS（默认 {tmo}）、AGINX_CHANNELS_ACP_TOKEN（机内服务凭证，配网关 [[local_clients]] 表）",
                  ver = env!("CARGO_PKG_VERSION"),
                  addr = acp::DEFAULT_ADDR,
@@ -57,8 +61,8 @@ fn main() {
     }
 }
 
-/// 词表检查：本版已编译的协议腿。以后接 dingtalk / telegram / feishu 等只需在此表注册一条。
-const SUPPORTED_LEGS: &[&str] = &["weixin"];
+/// 词表检查：本版已编译的协议腿。以后接 telegram / email 等只需在此表注册一条。
+const SUPPORTED_LEGS: &[&str] = &["weixin", "wecom", "feishu", "dingtalk"];
 
 /// `capabilities`：向建木（Jianmu）和运维面动态声明本机 `aginx-channels` 支持的全部渠道列表。
 fn cmd_capabilities() -> Result<()> {
@@ -97,32 +101,34 @@ fn take_channel_name(args: &[String], usage: &str) -> Result<String> {
 }
 
 /// `login <名> [--bind <agent>] [--qr-state <path>]`：qr_login 阻塞到扫码完成，会话落频道家
-/// （set_sessions_root 后 register→save 即落 `senders/<uid>/session.json`，
-/// 绑定=文件字段）。终端输出半块二维码；带 `--qr-state` 时同时原子写 SVG JSON 供手机「建木」屏显扫码。
+/// （`senders/<key>/session.json`，绑定=文件字段）。终端输出半块二维码；
+/// 带 `--qr-state` 时同时原子写 SVG JSON 供手机「建木」屏显扫码。
 fn cmd_login(args: &[String]) -> Result<()> {
     let name = take_channel_name(args, "login <名> [--bind <agent>] [--qr-state <path>]")?;
     let bind = flag_value(args, "--bind");
     let qr_state = flag_value(args, "--qr-state");
+    let brand = flag_value(args, "--brand").unwrap_or_else(|| "feishu".to_string());
     let root = channel_root(&name);
     std::fs::create_dir_all(&root)?;
     ChannelConfig::seed_default_file(&root, &name);
-    weixin::token::set_sessions_root(&root);
 
     if let Some(ref sp) = qr_state {
         write_qr_state(
             sp,
             serde_json::json!({
                 "status": "starting",
+                "channel": name,
                 "ts": baize_common::jianmu::now_unix_secs(),
             }),
         );
     }
 
-    let http = weixin::build_http_client();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let qr_state_cb = qr_state.clone();
+    let desc = baize_common::jianmu::channel_descriptor_for(&name);
+    let label = desc.short_name.clone();
     let on_qr = move |url: &str| {
         if let Some(ref sp) = qr_state_cb {
             let svg = baize_common::jianmu::render_qr_svg(url, 520);
@@ -136,17 +142,53 @@ fn cmd_login(args: &[String]) -> Result<()> {
                 }),
             );
         }
-        println!("微信扫码登录（过期自动换码，共 8 分钟窗）：");
+        println!("{label}扫码接入（过期自动换码，共 8 分钟窗）：");
         println!("{url}\n");
         print_terminal_qr(url);
     };
-    // qr_login 的返回已是完整成功语——原样打，别再拼一遍。
-    let res = rt.block_on(weixin::auth::qr_login_with_uid(
-        &http,
-        "",
-        bind.as_deref(),
-        Some(&on_qr),
-    ));
+    let qr_state_st = qr_state.clone();
+    let on_status = move |st: &str| {
+        if let Some(ref sp) = qr_state_st {
+            write_qr_state(
+                sp,
+                serde_json::json!({
+                    "status": st,
+                    "ts": baize_common::jianmu::now_unix_secs(),
+                }),
+            );
+        }
+    };
+
+    let res = match name.as_str() {
+        "weixin" => {
+            weixin::token::set_sessions_root(&root);
+            let http = weixin::build_http_client();
+            rt.block_on(weixin::auth::qr_login_with_uid(
+                &http,
+                "",
+                bind.as_deref(),
+                Some(&on_qr),
+            ))
+        }
+        "wecom" => rt.block_on(wecom::qr_login(
+            &root,
+            bind.as_deref(),
+            Some(&on_qr),
+            Some(&on_status),
+        )),
+        "feishu" => rt.block_on(feishu::qr_login(
+            &root,
+            &brand,
+            bind.as_deref(),
+            Some(&on_qr),
+        )),
+        "dingtalk" => rt.block_on(dingtalk::qr_login(
+            &root,
+            bind.as_deref(),
+            Some(&on_qr),
+        )),
+        other => return Err(anyhow!("未实现的扫码登录渠道：{other}")),
+    };
     match res {
         Ok((tenant, uid)) => {
             if let Some(ref sp) = qr_state {
@@ -278,6 +320,18 @@ fn cmd_status(args: &[String]) -> Result<()> {
             } else {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             }
+        } else if matches!(config.channel_type.as_str(), "wecom" | "feishu" | "dingtalk") {
+            let list = match config.channel_type.as_str() {
+                "wecom" => wecom::status_list(&root),
+                "feishu" => feishu::status_list(&root),
+                "dingtalk" => dingtalk::status_list(&root),
+                _ => Vec::new(),
+            };
+            if list.is_empty() {
+                println!("  （无会话——aginx-channels login {name} 扫码起号）");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            }
         } else {
             println!("  （{} 腿未装机——只有目录与配置）", config.channel_type);
         }
@@ -370,52 +424,83 @@ fn cmd_bind(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `send <名> <uid> <text>` 或 `send <名> <uid> --image|--video|--file <path>`：
-/// 出站对测（weixin 走 get_session_for_send 三路解析；iLink 出站是关系
-/// 账本 best-effort，HTTP 200 ≠ 送达）。富媒体走 CDN 加密上传闭环。
+/// `send <名> <uid> [--bot <bot_id>] <text>` 或 `send weixin <uid> --image|--video|--file <path>`：
+/// 全渠道出站回复（weixin / wecom / feishu / dingtalk）。
 fn cmd_send(args: &[String]) -> Result<()> {
     if args.len() < 3 {
         return Err(anyhow!(
-            "用法：send <名> <uid> <text> | send <名> <uid> --image|--video|--file <path>"
+            "用法：send <名> <uid> [--bot <id>] <text> | send weixin <uid> --image|--video|--file <path>"
         ));
     }
     let name = take_channel_name(
         args,
-        "send <名> <uid> <text> | send <名> <uid> --image|--video|--file <path>",
+        "send <名> <uid> [--bot <id>] <text> | send weixin <uid> --image|--video|--file <path>",
     )?;
     let uid = args[1].clone();
+    let bot_id = flag_value(args, "--bot").unwrap_or_default();
     let root = channel_root(&name);
-    weixin::token::set_sessions_root(&root);
-    let state = &weixin::token::WEIXIN_STATE;
-    state.load_from_dir();
-    let watcher = weixin::SessionWatcher::new();
 
-    // Media flags: --image PATH / --video PATH / --file PATH
-    let media_flag = ["--image", "--video", "--file"]
-        .iter()
-        .find(|f| args.iter().any(|a| a == *f))
-        .copied();
-    if let Some(flag) = media_flag {
-        let path = flag_value(args, flag).ok_or_else(|| {
-            anyhow!("用法：send <名> <uid> {flag} <path>")
-        })?;
-        let kind = flag.trim_start_matches("--");
-        let p = std::path::PathBuf::from(&path);
-        if !p.is_file() {
-            return Err(anyhow!("媒体文件不存在：{path}"));
+    if name == "weixin" {
+        weixin::token::set_sessions_root(&root);
+        let state = &weixin::token::WEIXIN_STATE;
+        state.load_from_dir();
+        let watcher = weixin::SessionWatcher::new();
+
+        // Media flags: --image PATH / --video PATH / --file PATH
+        let media_flag = ["--image", "--video", "--file"]
+            .iter()
+            .find(|f| args.iter().any(|a| a == *f))
+            .copied();
+        if let Some(flag) = media_flag {
+            let path = flag_value(args, flag)
+                .ok_or_else(|| anyhow!("用法：send <名> <uid> {flag} <path>"))?;
+            let kind = flag.trim_start_matches("--");
+            let p = std::path::PathBuf::from(&path);
+            if !p.is_file() {
+                return Err(anyhow!("媒体文件不存在：{path}"));
+            }
+            watcher
+                .send_media(&bot_id, &uid, &p, Some(kind))
+                .map_err(|e| anyhow!("send media: {e}"))?;
+            println!("sent {kind} {} → {uid}", p.display());
+            return Ok(());
         }
-        watcher
-            .send_media("", &uid, &p, Some(kind))
-            .map_err(|e| anyhow!("send media: {e}"))?;
-        println!("sent {kind} {} → {uid}", p.display());
-        return Ok(());
+
+        let text = collect_send_text(&args[2..]);
+        use crate::vocab::Channel;
+        return watcher
+            .send(&bot_id, &uid, &text)
+            .map_err(|e| anyhow!("send: {e}"));
     }
 
-    let text = args[2..].join(" ");
-    use crate::vocab::Channel;
-    watcher
-        .send("", &uid, &text)
-        .map_err(|e| anyhow!("send: {e}"))
+    let text = collect_send_text(&args[2..]);
+    if text.trim().is_empty() {
+        return Err(anyhow!("发送文本不能为空"));
+    }
+    match name.as_str() {
+        "wecom" => wecom::send_reply(&root, &bot_id, &uid, &text).map_err(|e| anyhow!("send: {e}")),
+        "feishu" => {
+            feishu::send_reply(&root, &bot_id, &uid, &text).map_err(|e| anyhow!("send: {e}"))
+        }
+        "dingtalk" => {
+            dingtalk::send_reply(&root, &bot_id, &uid, &text).map_err(|e| anyhow!("send: {e}"))
+        }
+        other => Err(anyhow!("暂不支持该渠道发送：{other}")),
+    }
+}
+
+fn collect_send_text(rest: &[String]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "--bot" {
+            i += 2;
+            continue;
+        }
+        parts.push(rest[i].as_str());
+        i += 1;
+    }
+    parts.join(" ")
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {

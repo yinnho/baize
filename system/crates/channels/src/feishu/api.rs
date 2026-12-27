@@ -1,0 +1,163 @@
+//! Feishu/Lark REST API helpers (tenant_access_token, ws/endpoint, send_message, media download).
+
+use crate::feishu::models::*;
+use crate::vocab::{CarrierError, CarrierResult};
+use reqwest::{header::HeaderMap, Client};
+use std::time::Duration;
+
+fn feishu_headers(token: &str) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert("Content-Type", "application/json".parse().unwrap());
+    h.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    h
+}
+
+pub async fn get_tenant_token(
+    http: &Client,
+    base: &str,
+    app_id: &str,
+    app_secret: &str,
+) -> CarrierResult<TenantTokenResponse> {
+    let url = format!("{base}/open-apis/auth/v3/tenant_access_token/internal");
+    let body = TenantTokenRequest {
+        app_id: app_id.to_string(),
+        app_secret: app_secret.to_string(),
+    };
+    let resp = http
+        .post(&url)
+        .json(&body)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| CarrierError::Network(format!("feishu token request failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(CarrierError::Network(format!(
+            "feishu token HTTP {status}: {body}"
+        )));
+    }
+    resp.json::<TenantTokenResponse>()
+        .await
+        .map_err(|e| CarrierError::Serialization(format!("feishu token parse: {e}")))
+}
+
+pub async fn send_message(
+    http: &Client,
+    token: &str,
+    base: &str,
+    receive_id: &str,
+    receive_id_type: &str,
+    msg_type: &str,
+    content: &str,
+) -> CarrierResult<SendMessageResponse> {
+    let url = format!("{base}/open-apis/im/v1/messages?receive_id_type={receive_id_type}");
+    let body = SendMessageRequest {
+        receive_id: receive_id.to_string(),
+        msg_type: msg_type.to_string(),
+        content: content.to_string(),
+    };
+    let resp = http
+        .post(&url)
+        .headers(feishu_headers(token))
+        .json(&body)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| CarrierError::Network(format!("feishu send_message failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(CarrierError::Network(format!(
+            "feishu send_message HTTP {status}: {body}"
+        )));
+    }
+    resp.json::<SendMessageResponse>()
+        .await
+        .map_err(|e| CarrierError::Serialization(format!("feishu send_message parse: {e}")))
+}
+
+pub async fn get_ws_endpoint(
+    http: &Client,
+    app_id: &str,
+    app_secret: &str,
+    base: &str,
+) -> CarrierResult<WsEndpointResponse> {
+    let url = format!("{base}/callback/ws/endpoint");
+    let body = serde_json::json!({
+        "AppID": app_id,
+        "AppSecret": app_secret,
+    });
+    let resp = http
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("locale", "zh")
+        .json(&body)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| CarrierError::Network(format!("feishu ws/endpoint request failed: {e}")))?;
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(CarrierError::Network(format!(
+            "feishu ws/endpoint HTTP {status}: {body_text}"
+        )));
+    }
+    serde_json::from_str(&body_text)
+        .map_err(|e| CarrierError::Serialization(format!("feishu ws/endpoint parse: {e}")))
+}
+
+pub async fn download_image(
+    http: &Client,
+    token: &str,
+    base: &str,
+    image_key: &str,
+) -> CarrierResult<Vec<u8>> {
+    let url = format!("{base}/open-apis/im/v1/images/{image_key}");
+    let resp = http
+        .get(&url)
+        .headers(feishu_headers(token))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| CarrierError::Network(format!("feishu download_image failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(CarrierError::Network(format!(
+            "feishu download_image HTTP {status}: {body}"
+        )));
+    }
+    resp.bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|e| CarrierError::Serialization(format!("feishu download_image read: {e}")))
+}
+
+pub async fn download_file(
+    http: &Client,
+    token: &str,
+    base: &str,
+    file_key: &str,
+) -> CarrierResult<Vec<u8>> {
+    let url = format!("{base}/open-apis/im/v1/files/{file_key}");
+    let resp = http
+        .get(&url)
+        .headers(feishu_headers(token))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| CarrierError::Network(format!("feishu download_file failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(CarrierError::Network(format!(
+            "feishu download_file HTTP {status}: {body}"
+        )));
+    }
+    resp.bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|e| CarrierError::Serialization(format!("feishu download_file read: {e}")))
+}

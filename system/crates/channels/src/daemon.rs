@@ -63,37 +63,55 @@ pub fn run() -> Result<()> {
 
     let root = channels_root();
     std::fs::create_dir_all(&root)?;
-    let channels = scan_channels(&root);
-    if channels.is_empty() {
-        info!(
-            root = %root.display(),
-            "no channels installed — daemon idles (aginx-channels login <名> 起号)"
-        );
-    }
 
-    let mut handles = Vec::new();
-    for ch in channels {
-        match ch.config.channel_type.as_str() {
-            "weixin" => {
-                let name = ch.name.clone();
-                let handle = std::thread::Builder::new()
-                    .name(format!("channel-weixin-{name}"))
-                    .spawn(move || weixin_channel_main(ch))
-                    .map_err(|e| anyhow::anyhow!("spawn weixin channel thread: {e}"))?;
-                handles.push(handle);
-            }
-            other => warn!(
-                channel = %ch.name,
-                r#type = %other,
-                "unknown channel type — no leg in this build, skipping"
-            ),
+    let mut started: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut warned_unknown: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut idle_logged = false;
+
+    loop {
+        let channels = scan_channels(&root);
+        if channels.is_empty() && !idle_logged {
+            info!(
+                root = %root.display(),
+                "no channels installed yet — daemon watching /home/channels/ (aginx-channels login <名> 起号)"
+            );
+            idle_logged = true;
         }
+        for ch in channels {
+            if started.contains(&ch.name) {
+                continue;
+            }
+            match ch.config.channel_type.as_str() {
+                "weixin" => {
+                    let name = ch.name.clone();
+                    started.insert(name.clone());
+                    std::thread::Builder::new()
+                        .name(format!("channel-weixin-{name}"))
+                        .spawn(move || weixin_channel_main(ch))
+                        .map_err(|e| anyhow::anyhow!("spawn weixin channel thread: {e}"))?;
+                }
+                "wecom" | "feishu" | "dingtalk" => {
+                    let name = ch.name.clone();
+                    let ctype = ch.config.channel_type.clone();
+                    started.insert(name.clone());
+                    std::thread::Builder::new()
+                        .name(format!("channel-{ctype}-{name}"))
+                        .spawn(move || ws_channel_main(ch))
+                        .map_err(|e| anyhow::anyhow!("spawn {ctype} channel thread: {e}"))?;
+                }
+                other => {
+                    if warned_unknown.insert(ch.name.clone()) {
+                        warn!(
+                            channel = %ch.name,
+                            r#type = %other,
+                            "unknown channel type — no leg in this build, skipping"
+                        );
+                    }
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
     }
-
-    for h in handles {
-        let _ = h.join();
-    }
-    Ok(())
 }
 
 /// 扫 `/home/channels/*/`：每个含 channel.toml（或空目录——播种后即频道）
@@ -154,12 +172,44 @@ fn weixin_channel_main(ch: ChannelEntry) {
             return;
         }
     };
-    if let Err(e) = rt.block_on(bridge_loop(root, config)) {
+    if let Err(e) = rt.block_on(bridge_loop("weixin".to_string(), root, config)) {
         error!(channel = %name, error = %e, "weixin channel bridge exited with error");
     }
 }
 
+/// wecom / feishu / dingtalk 频道腿主线（每频道一线程，动态 5s 拾取新扫码 bot）。
+fn ws_channel_main(ch: ChannelEntry) {
+    let root = ch.root;
+    let name = ch.name;
+    let ctype = ch.config.channel_type.clone();
+    ChannelConfig::seed_default_file(&root, &ctype);
+
+    info!(
+        channel = %name,
+        channel_type = %ctype,
+        default_agent = %ch.config.default_agent,
+        root = %root.display(),
+        "outbound WS channel online (SessionWatcher + Jianmu/Agent bridge)"
+    );
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            error!(channel = %name, channel_type = %ctype, error = %e, "channel runtime build failed");
+            return;
+        }
+    };
+    if let Err(e) = rt.block_on(bridge_loop(ctype.clone(), root, ch.config)) {
+        error!(channel = %name, channel_type = %ctype, error = %e, "channel bridge exited with error");
+    }
+}
+
 struct QueuedReply {
+    channel_type: String,
     bot_id: String,
     sender_id: String,
     thread_id: String,
@@ -184,11 +234,31 @@ fn coalesce_prompts(batch: &[QueuedReply]) -> String {
     out
 }
 
-async fn bridge_loop(root: PathBuf, config: ChannelConfig) -> Result<()> {
+async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PluginMessage>(1024);
-    let mut watcher = crate::weixin::SessionWatcher::new();
-    if let Err(e) = watcher.start(tx) {
-        anyhow::bail!("weixin SessionWatcher failed to start: {e}");
+    let mut _weixin_watcher: Option<crate::weixin::SessionWatcher> = None;
+
+    match channel_type.as_str() {
+        "weixin" => {
+            let mut watcher = crate::weixin::SessionWatcher::new();
+            if let Err(e) = watcher.start(tx) {
+                anyhow::bail!("weixin SessionWatcher failed to start: {e}");
+            }
+            _weixin_watcher = Some(watcher);
+        }
+        "wecom" => {
+            let w = crate::wecom::WecomSessionWatcher::new(root.clone());
+            tokio::spawn(async move { w.run(tx).await });
+        }
+        "feishu" => {
+            let w = crate::feishu::FeishuSessionWatcher::new(root.clone());
+            tokio::spawn(async move { w.run(tx).await });
+        }
+        "dingtalk" => {
+            let w = crate::dingtalk::DingTalkSessionWatcher::new(root.clone());
+            tokio::spawn(async move { w.run(tx).await });
+        }
+        other => anyhow::bail!("unsupported channel_type: {other}"),
     }
 
     let acp = Arc::new(AcpClient::new());
@@ -198,11 +268,10 @@ async fn bridge_loop(root: PathBuf, config: ChannelConfig) -> Result<()> {
     let config = Arc::new(config);
 
     while let Some(msg) = rx.recv().await {
-        // 入站门（v0.1.2，真源=用户 10-01 裁决「ilink 绑定的号才能发
-        // 信息」）：只放行绑定号本人。v0.1.1 的 dm_only=is_group 判定
-        // 错了协议形状——伴生会话本身带 group_id（首条真考实抓被误弃），
-        // 旧母体世界也从未按 is_group 过滤过。陌生人弃但记足上下文。
-        if config.policy.bound_only
+        // 入站门（仅 weixin 沿用 bound_only：ilink 绑定账号才放行；
+        // wecom/feishu/dingtalk 为企业/工作机器人，默认按「白泽代聊」隐私隔离接待所有来信联系人）。
+        if channel_type == "weixin"
+            && config.policy.bound_only
             && !crate::weixin::token::WEIXIN_STATE.is_bound_sender(&msg.sender_id)
         {
             info!(
@@ -214,18 +283,16 @@ async fn bridge_loop(root: PathBuf, config: ChannelConfig) -> Result<()> {
         }
 
         // Phase 1（毫秒级即时归档，绝不被 LLM 回合锁阻塞）：
-        // 多图/多文件连发时立刻落盘 `/home/jianmu/chats/<slug>/` 并推进 `.seq`，
-        // 手机建木界面 < 1 秒即可看到全部图片与消息。
-        let Some(queued) = archive_inbound_message(&root, &msg) else {
+        let Some(queued) = archive_inbound_message(&channel_type, &root, &msg) else {
             continue;
         };
 
         // Phase 2（按发信人串行 + 突发合批）：
-        // 同一发信人正在等 LLM 应答期间再连发多张图/多条消息，自动合批为下一轮单次应答。
         let sender_id = queued.sender_id.clone();
+        let q_key = format!("{channel_type}:{sender_id}");
         let q_arc = {
             let mut map = queues.lock().unwrap();
-            map.entry(sender_id.clone())
+            map.entry(q_key)
                 .or_insert_with(|| Arc::new(Mutex::new(SenderReplyQueue::default())))
                 .clone()
         };
@@ -246,7 +313,7 @@ async fn bridge_loop(root: PathBuf, config: ChannelConfig) -> Result<()> {
         let cfg = config.clone();
         let root = root.clone();
         std::thread::Builder::new()
-            .name(format!("ch-bridge-{sender_id}"))
+            .name(format!("ch-bridge-{channel_type}-{sender_id}"))
             .spawn(move || loop {
                 let batch = {
                     let mut q = q_arc.lock().unwrap();
@@ -259,6 +326,7 @@ async fn bridge_loop(root: PathBuf, config: ChannelConfig) -> Result<()> {
                 let combined_prompt = coalesce_prompts(&batch);
                 let last = &batch[batch.len() - 1];
                 if let Err(e) = run_agent_reply(
+                    &last.channel_type,
                     &root,
                     &cfg,
                     &acp,
@@ -268,7 +336,12 @@ async fn bridge_loop(root: PathBuf, config: ChannelConfig) -> Result<()> {
                     &last.peer_uri,
                     &combined_prompt,
                 ) {
-                    error!(sender = %last.sender_id, error = %e, "bridge turn failed");
+                    error!(
+                        channel = %last.channel_type,
+                        sender = %last.sender_id,
+                        error = %e,
+                        "bridge turn failed"
+                    );
                 }
             })
             .ok();
@@ -278,33 +351,80 @@ async fn bridge_loop(root: PathBuf, config: ChannelConfig) -> Result<()> {
 
 /// Phase 1：即时归档入站图文并写入建木会话账本（永不等待 LLM）。
 /// 返回 `Some(QueuedReply)` 表示该联系人模式需要白泽应答；`None` 表示 `direct` 模式到此结束。
-fn archive_inbound_message(root: &Path, msg: &PluginMessage) -> Option<QueuedReply> {
+fn archive_inbound_message(
+    channel_type: &str,
+    root: &Path,
+    msg: &PluginMessage,
+) -> Option<QueuedReply> {
     let home = home_dir();
-    let thread_id = format!("weixin:{}", msg.sender_id);
-    let peer_uri = format!("weixin://{}", msg.sender_id);
+    let thread_id = format!("{channel_type}:{}", msg.sender_id);
+    let transport = baize_common::jianmu::transport_for_channel(channel_type);
+    let peer_uri = if channel_type == "weixin" {
+        format!("weixin://{}", msg.sender_id)
+    } else if msg.bot_id.trim().is_empty() {
+        format!("{channel_type}://{}", msg.sender_id)
+    } else {
+        format!("{channel_type}://{}/{}", msg.bot_id, msg.sender_id)
+    };
     let jm_profile = baize_common::jianmu::read_profile(&home);
 
-    // Determine account index among bound senders so the primary owner account vs additional
-    // scanned friends resolve cleanly (`assistant` vs `direct` default) with real remark names.
-    let mut sender_ids: Vec<String> = std::fs::read_dir(root.join("senders"))
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().join("session.json").is_file())
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-    sender_ids.sort();
-    let acc_idx = sender_ids
-        .iter()
-        .position(|s| s == &msg.sender_id)
-        .unwrap_or(0);
-    let is_primary = acc_idx == 0;
-    let wx_mode =
-        baize_common::jianmu::effective_weixin_mode(&home, &jm_profile, &msg.sender_id, is_primary)
-            .to_string();
-    let sender_label =
-        baize_common::jianmu::effective_weixin_alias(&home, &msg.sender_id, acc_idx);
+    let (contact_mode, sender_label) = if channel_type == "weixin" {
+        let mut sender_ids: Vec<String> = std::fs::read_dir(root.join("senders"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().join("session.json").is_file())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        sender_ids.sort();
+        let acc_idx = sender_ids
+            .iter()
+            .position(|s| s == &msg.sender_id)
+            .unwrap_or(0);
+        let is_primary = acc_idx == 0;
+        let m = baize_common::jianmu::effective_weixin_mode(
+            &home,
+            &jm_profile,
+            &msg.sender_id,
+            is_primary,
+        )
+        .to_string();
+        let lbl = baize_common::jianmu::effective_weixin_alias(&home, &msg.sender_id, acc_idx);
+        (m, lbl)
+    } else {
+        let _ = baize_common::jianmu::ensure_channel_chat_meta(
+            &home,
+            channel_type,
+            &msg.bot_id,
+            &msg.sender_id,
+            &msg.sender_name,
+        );
+        let m = baize_common::jianmu::effective_channel_mode(
+            &home,
+            &jm_profile,
+            channel_type,
+            &msg.sender_id,
+            false,
+        )
+        .to_string();
+        let lbl = baize_common::jianmu::effective_channel_alias(
+            &home,
+            channel_type,
+            &msg.sender_id,
+            &msg.sender_name,
+        );
+        (m, lbl)
+    };
+
+    let chan_label = baize_common::jianmu::channel_descriptor_for(channel_type).short_name;
+    let img_tag = match channel_type {
+        "weixin" => "wx",
+        "wecom" => "wc",
+        "feishu" => "fs",
+        "dingtalk" => "dd",
+        _ => "ch",
+    };
 
     let (text, inbound_kind, saved_path, filename, size) = match &msg.content {
         PluginContent::Text(t) => (t.clone(), "text", None, None, None),
@@ -317,7 +437,7 @@ fn archive_inbound_message(root: &Path, msg: &PluginMessage) -> Option<QueuedRep
         ),
         PluginContent::Image { caption, data, .. } => {
             let saved = data.as_deref().and_then(|b| {
-                baize_common::jianmu::save_chat_image(&home, &thread_id, "wx", b).ok()
+                baize_common::jianmu::save_chat_image(&home, &thread_id, img_tag, b).ok()
             });
             match saved {
                 Some((path, fname)) => {
@@ -325,13 +445,13 @@ fn archive_inbound_message(root: &Path, msg: &PluginMessage) -> Option<QueuedRep
                     let cap = caption.as_deref().unwrap_or("").trim();
                     let prompt = if cap.is_empty() {
                         format!(
-                            "收到微信图片 {fname}（{} B），已存入建木会话目录 {}",
+                            "收到{chan_label}图片 {fname}（{} B），已存入建木会话目录 {}",
                             sz,
                             path.display()
                         )
                     } else {
                         format!(
-                            "收到微信图片 {fname}（{} B，附言：{cap}），已存入建木会话目录 {}",
+                            "收到{chan_label}图片 {fname}（{} B，附言：{cap}），已存入建木会话目录 {}",
                             sz,
                             path.display()
                         )
@@ -345,7 +465,7 @@ fn archive_inbound_message(root: &Path, msg: &PluginMessage) -> Option<QueuedRep
                     )
                 }
                 None => (
-                    "（收到图片：CDN 下载失败，未能落盘，请重发）".to_string(),
+                    "（收到图片：下载失败，未能落盘，请重发）".to_string(),
                     "image",
                     None,
                     None,
@@ -370,7 +490,7 @@ fn archive_inbound_message(root: &Path, msg: &PluginMessage) -> Option<QueuedRep
                 }
                 None => (
                     format!(
-                        "（收到文件 {filename}：本体未落盘——CDN 下载失败或文件名不可用，请重发）"
+                        "（收到文件 {filename}：本体未落盘——下载失败或文件名不可用，请重发）"
                     ),
                     "file",
                     None,
@@ -395,10 +515,11 @@ fn archive_inbound_message(root: &Path, msg: &PluginMessage) -> Option<QueuedRep
         ),
     };
 
-    // 落建木统一消息账本（所有通道入站消息永久留痕，便于手机端回看、另存相册/文件与交 Agent 处理）
     let display_text = match inbound_kind {
         "image" => match &msg.content {
-            PluginContent::Image { caption: Some(c), .. } if !c.trim().is_empty() => c.clone(),
+            PluginContent::Image {
+                caption: Some(c), ..
+            } if !c.trim().is_empty() => c.clone(),
             _ => String::new(),
         },
         "file" => String::new(),
@@ -409,7 +530,7 @@ fn archive_inbound_message(root: &Path, msg: &PluginMessage) -> Option<QueuedRep
         &baize_common::jianmu::JianmuMessage {
             id: baize_common::jianmu::new_msg_id(),
             thread_id: thread_id.clone(),
-            transport: baize_common::jianmu::TRANSPORT_WEIXIN_ILINK.into(),
+            transport,
             peer_uri: peer_uri.clone(),
             direction: "in".into(),
             sender: sender_label.clone(),
@@ -422,27 +543,25 @@ fn archive_inbound_message(root: &Path, msg: &PluginMessage) -> Option<QueuedRep
         },
     );
 
-    // 按联系人独立模式决策：
-    // - direct（真人直聊 / 纯传输）：已归档图片/文件并落建木账本，绝不擅自调 LLM 自动回复。
-    // - proxy（白泽代聊）：礼貌代主人回应好友并承诺转告，不泄露本机隐私。
-    // - assistant（个人助手）：主人主力机微信，全能力调原生 aginx-agent 响应。
-    if wx_mode == baize_common::jianmu::WX_MODE_DIRECT {
+    if contact_mode == baize_common::jianmu::WX_MODE_DIRECT {
         info!(
+            channel = %channel_type,
             sender = %msg.sender_id,
             alias = %sender_label,
             kind = inbound_kind,
-            "weixin contact mode=direct — archived to jianmu without auto-reply"
+            "contact mode=direct — archived to jianmu without auto-reply"
         );
         return None;
     }
-    let prompt_for_agent = if wx_mode == baize_common::jianmu::WX_MODE_PROXY {
+    let prompt_for_agent = if contact_mode == baize_common::jianmu::WX_MODE_PROXY {
         format!(
-            "[建木·白泽代聊模式] 发信人是主人的微信好友「{sender_label}」。主人当前不方便亲自回复，请以白泽身份用自然、礼貌、简短的一两句话代为回应并告知会转达给主人，不要暴露主人隐私或执行本机工具。\n好友消息：{text}"
+            "[建木·白泽代聊模式] 发信人是主人的{chan_label}联系人「{sender_label}」。主人当前不方便亲自回复，请以白泽身份用自然、礼貌、简短的一两句话代为回应并告知会转达给主人，不要暴露主人隐私或执行本机工具。\n对方消息：{text}"
         )
     } else {
         text
     };
     Some(QueuedReply {
+        channel_type: channel_type.to_string(),
         bot_id: msg.bot_id.clone(),
         sender_id: msg.sender_id.clone(),
         thread_id,
@@ -454,6 +573,7 @@ fn archive_inbound_message(root: &Path, msg: &PluginMessage) -> Option<QueuedRep
 /// Phase 2：按发信人串行调原生 aginx-agent / ACP 并发送回信（不阻塞入站归档）。
 #[allow(clippy::too_many_arguments)]
 fn run_agent_reply(
+    channel_type: &str,
     root: &Path,
     config: &ChannelConfig,
     acp: &AcpClient,
@@ -464,34 +584,41 @@ fn run_agent_reply(
     prompt_for_agent: &str,
 ) -> Result<()> {
     let home = home_dir();
+    let transport = baize_common::jianmu::transport_for_channel(channel_type);
 
-    // 路由：账号 bind_agent 字段 → channel.toml default_agent。
-    let account_bind = crate::weixin::token::WEIXIN_STATE
-        .bots
-        .iter()
-        .find(|e| e.value().bot_id == bot_id)
-        .and_then(|e| e.value().bind_agent.clone())
-        .filter(|a| !a.is_empty());
-    let agent = account_bind
-        .clone()
-        .unwrap_or_else(|| config.default_agent.clone());
+    let account_bind = match channel_type {
+        "weixin" => crate::weixin::token::WEIXIN_STATE
+            .bots
+            .iter()
+            .find(|e| e.value().bot_id == bot_id)
+            .and_then(|e| e.value().bind_agent.clone())
+            .filter(|a| !a.is_empty()),
+        "wecom" => crate::wecom::find_bind_agent(root, bot_id),
+        "feishu" => crate::feishu::find_bind_agent(root, bot_id),
+        "dingtalk" => crate::dingtalk::find_bind_agent(root, bot_id),
+        _ => None,
+    };
+    let agent = account_bind.unwrap_or_else(|| config.default_agent.clone());
 
+    let conv_id = if channel_type == "weixin" {
+        sender_id.to_string()
+    } else {
+        format!("{channel_type}:{sender_id}")
+    };
     let gw_path = gw_json_path(root, sender_id);
     let mut gw = read_gw(&gw_path);
-    // 换绑后第一条消息：agent 变了，旧引擎会话不是这条腿的上下文，弃。
     if !gw.agent.is_empty() && gw.agent != agent {
-        info!(sender = %sender_id, from = %gw.agent, to = %agent, "rebound — starting a fresh engine session");
+        info!(channel = %channel_type, sender = %sender_id, from = %gw.agent, to = %agent, "rebound — starting a fresh engine session");
         gw = GwState::default();
     }
 
-    info!(sender = %sender_id, agent = %agent, conversation = %sender_id, "bridge turn");
-    // 优先直连 L1 原生 aginx-agent UDS（同人格、零网关依赖）；不可用时回退旧 ACP 桥
+    info!(channel = %channel_type, sender = %sender_id, agent = %agent, conversation = %conv_id, "bridge turn");
     let agent_sock = PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET);
     let (reply_text, reply_media) = if agent_sock.exists() {
         match baize_common::send_agent_prompt(
             &agent_sock,
             &agent,
-            sender_id,
+            &conv_id,
             prompt_for_agent,
             std::time::Duration::from_secs(180),
             |_| {},
@@ -503,8 +630,8 @@ fn run_agent_reply(
                 (clean_text, media)
             }
             Err(e) => {
-                warn!(sender = %sender_id, error = %e, "native aginx-agent failed, falling back to ACP");
-                match acp.prompt(&agent, prompt_for_agent, Some(sender_id)) {
+                warn!(channel = %channel_type, sender = %sender_id, error = %e, "native aginx-agent failed, falling back to ACP");
+                match acp.prompt(&agent, prompt_for_agent, Some(&conv_id)) {
                     Ok(r) => {
                         gw.agent = agent;
                         gw.session_id = r.session_id;
@@ -512,14 +639,14 @@ fn run_agent_reply(
                         (r.text, r.media)
                     }
                     Err(ae) => {
-                        warn!(sender = %sender_id, error = %ae, "ACP turn failed — replying honestly");
+                        warn!(channel = %channel_type, sender = %sender_id, error = %ae, "ACP turn failed — replying honestly");
                         (format!("（白泽频道开小差：{ae}）"), Vec::new())
                     }
                 }
             }
         }
     } else {
-        match acp.prompt(&agent, prompt_for_agent, Some(sender_id)) {
+        match acp.prompt(&agent, prompt_for_agent, Some(&conv_id)) {
             Ok(r) => {
                 gw.agent = agent;
                 gw.session_id = r.session_id;
@@ -527,23 +654,40 @@ fn run_agent_reply(
                 (r.text, r.media)
             }
             Err(e) => {
-                warn!(sender = %sender_id, agent = %agent, error = %e, "ACP turn failed — replying honestly");
+                warn!(channel = %channel_type, sender = %sender_id, agent = %agent, error = %e, "ACP turn failed — replying honestly");
                 (format!("（频道桥开小差：{e}）"), Vec::new())
             }
         }
     };
 
-    let watcher = crate::weixin::SessionWatcher::new();
     if !reply_text.trim().is_empty() {
-        watcher
-            .send(bot_id, sender_id, &reply_text)
-            .map_err(|e| anyhow::anyhow!("weixin send failed: {e}"))?;
+        match channel_type {
+            "weixin" => {
+                let watcher = crate::weixin::SessionWatcher::new();
+                watcher
+                    .send(bot_id, sender_id, &reply_text)
+                    .map_err(|e| anyhow::anyhow!("weixin send failed: {e}"))?;
+            }
+            "wecom" => {
+                crate::wecom::send_reply(root, bot_id, sender_id, &reply_text)
+                    .map_err(|e| anyhow::anyhow!("wecom send failed: {e}"))?;
+            }
+            "feishu" => {
+                crate::feishu::send_reply(root, bot_id, sender_id, &reply_text)
+                    .map_err(|e| anyhow::anyhow!("feishu send failed: {e}"))?;
+            }
+            "dingtalk" => {
+                crate::dingtalk::send_reply(root, bot_id, sender_id, &reply_text)
+                    .map_err(|e| anyhow::anyhow!("dingtalk send failed: {e}"))?;
+            }
+            other => anyhow::bail!("unsupported reply channel: {other}"),
+        }
         let _ = baize_common::jianmu::append_message(
             &home,
             &baize_common::jianmu::JianmuMessage {
                 id: baize_common::jianmu::new_msg_id(),
                 thread_id: thread_id.to_string(),
-                transport: baize_common::jianmu::TRANSPORT_WEIXIN_ILINK.into(),
+                transport: transport.clone(),
                 peer_uri: peer_uri.to_string(),
                 direction: "out".into(),
                 sender: "白泽".into(),
@@ -556,45 +700,48 @@ fn run_agent_reply(
             },
         );
     }
-    for m in &reply_media {
-        let path = std::path::Path::new(&m.path);
-        if !path.is_file() {
-            warn!(sender = %sender_id, path = %m.path, "ACP media path missing — skip");
-            continue;
+    if channel_type == "weixin" {
+        let watcher = crate::weixin::SessionWatcher::new();
+        for m in &reply_media {
+            let path = std::path::Path::new(&m.path);
+            if !path.is_file() {
+                warn!(sender = %sender_id, path = %m.path, "ACP media path missing — skip");
+                continue;
+            }
+            info!(
+                sender = %sender_id,
+                kind = m.kind.as_str(),
+                path = %m.path,
+                "ACP media → CDN upload+send"
+            );
+            watcher
+                .send_media(bot_id, sender_id, path, Some(m.kind.as_str()))
+                .map_err(|e| anyhow::anyhow!("weixin send media failed: {e}"))?;
+            let fname = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string());
+            let sz = std::fs::metadata(path).ok().map(|md| md.len());
+            let _ = baize_common::jianmu::append_message(
+                &home,
+                &baize_common::jianmu::JianmuMessage {
+                    id: baize_common::jianmu::new_msg_id(),
+                    thread_id: thread_id.to_string(),
+                    transport: transport.clone(),
+                    peer_uri: peer_uri.to_string(),
+                    direction: "out".into(),
+                    sender: "白泽".into(),
+                    ts: baize_common::jianmu::now_unix_secs(),
+                    kind: m.kind.as_str().into(),
+                    text: String::new(),
+                    saved_path: Some(m.path.clone()),
+                    filename: fname,
+                    size: sz,
+                },
+            );
         }
-        info!(
-            sender = %sender_id,
-            kind = m.kind.as_str(),
-            path = %m.path,
-            "ACP media → CDN upload+send"
-        );
-        watcher
-            .send_media(bot_id, sender_id, path, Some(m.kind.as_str()))
-            .map_err(|e| anyhow::anyhow!("weixin send media failed: {e}"))?;
-        let fname = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string());
-        let sz = std::fs::metadata(path).ok().map(|md| md.len());
-        let _ = baize_common::jianmu::append_message(
-            &home,
-            &baize_common::jianmu::JianmuMessage {
-                id: baize_common::jianmu::new_msg_id(),
-                thread_id: thread_id.to_string(),
-                transport: baize_common::jianmu::TRANSPORT_WEIXIN_ILINK.into(),
-                peer_uri: peer_uri.to_string(),
-                direction: "out".into(),
-                sender: "白泽".into(),
-                ts: baize_common::jianmu::now_unix_secs(),
-                kind: m.kind.as_str().into(),
-                text: String::new(),
-                saved_path: Some(m.path.clone()),
-                filename: fname,
-                size: sz,
-            },
-        );
     }
     if reply_text.trim().is_empty() && reply_media.is_empty() {
-        info!(sender = %sender_id, "engine reply empty — nothing to send");
+        info!(channel = %channel_type, sender = %sender_id, "engine reply empty — nothing to send");
     }
     Ok(())
 }
@@ -665,6 +812,7 @@ mod tests {
     #[test]
     fn burst_prompts_coalesce_into_single_ordered_turn() {
         let one = vec![QueuedReply {
+            channel_type: "weixin".into(),
             bot_id: String::new(),
             sender_id: "u1".into(),
             thread_id: "weixin:u1".into(),
@@ -675,17 +823,19 @@ mod tests {
 
         let burst = vec![
             QueuedReply {
-                bot_id: String::new(),
-                sender_id: "u1".into(),
-                thread_id: "weixin:u1".into(),
-                peer_uri: "weixin://u1".into(),
+                channel_type: "feishu".into(),
+                bot_id: "cli_1".into(),
+                sender_id: "ou_1".into(),
+                thread_id: "feishu:ou_1".into(),
+                peer_uri: "feishu://cli_1/ou_1".into(),
                 prompt: "图 1".into(),
             },
             QueuedReply {
-                bot_id: String::new(),
-                sender_id: "u1".into(),
-                thread_id: "weixin:u1".into(),
-                peer_uri: "weixin://u1".into(),
+                channel_type: "feishu".into(),
+                bot_id: "cli_1".into(),
+                sender_id: "ou_1".into(),
+                thread_id: "feishu:ou_1".into(),
+                peer_uri: "feishu://cli_1/ou_1".into(),
                 prompt: "图 2".into(),
             },
         ];

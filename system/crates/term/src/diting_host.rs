@@ -65,8 +65,8 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     jianmuSend: function(threadId, text, mediaPath, kind){ return h.call("jianmu_send", { thread_id: String(threadId || ""), text: String(text || ""), media_path: mediaPath ? String(mediaPath) : "", kind: kind ? String(kind) : "" }); },
     jianmuWeixinLogin: function(){ return h.call("jianmu_weixin_login", {}); },
     jianmuSetAutoReply: function(enabled){ return h.call("jianmu_set_auto_reply", { enabled: !!enabled }); },
-    jianmuSetContact: function(uid, alias, mode, note){ return h.call("jianmu_set_contact", { uid: String(uid || ""), alias: String(alias || ""), mode: String(mode || "direct"), note: String(note || "") }); },
-    jianmuRemoveContact: function(uid){ return h.call("jianmu_remove_contact", { uid: String(uid || "") }); },
+    jianmuSetContact: function(uid, alias, mode, note, channelId){ return h.call("jianmu_set_contact", { uid: String(uid || ""), alias: String(alias || ""), mode: String(mode || "direct"), note: String(note || ""), channel_id: String(channelId || "weixin") }); },
+    jianmuRemoveContact: function(uid, channelId){ return h.call("jianmu_remove_contact", { uid: String(uid || ""), channel_id: String(channelId || "weixin") }); },
     jianmuMarkRead: function(threadId){ return h.call("jianmu_mark_read", { thread_id: String(threadId || "") }); },
     jianmuSetProfile: function(nickname, notifySound){ return h.call("jianmu_set_profile", { nickname: nickname === undefined ? null : String(nickname), notify_sound: notifySound === undefined ? null : !!notifySound }); },
     jianmuDraftReply: function(threadId){ return h.call("jianmu_draft_reply", { thread_id: String(threadId || "") }); },
@@ -1178,11 +1178,12 @@ impl DitingHost {
                         }
                     }
                     "jianmu_set_contact" => {
+                        let cid = call.params.get("channel_id").and_then(|v| v.as_str()).unwrap_or("weixin");
                         let uid = call.params.get("uid").and_then(|v| v.as_str()).unwrap_or("");
                         let alias = call.params.get("alias").and_then(|v| v.as_str()).unwrap_or("");
                         let mode = call.params.get("mode").and_then(|v| v.as_str()).unwrap_or("direct");
                         let note = call.params.get("note").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::jianmu_host::set_weixin_contact_rpc(home_dir, uid, alias, mode, note) {
+                        match crate::jianmu_host::set_channel_contact_rpc(home_dir, cid, uid, alias, mode, note) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
@@ -1192,8 +1193,9 @@ impl DitingHost {
                         }
                     }
                     "jianmu_remove_contact" => {
+                        let cid = call.params.get("channel_id").and_then(|v| v.as_str()).unwrap_or("weixin");
                         let uid = call.params.get("uid").and_then(|v| v.as_str()).unwrap_or("");
-                        match crate::jianmu_host::remove_weixin_contact_rpc(home_dir, uid) {
+                        match crate::jianmu_host::remove_channel_contact_rpc(home_dir, cid, uid) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }

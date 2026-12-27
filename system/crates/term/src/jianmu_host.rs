@@ -224,7 +224,12 @@ fn compiled_channel_legs() -> &'static Vec<jianmu::ChannelDescriptor> {
                 }
             }
         }
-        vec![jianmu::channel_descriptor_for("weixin")]
+        vec![
+            jianmu::channel_descriptor_for("weixin"),
+            jianmu::channel_descriptor_for("wecom"),
+            jianmu::channel_descriptor_for("feishu"),
+            jianmu::channel_descriptor_for("dingtalk"),
+        ]
     })
 }
 
@@ -299,31 +304,77 @@ pub fn discover_supported_channels(home: &Path) -> Vec<jianmu::ChannelDescriptor
     out
 }
 
-fn read_generic_channel_peers(home: &Path, channel_id: &str, default_auto: bool) -> Vec<Value> {
+fn read_channel_bot_sessions(home: &Path, channel_id: &str) -> Vec<String> {
     let senders_dir = home.join("channels").join(channel_id).join("senders");
     let Ok(rd) = fs::read_dir(&senders_dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for entry in rd.flatten() {
-        if !entry.path().join("session.json").is_file() {
+        if entry.path().join("session.json").is_file() {
+            let id = entry.file_name().to_string_lossy().to_string();
+            if !id.is_empty() {
+                out.push(id);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn list_external_channel_chats(home: &Path, channel_id: &str) -> Vec<jianmu::ChatMeta> {
+    let root = jianmu::chats_root(home);
+    let Ok(rd) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let tr = jianmu::transport_for_channel(channel_id);
+    let prefix = format!("{channel_id}:");
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
             continue;
         }
-        let uid = entry.file_name().to_string_lossy().to_string();
-        if uid.is_empty() {
+        let Ok(raw) = fs::read_to_string(dir.join("chat.json")) else {
             continue;
+        };
+        let Ok(mut meta) = serde_json::from_str::<jianmu::ChatMeta>(&raw) else {
+            continue;
+        };
+        if meta.transport == tr || meta.thread_id.starts_with(&prefix) {
+            if meta.uid.trim().is_empty() {
+                if let Some(u) = meta.thread_id.strip_prefix(&prefix) {
+                    meta.uid = u.to_string();
+                }
+            }
+            if !meta.uid.trim().is_empty() {
+                out.push(meta);
+            }
         }
+    }
+    out.sort_by(|a, b| a.uid.cmp(&b.uid));
+    out
+}
+
+fn read_generic_channel_peers(home: &Path, channel_id: &str, profile: &jianmu::JianmuProfile) -> (usize, Vec<String>, Vec<Value>) {
+    let bots = read_channel_bot_sessions(home, channel_id);
+    let bot_connected = !bots.is_empty();
+    let chats = list_external_channel_chats(home, channel_id);
+    let mut out = Vec::new();
+    for meta in chats {
+        let mode = jianmu::effective_channel_mode(home, profile, channel_id, &meta.uid, false);
+        let title = jianmu::effective_channel_alias(home, channel_id, &meta.uid, &meta.uid);
         out.push(json!({
-            "id": format!("{channel_id}:{uid}"),
-            "uid": uid,
-            "title": uid,
-            "mode": if default_auto { jianmu::WX_MODE_PROXY } else { jianmu::WX_MODE_DIRECT },
-            "connected": true,
+            "id": meta.thread_id,
+            "uid": meta.uid,
+            "title": title,
+            "mode": mode,
+            "connected": bot_connected,
             "expired": false,
+            "is_primary": false,
         }));
     }
-    out.sort_by(|a, b| a["uid"].as_str().cmp(&b["uid"].as_str()));
-    out
+    (bots.len(), bots, out)
 }
 
 /// Fingerprint mtime changes for live push to `app-jianmu` (O(1) single `stat` on `/home/jianmu/.seq`).
@@ -335,17 +386,50 @@ pub fn jianmu_watch_stamp(
     let seq_mt = fs::metadata(jianmu::seq_path(home))
         .and_then(|m| m.modified())
         .ok();
-    let qr_mt = fs::metadata(JIANMU_QR_STATE_PATH)
+    let qr_mt = fs::metadata("/run/aginx-channels")
+        .or_else(|_| fs::metadata(JIANMU_QR_STATE_PATH))
         .and_then(|m| m.modified())
         .ok();
-    let wx_mt = fs::metadata(home.join("channels/weixin/senders"))
+    let ch_mt = fs::metadata(home.join("channels/weixin/senders"))
+        .or_else(|_| fs::metadata(home.join("channels")))
         .and_then(|m| m.modified())
         .ok();
-    (seq_mt, qr_mt, wx_mt)
+    (seq_mt, qr_mt, ch_mt)
 }
 
-/// Resolve this device's canonical `agent://` relay URI from gateway/relay config or hostname.
+/// Resolve this device's canonical `agent://` relay URI from gateway/relay config, device profile, or hostname.
 pub fn resolve_my_agent_base_uri(home: &Path) -> String {
+    // 1. Authoritative aginx-gateway config (`[relay] id = "redfin"`)
+    for cfg in [
+        home.join("aginx/config.toml"),
+        PathBuf::from("/etc/aginx/config.toml"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(&cfg) {
+            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+                if let Some(relay) = val.get("relay").and_then(|v| v.as_table()) {
+                    if let Some(u) = relay
+                        .get("agent_uri")
+                        .or_else(|| relay.get("public_uri"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("agent://"))
+                    {
+                        return u.to_string();
+                    }
+                    if let Some(id) = relay
+                        .get("id")
+                        .or_else(|| relay.get("subdomain"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.contains('/'))
+                    {
+                        return format!("agent://{id}.relay.aginx.net/system");
+                    }
+                }
+            }
+        }
+    }
+    // 2. Standalone relay.toml files
     for cand in [
         home.join("aginx/relay.toml"),
         PathBuf::from("/etc/aginx/relay.toml"),
@@ -373,6 +457,13 @@ pub fn resolve_my_agent_base_uri(home: &Path) -> String {
                     }
                 }
             }
+        }
+    }
+    // 3. Hardware device codename from `/etc/aginx/device.toml` (`[device] name = "redfin"`)
+    if let Ok(dev) = hwd::from_path(&hwd::default_path()) {
+        let name = dev.device.name.trim();
+        if !name.is_empty() && !name.contains('/') {
+            return format!("agent://{name}.relay.aginx.net/system");
         }
     }
     let host = fs::read_to_string("/etc/hostname")
@@ -517,6 +608,46 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         }
     }
 
+    // 2b. External outbound-WS channels (`wecom`, `feishu`, `dingtalk`)
+    for chan_id in ["wecom", "feishu", "dingtalk"] {
+        let bots = read_channel_bot_sessions(home, chan_id);
+        let bot_connected = !bots.is_empty();
+        let desc = jianmu::channel_descriptor_for(chan_id);
+        for meta in list_external_channel_chats(home, chan_id) {
+            let mode = jianmu::effective_channel_mode(home, &profile, chan_id, &meta.uid, false)
+                .to_string();
+            let alias = jianmu::effective_channel_alias(home, chan_id, &meta.uid, &meta.uid);
+            let mode_sub = match mode.as_str() {
+                jianmu::WX_MODE_ASSISTANT => format!("{} · 个人助手（自动应答）", desc.short_name),
+                jianmu::WX_MODE_PROXY => format!("{} · 白泽代聊", desc.short_name),
+                _ => format!("{} · 本人直聊", desc.short_name),
+            };
+            let (prev, ts, unread) = thread_preview(home, &meta.thread_id, &mode_sub);
+            unread_total += unread;
+            dynamic_threads.push((
+                ts,
+                json!({
+                    "id": meta.thread_id,
+                    "channel_id": chan_id,
+                    "title": alias,
+                    "subtitle": mode_sub,
+                    "transport": chan_id,
+                    "peer_uri": meta.peer_uri,
+                    "pinned": false,
+                    "connected": bot_connected,
+                    "expired": false,
+                    "uid": meta.uid,
+                    "mode": mode,
+                    "note": meta.note,
+                    "auto_reply": mode != jianmu::WX_MODE_DIRECT,
+                    "preview": prev,
+                    "last_ts": ts,
+                    "unread": unread,
+                }),
+            ));
+        }
+    }
+
     // 3. External `agent://` peers (`/home/peers/*/peer.toml`)
     let peers = jianmu::list_peers(home);
     for p in &peers {
@@ -571,7 +702,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
     };
     let mut channels_json: Vec<Value> = Vec::new();
     for desc in discover_supported_channels(home) {
-        let (bound_count, active_count, chan_peers) = match desc.id.as_str() {
+        let (bot_count, bound_count, active_count, chan_peers) = match desc.id.as_str() {
             "weixin" => {
                 let bound = enriched_wx.len();
                 let active = enriched_wx
@@ -580,7 +711,8 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                     .count();
                 let list: Vec<Value> = enriched_wx
                     .iter()
-                    .map(|a| {
+                    .enumerate()
+                    .map(|(idx, a)| {
                         let uid = a["uid"].as_str().unwrap_or("");
                         json!({
                             "id": format!("weixin:{uid}"),
@@ -589,11 +721,11 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                             "mode": a["mode"].as_str().unwrap_or(default_mode_label),
                             "connected": a["connected"].as_bool().unwrap_or(false),
                             "expired": a["expired"].as_bool().unwrap_or(false),
-                            "is_primary": a["is_primary"].as_bool().unwrap_or(false),
+                            "is_primary": idx == 0,
                         })
                     })
                     .collect();
-                (bound, active, list)
+                (bound, bound, active, list)
             }
             "agent" => {
                 let list: Vec<Value> = peers
@@ -610,11 +742,11 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                         })
                     })
                     .collect();
-                (list.len(), list.len(), list)
+                (1, list.len(), list.len(), list)
             }
             other => {
-                let list = read_generic_channel_peers(home, other, profile.default_primary_auto_reply);
-                (list.len(), list.len(), list)
+                let (bots_n, _bots, list) = read_generic_channel_peers(home, other, &profile);
+                (bots_n, bots_n.max(list.len()), bots_n, list)
             }
         };
         channels_json.push(json!({
@@ -627,6 +759,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
             "multi_peer": desc.multi_peer,
             "hint": desc.hint,
             "default_mode": default_mode_label,
+            "bot_count": bot_count,
             "bound_count": bound_count,
             "active_count": active_count,
             "peers": chan_peers,
@@ -1161,6 +1294,60 @@ pub fn jianmu_send_blocking(
             );
         }
         Ok(json!({ "ok": true }))
+    } else if let Some((chan_id, uid)) = thread_id
+        .split_once(':')
+        .filter(|(c, u)| matches!(*c, "wecom" | "feishu" | "dingtalk") && !u.trim().is_empty())
+    {
+        if text.is_empty() {
+            return Err(format!("{chan_id} 暂仅支持发送文字回复"));
+        }
+        let meta = jianmu::read_chat_meta(home, thread_id);
+        let peer_uri = if meta.peer_uri.trim().is_empty() {
+            format!("{chan_id}://{uid}")
+        } else {
+            meta.peer_uri.clone()
+        };
+        let bot_id = peer_uri
+            .strip_prefix(&format!("{chan_id}://"))
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(b, _)| b.to_string())
+            .filter(|b| !b.is_empty());
+
+        let mut cmd = Command::new("/var/bin/aginx-channels");
+        cmd.args(["send", chan_id, uid]);
+        if let Some(ref bid) = bot_id {
+            cmd.args(["--bot", bid]);
+        }
+        cmd.arg(text);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("调用 aginx-channels 失败：{e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("{chan_id} 消息发送失败")
+            } else {
+                err
+            });
+        }
+        let _ = jianmu::append_message(
+            home,
+            &JianmuMessage {
+                id: jianmu::new_msg_id(),
+                thread_id: thread_id.to_string(),
+                transport: chan_id.to_string(),
+                peer_uri,
+                direction: "out".into(),
+                sender: "我 (本机)".into(),
+                ts: jianmu::now_unix_secs(),
+                kind: "text".into(),
+                text: text.to_string(),
+                saved_path: None,
+                filename: None,
+                size: None,
+            },
+        );
+        Ok(json!({ "ok": true }))
     } else if let Some(peer_id) = thread_id.strip_prefix("agent:") {
         let peer = jianmu::list_peers(home)
             .into_iter()
@@ -1264,28 +1451,45 @@ pub fn set_auto_reply(home: &Path, enabled: bool) -> Result<Value, String> {
     Ok(json!({ "ok": true, "weixin_auto_reply": enabled }))
 }
 
-pub fn set_weixin_contact_rpc(
+pub fn set_channel_contact_rpc(
     home: &Path,
+    channel_id: &str,
     uid: &str,
     alias: &str,
     mode: &str,
     note: &str,
 ) -> Result<Value, String> {
-    let meta = jianmu::set_weixin_contact(home, uid, alias, mode, note)?;
-    Ok(json!({ "ok": true, "uid": uid.trim(), "contact": meta }))
+    let cid = if channel_id.trim().is_empty() {
+        "weixin"
+    } else {
+        channel_id.trim()
+    };
+    let meta = jianmu::set_channel_contact(home, cid, uid, alias, mode, note)?;
+    Ok(json!({ "ok": true, "channel_id": cid, "uid": uid.trim(), "contact": meta }))
 }
 
-pub fn remove_weixin_contact_rpc(home: &Path, uid: &str) -> Result<Value, String> {
+pub fn remove_channel_contact_rpc(
+    home: &Path,
+    channel_id: &str,
+    uid: &str,
+) -> Result<Value, String> {
+    let cid = if channel_id.trim().is_empty() {
+        "weixin"
+    } else {
+        channel_id.trim()
+    };
     let uid = uid.trim();
     if uid.is_empty() || uid == "." || uid == ".." || uid.contains('/') || uid.contains('\\') {
-        return Err("无效微信联系人标识".into());
+        return Err("无效联系人标识".into());
     }
-    let session_file = home.join("channels/weixin/senders").join(uid).join("session.json");
-    if session_file.is_file() {
-        let _ = fs::remove_file(&session_file);
+    if cid == "weixin" {
+        let session_file = home.join("channels/weixin/senders").join(uid).join("session.json");
+        if session_file.is_file() {
+            let _ = fs::remove_file(&session_file);
+        }
     }
-    jianmu::delete_chat_dir(home, &format!("weixin:{uid}"))?;
-    Ok(json!({ "ok": true, "removed": uid }))
+    jianmu::delete_chat_dir(home, &format!("{cid}:{uid}"))?;
+    Ok(json!({ "ok": true, "channel_id": cid, "removed": uid }))
 }
 
 pub fn mark_read_rpc(home: &Path, thread_id: &str) -> Result<Value, String> {
@@ -1980,11 +2184,44 @@ mod tests {
         let toggled = set_peer_mode_rpc(&h, &added.id, "direct").unwrap();
         assert_eq!(toggled["peer"]["mode"], "direct");
 
-        // Multi-channel catalog: N supported channels => N channel entries & N join QR codes!
+        // Multi-channel catalog: all 5 channels (weixin, wecom, feishu, dingtalk, agent)
         let chans = ov["channels"].as_array().unwrap();
         assert!(chans.iter().any(|c| c["id"] == "weixin" && c["join_kind"] == "qr_login"));
+        assert!(chans.iter().any(|c| c["id"] == "wecom" && c["join_kind"] == "qr_login"));
+        assert!(chans.iter().any(|c| c["id"] == "feishu" && c["join_kind"] == "qr_login"));
+        assert!(chans.iter().any(|c| c["id"] == "dingtalk" && c["join_kind"] == "qr_login"));
         assert!(chans.iter().any(|c| c["id"] == "agent" && c["join_kind"] == "static_qr"));
         assert_eq!(chans[0]["default_mode"], "proxy");
+
+        // Inbound Feishu chat + bound bot session surface in threads & channels[feishu].peers with proxy default
+        fs::create_dir_all(h.join("channels/feishu/senders/cli_bot1")).unwrap();
+        fs::write(
+            h.join("channels/feishu/senders/cli_bot1/session.json"),
+            r#"{"channel":"feishu","app_id":"cli_bot1","app_secret":"sec","brand":"feishu"}"#,
+        )
+        .unwrap();
+        jianmu::ensure_channel_chat_meta(&h, "feishu", "cli_bot1", "ou_alice", "Alice").unwrap();
+        let ov_fs = jianmu_overview(&h, "小白泽");
+        assert!(ov_fs["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "feishu:ou_alice" && t["mode"] == "proxy" && t["connected"] == true));
+        set_channel_contact_rpc(&h, "feishu", "ou_alice", "Alice 飞书", "direct", "").unwrap();
+        let ov_fs2 = jianmu_overview(&h, "小白泽");
+        assert!(ov_fs2["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "feishu:ou_alice" && t["mode"] == "direct" && t["title"] == "Alice 飞书"));
+
+        // Relay URI resolution prefers `[relay] id` from aginx/config.toml
+        fs::create_dir_all(h.join("aginx")).unwrap();
+        fs::write(h.join("aginx/config.toml"), "[relay]\nid = \"redfin\"\n").unwrap();
+        assert_eq!(
+            resolve_my_agent_base_uri(&h),
+            "agent://redfin.relay.aginx.net/system"
+        );
 
         // Adding a new channel directory WITH join_uri (e.g. telegram) automatically adds a 3rd channel & QR code,
         // while a publish-only directory WITHOUT join_uri (e.g. weixin-oa) MUST NOT leak into scannable channels!

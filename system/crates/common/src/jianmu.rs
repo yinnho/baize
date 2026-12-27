@@ -31,7 +31,18 @@ use serde::{Deserialize, Serialize};
 pub const THREAD_SELF_BAIZE: &str = "self:baize";
 pub const TRANSPORT_LOCAL_AGENT: &str = "local_agent";
 pub const TRANSPORT_WEIXIN_ILINK: &str = "weixin_ilink";
+pub const TRANSPORT_WECOM: &str = "wecom";
+pub const TRANSPORT_FEISHU: &str = "feishu";
+pub const TRANSPORT_DINGTALK: &str = "dingtalk";
 pub const TRANSPORT_AGENT_URI: &str = "agent_uri";
+
+pub fn transport_for_channel(channel_id: &str) -> String {
+    match channel_id.trim().to_ascii_lowercase().as_str() {
+        "weixin" => TRANSPORT_WEIXIN_ILINK.to_string(),
+        "agent" => TRANSPORT_AGENT_URI.to_string(),
+        other => other.to_string(),
+    }
+}
 
 pub const WX_MODE_ASSISTANT: &str = "assistant";
 pub const WX_MODE_DIRECT: &str = "direct";
@@ -147,6 +158,16 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "qr_login".into(),
             multi_peer: true,
             hint: "对方用微信扫一扫即可接入你的建木；支持多人分别扫码加入，默认由白泽代聊，可随时切本人直聊".into(),
+        },
+        "wecom" => ChannelDescriptor {
+            id: "wecom".into(),
+            name: "企业微信".into(),
+            short_name: "企业微信".into(),
+            badge: "WeCom".into(),
+            color: "#2B7BF6".into(),
+            join_kind: "qr_login".into(),
+            multi_peer: true,
+            hint: "用企业微信扫一扫一键创建智能机器人并接入你的建木，默认白泽代聊，随时可切本人直聊".into(),
         },
         "agent" => ChannelDescriptor {
             id: "agent".into(),
@@ -277,6 +298,12 @@ pub fn chat_slug(thread_id: &str) -> String {
     }
     let (prefix, rest) = if let Some(u) = t.strip_prefix("weixin:") {
         ("wx-", u)
+    } else if let Some(u) = t.strip_prefix("wecom:") {
+        ("wecom-", u)
+    } else if let Some(u) = t.strip_prefix("feishu:") {
+        ("feishu-", u)
+    } else if let Some(u) = t.strip_prefix("dingtalk:") {
+        ("dingtalk-", u)
     } else if let Some(p) = t.strip_prefix("agent:") {
         ("agent-", p)
     } else {
@@ -397,21 +424,22 @@ pub fn write_chat_meta(home: &Path, thread_id: &str, meta: &ChatMeta) -> Result<
     Ok(())
 }
 
-/// Resolve active reply mode (`assistant` | `proxy` | `direct`) for a WeChat `uid`.
+/// Resolve active reply mode (`assistant` | `proxy` | `direct`) for any channel contact.
 ///
 /// Safety & default policy:
 /// - Any explicit per-contact mode saved in `chat.json` is ALWAYS respected (owner can toggle freely).
 /// - When unset and global `default_primary_auto_reply` is enabled (the default):
-///   - Primary account (`is_primary_account == true`) defaults to `assistant` (个人助手自动应答).
-///   - Any scanned friend (`!is_primary_account`) defaults to `proxy` (白泽代聊 — privacy-isolated).
+///   - Primary WeChat account (`channel_id == "weixin" && is_primary_account`) defaults to `assistant`.
+///   - Any other scanned friend or external channel peer defaults to `proxy` (白泽代聊 — privacy-isolated).
 /// - When global default auto-reply is turned off, unset contacts fall back to `direct` (本人直聊).
-pub fn effective_weixin_mode(
+pub fn effective_channel_mode(
     home: &Path,
     profile: &JianmuProfile,
+    channel_id: &str,
     uid: &str,
     is_primary_account: bool,
 ) -> &'static str {
-    let tid = format!("weixin:{uid}");
+    let tid = format!("{}:{uid}", channel_id.trim().to_ascii_lowercase());
     let meta = read_chat_meta(home, &tid);
     if !meta.mode.trim().is_empty() {
         return normalize_wx_mode(&meta.mode);
@@ -419,11 +447,94 @@ pub fn effective_weixin_mode(
     if !profile.default_primary_auto_reply {
         return WX_MODE_DIRECT;
     }
-    if is_primary_account {
+    if channel_id.eq_ignore_ascii_case("weixin") && is_primary_account {
         WX_MODE_ASSISTANT
     } else {
         WX_MODE_PROXY
     }
+}
+
+/// Resolve active reply mode (`assistant` | `proxy` | `direct`) for a WeChat `uid`.
+pub fn effective_weixin_mode(
+    home: &Path,
+    profile: &JianmuProfile,
+    uid: &str,
+    is_primary_account: bool,
+) -> &'static str {
+    effective_channel_mode(home, profile, "weixin", uid, is_primary_account)
+}
+
+/// Resolve display remark for a non-WeChat external channel contact (`wecom`/`feishu`/`dingtalk`).
+pub fn effective_channel_alias(
+    home: &Path,
+    channel_id: &str,
+    uid: &str,
+    fallback_name: &str,
+) -> String {
+    let tid = format!("{}:{uid}", channel_id.trim().to_ascii_lowercase());
+    let meta = read_chat_meta(home, &tid);
+    let a = meta.alias.trim();
+    if !a.is_empty() {
+        return a.to_string();
+    }
+    let fb = fallback_name.trim();
+    if !fb.is_empty() {
+        return fb.to_string();
+    }
+    uid.to_string()
+}
+
+/// Ensure `/home/jianmu/chats/<slug>/chat.json` has transport, `peer_uri`, and `uid` seeded
+/// on inbound messages from `wecom` / `feishu` / `dingtalk` without overwriting user edits.
+pub fn ensure_channel_chat_meta(
+    home: &Path,
+    channel_id: &str,
+    bot_id: &str,
+    uid: &str,
+    sender_name: &str,
+) -> Result<ChatMeta, String> {
+    let cid = channel_id.trim().to_ascii_lowercase();
+    let uid = uid.trim();
+    if cid.is_empty() || uid.is_empty() {
+        return Err("无效渠道联系人".into());
+    }
+    let tid = format!("{cid}:{uid}");
+    let mut meta = read_chat_meta(home, &tid);
+    let mut dirty = false;
+    if meta.thread_id != tid {
+        meta.thread_id = tid.clone();
+        dirty = true;
+    }
+    let tr = transport_for_channel(&cid);
+    if meta.transport != tr {
+        meta.transport = tr;
+        dirty = true;
+    }
+    let uri = if bot_id.trim().is_empty() {
+        format!("{cid}://{uid}")
+    } else {
+        format!("{cid}://{}/{uid}", bot_id.trim())
+    };
+    if meta.peer_uri != uri {
+        meta.peer_uri = uri;
+        dirty = true;
+    }
+    if meta.uid != uid {
+        meta.uid = uid.to_string();
+        dirty = true;
+    }
+    if meta.alias.trim().is_empty() && !sender_name.trim().is_empty() {
+        meta.alias = sender_name.trim().chars().take(32).collect();
+        dirty = true;
+    }
+    if meta.created_at == 0 {
+        meta.created_at = now_unix_secs();
+        dirty = true;
+    }
+    if dirty {
+        write_chat_meta(home, &tid, &meta)?;
+    }
+    Ok(meta)
 }
 
 /// Resolve display remark for a WeChat `uid`.
@@ -447,22 +558,33 @@ pub fn has_custom_weixin_meta(home: &Path, uid: &str) -> bool {
     !meta.alias.trim().is_empty() || !meta.mode.trim().is_empty()
 }
 
-pub fn set_weixin_contact(
+pub fn set_channel_contact(
     home: &Path,
+    channel_id: &str,
     uid: &str,
     alias: &str,
     mode: &str,
     note: &str,
 ) -> Result<ChatMeta, String> {
+    let cid = channel_id.trim().to_ascii_lowercase();
     let uid = uid.trim();
-    if uid.is_empty() || uid.contains('/') || uid.contains('\0') {
-        return Err("无效微信联系人标识".into());
+    if cid.is_empty()
+        || !cid
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err("无效渠道标识".into());
     }
-    let tid = format!("weixin:{uid}");
+    if uid.is_empty() || uid.contains('/') || uid.contains('\0') {
+        return Err("无效联系人标识".into());
+    }
+    let tid = format!("{cid}:{uid}");
     let mut meta = read_chat_meta(home, &tid);
     meta.thread_id = tid.clone();
-    meta.transport = TRANSPORT_WEIXIN_ILINK.to_string();
-    meta.peer_uri = format!("weixin://{uid}");
+    meta.transport = transport_for_channel(&cid);
+    if meta.peer_uri.trim().is_empty() {
+        meta.peer_uri = format!("{cid}://{uid}");
+    }
     meta.uid = uid.to_string();
     meta.alias = alias.trim().chars().take(32).collect();
     meta.mode = normalize_wx_mode(mode).to_string();
@@ -472,6 +594,16 @@ pub fn set_weixin_contact(
     }
     write_chat_meta(home, &tid, &meta)?;
     Ok(meta)
+}
+
+pub fn set_weixin_contact(
+    home: &Path,
+    uid: &str,
+    alias: &str,
+    mode: &str,
+    note: &str,
+) -> Result<ChatMeta, String> {
+    set_channel_contact(home, "weixin", uid, alias, mode, note)
 }
 
 pub fn mark_thread_read(home: &Path, thread_id: &str, ts: u64) -> Result<u64, String> {
