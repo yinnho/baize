@@ -344,6 +344,7 @@ fn resolve_media_vol(requested: u8) -> u8 {
 struct PcmStreamAdapter {
     dst_rate: u32,
     dst_ch: usize,
+    mono_mix: bool,
     phase: f64,
     prev_l: f32,
     prev_r: f32,
@@ -353,11 +354,12 @@ struct PcmStreamAdapter {
 }
 
 impl PcmStreamAdapter {
-    fn new(dst_rate: u32, dst_ch: usize) -> Self {
+    fn new(dst_rate: u32, dst_ch: usize, mono_mix: bool) -> Self {
         let ramp_frames = (dst_rate as f32 * 0.015).max(1.0); // 15ms de-pop ramp
         Self {
             dst_rate: dst_rate.max(8_000),
             dst_ch: dst_ch.max(1),
+            mono_mix,
             phase: 0.0,
             prev_l: 0.0,
             prev_r: 0.0,
@@ -373,8 +375,14 @@ impl PcmStreamAdapter {
         } else if self.gain > target_gain {
             self.gain = (self.gain - self.slew_step).max(target_gain);
         }
-        let l = (l_in * self.gain).clamp(-32768.0, 32767.0).round() as i16;
-        let r = (r_in * self.gain).clamp(-32768.0, 32767.0).round() as i16;
+        let (l_sig, r_sig) = if self.mono_mix {
+            let m = (l_in + r_in) * 0.5;
+            (m, m)
+        } else {
+            (l_in, r_in)
+        };
+        let l = (l_sig * self.gain).clamp(-32768.0, 32767.0).round() as i16;
+        let r = (r_sig * self.gain).clamp(-32768.0, 32767.0).round() as i16;
         out.extend_from_slice(&l.to_le_bytes());
         if self.dst_ch >= 2 {
             out.extend_from_slice(&r.to_le_bytes());
@@ -523,7 +531,7 @@ fn run_audio_thread(
     }
 
     // Resolve ALSA playback params from D14 device.toml (no-op on macOS host)
-    let (pcm_dev, dst_rate, dst_ch, has_snd_play) = if Path::new("/bin/snd-play").is_file() {
+    let (pcm_dev, dst_rate, dst_ch, mono_mix, has_snd_play) = if Path::new("/bin/snd-play").is_file() {
         let dev = hwd::from_path(&hwd::default_path()).ok();
         let pcm = dev
             .as_ref()
@@ -535,9 +543,10 @@ fn run_audio_thread(
             .as_ref()
             .map(|d| d.audio.playback_channels.max(1))
             .unwrap_or(2);
-        (pcm, rate, ch as usize, true)
+        let mm = dev.as_ref().map(|d| d.quirks.playback_dup_mono).unwrap_or(false);
+        (pcm, rate, ch as usize, mm, true)
     } else {
-        (String::new(), 48_000, 2, false)
+        (String::new(), 48_000, 2, false, false)
     };
     let safe_vol = resolve_media_vol(vol_pct);
 
@@ -584,7 +593,7 @@ fn run_audio_thread(
     };
 
     let mut child = spawn_snd();
-    let mut adapter = PcmStreamAdapter::new(dst_rate, dst_ch);
+    let mut adapter = PcmStreamAdapter::new(dst_rate, dst_ch, mono_mix);
     let mut pcm_bytes = Vec::with_capacity(32 * 1024);
     let mut out_frames_total = 0u64;
     let silence_chunk = vec![0u8; (dst_rate as usize / 50) * dst_ch * 2]; // 20ms silence
@@ -702,7 +711,7 @@ static BG_AUDIO: Mutex<Option<AudioPlayer>> = Mutex::new(None);
 
 pub fn bg_audio_play(path: &Path, title: &str) -> serde_json::Value {
     bg_audio_stop();
-    let player = AudioPlayer::start(path, title, 56);
+    let player = AudioPlayer::start(path, title, 48);
     let st = player.status_json();
     if let Ok(mut guard) = BG_AUDIO.lock() {
         *guard = Some(player);
@@ -812,7 +821,7 @@ impl VideoSession {
             })
             .map_err(|e| format!("启动视频解码线程失败：{e}"))?;
 
-        let audio = Some(AudioPlayer::start(&path, &title, 56));
+        let audio = Some(AudioPlayer::start(&path, &title, 48));
 
         Ok(Self {
             path,
@@ -862,7 +871,7 @@ impl VideoSession {
         if let Some(mut old) = self.audio.take() {
             old.stop();
         }
-        self.audio = Some(AudioPlayer::start(&self.path, &self.title, 56));
+        self.audio = Some(AudioPlayer::start(&self.path, &self.title, 48));
         self.restart_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut st) = self.state.lock() {
             st.ended = false;
@@ -1467,7 +1476,7 @@ mod tests {
     #[test]
     fn pcm_stream_adapter_handles_mono_upsample_and_44k1_continuously_without_clicks() {
         // Positive 1: 24 kHz mono sine across 6 packets -> 48 kHz stereo (exact 2x frames, L==R, zero jumps)
-        let mut ad = PcmStreamAdapter::new(48_000, 2);
+        let mut ad = PcmStreamAdapter::new(48_000, 2, false);
         let mut all_l = Vec::new();
         let mut buf = Vec::new();
         for pkt in 0..6 {
@@ -1494,7 +1503,7 @@ mod tests {
         assert!(max_step < 1400, "unexpected discontinuity spike: {max_step}");
 
         // Positive 2: 44.1 kHz stereo across 10 packets -> smooth 48 kHz stereo
-        let mut ad2 = PcmStreamAdapter::new(48_000, 2);
+        let mut ad2 = PcmStreamAdapter::new(48_000, 2, false);
         let mut emitted_total = 0usize;
         for pkt in 0..10 {
             let mut st = Vec::with_capacity(1024 * 2);
@@ -1521,5 +1530,15 @@ mod tests {
             .max()
             .unwrap_or(1);
         assert_eq!(tail_max, 0, "muted tail must settle to exact silence");
+
+        // Positive 3: `mono_mix = true` sums hard-panned L+R stereo evenly onto both slots (for single-speaker devices)
+        let mut ad3 = PcmStreamAdapter::new(48_000, 2, true);
+        ad3.gain = 1.0;
+        let hard_left = [20_000i16, 0, 20_000, 0];
+        ad3.process_packet(&hard_left, 2, 48_000, false, &mut buf);
+        let l0 = i16::from_le_bytes([buf[0], buf[1]]);
+        let r0 = i16::from_le_bytes([buf[2], buf[3]]);
+        assert_eq!(l0, 10_000);
+        assert_eq!(r0, 10_000);
     }
 }

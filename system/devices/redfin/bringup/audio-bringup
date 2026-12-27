@@ -148,7 +148,13 @@ mix "QUIN_TDM_RX_0 Channels" 1
 mix "QUIN_TDM_RX_0 Format" 2
 mix "QUIN_TDM_RX_0 SampleRate" 3
 mix "QUIN_TDM_RX_0 Audio Mixer MultiMedia1" "1 1"
-mix "Main AMP Enable Switch" 1
+# Pixel 5 hardware A/B receipt (2026-12-27): Left (`Main AMP`, 1-0040) is an
+# under-display piezoelectric glass transducer that requires Android's 589KB
+# Speaker_cal.acdb crossover/notch EQ; driving it full-range causes OLED glass
+# rattling/buzzing. Right (`R Main AMP`, 1-0041) is the true bottom acoustic
+# loudspeaker (`speaker-mono` / `speaker-safe` in vendor XML) — crystal clear
+# at full volume once QUIN_TDM_RX_0=Two/S32_LE + spk-cal BE(2) are latched.
+mix "Main AMP Enable Switch" 0
 mix "R Main AMP Enable Switch" 1
 mix "AMP PCM Gain" 17
 mix "R AMP PCM Gain" 17
