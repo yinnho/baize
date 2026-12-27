@@ -29,12 +29,14 @@ fn main() {
         "daemon" => daemon::run(),
         "login" => cmd_login(&args[1..]),
         "status" => cmd_status(&args[1..]),
+        "capabilities" => cmd_capabilities(),
         "bind" => cmd_bind(&args[1..]),
         "send" => cmd_send(&args[1..]),
         _ => {
             eprintln!(
                 "aginx-channels v{ver} — 频道体系（一频道一目录一包，DESIGN.md §四）\n\
                  用法：aginx-channels daemon\n\
+                       aginx-channels capabilities\n\
                        aginx-channels login <名> [--bind <agent>]\n\
                        aginx-channels status [<名>]\n\
                        aginx-channels bind <名> <agent> | bind <名> <uid> <agent>\n\
@@ -55,13 +57,30 @@ fn main() {
     }
 }
 
-/// 词表检查：本版认识的协议腿。目录名=频道名；type=腿名。
+/// 词表检查：本版已编译的协议腿。以后接 dingtalk / telegram / feishu 等只需在此表注册一条。
+const SUPPORTED_LEGS: &[&str] = &["weixin"];
+
+/// `capabilities`：向建木（Jianmu）和运维面动态声明本机 `aginx-channels` 支持的全部渠道列表。
+fn cmd_capabilities() -> Result<()> {
+    let list: Vec<baize_common::jianmu::ChannelDescriptor> = SUPPORTED_LEGS
+        .iter()
+        .map(|id| baize_common::jianmu::channel_descriptor_for(id))
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({ "channels": list }))?
+    );
+    Ok(())
+}
+
 fn require_known_leg(name: &str) -> Result<()> {
-    match name {
-        "weixin" => Ok(()),
-        other => Err(anyhow!(
-            "未知频道 {other:?}——本版词表只有 weixin（新腿=channels 新模块）"
-        )),
+    if SUPPORTED_LEGS.contains(&name) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "未知频道 {name:?}——本版已编译频道：{}（新腿=channels 新模块）",
+            SUPPORTED_LEGS.join(", ")
+        ))
     }
 }
 

@@ -59,6 +59,8 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     jianmuOverview: function(){ return h.call("jianmu_overview", {}); },
     jianmuMyCard: function(){ return h.call("jianmu_my_card", {}); },
     jianmuQrState: function(){ return h.call("jianmu_qr_state", {}); },
+    jianmuChannelCode: function(channelId, startLogin){ return h.call("jianmu_channel_code", { channel_id: String(channelId || "weixin"), start_login: !!startLogin }); },
+    jianmuSetPeerMode: function(id, mode){ return h.call("jianmu_set_peer_mode", { id: String(id || ""), mode: String(mode || "agent_proxy") }); },
     jianmuMessages: function(threadId, limit){ return h.call("jianmu_messages", { thread_id: String(threadId || ""), limit: limit || 80 }); },
     jianmuSend: function(threadId, text, mediaPath, kind){ return h.call("jianmu_send", { thread_id: String(threadId || ""), text: String(text || ""), media_path: mediaPath ? String(mediaPath) : "", kind: kind ? String(kind) : "" }); },
     jianmuWeixinLogin: function(){ return h.call("jianmu_weixin_login", {}); },
@@ -980,6 +982,8 @@ impl DitingHost {
             "jianmu_overview"
             | "jianmu_my_card"
             | "jianmu_qr_state"
+            | "jianmu_channel_code"
+            | "jianmu_set_peer_mode"
             | "jianmu_messages"
             | "jianmu_send"
             | "jianmu_weixin_login"
@@ -1036,6 +1040,43 @@ impl DitingHost {
                     "jianmu_qr_state" => {
                         let qs = crate::jianmu_host::jianmu_qr_state();
                         let _ = self.send_host_reply(&call.session, &call.id, true, qs);
+                    }
+                    "jianmu_channel_code" => {
+                        let def_nick = phone_shell
+                            .as_deref()
+                            .and_then(|ps| ps.voice_status.as_ref().map(|v| v.wake_word.as_str()))
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&cfg.theme.title);
+                        let cid = call
+                            .params
+                            .get("channel_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("weixin");
+                        let start = call
+                            .params
+                            .get("start_login")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        match crate::jianmu_host::jianmu_channel_code(home_dir, def_nick, cid, start) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
+                    }
+                    "jianmu_set_peer_mode" => {
+                        let id = call.params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let mode = call.params.get("mode").and_then(|v| v.as_str()).unwrap_or("agent_proxy");
+                        match crate::jianmu_host::set_peer_mode_rpc(home_dir, id, mode) {
+                            Ok(v) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                            }
+                            Err(e) => {
+                                let _ = self.send_host_reply(&call.session, &call.id, false, json!(e));
+                            }
+                        }
                     }
                     "jianmu_messages" => {
                         let tid = call

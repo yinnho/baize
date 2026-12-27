@@ -14,7 +14,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use baize_common::jianmu::{
@@ -178,11 +178,152 @@ fn read_weixin_accounts(home: &Path) -> Vec<Value> {
     out
 }
 
-fn read_login_state() -> Value {
-    fs::read_to_string(JIANMU_QR_STATE_PATH)
+fn channel_qr_state_path(channel_id: &str) -> String {
+    if channel_id == "weixin" {
+        JIANMU_QR_STATE_PATH.to_string()
+    } else {
+        format!("/run/aginx-channels/login-{channel_id}.json")
+    }
+}
+
+fn read_login_state_for(channel_id: &str) -> Value {
+    fs::read_to_string(channel_qr_state_path(channel_id))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .unwrap_or(Value::Null)
+}
+
+fn read_login_state() -> Value {
+    read_login_state_for("weixin")
+}
+
+/// Probe compiled-in channel legs from `/var/bin/aginx-channels capabilities` once per process,
+/// falling back cleanly to `["weixin"]` on host test machines without the device binary.
+fn compiled_channel_legs() -> &'static Vec<jianmu::ChannelDescriptor> {
+    static CACHE: OnceLock<Vec<jianmu::ChannelDescriptor>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        if let Ok(out) = Command::new("/var/bin/aginx-channels")
+            .arg("capabilities")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+                    if let Some(arr) = val.get("channels").and_then(|v| v.as_array()) {
+                        let parsed: Vec<jianmu::ChannelDescriptor> = arr
+                            .iter()
+                            .filter_map(|item| {
+                                serde_json::from_value::<jianmu::ChannelDescriptor>(item.clone()).ok()
+                            })
+                            .collect();
+                        if !parsed.is_empty() {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+        }
+        vec![jianmu::channel_descriptor_for("weixin")]
+    })
+}
+
+fn read_channel_toml_join_uri(home: &Path, channel_id: &str) -> Option<String> {
+    let p = home.join("channels").join(channel_id).join("channel.toml");
+    let raw = fs::read_to_string(&p).ok()?;
+    let val = toml::from_str::<toml::Value>(&raw).ok()?;
+    for key in ["join_uri", "invite_url", "bot_url", "qr_uri"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Discover every communication channel supported by this device:
+/// 1) Compiled-in legs reported by `aginx-channels capabilities` (e.g. `weixin`)
+/// 2) Any additional configured channel directories under `/home/channels/<name>/channel.toml`
+///    (e.g. future `dingtalk`, `telegram`, `feishu`, etc.)
+/// 3) Built-in `agent://` direct/proxy peer protocol
+pub fn discover_supported_channels(home: &Path) -> Vec<jianmu::ChannelDescriptor> {
+    let mut out: Vec<jianmu::ChannelDescriptor> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for desc in compiled_channel_legs() {
+        if seen.insert(desc.id.clone()) {
+            out.push(desc.clone());
+        }
+    }
+
+    if let Ok(rd) = fs::read_dir(home.join("channels")) {
+        let mut extra_ids: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.join("channel.toml").is_file() {
+                    return None;
+                }
+                let name = e.file_name().to_str()?.trim().to_ascii_lowercase();
+                if name.is_empty()
+                    || name == "jianmu"
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+                {
+                    return None;
+                }
+                Some(name)
+            })
+            .collect();
+        extra_ids.sort();
+        for cid in extra_ids {
+            // Only promote non-compiled channel directories that explicitly declare a scannable
+            // `join_uri` / `invite_url` / `bot_url` / `qr_uri` — skips publish-only channels like `weixin-oa`.
+            if read_channel_toml_join_uri(home, &cid).is_none() {
+                continue;
+            }
+            if seen.insert(cid.clone()) {
+                let mut desc = jianmu::channel_descriptor_for(&cid);
+                desc.join_kind = "static_qr".into();
+                out.push(desc);
+            }
+        }
+    }
+
+    if seen.insert("agent".into()) {
+        out.push(jianmu::channel_descriptor_for("agent"));
+    }
+    out
+}
+
+fn read_generic_channel_peers(home: &Path, channel_id: &str, default_auto: bool) -> Vec<Value> {
+    let senders_dir = home.join("channels").join(channel_id).join("senders");
+    let Ok(rd) = fs::read_dir(&senders_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        if !entry.path().join("session.json").is_file() {
+            continue;
+        }
+        let uid = entry.file_name().to_string_lossy().to_string();
+        if uid.is_empty() {
+            continue;
+        }
+        out.push(json!({
+            "id": format!("{channel_id}:{uid}"),
+            "uid": uid,
+            "title": uid,
+            "mode": if default_auto { jianmu::WX_MODE_PROXY } else { jianmu::WX_MODE_DIRECT },
+            "connected": true,
+            "expired": false,
+        }));
+    }
+    out.sort_by(|a, b| a["uid"].as_str().cmp(&b["uid"].as_str()));
+    out
 }
 
 /// Fingerprint mtime changes for live push to `app-jianmu` (O(1) single `stat` on `/home/jianmu/.seq`).
@@ -423,10 +564,80 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
     let my_base_uri = resolve_my_agent_base_uri(home);
     let my_card_uri = jianmu::build_my_agent_card_uri(&my_base_uri, &nick);
 
-    // Keep overview payload ultra-compact (< 2 KB): heavy SVG QR payloads are fetched on demand
-    // via `jianmu_my_card` and `jianmu_qr_state` so V8 never stalls parsing 30+ KB SVG strings.
+    let default_mode_label = if profile.default_primary_auto_reply {
+        jianmu::WX_MODE_PROXY
+    } else {
+        jianmu::WX_MODE_DIRECT
+    };
+    let mut channels_json: Vec<Value> = Vec::new();
+    for desc in discover_supported_channels(home) {
+        let (bound_count, active_count, chan_peers) = match desc.id.as_str() {
+            "weixin" => {
+                let bound = enriched_wx.len();
+                let active = enriched_wx
+                    .iter()
+                    .filter(|a| a["connected"].as_bool().unwrap_or(false))
+                    .count();
+                let list: Vec<Value> = enriched_wx
+                    .iter()
+                    .map(|a| {
+                        let uid = a["uid"].as_str().unwrap_or("");
+                        json!({
+                            "id": format!("weixin:{uid}"),
+                            "uid": uid,
+                            "title": a["alias"].as_str().unwrap_or(uid),
+                            "mode": a["mode"].as_str().unwrap_or(default_mode_label),
+                            "connected": a["connected"].as_bool().unwrap_or(false),
+                            "expired": a["expired"].as_bool().unwrap_or(false),
+                            "is_primary": a["is_primary"].as_bool().unwrap_or(false),
+                        })
+                    })
+                    .collect();
+                (bound, active, list)
+            }
+            "agent" => {
+                let list: Vec<Value> = peers
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "id": format!("agent:{}", p.id),
+                            "peer_id": p.id,
+                            "title": p.name,
+                            "uri": p.uri,
+                            "mode": p.mode,
+                            "connected": true,
+                            "expired": false,
+                        })
+                    })
+                    .collect();
+                (list.len(), list.len(), list)
+            }
+            other => {
+                let list = read_generic_channel_peers(home, other, profile.default_primary_auto_reply);
+                (list.len(), list.len(), list)
+            }
+        };
+        channels_json.push(json!({
+            "id": desc.id,
+            "name": desc.name,
+            "short_name": desc.short_name,
+            "badge": desc.badge,
+            "color": desc.color,
+            "join_kind": desc.join_kind,
+            "multi_peer": desc.multi_peer,
+            "hint": desc.hint,
+            "default_mode": default_mode_label,
+            "bound_count": bound_count,
+            "active_count": active_count,
+            "peers": chan_peers,
+        }));
+    }
+
+    // Keep overview payload ultra-compact (< 3 KB): heavy SVG QR payloads are fetched on demand
+    // via `jianmu_channel_code` / `jianmu_my_card` / `jianmu_qr_state` so V8 never stalls parsing SVGs.
     json!({
         "threads": threads,
+        "channels": channels_json,
         "weixin_bound": weixin_active,
         "weixin_accounts": enriched_wx,
         "auto_reply": profile.default_primary_auto_reply,
@@ -466,6 +677,117 @@ pub fn jianmu_my_card(home: &Path, default_nickname: &str) -> Value {
     })
 }
 
+/// Generalized multi-channel QR code provider: N supported channels => N join QR codes.
+/// - `channel_id == "agent"`: instant static `agent://` identity QR.
+/// - `join_kind == "qr_login"` (e.g. `weixin`, future `dingtalk`/`feishu`): starts or polls
+///   `aginx-channels login <channel_id> --qr-state <path>`.
+/// - `join_kind == "static_qr"` (e.g. future `telegram` with `join_uri` in `channel.toml`):
+///   renders SVG QR directly from its invite URI.
+pub fn jianmu_channel_code(
+    home: &Path,
+    default_nickname: &str,
+    channel_id: &str,
+    start_login: bool,
+) -> Result<Value, String> {
+    let cid = channel_id.trim().to_ascii_lowercase();
+    if cid.is_empty() || cid.contains('/') || cid.contains("..") {
+        return Err("无效渠道标识".into());
+    }
+    let catalog = discover_supported_channels(home);
+    let desc = catalog
+        .into_iter()
+        .find(|c| c.id == cid)
+        .ok_or_else(|| format!("系统暂未支持渠道：{cid}"))?;
+    let profile = jianmu::read_profile(home);
+    let default_mode = if profile.default_primary_auto_reply {
+        jianmu::WX_MODE_PROXY
+    } else {
+        jianmu::WX_MODE_DIRECT
+    };
+
+    if desc.id == "agent" {
+        let card = jianmu_my_card(home, default_nickname);
+        return Ok(json!({
+            "ok": true,
+            "channel_id": desc.id,
+            "name": desc.name,
+            "short_name": desc.short_name,
+            "color": desc.color,
+            "join_kind": desc.join_kind,
+            "status": "qr",
+            "svg": card["svg"],
+            "uri": card["uri"],
+            "card_uri": card["card_uri"],
+            "nickname": card["nickname"],
+            "hint": desc.hint,
+            "default_mode": default_mode,
+        }));
+    }
+
+    if desc.join_kind == "static_qr" {
+        if let Some(uri) = read_channel_toml_join_uri(home, &desc.id) {
+            let svg = jianmu::render_qr_svg(&uri, 480);
+            return Ok(json!({
+                "ok": true,
+                "channel_id": desc.id,
+                "name": desc.name,
+                "short_name": desc.short_name,
+                "color": desc.color,
+                "join_kind": desc.join_kind,
+                "status": "qr",
+                "svg": svg,
+                "uri": uri,
+                "hint": desc.hint,
+                "default_mode": default_mode,
+            }));
+        }
+        return Ok(json!({
+            "ok": true,
+            "channel_id": desc.id,
+            "name": desc.name,
+            "short_name": desc.short_name,
+            "color": desc.color,
+            "join_kind": desc.join_kind,
+            "status": "error",
+            "message": format!("请先在 /home/channels/{}/channel.toml 配置 join_uri", desc.id),
+            "hint": desc.hint,
+            "default_mode": default_mode,
+        }));
+    }
+
+    if start_login {
+        start_channel_qr_login(&desc.id)?;
+        return Ok(json!({
+            "ok": true,
+            "channel_id": desc.id,
+            "name": desc.name,
+            "short_name": desc.short_name,
+            "color": desc.color,
+            "join_kind": desc.join_kind,
+            "status": "starting",
+            "hint": desc.hint,
+            "default_mode": default_mode,
+        }));
+    }
+
+    let st = read_login_state_for(&desc.id);
+    Ok(json!({
+        "ok": true,
+        "channel_id": desc.id,
+        "name": desc.name,
+        "short_name": desc.short_name,
+        "color": desc.color,
+        "join_kind": desc.join_kind,
+        "status": st.get("status").and_then(|v| v.as_str()).unwrap_or("idle"),
+        "svg": st.get("svg").cloned().unwrap_or(Value::Null),
+        "url": st.get("url").cloned().unwrap_or(Value::Null),
+        "uid": st.get("uid").cloned().unwrap_or(Value::Null),
+        "message": st.get("message").cloned().unwrap_or(Value::Null),
+        "hint": desc.hint,
+        "default_mode": default_mode,
+    }))
+}
+
 /// On-demand WeChat iLink QR login state (including SVG) polled only while QR modal is open.
 pub fn jianmu_qr_state() -> Value {
     read_login_state()
@@ -484,9 +806,22 @@ pub fn is_agent_peer_qr(raw: &str) -> bool {
 
 /// Add an `agent://` friend directly from a scanned QR payload (zero typing).
 pub fn add_peer_from_qr(home: &Path, raw: &str) -> Result<jianmu::PeerEntry, String> {
-    let (uri, name, mode) = jianmu::parse_agent_peer_qr(raw)
+    let (uri, name, parsed_mode) = jianmu::parse_agent_peer_qr(raw)
         .ok_or_else(|| "二维码不是有效的 agent:// 白泽名片".to_string())?;
-    jianmu::add_peer(home, &name, &uri, &mode, "扫码添加")
+    let explicit_mode = raw.contains("mode=direct") || raw.contains("mode=agent_proxy");
+    let effective_mode = if explicit_mode {
+        parsed_mode
+    } else if jianmu::read_profile(home).default_primary_auto_reply {
+        "agent_proxy".to_string()
+    } else {
+        "direct".to_string()
+    };
+    jianmu::add_peer(home, &name, &uri, &effective_mode, "扫码添加")
+}
+
+pub fn set_peer_mode_rpc(home: &Path, id: &str, mode: &str) -> Result<Value, String> {
+    let entry = jianmu::update_peer_mode(home, id, mode)?;
+    Ok(json!({ "ok": true, "peer": entry }))
 }
 
 /// Play a soft, pleasant two-tone jade notification chime (880Hz -> 1175Hz, ~180ms) via `/bin/snd-play`.
@@ -584,28 +919,43 @@ pub fn jianmu_messages_json(home: &Path, thread_id: &str, limit: usize) -> Value
     })
 }
 
-/// Start WeChat iLink QR login in the background, publishing live SVG QR state to `JIANMU_QR_STATE_PATH`.
-pub fn start_weixin_qr_login() -> Result<Value, String> {
+/// Start channel QR login (`weixin`, future `dingtalk`/`feishu`, etc.) in the background,
+/// publishing live SVG QR state to `/run/aginx-channels/login*.json`.
+pub fn start_channel_qr_login(channel_id: &str) -> Result<Value, String> {
+    let cid = channel_id.trim().to_ascii_lowercase();
+    if cid.is_empty()
+        || !cid
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err("无效渠道名".into());
+    }
+    let state_path = channel_qr_state_path(&cid);
     if let Ok(mut guard) = LOGIN_CHILD.lock() {
         if let Some(mut old) = guard.take() {
             let _ = old.kill();
             let _ = old.wait();
         }
-        let state_p = Path::new(JIANMU_QR_STATE_PATH);
+        let state_p = Path::new(&state_path);
         if let Some(parent) = state_p.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::remove_file(state_p);
         let child = Command::new("/var/bin/aginx-channels")
-            .args(["login", "weixin", "--qr-state", JIANMU_QR_STATE_PATH])
+            .args(["login", &cid, "--qr-state", &state_path])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("启动微信扫码失败：{e}"))?;
+            .map_err(|e| format!("启动 {cid} 扫码失败：{e}"))?;
         *guard = Some(child);
     }
-    Ok(json!({ "ok": true, "status": "starting" }))
+    Ok(json!({ "ok": true, "channel_id": cid, "status": "starting" }))
+}
+
+/// Start WeChat iLink QR login in the background, publishing live SVG QR state to `JIANMU_QR_STATE_PATH`.
+pub fn start_weixin_qr_login() -> Result<Value, String> {
+    start_channel_qr_login("weixin")
 }
 
 /// Send a message or media attachment over `self:baize`, `weixin:<uid>`, or `agent:<peer_id>`.
@@ -1624,6 +1974,46 @@ mod tests {
         let added = add_peer_from_qr(&h, "agent://lisi.relay.aginx.net/system?name=%E6%9D%8E%E5%9B%9B").unwrap();
         assert_eq!(added.name, "李四");
         assert_eq!(added.uri, "agent://lisi.relay.aginx.net/system");
+        assert_eq!(added.mode, "agent_proxy", "newly scanned agent peer defaults to 白泽代聊");
+
+        // Owner can safely toggle peer mode to direct anytime
+        let toggled = set_peer_mode_rpc(&h, &added.id, "direct").unwrap();
+        assert_eq!(toggled["peer"]["mode"], "direct");
+
+        // Multi-channel catalog: N supported channels => N channel entries & N join QR codes!
+        let chans = ov["channels"].as_array().unwrap();
+        assert!(chans.iter().any(|c| c["id"] == "weixin" && c["join_kind"] == "qr_login"));
+        assert!(chans.iter().any(|c| c["id"] == "agent" && c["join_kind"] == "static_qr"));
+        assert_eq!(chans[0]["default_mode"], "proxy");
+
+        // Adding a new channel directory WITH join_uri (e.g. telegram) automatically adds a 3rd channel & QR code,
+        // while a publish-only directory WITHOUT join_uri (e.g. weixin-oa) MUST NOT leak into scannable channels!
+        let tg_dir = h.join("channels/telegram");
+        fs::create_dir_all(&tg_dir).unwrap();
+        fs::write(
+            tg_dir.join("channel.toml"),
+            "type = \"telegram\"\njoin_uri = \"https://t.me/baize_demo_bot\"\n",
+        )
+        .unwrap();
+        let oa_dir = h.join("channels/weixin-oa");
+        fs::create_dir_all(&oa_dir).unwrap();
+        fs::write(oa_dir.join("channel.toml"), "type = \"weixin-oa\"\n").unwrap();
+        let ov2 = jianmu_overview(&h, "小白泽");
+        let chans2 = ov2["channels"].as_array().unwrap();
+        assert!(chans2.iter().any(|c| c["id"] == "telegram" && c["join_kind"] == "static_qr"));
+        assert!(
+            !chans2.iter().any(|c| c["id"] == "weixin-oa"),
+            "publish-only channel without join_uri must not appear as scannable QR channel"
+        );
+        let tg_qr = jianmu_channel_code(&h, "小白泽", "telegram", false).unwrap();
+        assert_eq!(tg_qr["status"], "qr");
+        assert!(tg_qr["svg"].as_str().unwrap().starts_with("<svg "));
+        let ag_qr = jianmu_channel_code(&h, "小白泽", "agent", false).unwrap();
+        assert!(ag_qr["svg"].as_str().unwrap().starts_with("<svg "));
+
+        // Negative: unknown or traversal channel ID must be rejected
+        assert!(jianmu_channel_code(&h, "小白泽", "../etc", false).is_err());
+        assert!(jianmu_channel_code(&h, "小白泽", "nonexistent_channel", false).is_err());
         let _ = fs::remove_dir_all(&h);
     }
 }

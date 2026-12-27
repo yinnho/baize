@@ -117,6 +117,90 @@ pub struct ChatMeta {
     pub created_at: u64,
 }
 
+/// Canonical descriptor of a communication channel supported by the OS.
+/// Every supported channel automatically produces its own entry in Jianmu's
+/// "Me -> Channels" list AND its own scannable join QR code tab (N channels => N codes).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelDescriptor {
+    pub id: String,
+    pub name: String,
+    pub short_name: String,
+    pub badge: String,
+    pub color: String,
+    /// `"qr_login"` (dynamic login QR via `aginx-channels login <id>`) or
+    /// `"static_qr"` (permanent identity/invite URI QR like `agent://` or Telegram bot link).
+    pub join_kind: String,
+    pub multi_peer: bool,
+    pub hint: String,
+}
+
+/// Built-in metadata for known channel protocols (plus graceful defaults for any custom leg).
+pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
+    let clean = id.trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "weixin" => ChannelDescriptor {
+            id: "weixin".into(),
+            name: "微信 (iLink)".into(),
+            short_name: "微信 iLink".into(),
+            badge: "iLink".into(),
+            color: "#07C160".into(),
+            join_kind: "qr_login".into(),
+            multi_peer: true,
+            hint: "对方用微信扫一扫即可接入你的建木；支持多人分别扫码加入，默认由白泽代聊，可随时切本人直聊".into(),
+        },
+        "agent" => ChannelDescriptor {
+            id: "agent".into(),
+            name: "白泽互联 (agent://)".into(),
+            short_name: "白泽号".into(),
+            badge: "agent://".into(),
+            color: "#2782D7".into(),
+            join_kind: "static_qr".into(),
+            multi_peer: true,
+            hint: "用另一台白泽手机扫一扫即可互加好友；支持多节点互联，默认白泽代聊，可随时切端到端直聊".into(),
+        },
+        "dingtalk" => ChannelDescriptor {
+            id: "dingtalk".into(),
+            name: "钉钉".into(),
+            short_name: "钉钉".into(),
+            badge: "DingTalk".into(),
+            color: "#0089FF".into(),
+            join_kind: "qr_login".into(),
+            multi_peer: true,
+            hint: "用钉钉扫码即可将同事或客户接入你的建木，默认白泽代聊，随时可切本人直聊".into(),
+        },
+        "telegram" => ChannelDescriptor {
+            id: "telegram".into(),
+            name: "Telegram".into(),
+            short_name: "Telegram".into(),
+            badge: "TG".into(),
+            color: "#229ED9".into(),
+            join_kind: "static_qr".into(),
+            multi_peer: true,
+            hint: "用 Telegram 扫码直连你的建木，支持多位好友接入，默认白泽代聊，随时可切本人直聊".into(),
+        },
+        "feishu" => ChannelDescriptor {
+            id: "feishu".into(),
+            name: "飞书".into(),
+            short_name: "飞书".into(),
+            badge: "Feishu".into(),
+            color: "#3370FF".into(),
+            join_kind: "qr_login".into(),
+            multi_peer: true,
+            hint: "用飞书扫码接入你的建木，默认白泽代聊，随时可切本人直聊".into(),
+        },
+        other => ChannelDescriptor {
+            id: other.to_string(),
+            name: other.to_string(),
+            short_name: other.to_string(),
+            badge: other.to_string(),
+            color: "#576B95".into(),
+            join_kind: "qr_login".into(),
+            multi_peer: true,
+            hint: "扫码通过该渠道接入你的建木，默认白泽代聊，随时可切换为本人直聊".into(),
+        },
+    }
+}
+
 /// External `agent://` peer contact stored at `/home/peers/<id>/peer.toml` (`DESIGN.md`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerEntry {
@@ -124,7 +208,7 @@ pub struct PeerEntry {
     pub id: String,
     pub name: String,
     pub uri: String,
-    /// `"direct"` (human-to-human) or `"agent_proxy"` (baize-to-baize).
+    /// `"agent_proxy"` (default: baize-to-baize / 白泽代聊) or `"direct"` (human-to-human).
     #[serde(default = "default_peer_mode")]
     pub mode: String,
     #[serde(default)]
@@ -134,7 +218,7 @@ pub struct PeerEntry {
 }
 
 fn default_peer_mode() -> String {
-    "direct".to_string()
+    "agent_proxy".to_string()
 }
 
 /// Metadata for a media item inside a chat's `Image/` or `File/` bucket.
@@ -313,7 +397,14 @@ pub fn write_chat_meta(home: &Path, thread_id: &str, meta: &ChatMeta) -> Result<
     Ok(())
 }
 
-/// Resolve active reply mode (`assistant` | `direct` | `proxy`) for a WeChat `uid`.
+/// Resolve active reply mode (`assistant` | `proxy` | `direct`) for a WeChat `uid`.
+///
+/// Safety & default policy:
+/// - Any explicit per-contact mode saved in `chat.json` is ALWAYS respected (owner can toggle freely).
+/// - When unset and global `default_primary_auto_reply` is enabled (the default):
+///   - Primary account (`is_primary_account == true`) defaults to `assistant` (个人助手自动应答).
+///   - Any scanned friend (`!is_primary_account`) defaults to `proxy` (白泽代聊 — privacy-isolated).
+/// - When global default auto-reply is turned off, unset contacts fall back to `direct` (本人直聊).
 pub fn effective_weixin_mode(
     home: &Path,
     profile: &JianmuProfile,
@@ -325,10 +416,13 @@ pub fn effective_weixin_mode(
     if !meta.mode.trim().is_empty() {
         return normalize_wx_mode(&meta.mode);
     }
-    if is_primary_account && profile.default_primary_auto_reply {
+    if !profile.default_primary_auto_reply {
+        return WX_MODE_DIRECT;
+    }
+    if is_primary_account {
         WX_MODE_ASSISTANT
     } else {
-        WX_MODE_DIRECT
+        WX_MODE_PROXY
     }
 }
 
@@ -970,6 +1064,29 @@ pub fn add_peer(
     Ok(peer)
 }
 
+pub fn update_peer_mode(home: &Path, id: &str, mode: &str) -> Result<PeerEntry, String> {
+    let id = id.trim();
+    if id.is_empty() || id.contains('/') || id.contains("..") {
+        return Err("无效好友 ID".into());
+    }
+    let dir = peers_dir(home).join(id);
+    let toml_p = dir.join("peer.toml");
+    let raw = fs::read_to_string(&toml_p).map_err(|_| "未找到该白泽好友".to_string())?;
+    let mut entry: PeerEntry = toml::from_str(&raw).map_err(|e| format!("解析好友配置失败：{e}"))?;
+    if entry.id.is_empty() {
+        entry.id = id.to_string();
+    }
+    entry.mode = match mode.trim() {
+        "direct" => "direct".to_string(),
+        _ => "agent_proxy".to_string(),
+    };
+    let text = toml::to_string_pretty(&entry).map_err(|e| e.to_string())?;
+    let tmp = dir.join("peer.toml.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("write peer.toml.tmp: {e}"))?;
+    fs::rename(&tmp, &toml_p).map_err(|e| format!("rename peer.toml: {e}"))?;
+    Ok(entry)
+}
+
 pub fn delete_peer(home: &Path, id: &str) -> Result<(), String> {
     let id = id.trim();
     if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
@@ -1081,13 +1198,14 @@ pub fn parse_agent_peer_qr(raw: &str) -> Option<(String, String, String)> {
         return None;
     }
     let mut name = String::new();
-    let mut mode = "direct".to_string();
+    let mut mode = "agent_proxy".to_string();
     if let Some(q) = query {
         for pair in q.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 let dec = percent_decode_query(v);
                 match k {
                     "name" | "nick" | "title" => name = dec.trim().to_string(),
+                    "mode" if dec.trim() == "direct" => mode = "direct".to_string(),
                     "mode" if dec.trim() == "agent_proxy" => mode = "agent_proxy".to_string(),
                     _ => {}
                 }
@@ -1237,7 +1355,13 @@ mod tests {
         let p2 = read_profile(&h);
         assert_eq!(effective_weixin_mode(&h, &p2, "u1@im.wechat", true), WX_MODE_ASSISTANT);
         assert_eq!(effective_weixin_mode(&h, &p2, "u2@im.wechat", false), WX_MODE_DIRECT);
-        assert_eq!(effective_weixin_mode(&h, &p2, "u3@im.wechat", false), WX_MODE_DIRECT);
+        // Unconfigured newly-scanned friend defaults to WX_MODE_PROXY (白泽代聊) when global default is ON
+        assert_eq!(effective_weixin_mode(&h, &p2, "u3@im.wechat", false), WX_MODE_PROXY);
+        // Turning off global default switches unset friends to WX_MODE_DIRECT while keeping explicit overrides
+        let mut p_off = p2.clone();
+        p_off.default_primary_auto_reply = false;
+        assert_eq!(effective_weixin_mode(&h, &p_off, "u3@im.wechat", false), WX_MODE_DIRECT);
+        assert_eq!(effective_weixin_mode(&h, &p_off, "u1@im.wechat", true), WX_MODE_ASSISTANT);
         assert_eq!(effective_weixin_alias(&h, "u2@im.wechat", 1), "老王");
 
         // Save chat image & PDF into老王's isolated chat dir — MUST NOT pollute /home/photos or /home/files!
@@ -1333,7 +1457,11 @@ mod tests {
     fn peers_qr_and_helpers_work() {
         let h = tmp_home("peers");
         assert!(add_peer(&h, "A", "https://bad", "direct", "").is_err());
-        let p = add_peer(&h, "张三", "agent://zhang.relay.aginx.net/system", "direct", "").unwrap();
+        let p = add_peer(&h, "张三", "agent://zhang.relay.aginx.net/system", "agent_proxy", "").unwrap();
+        assert_eq!(p.mode, "agent_proxy");
+        let p_dir = update_peer_mode(&h, &p.id, "direct").unwrap();
+        assert_eq!(p_dir.mode, "direct");
+        assert!(update_peer_mode(&h, "../escape", "direct").is_err());
         assert_eq!(list_peers(&h).len(), 1);
         delete_peer(&h, &p.id).unwrap();
         assert!(list_peers(&h).is_empty());
@@ -1342,8 +1470,15 @@ mod tests {
         let (uri, name, mode) = parse_agent_peer_qr(&card).unwrap();
         assert_eq!(uri, "agent://redfin.relay.aginx.net/system");
         assert_eq!(name, "小白泽");
-        assert_eq!(mode, "direct");
+        assert_eq!(mode, "agent_proxy");
+        assert_eq!(
+            parse_agent_peer_qr("agent://redfin.relay.aginx.net/system?mode=direct").unwrap().2,
+            "direct"
+        );
         assert!(parse_agent_peer_qr("https://example.com").is_none());
+        assert_eq!(channel_descriptor_for("weixin").join_kind, "qr_login");
+        assert_eq!(channel_descriptor_for("dingtalk").name, "钉钉");
+        assert_eq!(channel_descriptor_for("telegram").join_kind, "static_qr");
         assert!(render_qr_svg(&card, 480).contains("<rect "));
         assert_eq!(year_month_cst(1798325331), "2026-12");
         assert_eq!(classify_file_category("auth.json"), "credential");
