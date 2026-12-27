@@ -42,8 +42,8 @@ pub fn tui_toolbar_hit(x: usize, y: usize, w: usize, strip_h: usize) -> Option<T
         return None;
     }
     let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
-    let cap_w = (182.0 * sf).round() as usize;
-    let right_pad = (26.0 * sf).round() as usize;
+    let cap_w = (diting_host::MINI_CAPSULE_BASE_W * sf).round() as usize;
+    let right_pad = (diting_host::MINI_CAPSULE_RIGHT_PAD * sf).round() as usize;
     let cap_x = w.saturating_sub(right_pad + cap_w);
     let cap_mid = cap_x + cap_w / 2;
     if x >= cap_mid.saturating_sub(4) {
@@ -57,7 +57,7 @@ pub fn tui_toolbar_hit(x: usize, y: usize, w: usize, strip_h: usize) -> Option<T
     } else {
         (24.0 * sf).round() as usize
     };
-    let kb_w = (164.0 * sf).round() as usize;
+    let kb_w = (188.0 * sf).round() as usize;
     if x >= left_x.saturating_sub(20) && x <= left_x + kb_w + 20 {
         return Some(TuiToolbarBtn::ToggleKb);
     }
@@ -349,15 +349,15 @@ mod tests {
     fn tui_toolbar_hit_clears_bezel_and_matches_wechat_capsule() {
         let (w, h) = (1080usize, 2340usize); // D14-exempt: fixture panel geometry
         let bar_h = tui_toolbar_height(h);
-        assert!((100..=114).contains(&bar_h), "bar_h={bar_h}");
+        assert!((120..=134).contains(&bar_h), "bar_h={bar_h}");
         // Right capsule `◉` closes TUI mini-program
-        assert_eq!(tui_toolbar_hit(1010, 72, w, bar_h), Some(TuiToolbarBtn::Back));
+        assert_eq!(tui_toolbar_hit(1000, 80, w, bar_h), Some(TuiToolbarBtn::Back));
         // Right capsule `• ● •` and left punch-hole-safe `键盘` pill toggle keyboard
-        assert_eq!(tui_toolbar_hit(910, 72, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
-        assert_eq!(tui_toolbar_hit(200, 72, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
+        assert_eq!(tui_toolbar_hit(880, 80, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
+        assert_eq!(tui_toolbar_hit(200, 80, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
         // Negative: center title and below-toolbar y must NOT trigger
-        assert_eq!(tui_toolbar_hit(540, 72, w, bar_h), None);
-        assert_eq!(tui_toolbar_hit(1010, bar_h + 30, w, bar_h), None);
+        assert_eq!(tui_toolbar_hit(540, 80, w, bar_h), None);
+        assert_eq!(tui_toolbar_hit(1000, bar_h + 30, w, bar_h), None);
         assert_eq!(tui_toolbar_hit(200, bar_h + 30, w, bar_h), None);
     }
 }

@@ -159,11 +159,15 @@ pub fn resolve_diting_socket() -> PathBuf {
 }
 
 /// System top bar height owned exclusively by `aginx-term` while compositing a mini-app surface.
-/// Compact native status-bar proportion (~112px on 2340px OLED) aligned with Pixel 5's top-left
-/// front camera cutout so built-in apps flow seamlessly below it without double headers.
+/// Houses Pixel 5's top-left punch-hole cutout cleanly while giving the WeChat-style `236×82`
+/// top-right capsule (`• ● • | ◉`) full 1:1 native height and easy thumb reachability.
 pub fn top_bar_height(screen_h: usize) -> usize {
-    (screen_h * 48 / 1000).clamp(86, 114)
+    (screen_h * 56 / 1000).clamp(100, 132)
 }
+
+/// Canonical WeChat Mini-Program top-right capsule width and right margin at 1080px reference width.
+pub const MINI_CAPSULE_BASE_W: f32 = 236.0;
+pub const MINI_CAPSULE_RIGHT_PAD: f32 = 22.0;
 
 /// First-party OS apps that own their own header directly beneath the seamless system status bar
 /// (no duplicate center title and no hard horizontal divider line).
@@ -216,11 +220,11 @@ pub fn draw_mini_capsule(
     sf: f32,
     dark: bool,
 ) -> CapsuleGeom {
-    let top_inset = (bar_h * 30 / 100).min(38);
+    let top_inset = (bar_h * 24 / 100).min(34);
     let usable_h = bar_h.saturating_sub(top_inset);
-    let cap_h = (58.0 * sf).round().min(usable_h.saturating_sub(8).max(36) as f32) as usize;
-    let cap_w = (182.0 * sf).round() as usize;
-    let right_pad = (26.0 * sf).round() as usize;
+    let cap_h = (82.0 * sf).round().min(usable_h.saturating_sub(10).max(48) as f32) as usize;
+    let cap_w = (MINI_CAPSULE_BASE_W * sf).round() as usize;
+    let right_pad = (MINI_CAPSULE_RIGHT_PAD * sf).round() as usize;
     let cap_x = w.saturating_sub(right_pad + cap_w);
     let cap_y = top_inset + usable_h.saturating_sub(cap_h) / 2;
     let rect = Rect {
@@ -246,7 +250,7 @@ pub fn draw_mini_capsule(
     let (fill_bg, border_col, div_col, fg_ink, alpha) = if dark {
         (0x001E_2128u32, 0x004A_4F5C, 0x004A_4F5C, 0x00FF_FFFF, 224u32)
     } else {
-        (0x00FF_FFFFu32, 0x00D8_DCE3, 0x00D8_DCE3, 0x0019_1919, 242u32)
+        (0x00FF_FFFFu32, 0x00D4_D8E0, 0x00D4_D8E0, 0x0019_1919, 244u32)
     };
 
     fill_glass_rect(
@@ -265,9 +269,9 @@ pub fn draw_mini_capsule(
     );
 
     // Center vertical hairline divider
-    let div_h = ((cap_h as f32) * 0.50).round().max(16.0) as i32;
+    let div_h = ((cap_h as f32) * 0.52).round().max(22.0) as i32;
     let div_y = (cap_y + (cap_h.saturating_sub(div_h as usize)) / 2) as i32;
-    let div_w = (1.8 * sf).round().max(1.0) as i32;
+    let div_w = (2.2 * sf).round().max(1.0) as i32;
     fill_rect(
         pix,
         pitch,
@@ -282,18 +286,18 @@ pub fn draw_mini_capsule(
 
     let cy = cap_y as f32 + cap_h as f32 * 0.5;
 
-    // Left half: WeChat 3-dot rhythm `• ● •`
+    // Left half: WeChat 3-dot rhythm `• ● •` (1:1 scaled for 236×82 capsule)
     let left_cx = cap_x as f32 + half_w as f32 * 0.52;
-    let dot_gap = 13.5 * sf;
-    fill_circle_aa(pix, pitch, w, h, left_cx - dot_gap, cy, 3.2 * sf, fg_ink, 255);
-    fill_circle_aa(pix, pitch, w, h, left_cx, cy, 4.7 * sf, fg_ink, 255);
-    fill_circle_aa(pix, pitch, w, h, left_cx + dot_gap, cy, 3.2 * sf, fg_ink, 255);
+    let dot_gap = 19.0 * sf;
+    fill_circle_aa(pix, pitch, w, h, left_cx - dot_gap, cy, 4.5 * sf, fg_ink, 255);
+    fill_circle_aa(pix, pitch, w, h, left_cx, cy, 6.6 * sf, fg_ink, 255);
+    fill_circle_aa(pix, pitch, w, h, left_cx + dot_gap, cy, 4.5 * sf, fg_ink, 255);
 
-    // Right half: WeChat concentric target close icon `◉`
+    // Right half: WeChat concentric target close icon `◉` (crisp 41px outer diameter)
     let right_cx = (cap_x + half_w) as f32 + (cap_w - half_w) as f32 * 0.48;
-    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 12.6 * sf, fg_ink, 255);
-    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 9.2 * sf, fill_bg, 255);
-    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 4.2 * sf, fg_ink, 255);
+    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 20.5 * sf, fg_ink, 255);
+    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 15.4 * sf, fill_bg, 255);
+    fill_circle_aa(pix, pitch, w, h, right_cx, cy, 7.2 * sf, fg_ink, 255);
 
     CapsuleGeom {
         rect,
@@ -2415,7 +2419,7 @@ impl DitingHost {
                 );
             }
 
-            let top_inset = (bar_h * 30 / 100).min(38);
+            let top_inset = (bar_h * 24 / 100).min(34);
             let usable_h = bar_h.saturating_sub(top_inset);
             let row_cy = top_inset + usable_h / 2;
 
@@ -2937,7 +2941,7 @@ mod tests {
         let font = [[0u8; 8]; 128];
         let (w, h) = (1080usize, 2340usize);
         let bar_h = top_bar_height(h);
-        assert!((100..=114).contains(&bar_h), "bar_h={bar_h}");
+        assert!((120..=134).contains(&bar_h), "bar_h={bar_h}");
 
         // Positive: first-party core app (`app-jianmu`) has seamless `#EDEDED` bottom edge (no divider)
         // and places the WeChat `• ● • | ◉` capsule at top-right (well clear of Pixel 5's left camera).
@@ -2951,9 +2955,9 @@ mod tests {
         let mut pix = vec![0u32; w * h];
         host.composite(&mut pix, w, w, h, &font, &cfg, "15:11", true);
         assert!(
-            host.capsule.rect.x > w / 2,
-            "capsule.x={} must sit on top-right",
-            host.capsule.rect.x
+            host.capsule.rect.x > w / 2 && host.capsule.rect.w >= 220 && host.capsule.rect.h >= 76,
+            "capsule={:?} must match 1:1 WeChat top-right size",
+            host.capsule.rect
         );
         assert!(host.capsule.hit_menu(
             host.capsule.menu_rect.x + host.capsule.menu_rect.w / 2,

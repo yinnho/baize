@@ -1248,16 +1248,16 @@ impl<'a> Render<'a> {
             bar_div,
         );
 
-        let top_inset = (strip_h * 30 / 100).min(38);
+        let top_inset = (strip_h * 24 / 100).min(34);
         let usable_h = strip_h.saturating_sub(top_inset);
-        let pill_h = (56.0 * sf).round().min(usable_h.saturating_sub(8).max(36) as f32) as usize;
+        let pill_h = (76.0 * sf).round().min(usable_h.saturating_sub(10).max(48) as f32) as usize;
         let pill_y = top_inset + usable_h.saturating_sub(pill_h) / 2;
         let left_x = if w >= 900 {
             (124.0 * sf).round() as usize
         } else {
             (24.0 * sf).round() as usize
         };
-        let kb_w = (156.0 * sf).round() as usize;
+        let kb_w = (188.0 * sf).round() as usize;
 
         let kb_rect = phone_ui::Rect {
             x: left_x,
@@ -1291,9 +1291,9 @@ impl<'a> Render<'a> {
             h,
             self.font,
             (kb_rect.x + kb_rect.w / 2) as i32,
-            (kb_rect.y as f32 + (pill_h as f32 - 22.0 * sf) * 0.44) as i32,
+            (kb_rect.y as f32 + (pill_h as f32 - 28.0 * sf) * 0.44) as i32,
             if kb_visible { "收起键盘" } else { "弹出键盘" },
-            22.0 * sf,
+            28.0 * sf,
             0,
             true,
             kb_ink,
@@ -1307,9 +1307,9 @@ impl<'a> Render<'a> {
             h,
             self.font,
             w as i32 / 2,
-            (row_cy as f32 - 13.5 * sf) as i32,
+            (row_cy as f32 - 17.0 * sf) as i32,
             title,
-            27.0 * sf,
+            34.0 * sf,
             0,
             true,
             ink,
