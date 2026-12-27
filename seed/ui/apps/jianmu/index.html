@@ -38,10 +38,10 @@
   .view { display: none; flex-direction: column; width: 100%; height: 100%; min-height: 0; background: var(--jm-bg); }
   .view.active { display: flex; }
 
-  /* === Seamless Top Navigation Bar (flows below dividerless 112px status bar) === */
+  /* === Seamless Top Navigation Bar (1:1 iPhone WeChat scale below 112px status bar) === */
   .nav {
-    height: 86px;
-    padding: 0 28px;
+    height: 108px;
+    padding: 0 30px;
     background: var(--jm-bg);
     border-bottom: 1px solid #e2e2e2;
     display: flex;
@@ -51,7 +51,7 @@
     position: relative;
   }
   .nav.no-border { border-bottom-color: transparent; }
-  .nav-left { display: flex; align-items: center; min-width: 110px; z-index: 2; }
+  .nav-left { display: flex; align-items: center; min-width: 120px; z-index: 2; }
   .nav-center {
     position: absolute;
     left: 140px;
@@ -59,31 +59,31 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 10px;
+    gap: 12px;
     pointer-events: none;
   }
-  .nav-title { font-size: 38px; font-weight: 600; color: var(--jm-ink); white-space: nowrap; overflow: hidden; }
+  .nav-title { font-size: 48px; font-weight: 600; color: var(--jm-ink); white-space: nowrap; overflow: hidden; }
   .ai-pill {
-    padding: 3px 12px;
-    border-radius: 7px;
-    background: #d0d3d8;
+    padding: 4px 14px;
+    border-radius: 8px;
+    background: #c8cbd1;
     color: #ffffff;
-    font-size: 22px;
+    font-size: 27px;
     font-weight: 600;
     flex-shrink: 0;
   }
   .ai-pill.green { background: var(--jm-green); }
   .ai-pill.muted { background: #e5e7eb; color: #64748b; }
-  .nav-right { display: flex; align-items: center; justify-content: flex-end; gap: 16px; min-width: 110px; z-index: 2; }
+  .nav-right { display: flex; align-items: center; justify-content: flex-end; gap: 16px; min-width: 120px; z-index: 2; }
   .nav-back {
     display: flex;
     align-items: center;
-    padding: 12px 18px 12px 0;
+    padding: 14px 20px 14px 0;
     color: var(--jm-ink);
   }
   .nav-ico {
-    width: 68px;
-    height: 68px;
+    width: 78px;
+    height: 78px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -93,19 +93,19 @@
   /* === Dark Charcoal `+` Popover (#4C4C4C) === */
   .pop-bg { display: none; position: fixed; inset: 0; z-index: 70; }
   .pop-bg.open { display: block; }
-  .pop-wrap { position: fixed; top: 78px; right: 24px; display: flex; flex-direction: column; align-items: flex-end; }
-  .pop-caret { margin-right: 26px; display: block; }
+  .pop-wrap { position: fixed; top: 98px; right: 26px; display: flex; flex-direction: column; align-items: flex-end; }
+  .pop-caret { margin-right: 30px; display: block; }
   .pop-menu {
-    width: 440px;
+    width: 490px;
     background: #424245;
-    border-radius: 18px;
-    padding: 6px 0;
+    border-radius: 20px;
+    padding: 8px 0;
     display: flex;
     flex-direction: column;
     box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24);
   }
-  .pop-item { display: flex; align-items: center; gap: 26px; padding: 30px 36px; color: #ffffff; font-size: 34px; font-weight: 400; }
-  .pop-sep { height: 1px; background: rgba(255, 255, 255, 0.10); margin-left: 102px; }
+  .pop-item { display: flex; align-items: center; gap: 28px; padding: 34px 40px; color: #ffffff; font-size: 42px; font-weight: 400; }
+  .pop-sep { height: 1px; background: rgba(255, 255, 255, 0.10); margin-left: 116px; }
 
   /* === Main Tab Panels === */
   .tab-body { flex: 1; min-height: 0; display: none; flex-direction: column; overflow-y: auto; background: var(--jm-bg); }
@@ -113,8 +113,8 @@
 
   /* Live Multi-Channel Status Strip */
   .status-strip {
-    height: 84px;
-    padding: 0 34px;
+    height: 98px;
+    padding: 0 36px;
     background: #f5f5f7;
     border-bottom: 1px solid var(--jm-hairline);
     display: flex;
@@ -123,80 +123,80 @@
     gap: 18px;
     flex-shrink: 0;
   }
-  .ss-left { display: flex; align-items: center; gap: 18px; min-width: 0; }
-  .ss-dot { width: 14px; height: 14px; border-radius: 999px; background: var(--jm-green); flex-shrink: 0; }
+  .ss-left { display: flex; align-items: center; gap: 20px; min-width: 0; }
+  .ss-dot { width: 16px; height: 16px; border-radius: 999px; background: var(--jm-green); flex-shrink: 0; }
   .ss-dot.off { background: var(--jm-amber); }
-  .ss-text { font-size: 29px; color: #57575a; white-space: nowrap; overflow: hidden; }
-  .ss-act { font-size: 26px; font-weight: 600; color: var(--jm-green); flex-shrink: 0; }
+  .ss-text { font-size: 36px; color: #57575a; white-space: nowrap; overflow: hidden; }
+  .ss-act { font-size: 34px; font-weight: 600; color: var(--jm-green); flex-shrink: 0; }
 
-  .search-wrap { padding: 14px 22px 16px; background: var(--jm-bg); flex-shrink: 0; }
+  .search-wrap { padding: 16px 24px 18px; background: var(--jm-bg); flex-shrink: 0; }
   .search-box {
-    height: 76px;
-    border-radius: 14px;
+    height: 92px;
+    border-radius: 16px;
     background: #ffffff;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 12px;
+    gap: 14px;
     color: var(--jm-dim);
-    font-size: 31px;
+    font-size: 38px;
   }
 
-  /* === Edge-to-Edge Thread List === */
+  /* === Edge-to-Edge Thread List (1:1 iPhone WeChat) === */
   .wx-list { display: flex; flex-direction: column; background: var(--jm-surface); border-bottom: 1px solid var(--jm-hairline); }
-  .t-row { display: flex; align-items: center; gap: 26px; padding: 24px 30px; background: var(--jm-surface); }
+  .t-row { display: flex; align-items: center; gap: 28px; padding: 28px 34px; background: var(--jm-surface); }
   .t-row.pinned { background: var(--jm-surface-pin); }
-  .t-sep { height: 1px; background: var(--jm-sep); margin-left: 172px; }
-  .t-av-wrap { position: relative; width: 116px; height: 116px; flex-shrink: 0; }
+  .t-sep { height: 1px; background: var(--jm-sep); margin-left: 200px; }
+  .t-av-wrap { position: relative; width: 138px; height: 138px; flex-shrink: 0; }
   .t-av {
-    width: 116px;
-    height: 116px;
-    border-radius: 16px;
+    width: 138px;
+    height: 138px;
+    border-radius: 18px;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 44px;
+    font-size: 52px;
     font-weight: 600;
     color: #ffffff;
     overflow: hidden;
   }
   .unread-dot {
     position: absolute;
-    top: -10px;
-    right: -10px;
-    min-width: 40px;
-    height: 40px;
-    padding: 0 10px;
+    top: -12px;
+    right: -12px;
+    min-width: 48px;
+    height: 48px;
+    padding: 0 12px;
     border-radius: 999px;
     background: var(--jm-red);
     color: #ffffff;
-    font-size: 24px;
+    font-size: 29px;
     font-weight: 700;
     display: flex;
     align-items: center;
     justify-content: center;
   }
-  .t-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
-  .t-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
-  .t-title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .t-title { font-size: 37px; font-weight: 500; color: var(--jm-ink); white-space: nowrap; overflow: hidden; }
+  .t-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+  .t-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .t-title-wrap { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .t-title { font-size: 47px; font-weight: 500; color: var(--jm-ink); white-space: nowrap; overflow: hidden; }
   .t-badge {
-    font-size: 21px;
+    font-size: 26px;
     font-weight: 600;
     color: #ffffff;
-    padding: 3px 11px;
-    border-radius: 6px;
+    padding: 4px 12px;
+    border-radius: 7px;
     background: #bfc3ca;
     flex-shrink: 0;
   }
   .t-badge.warn { background: var(--jm-amber); }
   .t-badge.green { background: var(--jm-green); }
-  .t-time { font-size: 25px; color: var(--jm-dim); flex-shrink: 0; }
-  .t-prev { font-size: 29px; color: #8e8e93; white-space: nowrap; overflow: hidden; }
+  .t-time { font-size: 32px; color: var(--jm-dim); flex-shrink: 0; }
+  .t-prev { font-size: 38px; color: #8e8e93; white-space: nowrap; overflow: hidden; }
 
   /* === Native Grouped Rows === */
-  .grp-label { padding: 22px 32px 12px; font-size: 26px; font-weight: 500; color: #7e7e84; background: var(--jm-bg); }
-  .grp-spacer { height: 18px; background: var(--jm-bg); flex-shrink: 0; }
+  .grp-label { padding: 26px 34px 14px; font-size: 33px; font-weight: 500; color: #7e7e84; background: var(--jm-bg); }
+  .grp-spacer { height: 22px; background: var(--jm-bg); flex-shrink: 0; }
   .grp {
     background: var(--jm-surface);
     border-top: 1px solid var(--jm-hairline);
@@ -207,191 +207,193 @@
   .g-row {
     display: flex;
     align-items: center;
-    gap: 26px;
-    padding: 24px 32px;
-    min-height: 114px;
+    gap: 30px;
+    padding: 28px 34px;
+    min-height: 138px;
     background: var(--jm-surface);
   }
-  .g-sep { height: 1px; background: var(--jm-sep); margin-left: 146px; }
-  .g-sep.sm { margin-left: 114px; }
-  .g-sep.plain { margin-left: 32px; }
+  .g-sep { height: 1px; background: var(--jm-sep); margin-left: 174px; }
+  .g-sep.sm { margin-left: 132px; }
+  .g-sep.plain { margin-left: 34px; }
   .g-ico {
-    width: 88px;
-    height: 88px;
-    border-radius: 15px;
+    width: 110px;
+    height: 110px;
+    border-radius: 16px;
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    font-size: 36px;
+    font-size: 44px;
     font-weight: 600;
     color: #ffffff;
   }
-  .g-ico-sm { width: 56px; height: 56px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
-  .g-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-  .g-title { font-size: 35px; font-weight: 400; color: var(--jm-ink); white-space: nowrap; overflow: hidden; }
-  .g-sub { font-size: 26px; color: var(--jm-ink-2); white-space: nowrap; overflow: hidden; }
-  .g-right { display: flex; align-items: center; gap: 14px; color: #8e8e93; font-size: 28px; flex-shrink: 0; }
-  .g-action-red { padding: 32px; text-align: center; font-size: 35px; font-weight: 500; color: var(--jm-red); background: var(--jm-surface); }
+  .g-ico-sm { width: 68px; height: 68px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .g-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .g-title { font-size: 46px; font-weight: 400; color: var(--jm-ink); white-space: nowrap; overflow: hidden; }
+  .g-sub { font-size: 34px; color: var(--jm-ink-2); white-space: nowrap; overflow: hidden; }
+  .g-right { display: flex; align-items: center; gap: 16px; color: #8e8e93; font-size: 36px; flex-shrink: 0; }
+  .g-action-red { padding: 36px; text-align: center; font-size: 44px; font-weight: 500; color: var(--jm-red); background: var(--jm-surface); }
 
   /* Native Toggle Switch */
   .wx-switch {
-    width: 106px;
-    height: 62px;
+    width: 120px;
+    height: 70px;
     border-radius: 999px;
     background: #e5e5ea;
-    padding: 4px;
+    padding: 5px;
     display: flex;
     align-items: center;
     justify-content: flex-start;
     flex-shrink: 0;
   }
   .wx-switch.on { background: var(--jm-green); justify-content: flex-end; }
-  .wx-knob { width: 54px; height: 54px; border-radius: 999px; background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.06); }
+  .wx-knob { width: 60px; height: 60px; border-radius: 999px; background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.06); }
 
   /* Profile Header (`我`) */
   .me-head {
     background: #ffffff;
-    padding: 40px 34px 40px;
+    padding: 48px 36px 48px;
     display: flex;
     align-items: center;
-    gap: 30px;
+    gap: 34px;
     border-top: 1px solid #e2e2e2;
     border-bottom: 1px solid var(--jm-hairline);
   }
   .me-av {
-    width: 146px;
-    height: 146px;
-    border-radius: 22px;
+    width: 172px;
+    height: 172px;
+    border-radius: 24px;
     background: linear-gradient(145deg, #172b4d 0%, #0b1628 100%);
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
   }
-  .me-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
-  .me-name { font-size: 44px; font-weight: 600; color: var(--jm-ink); }
-  .me-id { font-size: 27px; color: var(--jm-ink-2); white-space: nowrap; overflow: hidden; }
-  .me-pills { display: flex; align-items: center; gap: 12px; margin-top: 6px; }
+  .me-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+  .me-name { font-size: 56px; font-weight: 600; color: var(--jm-ink); }
+  .me-id { font-size: 36px; color: var(--jm-ink-2); white-space: nowrap; overflow: hidden; }
+  .me-pills { display: flex; align-items: center; gap: 14px; margin-top: 8px; }
   .me-pill {
-    padding: 7px 20px;
+    padding: 10px 24px;
     border-radius: 999px;
     background: #f2f4f7;
     color: #52525b;
-    font-size: 24px;
+    font-size: 30px;
     font-weight: 500;
   }
-  .me-qr-go { display: flex; align-items: center; gap: 16px; color: #8e8e93; flex-shrink: 0; }
+  .me-qr-go { display: flex; align-items: center; gap: 18px; color: #8e8e93; flex-shrink: 0; }
 
-  /* === 4-Tab Bottom Bar === */
+  /* === 4-Tab Bottom Bar (1:1 iPhone WeChat) === */
   .tabbar {
-    height: 132px;
+    height: 152px;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     background: var(--jm-bar);
     border-top: 1px solid #e2e2e2;
     flex-shrink: 0;
-    padding: 10px 6px 14px;
+    padding: 12px 6px 18px;
   }
   .tab-btn {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 6px;
+    gap: 8px;
     color: #2c2c2e;
-    font-size: 24px;
+    font-size: 29px;
     font-weight: 400;
   }
   .tab-btn.on { color: var(--jm-green); font-weight: 600; }
-  .tab-ico-wrap { position: relative; width: 56px; height: 52px; display: flex; align-items: center; justify-content: center; }
+  .tab-ico-wrap { position: relative; width: 66px; height: 60px; display: flex; align-items: center; justify-content: center; }
   .tab-badge {
     display: none;
     position: absolute;
     top: -4px;
-    right: -18px;
-    min-width: 34px;
-    height: 34px;
-    padding: 0 9px;
+    right: -20px;
+    min-width: 40px;
+    height: 40px;
+    padding: 0 10px;
     border-radius: 999px;
     background: var(--jm-red);
     color: #ffffff;
-    font-size: 20px;
+    font-size: 24px;
     font-weight: 700;
     align-items: center;
     justify-content: center;
   }
   .tab-badge.show { display: flex; }
 
-  /* === Chat Stream === */
+  /* === Chat Stream (1:1 iPhone WeChat Typography) === */
   .chat-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--jm-bg); }
   .msg-scroll {
     flex: 1;
     min-height: 0;
+    overflow-x: hidden;
     overflow-y: auto;
-    padding: 22px 24px 30px;
+    padding: 26px 26px 34px;
     display: flex;
     flex-direction: column;
-    gap: 24px;
+    gap: 30px;
     background: var(--jm-bg);
   }
-  .time-pill { align-self: center; font-size: 25px; color: #9a9aa0; padding: 6px 16px; }
+  .time-pill { align-self: center; font-size: 32px; color: #9a9aa0; padding: 8px 18px; }
   .empty-chat {
     margin: 48px 18px;
-    padding: 40px 32px;
-    border-radius: 22px;
+    padding: 46px 36px;
+    border-radius: 24px;
     background: #ffffff;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 18px;
+    gap: 22px;
     text-align: center;
   }
-  .empty-title { font-size: 38px; font-weight: 600; color: var(--jm-ink); }
-  .empty-desc { font-size: 29px; line-height: 1.55; color: var(--jm-ink-2); }
-  .quick-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; margin-top: 8px; }
-  .q-chip { padding: 14px 26px; border-radius: 999px; background: #f2f3f5; color: var(--jm-ink); font-size: 27px; font-weight: 500; }
+  .empty-title { font-size: 46px; font-weight: 600; color: var(--jm-ink); }
+  .empty-desc { font-size: 36px; line-height: 1.55; color: var(--jm-ink-2); }
+  .quick-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; margin-top: 10px; }
+  .q-chip { padding: 16px 30px; border-radius: 999px; background: #f2f3f5; color: var(--jm-ink); font-size: 34px; font-weight: 500; }
 
-  .m-row { display: flex; align-items: flex-start; gap: 16px; width: 100%; }
+  .m-row { display: flex; align-items: flex-start; gap: 20px; width: 100%; }
   .m-row.out { justify-content: flex-end; }
   .m-row.in { justify-content: flex-start; }
   .m-av {
-    width: 90px;
-    height: 90px;
-    border-radius: 14px;
+    width: 110px;
+    height: 110px;
+    border-radius: 16px;
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    font-size: 34px;
+    font-size: 44px;
     font-weight: 600;
     color: #ffffff;
     overflow: hidden;
   }
-  .m-col { display: flex; flex-direction: column; gap: 10px; max-width: 75%; }
+  .m-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; max-width: 78%; }
   .m-row.out .m-col { align-items: flex-end; }
   .m-row.in .m-col { align-items: flex-start; }
 
   .bubble {
-    padding: 20px 26px;
+    max-width: 100%;
+    padding: 24px 32px;
     border-radius: 18px;
-    border-top-left-radius: 5px;
-    font-size: 35px;
-    line-height: 1.52;
+    border-top-left-radius: 6px;
+    font-size: 47px;
+    line-height: 1.50;
     color: var(--jm-ink);
     background: var(--jm-bubble-in);
     white-space: pre-wrap;
-    word-break: break-word;
+    overflow-wrap: anywhere;
+    word-break: break-all;
     user-select: text;
-    min-height: 76px;
+    min-height: 94px;
     display: block;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
   }
   .bubble code {
     font-family: monospace;
-    font-size: 30px;
-    padding: 2px 10px;
-    border-radius: 6px;
+    font-size: 40px;
+    padding: 3px 12px;
+    border-radius: 7px;
     background: var(--jm-code-bg);
     color: #333333;
   }
@@ -399,16 +401,16 @@
     background: var(--jm-bubble-out);
     color: var(--jm-ink);
     border-top-left-radius: 18px;
-    border-top-right-radius: 5px;
+    border-top-right-radius: 6px;
   }
   .m-row.out .bubble code { background: rgba(0, 0, 0, 0.08); }
   .bubble.thinking { color: var(--jm-ink-2); }
 
-  .img-msg { display: flex; flex-direction: column; gap: 10px; }
+  .img-msg { display: flex; flex-direction: column; gap: 12px; }
   .m-row.out .img-msg { align-items: flex-end; }
   .img-thumb {
-    width: 380px;
-    height: 490px;
+    width: 420px;
+    height: 540px;
     object-fit: cover;
     border-radius: 16px;
     background: #dcdcdc;
@@ -417,8 +419,8 @@
   }
   .vid-card {
     position: relative;
-    width: 380px;
-    height: 490px;
+    width: 420px;
+    height: 540px;
     border-radius: 16px;
     overflow: hidden;
     background: #14171c;
@@ -435,8 +437,8 @@
   }
   .vid-play-btn {
     position: absolute;
-    width: 112px;
-    height: 112px;
+    width: 124px;
+    height: 124px;
     border-radius: 999px;
     background: rgba(0, 0, 0, 0.50);
     border: 3px solid rgba(255, 255, 255, 0.92);
@@ -447,13 +449,13 @@
   }
   .vid-meta-pill {
     position: absolute;
-    right: 14px;
-    bottom: 14px;
-    padding: 6px 14px;
+    right: 16px;
+    bottom: 16px;
+    padding: 7px 16px;
     border-radius: 999px;
     background: rgba(0, 0, 0, 0.62);
     color: #ffffff;
-    font-size: 23px;
+    font-size: 28px;
     font-weight: 600;
     pointer-events: none;
   }
@@ -474,20 +476,20 @@
     pointer-events: none;
   }
   .img-missing {
-    width: 380px;
-    height: 150px;
+    width: 420px;
+    height: 168px;
     border-radius: 16px;
     background: #ffffff;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 28px;
+    font-size: 35px;
     color: var(--jm-dim);
   }
 
   /* File Card */
   .wx-file-card {
-    width: 620px;
+    width: 680px;
     max-width: 100%;
     border-radius: 16px;
     background: #ffffff;
@@ -496,21 +498,21 @@
     flex-direction: column;
     border: 1px solid rgba(0, 0, 0, 0.06);
   }
-  .wfc-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 24px 26px 20px; }
-  .wfc-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
-  .wfc-name { font-size: 33px; font-weight: 500; color: var(--jm-ink); line-height: 1.38; word-break: break-all; }
-  .wfc-size { font-size: 26px; color: #9a9aa0; }
+  .wfc-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 22px; padding: 28px 30px 24px; }
+  .wfc-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+  .wfc-name { font-size: 42px; font-weight: 500; color: var(--jm-ink); line-height: 1.38; word-break: break-all; }
+  .wfc-size { font-size: 33px; color: #9a9aa0; }
   .wfc-ico {
-    width: 94px;
-    height: 106px;
-    border-radius: 12px;
+    width: 108px;
+    height: 120px;
+    border-radius: 14px;
     background: #64748b;
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
     color: #ffffff;
-    font-size: 23px;
+    font-size: 28px;
     font-weight: 700;
   }
   .wfc-ico.pdf { background: #e24a4a; }
@@ -520,57 +522,57 @@
   .wfc-ico.code { background: #6366f1; }
   .wfc-foot {
     border-top: 1px solid #f0f0f0;
-    padding: 16px 26px;
+    padding: 18px 30px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 18px;
   }
-  .wfc-brand { font-size: 24px; color: var(--jm-dim); }
-  .wfc-acts { display: flex; align-items: center; gap: 26px; }
+  .wfc-brand { font-size: 30px; color: var(--jm-dim); }
+  .wfc-acts { display: flex; align-items: center; gap: 28px; }
 
-  .sub-acts { display: flex; align-items: center; gap: 24px; padding: 4px 6px; }
-  .act-link { font-size: 27px; font-weight: 500; color: var(--jm-link); }
+  .sub-acts { display: flex; align-items: center; gap: 28px; padding: 6px 8px; }
+  .act-link { font-size: 34px; font-weight: 500; color: var(--jm-link); }
   .act-link.green { color: var(--jm-green); }
   .act-link.done { color: var(--jm-dim); }
 
-  /* === Unified WeChat Composer Bar (Docks Flush Above Keyboard — Zero Duplicate Sheet!) === */
+  /* === Unified WeChat Composer Bar (1:1 iPhone WeChat — Docks Flush Above Keyboard) === */
   .composer-wrap {
     background: var(--jm-bar);
     border-top: 1px solid #e4e4e4;
-    padding: 16px 22px 24px;
+    padding: 18px 24px 26px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 14px;
     flex-shrink: 0;
   }
   .attach-pill {
     display: none;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
-    padding: 12px 20px;
+    gap: 16px;
+    padding: 14px 24px;
     border-radius: 14px;
     background: #ffffff;
     border: 1px solid #e5e5e5;
     color: var(--jm-green);
-    font-size: 27px;
+    font-size: 34px;
     font-weight: 500;
   }
   .attach-pill.show { display: flex; }
-  .attach-x { color: var(--jm-ink-2); padding: 4px 12px; }
-  .composer { display: grid; grid-template-columns: 74px 1fr 74px; align-items: center; gap: 16px; width: 100%; }
-  .composer.can-send { grid-template-columns: 74px 1fr 136px; }
-  .c-ico-btn { width: 74px; height: 74px; display: flex; align-items: center; justify-content: center; color: var(--jm-ink); }
+  .attach-x { color: var(--jm-ink-2); padding: 4px 14px; }
+  .composer { display: grid; grid-template-columns: 82px 1fr 82px; align-items: center; gap: 18px; width: 100%; }
+  .composer.can-send { grid-template-columns: 82px 1fr 158px; }
+  .c-ico-btn { width: 82px; height: 82px; display: flex; align-items: center; justify-content: center; color: var(--jm-ink); }
   .wx-input-box {
     width: 100%;
-    height: 92px;
+    height: 110px;
     border-radius: 16px;
     background: #ffffff;
-    padding: 0 14px 0 24px;
+    padding: 0 16px 0 28px;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
   }
   .wx-input {
     flex: 1;
@@ -580,13 +582,13 @@
     background: transparent;
     color: var(--jm-ink);
     caret-color: var(--jm-green);
-    font-size: 35px;
+    font-size: 46px;
     outline: none;
     user-select: text;
   }
   .wx-mic-btn {
-    width: 60px;
-    height: 60px;
+    width: 68px;
+    height: 68px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -594,12 +596,12 @@
     color: #8a8a8e;
   }
   .wx-send-btn {
-    width: 136px;
-    height: 82px;
-    border-radius: 14px;
+    width: 158px;
+    height: 98px;
+    border-radius: 16px;
     background: var(--jm-green);
     color: #ffffff;
-    font-size: 31px;
+    font-size: 38px;
     font-weight: 600;
     display: flex;
     align-items: center;
@@ -608,56 +610,56 @@
   .wx-send-btn.busy { opacity: 0.55; }
 
   /* 2x4 `+` Drawer */
-  .plus-tray { display: none; flex-direction: column; border-top: 1px solid #e5e5e5; margin-top: 8px; padding-top: 30px; }
+  .plus-tray { display: none; flex-direction: column; border-top: 1px solid #e5e5e5; margin-top: 10px; padding-top: 34px; }
   .plus-tray.open { display: flex; }
-  .pt-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 28px 16px; padding: 0 14px; }
-  .pt-btn { display: flex; flex-direction: column; align-items: center; gap: 14px; }
-  .pt-ico { width: 148px; height: 148px; border-radius: 32px; background: #ffffff; display: flex; align-items: center; justify-content: center; }
-  .pt-lbl { font-size: 26px; color: #6e6e73; text-align: center; }
+  .pt-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 32px 16px; padding: 0 14px; }
+  .pt-btn { display: flex; flex-direction: column; align-items: center; gap: 16px; }
+  .pt-ico { width: 164px; height: 164px; border-radius: 34px; background: #ffffff; display: flex; align-items: center; justify-content: center; }
+  .pt-lbl { font-size: 32px; color: #6e6e73; text-align: center; }
 
   /* === Sub-Pages (Chat Info / Chat Media) === */
-  .sub-scroll { flex: 1; min-height: 0; overflow-y: auto; background: var(--jm-bg); padding-bottom: 44px; }
+  .sub-scroll { flex: 1; min-height: 0; overflow-y: auto; background: var(--jm-bg); padding-bottom: 48px; }
   .ci-member-strip {
     background: #ffffff;
-    padding: 32px 34px;
+    padding: 36px 36px;
     display: flex;
     align-items: center;
-    gap: 28px;
+    gap: 32px;
     border-bottom: 1px solid var(--jm-hairline);
   }
-  .ci-edit-row { display: grid; grid-template-columns: 1fr 152px; gap: 16px; align-items: center; width: 100%; }
+  .ci-edit-row { display: grid; grid-template-columns: 1fr 168px; gap: 18px; align-items: center; width: 100%; }
   .ci-input {
     width: 100%;
-    height: 82px;
-    border-radius: 14px;
+    height: 98px;
+    border-radius: 16px;
     background: #f5f5f7;
     border: 1px solid #e2e2e7;
     color: var(--jm-ink);
-    font-size: 33px;
-    padding: 0 22px;
+    font-size: 42px;
+    padding: 0 26px;
     outline: none;
     user-select: text;
   }
   .ci-save-btn {
-    height: 82px;
-    border-radius: 14px;
+    height: 98px;
+    border-radius: 16px;
     background: var(--jm-green);
     color: #ffffff;
-    font-size: 31px;
+    font-size: 38px;
     font-weight: 600;
     display: flex;
     align-items: center;
     justify-content: center;
   }
-  .check-mark { font-size: 36px; font-weight: 700; color: var(--jm-green); width: 48px; text-align: right; }
+  .check-mark { font-size: 44px; font-weight: 700; color: var(--jm-green); width: 54px; text-align: right; }
 
   .seg-bar { display: grid; grid-template-columns: 1fr 1fr; background: #ffffff; border-bottom: 1px solid var(--jm-hairline); flex-shrink: 0; }
   .seg-tab {
-    height: 88px;
+    height: 102px;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 32px;
+    font-size: 40px;
     color: var(--jm-ink-2);
     border-bottom: 4px solid transparent;
   }
@@ -669,11 +671,11 @@
     position: absolute;
     right: 12px;
     bottom: 12px;
-    padding: 9px 20px;
+    padding: 10px 22px;
     border-radius: 999px;
     background: rgba(25, 25, 25, 0.78);
     color: #ffffff;
-    font-size: 24px;
+    font-size: 29px;
     font-weight: 600;
   }
 
@@ -694,15 +696,15 @@
     max-height: 92%;
     background: #ffffff;
     border-radius: 26px;
-    padding: 32px 30px;
+    padding: 36px 34px;
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: 24px;
     overflow: hidden;
   }
-  .m-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
-  .m-title { font-size: 36px; font-weight: 600; color: var(--jm-ink); }
-  .m-close { padding: 11px 24px; border-radius: 12px; background: #f2f3f5; color: var(--jm-ink); font-size: 27px; font-weight: 500; }
+  .m-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .m-title { font-size: 44px; font-weight: 600; color: var(--jm-ink); }
+  .m-close { padding: 13px 28px; border-radius: 14px; background: #f2f3f5; color: var(--jm-ink); font-size: 34px; font-weight: 500; }
   .qr-stage {
     width: 520px;
     height: 520px;
@@ -716,41 +718,41 @@
     padding: 16px;
     overflow: hidden;
   }
-  .qr-status { text-align: center; font-size: 31px; font-weight: 600; color: var(--jm-green); }
-  .qr-hint { text-align: center; font-size: 26px; color: var(--jm-ink-2); line-height: 1.55; white-space: pre-line; }
-  .code-tabs { display: flex; flex-wrap: wrap; gap: 10px; padding: 2px 0; }
+  .qr-status { text-align: center; font-size: 38px; font-weight: 600; color: var(--jm-green); }
+  .qr-hint { text-align: center; font-size: 33px; color: var(--jm-ink-2); line-height: 1.55; white-space: pre-line; }
+  .code-tabs { display: flex; flex-wrap: wrap; gap: 12px; padding: 2px 0; }
   .code-tab {
     flex: 1 1 28%;
-    min-width: 166px;
-    height: 64px;
+    min-width: 170px;
+    height: 76px;
     border-radius: 14px;
     background: #f2f3f5;
     color: #52525b;
-    font-size: 26px;
+    font-size: 33px;
     font-weight: 500;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0 12px;
+    padding: 0 14px;
   }
   .code-tab.on { background: var(--jm-green); color: #ffffff; font-weight: 600; }
   .policy-pill {
     margin: 0 auto;
-    padding: 9px 22px;
+    padding: 11px 26px;
     border-radius: 999px;
     background: #eefaf3;
     color: #079a4b;
-    font-size: 24px;
+    font-size: 30px;
     font-weight: 600;
     text-align: center;
   }
   .policy-pill.direct { background: #f2f3f5; color: #57575a; }
   .chan-qr-chip {
-    padding: 9px 20px;
+    padding: 11px 24px;
     border-radius: 999px;
     background: #f2f4f7;
     color: #07c160;
-    font-size: 25px;
+    font-size: 31px;
     font-weight: 600;
     flex-shrink: 0;
   }
@@ -758,31 +760,31 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
-    padding: 22px 6px;
+    gap: 18px;
+    padding: 26px 8px;
     border-bottom: 1px solid var(--jm-sep);
   }
   .chan-peer-meta { flex: 1; min-width: 0; }
-  .chan-peer-name { font-size: 31px; font-weight: 600; color: var(--jm-ink); }
-  .chan-peer-sub { font-size: 24px; color: var(--jm-dim); margin-top: 5px; }
+  .chan-peer-name { font-size: 39px; font-weight: 600; color: var(--jm-ink); }
+  .chan-peer-sub { font-size: 30px; color: var(--jm-dim); margin-top: 6px; }
   .mode-pill-btn {
-    padding: 11px 20px;
-    border-radius: 12px;
+    padding: 13px 24px;
+    border-radius: 14px;
     background: #eefaf3;
     color: #079a4b;
-    font-size: 25px;
+    font-size: 31px;
     font-weight: 600;
     flex-shrink: 0;
   }
   .mode-pill-btn.direct { background: #f2f3f5; color: #57575a; }
-  .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  .btn-row-3 { display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 12px; }
+  .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .btn-row-3 { display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 14px; }
   .btn-big {
-    height: 86px;
-    border-radius: 14px;
+    height: 98px;
+    border-radius: 16px;
     background: #f2f3f5;
     color: var(--jm-ink);
-    font-size: 30px;
+    font-size: 37px;
     font-weight: 500;
     display: flex;
     align-items: center;
@@ -790,25 +792,25 @@
   }
   .btn-big.primary { background: var(--jm-green); color: #ffffff; font-weight: 600; }
   .pick-list { flex: 1; min-height: 240px; max-height: 740px; overflow-y: auto; display: flex; flex-direction: column; }
-  .pick-item { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 24px 8px; border-bottom: 1px solid var(--jm-sep); }
-  .pick-name { font-size: 31px; color: var(--jm-ink); word-break: break-all; }
-  .pick-meta { font-size: 25px; color: var(--jm-dim); flex-shrink: 0; }
+  .pick-item { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 28px 10px; border-bottom: 1px solid var(--jm-sep); }
+  .pick-name { font-size: 38px; color: var(--jm-ink); word-break: break-all; }
+  .pick-meta { font-size: 30px; color: var(--jm-dim); flex-shrink: 0; }
   .preview-body {
     flex: 1;
     min-height: 180px;
     max-height: 900px;
     overflow-y: auto;
-    border-radius: 14px;
+    border-radius: 16px;
     background: #f7f7f9;
-    padding: 26px;
-    font-size: 30px;
-    line-height: 1.58;
+    padding: 30px;
+    font-size: 38px;
+    line-height: 1.56;
     color: var(--jm-ink);
     white-space: pre-wrap;
     word-break: break-word;
     user-select: text;
   }
-  .preview-img { width: 100%; max-height: 940px; object-fit: contain; border-radius: 14px; background: #111111; display: block; }
+  .preview-img { width: 100%; max-height: 940px; object-fit: contain; border-radius: 16px; background: #111111; display: block; }
 </style>
 </head>
 <body>
@@ -820,7 +822,7 @@
       <div class="nav-center"><div class="nav-title" id="mainTitle">建木</div></div>
       <div class="nav-right">
         <div class="nav-ico" id="btnPlusMenu">
-          <svg width="46" height="46" viewBox="0 0 28 28" fill="none">
+          <svg width="56" height="56" viewBox="0 0 28 28" fill="none">
             <circle cx="14" cy="14" r="11" stroke="#191919" stroke-width="1.8"/>
             <path d="M14 8.8 L14 19.2 M8.8 14 L19.2 14" stroke="#191919" stroke-width="1.9" stroke-linecap="round"/>
           </svg>
@@ -842,7 +844,7 @@
     <div class="tab-body" id="tabContacts">
       <div class="search-wrap">
         <div class="search-box" id="btnContactsSearch">
-          <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none">
             <circle cx="11" cy="11" r="6.6" stroke="#a8a8ad" stroke-width="2"/>
             <path d="M16 16 L20.2 20.2" stroke="#a8a8ad" stroke-width="2" stroke-linecap="round"/>
           </svg>
@@ -868,7 +870,7 @@
     <div class="nav">
       <div class="nav-left">
         <div class="nav-back" id="btnBackList">
-          <svg width="38" height="38" viewBox="0 0 24 24" fill="none"><path d="M15.5 4.5 L8 12 L15.5 19.5" stroke="#191919" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none"><path d="M15.5 4.5 L8 12 L15.5 19.5" stroke="#191919" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
       </div>
       <div class="nav-center">
@@ -877,7 +879,7 @@
       </div>
       <div class="nav-right">
         <div class="nav-ico" id="btnChatMore">
-          <svg width="46" height="46" viewBox="0 0 28 28" fill="none">
+          <svg width="56" height="56" viewBox="0 0 28 28" fill="none">
             <circle cx="6.5" cy="14" r="2.2" fill="#191919"/>
             <circle cx="14" cy="14" r="2.2" fill="#191919"/>
             <circle cx="21.5" cy="14" r="2.2" fill="#191919"/>
@@ -895,7 +897,7 @@
         </div>
         <div class="composer" id="composerRow">
           <div class="c-ico-btn" id="btnLeftQuick">
-            <svg width="52" height="52" viewBox="0 0 28 28" fill="none">
+            <svg width="64" height="64" viewBox="0 0 28 28" fill="none">
               <circle cx="14" cy="14" r="11.2" stroke="#191919" stroke-width="1.8"/>
               <path d="M10.5 11.2 C12.2 12.6 12.2 15.4 10.5 16.8 M13.8 9.2 C16.6 11.8 16.6 16.2 13.8 18.8 M17.2 7.4 C20.8 11 20.8 17 17.2 20.6" stroke="#191919" stroke-width="1.8" stroke-linecap="round"/>
             </svg>
@@ -903,14 +905,14 @@
           <div class="wx-input-box" id="wxInputBox">
             <input id="msgInput" class="wx-input" type="text" placeholder="发消息…" />
             <div class="wx-mic-btn" id="btnInlineMic">
-              <svg width="42" height="42" viewBox="0 0 24 24" fill="none">
+              <svg width="50" height="50" viewBox="0 0 24 24" fill="none">
                 <rect x="8.8" y="3.2" width="6.4" height="10.6" rx="3.2" stroke="#8A8A8E" stroke-width="1.75"/>
                 <path d="M5.6 11.4 C5.6 14.9 8.5 17.6 12 17.6 C15.5 17.6 18.4 14.9 18.4 11.4 M12 17.6 L12 20.8 M9.2 20.8 L14.8 20.8" stroke="#8A8A8E" stroke-width="1.75" stroke-linecap="round"/>
               </svg>
             </div>
           </div>
           <div class="c-ico-btn" id="btnToggleTray">
-            <svg width="52" height="52" viewBox="0 0 28 28" fill="none">
+            <svg width="64" height="64" viewBox="0 0 28 28" fill="none">
               <circle cx="14" cy="14" r="11.2" stroke="#191919" stroke-width="1.8"/>
               <path d="M14 8.8 L14 19.2 M8.8 14 L19.2 14" stroke="#191919" stroke-width="1.9" stroke-linecap="round"/>
             </svg>
@@ -920,14 +922,14 @@
 
         <div class="plus-tray" id="plusTray">
           <div class="pt-grid">
-            <div class="pt-btn" id="ptPhoto"><div class="pt-ico"><svg width="58" height="58" viewBox="0 0 48 48" fill="none"><rect x="6" y="10" width="36" height="28" rx="5" stroke="#383838" stroke-width="3.2"/><circle cx="16.5" cy="19.5" r="3.2" fill="#383838"/><path d="M7 35 L18 24 L27 32 L33 26 L41 35 L41 37 L7 37 Z" fill="#383838"/></svg></div><div class="pt-lbl">照片</div></div>
-            <div class="pt-btn" id="ptCamera"><div class="pt-ico"><svg width="58" height="58" viewBox="0 0 48 48" fill="none"><path d="M15 13 L18 8.5 L30 8.5 L33 13 L39 13 C41.5 13 43 14.8 43 17 L43 36 C43 38.2 41.5 40 39 40 L9 40 C6.5 40 5 38.2 5 36 L5 17 C5 14.8 6.5 13 9 13 Z" fill="#383838"/><circle cx="24" cy="26.5" r="7.5" fill="#FFFFFF"/><circle cx="24" cy="26.5" r="4.6" fill="#383838"/></svg></div><div class="pt-lbl">拍摄</div></div>
-            <div class="pt-btn" id="ptFile"><div class="pt-ico"><svg width="58" height="58" viewBox="0 0 48 48" fill="none"><path d="M6 14 C6 11.8 7.8 10 10 10 L20 10 L24 15 L38 15 C40.2 15 42 16.8 42 19 L42 35 C42 37.2 40.2 39 38 39 L10 39 C7.8 39 6 37.2 6 35 Z" fill="#383838"/><path d="M14 25 L34 25 M14 31 L27 31" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round"/></svg></div><div class="pt-lbl">文件</div></div>
-            <div class="pt-btn" id="ptDraft"><div class="pt-ico"><svg width="58" height="58" viewBox="0 0 48 48" fill="none"><path d="M24 7 L27.8 18.8 L39.5 22.5 L27.8 26.2 L24 38 L20.2 26.2 L8.5 22.5 L20.2 18.8 Z" fill="#383838"/><circle cx="37" cy="11" r="3.2" fill="#383838"/></svg></div><div class="pt-lbl">帮拟回复</div></div>
-            <div class="pt-btn" id="ptMedia"><div class="pt-ico"><svg width="58" height="58" viewBox="0 0 48 48" fill="none"><rect x="7" y="7" width="15" height="15" rx="3.5" fill="#383838"/><rect x="26" y="7" width="15" height="15" rx="3.5" fill="#383838"/><rect x="7" y="26" width="15" height="15" rx="3.5" fill="#383838"/><rect x="26" y="26" width="15" height="15" rx="3.5" fill="#383838"/></svg></div><div class="pt-lbl">图片与文件</div></div>
-            <div class="pt-btn" id="ptScan"><div class="pt-ico"><svg width="58" height="58" viewBox="0 0 48 48" fill="none"><path d="M8 17 L8 10 L17 10 M31 10 L40 10 L40 17 M40 31 L40 38 L31 38 M17 38 L8 38 L8 31 M7 24 L41 24" stroke="#383838" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div class="pt-lbl">扫一扫</div></div>
-            <div class="pt-btn" id="ptInfo"><div class="pt-ico"><svg width="58" height="58" viewBox="0 0 48 48" fill="none"><circle cx="17" cy="24" r="5.5" fill="#383838"/><circle cx="31" cy="24" r="5.5" fill="#383838"/></svg></div><div class="pt-lbl">聊天信息</div></div>
-            <div class="pt-btn" id="ptHome"><div class="pt-ico"><svg width="58" height="58" viewBox="0 0 48 48" fill="none"><path d="M8 23 L24 9 L40 23 L40 39 L29 39 L29 29 L19 29 L19 39 L8 39 Z" fill="#383838"/></svg></div><div class="pt-lbl">返回桌面</div></div>
+            <div class="pt-btn" id="ptPhoto"><div class="pt-ico"><svg width="68" height="68" viewBox="0 0 48 48" fill="none"><rect x="6" y="10" width="36" height="28" rx="5" stroke="#383838" stroke-width="3.2"/><circle cx="16.5" cy="19.5" r="3.2" fill="#383838"/><path d="M7 35 L18 24 L27 32 L33 26 L41 35 L41 37 L7 37 Z" fill="#383838"/></svg></div><div class="pt-lbl">照片</div></div>
+            <div class="pt-btn" id="ptCamera"><div class="pt-ico"><svg width="68" height="68" viewBox="0 0 48 48" fill="none"><path d="M15 13 L18 8.5 L30 8.5 L33 13 L39 13 C41.5 13 43 14.8 43 17 L43 36 C43 38.2 41.5 40 39 40 L9 40 C6.5 40 5 38.2 5 36 L5 17 C5 14.8 6.5 13 9 13 Z" fill="#383838"/><circle cx="24" cy="26.5" r="7.5" fill="#FFFFFF"/><circle cx="24" cy="26.5" r="4.6" fill="#383838"/></svg></div><div class="pt-lbl">拍摄</div></div>
+            <div class="pt-btn" id="ptFile"><div class="pt-ico"><svg width="68" height="68" viewBox="0 0 48 48" fill="none"><path d="M6 14 C6 11.8 7.8 10 10 10 L20 10 L24 15 L38 15 C40.2 15 42 16.8 42 19 L42 35 C42 37.2 40.2 39 38 39 L10 39 C7.8 39 6 37.2 6 35 Z" fill="#383838"/><path d="M14 25 L34 25 M14 31 L27 31" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round"/></svg></div><div class="pt-lbl">文件</div></div>
+            <div class="pt-btn" id="ptDraft"><div class="pt-ico"><svg width="68" height="68" viewBox="0 0 48 48" fill="none"><path d="M24 7 L27.8 18.8 L39.5 22.5 L27.8 26.2 L24 38 L20.2 26.2 L8.5 22.5 L20.2 18.8 Z" fill="#383838"/><circle cx="37" cy="11" r="3.2" fill="#383838"/></svg></div><div class="pt-lbl">帮拟回复</div></div>
+            <div class="pt-btn" id="ptMedia"><div class="pt-ico"><svg width="68" height="68" viewBox="0 0 48 48" fill="none"><rect x="7" y="7" width="15" height="15" rx="3.5" fill="#383838"/><rect x="26" y="7" width="15" height="15" rx="3.5" fill="#383838"/><rect x="7" y="26" width="15" height="15" rx="3.5" fill="#383838"/><rect x="26" y="26" width="15" height="15" rx="3.5" fill="#383838"/></svg></div><div class="pt-lbl">图片与文件</div></div>
+            <div class="pt-btn" id="ptScan"><div class="pt-ico"><svg width="68" height="68" viewBox="0 0 48 48" fill="none"><path d="M8 17 L8 10 L17 10 M31 10 L40 10 L40 17 M40 31 L40 38 L31 38 M17 38 L8 38 L8 31 M7 24 L41 24" stroke="#383838" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div class="pt-lbl">扫一扫</div></div>
+            <div class="pt-btn" id="ptInfo"><div class="pt-ico"><svg width="68" height="68" viewBox="0 0 48 48" fill="none"><circle cx="17" cy="24" r="5.5" fill="#383838"/><circle cx="31" cy="24" r="5.5" fill="#383838"/></svg></div><div class="pt-lbl">聊天信息</div></div>
+            <div class="pt-btn" id="ptHome"><div class="pt-ico"><svg width="68" height="68" viewBox="0 0 48 48" fill="none"><path d="M8 23 L24 9 L40 23 L40 39 L29 39 L29 29 L19 29 L19 39 L8 39 Z" fill="#383838"/></svg></div><div class="pt-lbl">返回桌面</div></div>
           </div>
         </div>
       </div>
@@ -937,7 +939,7 @@
   <!-- VIEW 3: Chat Info -->
   <div class="view" id="viewChatInfo">
     <div class="nav">
-      <div class="nav-left"><div class="nav-back" id="btnBackFromInfo"><svg width="38" height="38" viewBox="0 0 24 24" fill="none"><path d="M15.5 4.5 L8 12 L15.5 19.5" stroke="#191919" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></div></div>
+      <div class="nav-left"><div class="nav-back" id="btnBackFromInfo"><svg width="48" height="48" viewBox="0 0 24 24" fill="none"><path d="M15.5 4.5 L8 12 L15.5 19.5" stroke="#191919" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></div></div>
       <div class="nav-center"><div class="nav-title">聊天信息</div></div>
       <div class="nav-right"></div>
     </div>
@@ -947,7 +949,7 @@
   <!-- VIEW 4: Chat Media -->
   <div class="view" id="viewChatMedia">
     <div class="nav">
-      <div class="nav-left"><div class="nav-back" id="btnBackFromMedia"><svg width="38" height="38" viewBox="0 0 24 24" fill="none"><path d="M15.5 4.5 L8 12 L15.5 19.5" stroke="#191919" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></div></div>
+      <div class="nav-left"><div class="nav-back" id="btnBackFromMedia"><svg width="48" height="48" viewBox="0 0 24 24" fill="none"><path d="M15.5 4.5 L8 12 L15.5 19.5" stroke="#191919" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></div></div>
       <div class="nav-center"><div class="nav-title">图片与文件</div></div>
       <div class="nav-right"></div>
     </div>
@@ -965,17 +967,17 @@
     <svg class="pop-caret" width="24" height="12" viewBox="0 0 24 12" fill="none"><path d="M12 0 L24 12 L0 12 Z" fill="#424245"/></svg>
     <div class="pop-menu">
       <div class="pop-item" id="popWxQr">
-        <svg width="40" height="40" viewBox="0 0 24 24" fill="none"><path d="M4 6.5 C4 5.1 5.1 4 6.5 4 L17.5 4 C18.9 4 20 5.1 20 6.5 L20 14.5 C20 15.9 18.9 17 17.5 17 L10 17 L6 20 L6 17 C4.9 17 4 16 4 14.5 Z" fill="#FFFFFF"/></svg>
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none"><path d="M4 6.5 C4 5.1 5.1 4 6.5 4 L17.5 4 C18.9 4 20 5.1 20 6.5 L20 14.5 C20 15.9 18.9 17 17.5 17 L10 17 L6 20 L6 17 C4.9 17 4 16 4 14.5 Z" fill="#FFFFFF"/></svg>
         <span>全渠道接入码</span>
       </div>
       <div class="pop-sep"></div>
       <div class="pop-item" id="popScan">
-        <svg width="40" height="40" viewBox="0 0 24 24" fill="none"><path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16 M5 12 L19 12" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/></svg>
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none"><path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16 M5 12 L19 12" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/></svg>
         <span>扫一扫</span>
       </div>
       <div class="pop-sep"></div>
       <div class="pop-item" id="popMyCard">
-        <svg width="40" height="40" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="14" y="4" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="4" y="14" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="14" y="14" width="6" height="6" rx="1" fill="#FFFFFF"/></svg>
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="14" y="4" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="4" y="14" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="14" y="14" width="6" height="6" rx="1" fill="#FFFFFF"/></svg>
         <span>我的白泽名片</span>
       </div>
     </div>
@@ -1163,10 +1165,10 @@
       '<circle cx="47" cy="17" r="4" fill="#60A5FA"/></svg>';
   }
   function chevSvg() {
-    return '<svg width="26" height="26" viewBox="0 0 24 24" fill="none"><path d="M9 5 L16 12 L9 19" stroke="#c7c7cc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    return '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><path d="M9 5 L16 12 L9 19" stroke="#c7c7cc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   }
   function avatarSpec(t, iconSz) {
-    var sz = iconSz || 64;
+    var sz = iconSz || 76;
     if (!t || t.transport === "local_agent") {
       return { bg: "linear-gradient(145deg,#172b4d,#0b1628)", inner: baizeEmblemSvg(sz) };
     }
@@ -1185,21 +1187,21 @@
   function channelIconSvg(ch) {
     var col = (ch && ch.color) || "#07c160";
     if (ch && ch.id === "weixin") {
-      return '<svg width="40" height="40" viewBox="0 0 24 24" fill="none"><path d="M9.5 4.5 C5.4 4.5 2.2 7.2 2.2 10.6 C2.2 12.4 3.1 14 4.6 15.1 L4 17.5 L6.8 16.2 C7.6 16.5 8.5 16.6 9.5 16.6 C13.6 16.6 16.8 13.9 16.8 10.6 C16.8 7.2 13.6 4.5 9.5 4.5 Z" stroke="' + col + '" stroke-width="1.9" stroke-linejoin="round"/><circle cx="7.2" cy="9.8" r="1.1" fill="' + col + '"/><circle cx="11.8" cy="9.8" r="1.1" fill="' + col + '"/></svg>';
+      return '<svg width="52" height="52" viewBox="0 0 24 24" fill="none"><path d="M9.5 4.5 C5.4 4.5 2.2 7.2 2.2 10.6 C2.2 12.4 3.1 14 4.6 15.1 L4 17.5 L6.8 16.2 C7.6 16.5 8.5 16.6 9.5 16.6 C13.6 16.6 16.8 13.9 16.8 10.6 C16.8 7.2 13.6 4.5 9.5 4.5 Z" stroke="' + col + '" stroke-width="1.9" stroke-linejoin="round"/><circle cx="7.2" cy="9.8" r="1.1" fill="' + col + '"/><circle cx="11.8" cy="9.8" r="1.1" fill="' + col + '"/></svg>';
     }
     if (ch && ch.id === "wecom") {
-      return '<svg width="40" height="40" viewBox="0 0 24 24" fill="none"><rect x="3.5" y="4.5" width="17" height="14" rx="4" stroke="' + col + '" stroke-width="1.9"/><path d="M8 10.5 H16 M8 14 H13" stroke="' + col + '" stroke-width="1.9" stroke-linecap="round"/><circle cx="17.5" cy="18.5" r="2.2" fill="' + col + '"/></svg>';
+      return '<svg width="52" height="52" viewBox="0 0 24 24" fill="none"><rect x="3.5" y="4.5" width="17" height="14" rx="4" stroke="' + col + '" stroke-width="1.9"/><path d="M8 10.5 H16 M8 14 H13" stroke="' + col + '" stroke-width="1.9" stroke-linecap="round"/><circle cx="17.5" cy="18.5" r="2.2" fill="' + col + '"/></svg>';
     }
     if (ch && ch.id === "feishu") {
-      return '<svg width="40" height="40" viewBox="0 0 24 24" fill="none"><path d="M4 17 L12 4 L20 11 L13 13 L11 20 Z" stroke="' + col + '" stroke-width="1.9" stroke-linejoin="round"/></svg>';
+      return '<svg width="52" height="52" viewBox="0 0 24 24" fill="none"><path d="M4 17 L12 4 L20 11 L13 13 L11 20 Z" stroke="' + col + '" stroke-width="1.9" stroke-linejoin="round"/></svg>';
     }
     if (ch && ch.id === "dingtalk") {
-      return '<svg width="40" height="40" viewBox="0 0 24 24" fill="none"><path d="M5 7 L19 5 L15 12 L19 13 L10 20 L11.5 13.5 L6.5 12 Z" stroke="' + col + '" stroke-width="1.9" stroke-linejoin="round"/></svg>';
+      return '<svg width="52" height="52" viewBox="0 0 24 24" fill="none"><path d="M5 7 L19 5 L15 12 L19 13 L10 20 L11.5 13.5 L6.5 12 Z" stroke="' + col + '" stroke-width="1.9" stroke-linejoin="round"/></svg>';
     }
     if (ch && ch.id === "agent") {
-      return '<svg width="40" height="40" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.8" stroke="' + col + '" stroke-width="1.9"/><path d="M8 12 L11 15 L16.5 9" stroke="' + col + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      return '<svg width="52" height="52" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.8" stroke="' + col + '" stroke-width="1.9"/><path d="M8 12 L11 15 L16.5 9" stroke="' + col + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     }
-    return '<svg width="40" height="40" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" rx="4" stroke="' + col + '" stroke-width="1.9"/><path d="M8 12 L16 12 M12 8 L12 16" stroke="' + col + '" stroke-width="1.9" stroke-linecap="round"/></svg>';
+    return '<svg width="52" height="52" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" rx="4" stroke="' + col + '" stroke-width="1.9"/><path d="M8 12 L16 12 M12 8 L12 16" stroke="' + col + '" stroke-width="1.9" stroke-linecap="round"/></svg>';
   }
 
   function getChannelsList() {
@@ -1228,17 +1230,17 @@
     var unread = (overview && overview.unread_total) || 0;
     var badge = unread > 0 ? '<span class="tab-badge show">' + (unread > 99 ? "99+" : unread) + '</span>' : '<span class="tab-badge">0</span>';
     document.getElementById("icoTabMsgs").innerHTML = (curTab === "msgs"
-      ? '<svg width="48" height="48" viewBox="0 0 24 24" fill="none"><path d="M4 6.5 C4 5.1 5.1 4 6.5 4 L17.5 4 C18.9 4 20 5.1 20 6.5 L20 14.5 C20 15.9 18.9 17 17.5 17 L10.2 17 L6 20.2 L6 17 C4.9 17 4 15.9 4 14.5 Z" fill="#07c160"/></svg>'
-      : '<svg width="48" height="48" viewBox="0 0 24 24" fill="none"><path d="M4 6.5 C4 5.1 5.1 4 6.5 4 L17.5 4 C18.9 4 20 5.1 20 6.5 L20 14.5 C20 15.9 18.9 17 17.5 17 L10.2 17 L6 20.2 L6 17 C4.9 17 4 15.9 4 14.5 Z" stroke="#2c2c2e" stroke-width="1.7" stroke-linejoin="round"/></svg>') + badge;
+      ? '<svg width="58" height="58" viewBox="0 0 24 24" fill="none"><path d="M4 6.5 C4 5.1 5.1 4 6.5 4 L17.5 4 C18.9 4 20 5.1 20 6.5 L20 14.5 C20 15.9 18.9 17 17.5 17 L10.2 17 L6 20.2 L6 17 C4.9 17 4 15.9 4 14.5 Z" fill="#07c160"/></svg>'
+      : '<svg width="58" height="58" viewBox="0 0 24 24" fill="none"><path d="M4 6.5 C4 5.1 5.1 4 6.5 4 L17.5 4 C18.9 4 20 5.1 20 6.5 L20 14.5 C20 15.9 18.9 17 17.5 17 L10.2 17 L6 20.2 L6 17 C4.9 17 4 15.9 4 14.5 Z" stroke="#2c2c2e" stroke-width="1.7" stroke-linejoin="round"/></svg>') + badge;
     document.getElementById("icoTabContacts").innerHTML = curTab === "contacts"
-      ? '<svg width="48" height="48" viewBox="0 0 24 24" fill="none"><circle cx="9.5" cy="8" r="3.6" fill="#07c160"/><path d="M3 19.5 C3 15.8 5.9 13.8 9.5 13.8 C13.1 13.8 16 15.8 16 19.5 Z" fill="#07c160"/><path d="M16.5 8 L21 8 M16.5 11.5 L21 11.5 M16.5 15 L20 15" stroke="#07c160" stroke-width="2" stroke-linecap="round"/></svg>'
-      : '<svg width="48" height="48" viewBox="0 0 24 24" fill="none"><circle cx="9.5" cy="8" r="3.3" stroke="#2c2c2e" stroke-width="1.7"/><path d="M3.2 19.2 C3.2 15.9 6 14 9.5 14 C13 14 15.8 15.9 15.8 19.2" stroke="#2c2c2e" stroke-width="1.7" stroke-linecap="round"/><path d="M16.5 8.5 L21 8.5 M16.5 12 L21 12 M16.5 15.5 L20 15.5" stroke="#2c2c2e" stroke-width="1.7" stroke-linecap="round"/></svg>';
+      ? '<svg width="58" height="58" viewBox="0 0 24 24" fill="none"><circle cx="9.5" cy="8" r="3.6" fill="#07c160"/><path d="M3 19.5 C3 15.8 5.9 13.8 9.5 13.8 C13.1 13.8 16 15.8 16 19.5 Z" fill="#07c160"/><path d="M16.5 8 L21 8 M16.5 11.5 L21 11.5 M16.5 15 L20 15" stroke="#07c160" stroke-width="2" stroke-linecap="round"/></svg>'
+      : '<svg width="58" height="58" viewBox="0 0 24 24" fill="none"><circle cx="9.5" cy="8" r="3.3" stroke="#2c2c2e" stroke-width="1.7"/><path d="M3.2 19.2 C3.2 15.9 6 14 9.5 14 C13 14 15.8 15.9 15.8 19.2" stroke="#2c2c2e" stroke-width="1.7" stroke-linecap="round"/><path d="M16.5 8.5 L21 8.5 M16.5 12 L21 12 M16.5 15.5 L20 15.5" stroke="#2c2c2e" stroke-width="1.7" stroke-linecap="round"/></svg>';
     document.getElementById("icoTabDiscover").innerHTML = curTab === "discover"
-      ? '<svg width="48" height="48" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.8" fill="#07c160"/><polygon points="15.8,8.2 13.6,13.6 8.2,15.8 10.4,10.4" fill="#FFFFFF"/></svg>'
-      : '<svg width="48" height="48" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#2c2c2e" stroke-width="1.7"/><polygon points="15.5,8.5 13.4,13.4 8.5,15.5 10.6,10.6" stroke="#2c2c2e" stroke-width="1.6" stroke-linejoin="round"/></svg>';
+      ? '<svg width="58" height="58" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.8" fill="#07c160"/><polygon points="15.8,8.2 13.6,13.6 8.2,15.8 10.4,10.4" fill="#FFFFFF"/></svg>'
+      : '<svg width="58" height="58" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#2c2c2e" stroke-width="1.7"/><polygon points="15.5,8.5 13.4,13.4 8.5,15.5 10.6,10.6" stroke="#2c2c2e" stroke-width="1.6" stroke-linejoin="round"/></svg>';
     document.getElementById("icoTabMe").innerHTML = curTab === "me"
-      ? '<svg width="48" height="48" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="4" fill="#07c160"/><path d="M4.2 20 C4.2 16 7.7 13.8 12 13.8 C16.3 13.8 19.8 16 19.8 20 Z" fill="#07c160"/></svg>'
-      : '<svg width="48" height="48" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="3.6" stroke="#2c2c2e" stroke-width="1.7"/><path d="M4.5 19.8 C4.5 16.2 7.8 14 12 14 C16.2 14 19.5 16.2 19.5 19.8" stroke="#2c2c2e" stroke-width="1.7" stroke-linecap="round"/></svg>';
+      ? '<svg width="58" height="58" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="4" fill="#07c160"/><path d="M4.2 20 C4.2 16 7.7 13.8 12 13.8 C16.3 13.8 19.8 16 19.8 20 Z" fill="#07c160"/></svg>'
+      : '<svg width="58" height="58" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="3.6" stroke="#2c2c2e" stroke-width="1.7"/><path d="M4.5 19.8 C4.5 16.2 7.8 14 12 14 C16.2 14 19.5 16.2 19.5 19.8" stroke="#2c2c2e" stroke-width="1.7" stroke-linecap="round"/></svg>';
   }
 
   function renderMainHeader() {
@@ -1368,15 +1370,15 @@
     var counts = overview.counts || {};
     document.getElementById("discoverBody").innerHTML =
       '<div class="grp">' +
-        '<div class="g-row" id="dPhotos"><div class="g-ico-sm"><svg width="40" height="40" viewBox="0 0 48 48" fill="none"><rect x="6" y="10" width="36" height="28" rx="6" stroke="#2782d7" stroke-width="3"/><circle cx="17" cy="20" r="3.5" fill="#f59e0b"/><path d="M9 34 L20 24 L29 31 L34 26 L40 34" stroke="#07c160" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">相册</div></div><div class="g-right"><span>' + (counts.photos || 0) + ' 张</span>' + chevSvg() + '</div></div>' +
+        '<div class="g-row" id="dPhotos"><div class="g-ico-sm"><svg width="52" height="52" viewBox="0 0 48 48" fill="none"><rect x="6" y="10" width="36" height="28" rx="6" stroke="#2782d7" stroke-width="3"/><circle cx="17" cy="20" r="3.5" fill="#f59e0b"/><path d="M9 34 L20 24 L29 31 L34 26 L40 34" stroke="#07c160" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">相册</div></div><div class="g-right"><span>' + (counts.photos || 0) + ' 张</span>' + chevSvg() + '</div></div>' +
         '<div class="g-sep sm"></div>' +
-        '<div class="g-row" id="dFiles"><div class="g-ico-sm"><svg width="40" height="40" viewBox="0 0 48 48" fill="none"><path d="M8 14 L20 14 L24 19 L40 19 L40 37 L8 37 Z" stroke="#f59e0b" stroke-width="3" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">文件</div></div><div class="g-right"><span>' + (counts.files || 0) + ' 份</span>' + chevSvg() + '</div></div>' +
+        '<div class="g-row" id="dFiles"><div class="g-ico-sm"><svg width="52" height="52" viewBox="0 0 48 48" fill="none"><path d="M8 14 L20 14 L24 19 L40 19 L40 37 L8 37 Z" stroke="#f59e0b" stroke-width="3" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">文件</div></div><div class="g-right"><span>' + (counts.files || 0) + ' 份</span>' + chevSvg() + '</div></div>' +
       '</div><div class="grp-spacer"></div><div class="grp">' +
-        '<div class="g-row" id="dScan"><div class="g-ico-sm"><svg width="40" height="40" viewBox="0 0 24 24" fill="none"><path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16 M5 12 L19 12" stroke="#2782d7" stroke-width="2" stroke-linecap="round"/></svg></div><div class="g-info"><div class="g-title">扫一扫</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
+        '<div class="g-row" id="dScan"><div class="g-ico-sm"><svg width="52" height="52" viewBox="0 0 24 24" fill="none"><path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16 M5 12 L19 12" stroke="#2782d7" stroke-width="2" stroke-linecap="round"/></svg></div><div class="g-info"><div class="g-title">扫一扫</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
         '<div class="g-sep sm"></div>' +
-        '<div class="g-row" id="dCamera"><div class="g-ico-sm"><svg width="40" height="40" viewBox="0 0 48 48" fill="none"><rect x="6" y="14" width="36" height="24" rx="6" stroke="#fa5151" stroke-width="3"/><circle cx="24" cy="26" r="6.8" stroke="#fa5151" stroke-width="3"/><path d="M16 14 L19 9 L29 9 L32 14" stroke="#fa5151" stroke-width="2.8" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">拍摄</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
+        '<div class="g-row" id="dCamera"><div class="g-ico-sm"><svg width="52" height="52" viewBox="0 0 48 48" fill="none"><rect x="6" y="14" width="36" height="24" rx="6" stroke="#fa5151" stroke-width="3"/><circle cx="24" cy="26" r="6.8" stroke="#fa5151" stroke-width="3"/><path d="M16 14 L19 9 L29 9 L32 14" stroke="#fa5151" stroke-width="2.8" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">拍摄</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
       '</div><div class="grp-spacer"></div><div class="grp">' +
-        '<div class="g-row" id="dMiniApps"><div class="g-ico-sm"><svg width="40" height="40" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="#6366f1" stroke-width="1.8"/><path d="M9.5 14.5 C8 14.5 7.5 12.2 9.2 11.2 C10.8 10.2 13.2 13.8 14.8 12.8 C16.5 11.8 16 9.5 14.5 9.5" stroke="#6366f1" stroke-width="1.9" stroke-linecap="round"/></svg></div><div class="g-info"><div class="g-title">返回桌面</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
+        '<div class="g-row" id="dMiniApps"><div class="g-ico-sm"><svg width="52" height="52" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="#6366f1" stroke-width="1.8"/><path d="M9.5 14.5 C8 14.5 7.5 12.2 9.2 11.2 C10.8 10.2 13.2 13.8 14.8 12.8 C16.5 11.8 16 9.5 14.5 9.5" stroke="#6366f1" stroke-width="1.9" stroke-linecap="round"/></svg></div><div class="g-info"><div class="g-title">返回桌面</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
       '</div>';
     document.getElementById("dPhotos").addEventListener("click", function () { if (window.baize) window.baize.openApp("photos", "相册"); });
     document.getElementById("dFiles").addEventListener("click", function () { if (window.baize) window.baize.openApp("files", "文件"); });
@@ -1416,14 +1418,14 @@
     var box = document.getElementById("meBody");
     box.innerHTML =
       '<div class="me-head" id="meCardRow">' +
-        '<div class="me-av">' + baizeEmblemSvg(86) + '</div>' +
+        '<div class="me-av">' + baizeEmblemSvg(104) + '</div>' +
         '<div class="me-meta">' +
           '<div class="me-name">' + esc(card.nickname || "小白泽") + '</div>' +
           '<div class="me-id">' + esc((card.uri || "").replace("agent://", "")) + '</div>' +
           '<div class="me-pills"><span class="me-pill">支持 ' + channels.length + ' 渠道 · 已连 ' + totalPeers + ' 路</span></div>' +
         '</div>' +
         '<div class="me-qr-go">' +
-          '<svg width="36" height="36" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="7" height="7" rx="1.2" stroke="#07c160" stroke-width="2"/><rect x="14" y="3" width="7" height="7" rx="1.2" stroke="#07c160" stroke-width="2"/><rect x="3" y="14" width="7" height="7" rx="1.2" stroke="#07c160" stroke-width="2"/><rect x="14" y="14" width="7" height="7" rx="1.2" fill="#07c160"/></svg>' +
+          '<svg width="44" height="44" viewBox="0 0 24 24" fill="none"><rect x="3" y="3" width="7" height="7" rx="1.2" stroke="#07c160" stroke-width="2"/><rect x="14" y="3" width="7" height="7" rx="1.2" stroke="#07c160" stroke-width="2"/><rect x="3" y="14" width="7" height="7" rx="1.2" stroke="#07c160" stroke-width="2"/><rect x="14" y="14" width="7" height="7" rx="1.2" fill="#07c160"/></svg>' +
           chevSvg() +
         '</div>' +
       '</div>' +
@@ -1432,22 +1434,22 @@
       '<div class="grp-spacer"></div>' +
       '<div class="grp">' +
         '<div class="g-row" id="meToggleDefaultProxy">' +
-          '<div class="g-ico-sm"><svg width="38" height="38" viewBox="0 0 24 24" fill="none"><path d="M12 3 L19 6 V11.5 C19 16 15.8 19.6 12 21 C8.2 19.6 5 16 5 11.5 V6 L12 3 Z" stroke="#07c160" stroke-width="1.9" stroke-linejoin="round"/><path d="M9 12 L11.2 14.2 L15.5 9.8" stroke="#07c160" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>' +
+          '<div class="g-ico-sm"><svg width="50" height="50" viewBox="0 0 24 24" fill="none"><path d="M12 3 L19 6 V11.5 C19 16 15.8 19.6 12 21 C8.2 19.6 5 16 5 11.5 V6 L12 3 Z" stroke="#07c160" stroke-width="1.9" stroke-linejoin="round"/><path d="M9 12 L11.2 14.2 L15.5 9.8" stroke="#07c160" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>' +
           '<div class="g-info"><div class="g-title">新好友默认白泽代聊</div><div class="g-sub">扫码加入默认白泽代聊，随时可切本人直聊</div></div>' +
           '<div class="wx-switch' + (autoReply ? ' on' : '') + '"><div class="wx-knob"></div></div>' +
         '</div>' +
         '<div class="g-sep sm"></div>' +
         '<div class="g-row" id="meToggleSnd">' +
-          '<div class="g-ico-sm"><svg width="38" height="38" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="3.2" stroke="#2782d7" stroke-width="1.9"/><path d="M12 3.5 L12 6 M12 18 L12 20.5 M3.5 12 L6 12 M18 12 L20.5 12 M6 6 L7.8 7.8 M16.2 16.2 L18 18 M18 6 L16.2 7.8 M7.8 16.2 L6 18" stroke="#2782d7" stroke-width="1.9" stroke-linecap="round"/></svg></div>' +
+          '<div class="g-ico-sm"><svg width="50" height="50" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="3.2" stroke="#2782d7" stroke-width="1.9"/><path d="M12 3.5 L12 6 M12 18 L12 20.5 M3.5 12 L6 12 M18 12 L20.5 12 M6 6 L7.8 7.8 M16.2 16.2 L18 18 M18 6 L16.2 7.8 M7.8 16.2 L6 18" stroke="#2782d7" stroke-width="1.9" stroke-linecap="round"/></svg></div>' +
           '<div class="g-info"><div class="g-title">新消息提示音</div></div>' +
           '<div class="wx-switch' + (snd ? ' on' : '') + '"><div class="wx-knob"></div></div>' +
         '</div>' +
       '</div>' +
       '<div class="grp-spacer"></div>' +
       '<div class="grp">' +
-        '<div class="g-row" id="mePhotos"><div class="g-ico-sm"><svg width="38" height="38" viewBox="0 0 48 48" fill="none"><rect x="6" y="10" width="36" height="28" rx="6" stroke="#2782d7" stroke-width="3"/><circle cx="17" cy="20" r="3.4" fill="#2782d7"/><path d="M9 34 L20 24 L29 31 L34 26 L40 34" stroke="#2782d7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">相册</div></div><div class="g-right"><span>' + (counts.photos || 0) + ' 张</span>' + chevSvg() + '</div></div>' +
+        '<div class="g-row" id="mePhotos"><div class="g-ico-sm"><svg width="50" height="50" viewBox="0 0 48 48" fill="none"><rect x="6" y="10" width="36" height="28" rx="6" stroke="#2782d7" stroke-width="3"/><circle cx="17" cy="20" r="3.4" fill="#2782d7"/><path d="M9 34 L20 24 L29 31 L34 26 L40 34" stroke="#2782d7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">相册</div></div><div class="g-right"><span>' + (counts.photos || 0) + ' 张</span>' + chevSvg() + '</div></div>' +
         '<div class="g-sep sm"></div>' +
-        '<div class="g-row" id="meFiles"><div class="g-ico-sm"><svg width="38" height="38" viewBox="0 0 48 48" fill="none"><path d="M8 14 L20 14 L24 19 L40 19 L40 37 L8 37 Z" stroke="#f59e0b" stroke-width="3" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">文件</div></div><div class="g-right"><span>' + (counts.files || 0) + ' 份</span>' + chevSvg() + '</div></div>' +
+        '<div class="g-row" id="meFiles"><div class="g-ico-sm"><svg width="50" height="50" viewBox="0 0 48 48" fill="none"><path d="M8 14 L20 14 L24 19 L40 19 L40 37 L8 37 Z" stroke="#f59e0b" stroke-width="3" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">文件</div></div><div class="g-right"><span>' + (counts.files || 0) + ' 份</span>' + chevSvg() + '</div></div>' +
       '</div>';
 
     document.getElementById("meCardRow").addEventListener("click", function () { openChannelCodeModal(channels[0].id, true); });
