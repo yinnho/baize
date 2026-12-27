@@ -1,6 +1,8 @@
 //! Feishu/Lark WebSocket v2 client, dynamic session watcher, and outbound send.
 
-use crate::common::{detect_image_mime, get_cached_token, CachedToken, InboundDedup};
+use crate::common::{
+    build_mobile_http_client, detect_image_mime, get_cached_token, CachedToken, InboundDedup,
+};
 use crate::feishu::api;
 use crate::feishu::models::*;
 use crate::feishu::pbbp2::*;
@@ -36,7 +38,7 @@ impl BotTokenCache {
             app_id,
             app_secret,
             api_base: api_base.to_string(),
-            http: Client::new(),
+            http: build_mobile_http_client(false),
             token: Mutex::new(None),
         }
     }

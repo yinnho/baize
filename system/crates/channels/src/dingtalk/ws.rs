@@ -1,6 +1,8 @@
 //! DingTalk Stream WebSocket client, dynamic session watcher, and outbound send.
 
-use crate::common::{detect_image_mime, get_cached_token, CachedToken, InboundDedup};
+use crate::common::{
+    build_mobile_http_client, detect_image_mime, get_cached_token, CachedToken, InboundDedup,
+};
 use crate::dingtalk::api;
 use crate::dingtalk::models::*;
 use crate::vocab::{CarrierError, CarrierResult, PluginContent, PluginMessage};
@@ -31,7 +33,7 @@ impl AccessTokenCache {
         Self {
             app_key,
             app_secret,
-            http: Client::new(),
+            http: build_mobile_http_client(false),
             token: Mutex::new(None),
         }
     }

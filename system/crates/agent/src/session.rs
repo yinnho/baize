@@ -383,7 +383,7 @@ pub fn count_quality_records(home_dir: &Path) -> usize {
     };
     BufReader::new(f)
         .lines()
-        .flatten()
+        .map_while(Result::ok)
         .filter(|l| !l.trim().is_empty())
         .count()
 }

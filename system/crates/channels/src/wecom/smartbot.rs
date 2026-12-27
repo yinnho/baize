@@ -165,11 +165,7 @@ pub fn send_reply(root: &Path, bot_id: &str, user_id: &str, text: &str) -> Carri
         .enable_all()
         .build()
         .map_err(|e| CarrierError::Internal(format!("tokio runtime: {e}")))?;
-    let http = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| Client::new());
+    let http = crate::common::build_mobile_http_client(true);
 
     rt.block_on(async move {
         if let Some(url) = cached_url {
@@ -416,7 +412,9 @@ async fn handle_ws_message(
                 .unwrap_or("")
                 .to_string();
             let data = if !url.is_empty() && validate_https_url(&url).is_ok() {
-                match Client::new().get(&url).send().await {
+                static MEDIA_HTTP: OnceLock<Client> = OnceLock::new();
+                let http = MEDIA_HTTP.get_or_init(|| crate::common::build_mobile_http_client(false));
+                match http.get(&url).send().await {
                     Ok(r) => r.bytes().await.ok().map(|b| b.to_vec()),
                     Err(_) => None,
                 }

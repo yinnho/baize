@@ -82,10 +82,33 @@ impl InboundDedup {
     }
 }
 
+/// Build a mobile-hardened HTTP/1.1 client (no ambient proxy, explicit connect/request
+/// timeouts, short idle pool so Wi-Fi hiccups shed half-open sockets promptly).
+pub fn build_mobile_http_client(redirect_none: bool) -> Client {
+    let mut b = Client::builder()
+        .no_proxy()
+        .http1_only()
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+    if redirect_none {
+        b = b.redirect(reqwest::redirect::Policy::none());
+    }
+    b.build().unwrap_or_else(|_| Client::new())
+}
+
 /// Build an HTTP client with cookie jar enabled (required by WeCom/Feishu/DingTalk QR flows).
 pub fn build_http_client() -> Client {
     Client::builder()
+        .no_proxy()
+        .http1_only()
         .cookie_store(true)
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| Client::new())

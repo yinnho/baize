@@ -381,7 +381,7 @@ impl ResearchEngine {
             }
             let notes_file = p.join("notes.jsonl");
             if let Ok(f) = fs::File::open(notes_file) {
-                for line in BufReader::new(f).lines().flatten() {
+                for line in BufReader::new(f).lines().map_while(Result::ok) {
                     if let Ok(n) = serde_json::from_str::<ResearchNote>(&line) {
                         all.push(n);
                     }

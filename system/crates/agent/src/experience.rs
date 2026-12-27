@@ -122,7 +122,7 @@ impl ExperienceStore {
         };
         BufReader::new(f)
             .lines()
-            .flatten()
+            .map_while(Result::ok)
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str::<ExperienceEntry>(&l).ok())
             .collect()
@@ -266,5 +266,38 @@ fn sanitize_domain(raw: &str) -> String {
         "global".to_string()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_all_handles_valid_and_corrupt_utf8_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("baize-exp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("experience")).unwrap();
+
+        let e = ExperienceEntry {
+            id: "e1".into(),
+            ts: "2026-12-27T00:00:00Z".into(),
+            domain: "net".into(),
+            task: "wifi".into(),
+            outcome: ExperienceOutcome::Positive,
+            lesson: "ok".into(),
+            action: "".into(),
+            source: "test".into(),
+        };
+        let mut raw = serde_json::to_vec(&e).unwrap();
+        raw.push(b'\n');
+        // Negative: inject invalid UTF-8 line — must terminate cleanly without looping forever
+        raw.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        fs::write(ExperienceStore::log_path(&dir), &raw).unwrap();
+
+        let loaded = ExperienceStore::load_all(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "e1");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
