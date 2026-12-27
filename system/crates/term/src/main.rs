@@ -212,12 +212,39 @@ fn draw_tui_special_glyph(
         '╦' => { arm(pix, true, true, false, true, ht); true }
         '╩' => { arm(pix, true, true, true, false, ht); true }
         '╬' => { arm(pix, true, true, true, true, ht); true }
+        // Non-breaking & narrow spaces (Claude Code prompt uses U+00A0 after `>`)
+        '\u{00A0}' | '\u{2007}' | '\u{202F}' | '\u{FEFF}' => true,
         // Block elements (seamless across full cell_w x stride)
         '█' => { fill_rect(pix, pitch, w, h, x, y, cw, st, fg); true }
         '▀' => { fill_rect(pix, pitch, w, h, x, y, cw, st / 2, fg); true }
         '▄' => { fill_rect(pix, pitch, w, h, x, y + st / 2, cw, st - st / 2, fg); true }
         '▌' => { fill_rect(pix, pitch, w, h, x, y, cw / 2, st, fg); true }
         '▐' => { fill_rect(pix, pitch, w, h, x + cw / 2, y, cw - cw / 2, st, fg); true }
+        c @ '\u{2596}'..='\u{259F}' => {
+            // Unicode quadrant block elements (Claude Code pixel-art mascot)
+            let mask: u8 = match c {
+                '▖' => 0b0100, // BL
+                '▗' => 0b1000, // BR
+                '▘' => 0b0001, // TL
+                '▙' => 0b1101, // TL | BL | BR
+                '▚' => 0b1001, // TL | BR
+                '▛' => 0b0111, // TL | TR | BL
+                '▜' => 0b1011, // TL | TR | BR
+                '▝' => 0b0010, // TR
+                '▞' => 0b0110, // TR | BL
+                '▟' => 0b1110, // TR | BL | BR
+                _ => 0,
+            };
+            let lw = cw / 2;
+            let rw = cw - lw;
+            let th_q = st / 2;
+            let bh_q = st - th_q;
+            if mask & 0b0001 != 0 { fill_rect(pix, pitch, w, h, x, y, lw, th_q, fg); }
+            if mask & 0b0010 != 0 { fill_rect(pix, pitch, w, h, x + lw, y, rw, th_q, fg); }
+            if mask & 0b0100 != 0 { fill_rect(pix, pitch, w, h, x, y + th_q, lw, bh_q, fg); }
+            if mask & 0b1000 != 0 { fill_rect(pix, pitch, w, h, x + lw, y + th_q, rw, bh_q, fg); }
+            true
+        }
         c @ '\u{2581}'..='\u{2587}' => {
             let frac = (c as u32 - 0x2580) as i32; // 1..7 eighths from bottom
             let bh = (st * frac / 8).max(1);
@@ -253,13 +280,24 @@ fn draw_tui_special_glyph(
             }
             true
         }
-        '▶' | '▸' => {
+        '▶' | '▸' | '⏵' | '▹' | '►' | '▷' => {
             let tw = (cw * 6 / 10).max(5);
             let left = x + (cw - tw) / 2;
             let mid_y = y + ch_i / 2;
             for c_i in 0..tw {
                 let half = ((tw - 1 - c_i) * (ch_i * 4 / 10) / tw.max(1)).max(0);
                 fill_rect(pix, pitch, w, h, left + c_i, mid_y - half, 1, half * 2 + 1, fg);
+            }
+            true
+        }
+        '✓' | '✔' => {
+            let mid_y = y + ch_i / 2;
+            let s = (cw / 4).max(2);
+            for i in 0..=s {
+                fill_rect(pix, pitch, w, h, cx - s + i, mid_y + i, t, t, fg);
+            }
+            for i in 0..=(s * 2) {
+                fill_rect(pix, pitch, w, h, cx + i, mid_y + s - i, t, t, fg);
             }
             true
         }
