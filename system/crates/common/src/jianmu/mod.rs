@@ -20,14 +20,21 @@
 //! Only an explicit user action ("保存到相册" / "另存到文件") copies a chat asset into
 //! `/home/photos/` or `/home/files/`.
 
-use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+mod media;
+mod migrate;
+mod peers;
+
+pub use media::*;
+pub use migrate::*;
+pub use peers::*;
 
 pub const THREAD_SELF_BAIZE: &str = "self:baize";
 pub const TRANSPORT_LOCAL_AGENT: &str = "local_agent";
@@ -49,7 +56,7 @@ pub const WX_MODE_ASSISTANT: &str = "assistant";
 pub const WX_MODE_DIRECT: &str = "direct";
 pub const WX_MODE_PROXY: &str = "proxy";
 
-static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
+pub(super) static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JianmuMessage {
@@ -87,7 +94,7 @@ pub struct JianmuProfile {
     pub default_primary_auto_reply: bool,
 }
 
-fn default_true() -> bool {
+pub(super) fn default_true() -> bool {
     true
 }
 
@@ -629,7 +636,7 @@ fn write_seq_bump(home: &Path, msg: &JianmuMessage) {
     bump_seq_event(home, &msg.thread_id, &msg.id, &msg.direction);
 }
 
-fn bump_seq_event(home: &Path, thread_id: &str, id: &str, tag: &str) {
+pub(super) fn bump_seq_event(home: &Path, thread_id: &str, id: &str, tag: &str) {
     let dir = jianmu_root(home);
     let _ = fs::create_dir_all(&dir);
     let p = seq_path(home);
@@ -659,13 +666,67 @@ pub fn append_message(home: &Path, msg: &JianmuMessage) -> Result<(), String> {
     Ok(())
 }
 
-/// Read up to `limit` most recent messages for one chat (chronological order).
-pub fn read_chat_messages(home: &Path, thread_id: &str, limit: usize) -> Vec<JianmuMessage> {
-    let path = chat_messages_path(home, thread_id);
-    let Ok(raw) = fs::read_to_string(&path) else {
+/// Read the last `max_lines` lines from a JSONL ledger in O(tail) I/O without loading
+/// multi-megabyte history into RAM, and decode via `from_utf8_lossy` so a torn write or
+/// single corrupt non-UTF8 byte never wipes out valid recent messages.
+fn read_jsonl_tail_messages(path: &Path, limit: usize) -> Vec<JianmuMessage> {
+    let Ok(mut f) = File::open(path) else {
         return Vec::new();
     };
-    let mut out: Vec<JianmuMessage> = raw
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    if file_len == 0 {
+        return Vec::new();
+    }
+
+    const SMALL_FILE_THRESHOLD: u64 = 64 * 1024;
+    const CHUNK_SIZE: usize = 32 * 1024;
+
+    let (bytes, started_mid_file) = if limit == 0 || file_len <= SMALL_FILE_THRESHOLD {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        if f.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        (buf, false)
+    } else {
+        // Need enough lines to cover `limit` valid records plus slack for trailing newline / corrupt lines.
+        let target_newlines = limit.saturating_add(16);
+        let mut pos = file_len;
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut newlines = 0usize;
+        while pos > 0 && newlines < target_newlines {
+            let to_read = (pos as usize).min(CHUNK_SIZE);
+            pos -= to_read as u64;
+            if f.seek(SeekFrom::Start(pos)).is_err() {
+                break;
+            }
+            let mut chunk = vec![0u8; to_read];
+            if f.read_exact(&mut chunk).is_err() {
+                break;
+            }
+            newlines += chunk.iter().filter(|&&b| b == b'\n').count();
+            chunks.push(chunk);
+        }
+        let total_bytes: usize = chunks.iter().map(Vec::len).sum();
+        let mut merged = Vec::with_capacity(total_bytes);
+        for c in chunks.into_iter().rev() {
+            merged.extend_from_slice(&c);
+        }
+        (merged, pos > 0)
+    };
+
+    let raw = String::from_utf8_lossy(&bytes);
+    let slice = if started_mid_file {
+        match raw.find('\n') {
+            Some(idx) => &raw[idx + 1..],
+            None => raw.as_ref(),
+        }
+    } else {
+        raw.as_ref()
+    };
+
+    let mut out: Vec<JianmuMessage> = slice
         .lines()
         .filter_map(|line| {
             let trimmed = line.trim();
@@ -680,6 +741,11 @@ pub fn read_chat_messages(home: &Path, thread_id: &str, limit: usize) -> Vec<Jia
         out.drain(0..drop_n);
     }
     out
+}
+
+/// Read up to `limit` most recent messages for one chat (chronological order).
+pub fn read_chat_messages(home: &Path, thread_id: &str, limit: usize) -> Vec<JianmuMessage> {
+    read_jsonl_tail_messages(&chat_messages_path(home, thread_id), limit)
 }
 
 /// Count unread inbound messages in a single chat (`direction == "in" && ts > meta.last_read_ts`).
@@ -708,15 +774,8 @@ pub fn scan_all_chats_unread_and_latest_external(home: &Path) -> (usize, Option<
             .ok()
             .and_then(|s| serde_json::from_str::<ChatMeta>(&s).ok())
             .unwrap_or_default();
-        let Ok(raw) = fs::read_to_string(dir.join("messages.jsonl")) else {
-            continue;
-        };
-        let msgs: Vec<JianmuMessage> = raw
-            .lines()
-            .filter_map(|l| serde_json::from_str::<JianmuMessage>(l.trim()).ok())
-            .collect();
-        let tail_start = msgs.len().saturating_sub(200);
-        for m in &msgs[tail_start..] {
+        let msgs = read_jsonl_tail_messages(&dir.join("messages.jsonl"), 200);
+        for m in &msgs {
             if m.direction == "in" && m.ts > meta.last_read_ts {
                 total += 1;
             }
@@ -763,807 +822,6 @@ pub fn delete_chat_dir(home: &Path, thread_id: &str) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Per-Chat Media Storage (`Image/YYYY-MM/` & `File/YYYY-MM/`) + Explicit Save-As
-// ---------------------------------------------------------------------------
-
-/// Sniff image format extension from leading magic bytes.
-pub fn detect_image_ext(bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        "png"
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "webp"
-    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-        "gif"
-    } else {
-        "jpg"
-    }
-}
-
-/// Sanitize an untrusted inbound filename into a single safe path component.
-pub fn sanitize_filename(raw: &str) -> Option<String> {
-    let base = raw.rsplit(['/', '\\']).next()?.trim();
-    let cleaned: String = base
-        .chars()
-        .filter(|&c| !c.is_control() && c != '\0' && c != '/' && c != '\\')
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Pick a non-colliding path inside `dir` (e.g. `report.pdf` -> `report_2.pdf`).
-fn unique_dest_path(dir: &Path, filename: &str) -> (PathBuf, String) {
-    let first = dir.join(filename);
-    if !first.exists() {
-        return (first, filename.to_string());
-    }
-    let (stem, ext) = match filename.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 10 => (s, Some(e)),
-        _ => (filename, None),
-    };
-    for n in 2..=9999u32 {
-        let cand_name = match ext {
-            Some(e) => format!("{stem}_{n}.{e}"),
-            None => format!("{stem}_{n}"),
-        };
-        let cand_path = dir.join(&cand_name);
-        if !cand_path.exists() {
-            return (cand_path, cand_name);
-        }
-    }
-    let ts = now_unix_secs();
-    let fallback = format!("{stem}_{ts}");
-    (dir.join(&fallback), fallback)
-}
-
-/// Sniff video container extension from leading magic bytes.
-pub fn detect_video_ext(bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        if &bytes[8..10] == b"qt" {
-            return "mov";
-        }
-        return "mp4";
-    }
-    if bytes.len() >= 4 && bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return "webm";
-    }
-    "mp4"
-}
-
-/// Save a chat image into `/home/jianmu/chats/<slug>/Image/<YYYY-MM>/<tag>_<ts>_<seq>.<ext>`.
-/// Does NOT write to `/home/photos/` — user explicitly taps "保存到相册" to export.
-pub fn save_chat_image(
-    home: &Path,
-    thread_id: &str,
-    source_tag: &str,
-    bytes: &[u8],
-) -> Result<(PathBuf, String), String> {
-    if bytes.is_empty() {
-        return Err("empty image data".into());
-    }
-    let ts = now_unix_secs();
-    let month = year_month_cst(ts);
-    let dir = chat_dir(home, thread_id).join("Image").join(month);
-    fs::create_dir_all(&dir).map_err(|e| format!("create chat Image dir: {e}"))?;
-    let ext = detect_image_ext(bytes);
-    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tag: String = source_tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(16)
-        .collect();
-    let tag = if tag.is_empty() { "img" } else { tag.as_str() };
-    let filename = format!("{tag}_{ts}_{seq}.{ext}");
-    let path = dir.join(&filename);
-    let tmp = dir.join(format!(".{filename}.tmp"));
-    fs::write(&tmp, bytes).map_err(|e| format!("write chat image tmp: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("rename chat image: {e}"))?;
-    Ok((path, filename))
-}
-
-/// Save a chat video into `/home/jianmu/chats/<slug>/Video/<YYYY-MM>/<tag>_<ts>_<seq>.<ext>`.
-/// Does NOT write to `/home/photos/` — user explicitly taps "保存到相册" to export.
-pub fn save_chat_video(
-    home: &Path,
-    thread_id: &str,
-    source_tag: &str,
-    bytes: &[u8],
-) -> Result<(PathBuf, String), String> {
-    if bytes.is_empty() {
-        return Err("empty video data".into());
-    }
-    let ts = now_unix_secs();
-    let month = year_month_cst(ts);
-    let dir = chat_dir(home, thread_id).join("Video").join(month);
-    fs::create_dir_all(&dir).map_err(|e| format!("create chat Video dir: {e}"))?;
-    let ext = detect_video_ext(bytes);
-    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tag: String = source_tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(16)
-        .collect();
-    let tag = if tag.is_empty() { "vid" } else { tag.as_str() };
-    let filename = format!("{tag}_{ts}_{seq}.{ext}");
-    let path = dir.join(&filename);
-    let tmp = dir.join(format!(".{filename}.tmp"));
-    fs::write(&tmp, bytes).map_err(|e| format!("write chat video tmp: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("rename chat video: {e}"))?;
-    Ok((path, filename))
-}
-
-/// Save a chat file into `/home/jianmu/chats/<slug>/File/<YYYY-MM>/<sanitized_name>`.
-/// Preserves history via `_2` suffix on collision; does NOT write to `/home/files/`.
-pub fn save_chat_file(
-    home: &Path,
-    thread_id: &str,
-    raw_filename: &str,
-    bytes: &[u8],
-) -> Result<(PathBuf, String), String> {
-    let base_name = sanitize_filename(raw_filename)
-        .ok_or_else(|| format!("invalid filename: {raw_filename:?}"))?;
-    let ts = now_unix_secs();
-    let month = year_month_cst(ts);
-    let dir = chat_dir(home, thread_id).join("File").join(month);
-    fs::create_dir_all(&dir).map_err(|e| format!("create chat File dir: {e}"))?;
-    let (path, final_name) = unique_dest_path(&dir, &base_name);
-    let tmp = dir.join(format!(".{final_name}.tmp"));
-    fs::write(&tmp, bytes).map_err(|e| format!("write chat file tmp: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("rename chat file: {e}"))?;
-    Ok((path, final_name))
-}
-
-/// Save a camera photo directly into system `/home/photos/<source>_<ts>_<seq>.<ext>`.
-pub fn save_system_photo(
-    home: &Path,
-    source_tag: &str,
-    bytes: &[u8],
-) -> Result<(PathBuf, String), String> {
-    if bytes.is_empty() {
-        return Err("empty image data".into());
-    }
-    let dir = photos_dir(home);
-    fs::create_dir_all(&dir).map_err(|e| format!("create photos dir: {e}"))?;
-    let ext = detect_image_ext(bytes);
-    let ts = now_unix_secs();
-    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tag: String = source_tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(16)
-        .collect();
-    let tag = if tag.is_empty() { "img" } else { tag.as_str() };
-    let filename = format!("{tag}_{ts}_{seq}.{ext}");
-    let path = dir.join(&filename);
-    let tmp = dir.join(format!(".{filename}.tmp"));
-    fs::write(&tmp, bytes).map_err(|e| format!("write photo tmp: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("rename photo: {e}"))?;
-    Ok((path, filename))
-}
-
-/// Explicitly export ("保存到相册") a verified source image or video into `/home/photos/`.
-/// Streams via `fs::copy` + atomic rename so multi-MB videos use minimal RAM.
-pub fn copy_to_system_photos(home: &Path, src: &Path) -> Result<(PathBuf, String), String> {
-    let md = fs::metadata(src).map_err(|e| format!("读取媒体失败: {e}"))?;
-    if !md.is_file() || md.len() == 0 {
-        return Err("媒体文件为空".into());
-    }
-    let dir = photos_dir(home);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建相册目录失败: {e}"))?;
-    let raw_name = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(sanitize_filename)
-        .unwrap_or_else(|| {
-            let mut hdr = [0u8; 16];
-            let n = fs::File::open(src)
-                .and_then(|mut f| std::io::Read::read(&mut f, &mut hdr))
-                .unwrap_or(0);
-            let ext = if n >= 8 && &hdr[4..8] == b"ftyp" {
-                detect_video_ext(&hdr[..n])
-            } else {
-                detect_image_ext(&hdr[..n])
-            };
-            format!("jm_{}.{ext}", now_unix_secs())
-        });
-    let (dest, final_name) = unique_dest_path(&dir, &raw_name);
-    let tmp = dir.join(format!(".{final_name}.tmp"));
-    if let Err(e) = fs::copy(src, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("写入相册失败: {e}"));
-    }
-    if let Err(e) = fs::rename(&tmp, &dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("保存相册失败: {e}"));
-    }
-    Ok((dest, final_name))
-}
-
-/// Explicitly export ("另存到文件") a verified source file into `/home/files/`.
-pub fn copy_to_system_files(home: &Path, src: &Path) -> Result<(PathBuf, String), String> {
-    let md = fs::metadata(src).map_err(|e| format!("读取原文件失败: {e}"))?;
-    if !md.is_file() {
-        return Err("原文件无效".into());
-    }
-    let dir = files_dir(home);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建文件目录失败: {e}"))?;
-    let raw_name = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(sanitize_filename)
-        .unwrap_or_else(|| format!("file_{}", now_unix_secs()));
-    let (dest, final_name) = unique_dest_path(&dir, &raw_name);
-    let tmp = dir.join(format!(".{final_name}.tmp"));
-    if let Err(e) = fs::copy(src, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("写入文件库失败: {e}"));
-    }
-    if let Err(e) = fs::rename(&tmp, &dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("保存文件失败: {e}"));
-    }
-    Ok((dest, final_name))
-}
-
-/// List all images, videos, and files archived inside ONE chat's `Image/`, `Video/`, and `File/`
-/// directories, newest-first (powers WeChat-style "聊天图片与文件").
-pub fn list_chat_media(home: &Path, thread_id: &str) -> Vec<ChatMediaItem> {
-    let base = chat_dir(home, thread_id);
-    let mut out = Vec::new();
-    for (bucket, kind) in [("Image", "image"), ("Video", "video"), ("File", "file")] {
-        let bdir = base.join(bucket);
-        let Ok(months) = fs::read_dir(&bdir) else {
-            continue;
-        };
-        for m_ent in months.flatten() {
-            let mpath = m_ent.path();
-            if mpath.is_file() {
-                push_chat_media_file(&mpath, kind, "", &mut out);
-            } else if mpath.is_dir() {
-                let month = m_ent.file_name().to_string_lossy().to_string();
-                if let Ok(files) = fs::read_dir(&mpath) {
-                    for f_ent in files.flatten() {
-                        let fp = f_ent.path();
-                        if fp.is_file() {
-                            push_chat_media_file(&fp, kind, &month, &mut out);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
-    out
-}
-
-fn push_chat_media_file(p: &Path, kind: &str, month: &str, out: &mut Vec<ChatMediaItem>) {
-    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-        return;
-    };
-    if name.starts_with('.') {
-        return;
-    }
-    let md = fs::metadata(p).ok();
-    let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
-    let mtime = md
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    out.push(ChatMediaItem {
-        kind: kind.to_string(),
-        name: name.to_string(),
-        path: p.to_string_lossy().to_string(),
-        month: month.to_string(),
-        size,
-        mtime,
-        category: classify_file_category(name).to_string(),
-    });
-}
-
-// ---------------------------------------------------------------------------
-// One-Shot Migration from Legacy `/home/channels/jianmu/` -> `/home/jianmu/`
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize, Default)]
-struct LegacyWeixinContact {
-    #[serde(default)]
-    alias: String,
-    #[serde(default)]
-    mode: String,
-    #[serde(default)]
-    note: String,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct LegacySettings {
-    #[serde(default = "default_true")]
-    weixin_auto_reply: bool,
-    #[serde(default)]
-    my_nickname: String,
-    #[serde(default = "default_true")]
-    notify_sound: bool,
-    #[serde(default)]
-    contacts: HashMap<String, LegacyWeixinContact>,
-    #[serde(default)]
-    last_read: HashMap<String, u64>,
-}
-
-/// Idempotently migrate legacy `/home/channels/jianmu/{messages.jsonl,settings.json}` into the
-/// new `/home/jianmu/` per-chat tree, then remove `/home/channels/jianmu/`.
-pub fn migrate_legacy_channels_jianmu(home: &Path) -> usize {
-    let legacy_dir = home.join("channels").join("jianmu");
-    if !legacy_dir.is_dir() {
-        return 0;
-    }
-    let mut migrated_msgs = 0usize;
-
-    // 1. Migrate legacy settings.json -> profile.json + per-chat chat.json
-    if let Ok(raw) = fs::read_to_string(legacy_dir.join("settings.json")) {
-        if let Ok(ls) = serde_json::from_str::<LegacySettings>(&raw) {
-            if !profile_path(home).exists() {
-                let _ = write_profile(
-                    home,
-                    &JianmuProfile {
-                        my_nickname: ls.my_nickname,
-                        notify_sound: ls.notify_sound,
-                        default_primary_auto_reply: ls.weixin_auto_reply,
-                    },
-                );
-            }
-            for (uid, c) in ls.contacts {
-                let _ = set_weixin_contact(home, &uid, &c.alias, &c.mode, &c.note);
-            }
-            for (tid, ts) in ls.last_read {
-                let _ = mark_thread_read(home, &tid, ts);
-            }
-        }
-    }
-
-    // 2. Migrate legacy messages.jsonl -> per-chat /home/jianmu/chats/<slug>/messages.jsonl
-    //    (and relocate any wx_* photo or file referenced by chat messages into the chat's folder)
-    if let Ok(raw) = fs::read_to_string(legacy_dir.join("messages.jsonl")) {
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(mut m) = serde_json::from_str::<JianmuMessage>(trimmed) else {
-                continue;
-            };
-            // Relocate ONLY legacy inbound (`direction == "in"`) chat-originated files/images
-            // that were auto-dumped into `/home/{photos,files}` before `/home/jianmu/` existed.
-            // Never remove user's own outbound camera shots (`cam_*.jpg`) or personal files.
-            if m.direction == "in" {
-                if let Some(ref sp) = m.saved_path.clone() {
-                    let p = Path::new(sp);
-                    if p.is_file()
-                        && (p.starts_with(photos_dir(home)) || p.starts_with(files_dir(home)))
-                    {
-                        if let Ok(bytes) = fs::read(p) {
-                            let moved = if m.kind == "image" {
-                                save_chat_image(home, &m.thread_id, "wx", &bytes)
-                            } else {
-                                let fnm = m
-                                    .filename
-                                    .as_deref()
-                                    .or_else(|| p.file_name().and_then(|n| n.to_str()))
-                                    .unwrap_or("file");
-                                save_chat_file(home, &m.thread_id, fnm, &bytes)
-                            };
-                            if let Ok((new_p, new_name)) = moved {
-                                m.saved_path = Some(new_p.to_string_lossy().to_string());
-                                m.filename = Some(new_name);
-                                let _ = fs::remove_file(p);
-                            }
-                        }
-                    }
-                }
-            }
-            if append_message(home, &m).is_ok() {
-                migrated_msgs += 1;
-            }
-        }
-    }
-
-    let _ = fs::remove_dir_all(&legacy_dir);
-    migrated_msgs
-}
-
-// ---------------------------------------------------------------------------
-// External `agent://` Peers (`/home/peers/<id>/peer.toml`) & QR Helpers
-// ---------------------------------------------------------------------------
-
-pub fn list_peers(home: &Path) -> Vec<PeerEntry> {
-    let root = peers_dir(home);
-    let Ok(rd) = fs::read_dir(&root) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        let id = entry.file_name().to_string_lossy().to_string();
-        if id.starts_with('.') {
-            continue;
-        }
-        let toml_path = p.join("peer.toml");
-        if let Ok(raw) = fs::read_to_string(&toml_path) {
-            if let Ok(mut peer) = toml::from_str::<PeerEntry>(&raw) {
-                peer.id = id;
-                if peer.uri.starts_with("agent://") {
-                    out.push(peer);
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    out
-}
-
-pub fn add_peer(
-    home: &Path,
-    name: &str,
-    uri: &str,
-    mode: &str,
-    note: &str,
-) -> Result<PeerEntry, String> {
-    let name = name.trim();
-    let uri = uri.trim();
-    if name.is_empty() {
-        return Err("联系人名称不能为空".into());
-    }
-    if !uri.starts_with("agent://")
-        || uri.len() <= "agent://".len()
-        || uri.chars().any(char::is_whitespace)
-    {
-        return Err("地址必须是以 agent:// 开头的合法协议地址".into());
-    }
-    let mode = match mode.trim() {
-        "agent_proxy" => "agent_proxy".to_string(),
-        _ => "direct".to_string(),
-    };
-    let mut slug: String = uri
-        .trim_start_matches("agent://")
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    while slug.contains("--") {
-        slug = slug.replace("--", "-");
-    }
-    slug = slug.trim_matches('-').to_string();
-    if slug.is_empty() {
-        slug = format!("peer-{}", now_unix_secs());
-    }
-    if slug.len() > 40 {
-        slug.truncate(40);
-        slug = slug.trim_end_matches('-').to_string();
-    }
-
-    let dir = peers_dir(home).join(&slug);
-    fs::create_dir_all(&dir).map_err(|e| format!("create peer dir: {e}"))?;
-    let peer = PeerEntry {
-        id: slug.clone(),
-        name: name.to_string(),
-        uri: uri.to_string(),
-        mode,
-        note: note.trim().to_string(),
-        added_ts: now_unix_secs(),
-    };
-    let body = toml::to_string_pretty(&peer).map_err(|e| e.to_string())?;
-    let tmp = dir.join("peer.toml.tmp");
-    let final_path = dir.join("peer.toml");
-    fs::write(&tmp, body).map_err(|e| format!("write peer.toml: {e}"))?;
-    fs::rename(&tmp, &final_path).map_err(|e| format!("rename peer.toml: {e}"))?;
-    Ok(peer)
-}
-
-pub fn update_peer_mode(home: &Path, id: &str, mode: &str) -> Result<PeerEntry, String> {
-    let id = id.trim();
-    if id.is_empty() || id.contains('/') || id.contains("..") {
-        return Err("无效好友 ID".into());
-    }
-    let dir = peers_dir(home).join(id);
-    let toml_p = dir.join("peer.toml");
-    let raw = fs::read_to_string(&toml_p).map_err(|_| "未找到该白泽好友".to_string())?;
-    let mut entry: PeerEntry = toml::from_str(&raw).map_err(|e| format!("解析好友配置失败：{e}"))?;
-    if entry.id.is_empty() {
-        entry.id = id.to_string();
-    }
-    entry.mode = match mode.trim() {
-        "direct" => "direct".to_string(),
-        _ => "agent_proxy".to_string(),
-    };
-    let text = toml::to_string_pretty(&entry).map_err(|e| e.to_string())?;
-    let tmp = dir.join("peer.toml.tmp");
-    fs::write(&tmp, text).map_err(|e| format!("write peer.toml.tmp: {e}"))?;
-    fs::rename(&tmp, &toml_p).map_err(|e| format!("rename peer.toml: {e}"))?;
-    Ok(entry)
-}
-
-pub fn delete_peer(home: &Path, id: &str) -> Result<(), String> {
-    let id = id.trim();
-    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
-        return Err("非法联系人 ID".into());
-    }
-    let dir = peers_dir(home).join(id);
-    if dir.is_dir() {
-        fs::remove_dir_all(&dir).map_err(|e| format!("删除联系人失败: {e}"))?;
-    }
-    let _ = delete_chat_dir(home, &format!("agent:{id}"));
-    Ok(())
-}
-
-/// Generate a pure vector SVG QR code with run-length merged `<rect>` modules.
-pub fn render_qr_svg(text: &str, px: u32) -> String {
-    use qrcodegen::{QrCode, QrCodeEcc};
-    use std::fmt::Write as _;
-    let Ok(qr) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
-        return String::new();
-    };
-    let size = qr.size();
-    let border = 3;
-    let total = size + border * 2;
-    let mut rects = String::with_capacity((size * size) as usize * 12);
-    for y in 0..size {
-        let mut x = 0;
-        while x < size {
-            if qr.get_module(x, y) {
-                let start = x;
-                while x < size && qr.get_module(x, y) {
-                    x += 1;
-                }
-                let w = x - start;
-                let _ = write!(
-                    rects,
-                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"1\" fill=\"#111111\"/>",
-                    start + border,
-                    y + border,
-                    w
-                );
-            } else {
-                x += 1;
-            }
-        }
-    }
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{px}\" height=\"{px}\" viewBox=\"0 0 {total} {total}\" shape-rendering=\"crispEdges\"><rect x=\"0\" y=\"0\" width=\"{total}\" height=\"{total}\" fill=\"#ffffff\"/>{rects}</svg>"
-    )
-}
-
-fn percent_encode_query(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(*b as char);
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-pub fn percent_decode_query(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-pub fn build_my_agent_card_uri(base_uri: &str, nickname: &str) -> String {
-    let base = base_uri.trim().split('?').next().unwrap_or("").trim();
-    let nick = nickname.trim();
-    if nick.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}?name={}", percent_encode_query(nick))
-    }
-}
-
-pub fn parse_agent_peer_qr(raw: &str) -> Option<(String, String, String)> {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with("agent://") || trimmed.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let (base, query) = match trimmed.split_once('?') {
-        Some((b, q)) => (b.trim(), Some(q)),
-        None => (trimmed, None),
-    };
-    let rest = base.strip_prefix("agent://")?;
-    if rest.is_empty() || (!rest.contains('.') && !rest.contains('/')) {
-        return None;
-    }
-    let mut name = String::new();
-    let mut mode = "agent_proxy".to_string();
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                let dec = percent_decode_query(v);
-                match k {
-                    "name" | "nick" | "title" => name = dec.trim().to_string(),
-                    "mode" if dec.trim() == "direct" => mode = "direct".to_string(),
-                    "mode" if dec.trim() == "agent_proxy" => mode = "agent_proxy".to_string(),
-                    _ => {}
-                }
-            }
-        }
-    }
-    if name.is_empty() {
-        let host = rest.split('/').next().unwrap_or(rest);
-        let first = host.split('.').next().unwrap_or(host).trim();
-        name = if first.is_empty() {
-            "白泽好友".to_string()
-        } else {
-            format!("{first} 的白泽")
-        };
-    }
-    Some((base.to_string(), name, mode))
-}
-
-/// Classify a file into a clean UI category (`credential`, `image`, `doc`, `code`, `archive`, `other`).
-pub fn classify_file_category(name: &str) -> &'static str {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("auth")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("credential")
-        || lower.ends_with(".pem")
-        || lower.ends_with(".key")
-        || lower.ends_with(".crt")
-        || lower.ends_with(".cer")
-        || lower.ends_with(".p12")
-        || lower.ends_with(".env")
-        || lower.ends_with(".conf")
-        || lower.ends_with(".toml")
-    {
-        return "credential";
-    }
-    if lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".png")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".gif")
-    {
-        return "image";
-    }
-    if lower.ends_with(".mp4")
-        || lower.ends_with(".m4v")
-        || lower.ends_with(".mov")
-        || lower.ends_with(".webm")
-        || lower.ends_with(".mkv")
-    {
-        return "video";
-    }
-    if lower.ends_with(".pdf")
-        || lower.ends_with(".md")
-        || lower.ends_with(".txt")
-        || lower.ends_with(".doc")
-        || lower.ends_with(".docx")
-        || lower.ends_with(".csv")
-        || lower.ends_with(".xlsx")
-        || lower.ends_with(".pptx")
-    {
-        return "doc";
-    }
-    if lower.ends_with(".json")
-        || lower.ends_with(".rs")
-        || lower.ends_with(".py")
-        || lower.ends_with(".js")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".html")
-        || lower.ends_with(".css")
-        || lower.ends_with(".sh")
-        || lower.ends_with(".c")
-        || lower.ends_with(".h")
-        || lower.ends_with(".yaml")
-        || lower.ends_with(".yml")
-    {
-        return "code";
-    }
-    if lower.ends_with(".zip")
-        || lower.ends_with(".tar")
-        || lower.ends_with(".gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".xz")
-    {
-        return "archive";
-    }
-    "other"
-}
-
-/// Standard RFC 4648 base64 encoder (zero extra dependencies).
-pub fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        out.push(TABLE[(n & 63) as usize] as char);
-        i += 3;
-    }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        out.push('=');
-    }
-    out
-}
-
-/// Standard + URL-safe RFC 4648 base64 decoder (ignores ASCII whitespace and `=`).
-pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    for b in input.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    let mut i = 0;
-    while i + 1 < vals.len() {
-        let a = vals[i];
-        let b = vals[i + 1];
-        out.push((a << 2) | (b >> 4));
-        if i + 2 < vals.len() {
-            let c = vals[i + 2];
-            out.push((b << 4) | (c >> 2));
-            if i + 3 < vals.len() {
-                let d = vals[i + 3];
-                out.push((c << 6) | d);
-            }
-        }
-        i += 4;
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1756,6 +1014,60 @@ mod tests {
         assert_eq!(base64_decode("YWJjZA").as_deref(), Some(b"abcd".as_slice()));
         assert!(base64_decode("bad!char").is_none());
         assert_eq!(percent_decode_query("hello+%E7%99%BD%E6%B3%BD"), "hello 白泽");
+        let _ = fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn read_chat_messages_tails_large_ledger_and_survives_corrupt_utf8() {
+        let h = tmp_home("tail-corrupt");
+        let tid = "weixin:large_chat";
+        let dir = chat_dir(&h, tid);
+        fs::create_dir_all(&dir).unwrap();
+        let path = chat_messages_path(&h, tid);
+
+        // Positive: >96KB ledger (500 messages) forces backward chunked EOF seek
+        let mut raw = Vec::new();
+        for i in 0..500u64 {
+            let m = JianmuMessage {
+                id: format!("m-{i:04}"),
+                thread_id: tid.into(),
+                transport: TRANSPORT_WEIXIN_ILINK.into(),
+                peer_uri: String::new(),
+                direction: "in".into(),
+                sender: "Alice".into(),
+                ts: 1_700_000_000 + i,
+                kind: "text".into(),
+                text: format!("第 {i} 条消息，用于验证超过 64KB 尾部倒序读取的正确性与顺序。"),
+                saved_path: None,
+                filename: None,
+                size: None,
+            };
+            raw.extend_from_slice(serde_json::to_string(&m).unwrap().as_bytes());
+            raw.push(b'\n');
+            // Negative: inject raw invalid UTF-8 torn line right near the tail
+            if i == 490 {
+                raw.extend_from_slice(b"\xff\xfe{\"id\":\"corrupt\n");
+            }
+        }
+        assert!(raw.len() > 80_000, "fixture must exceed 64KB threshold");
+        fs::write(&path, &raw).unwrap();
+
+        let last25 = read_chat_messages(&h, tid, 25);
+        assert_eq!(last25.len(), 25);
+        assert_eq!(last25.first().unwrap().id, "m-0475");
+        assert_eq!(last25.last().unwrap().id, "m-0499");
+
+        // Full read (limit = 0) must also skip the corrupt UTF-8 line and return all 500 valid rows
+        let all = read_chat_messages(&h, tid, 0);
+        assert_eq!(all.len(), 500);
+        assert_eq!(all.first().unwrap().id, "m-0000");
+        assert_eq!(all.last().unwrap().id, "m-0499");
+
+        // Unread scanner must also succeed over the corrupt-UTF8 large ledger
+        let (unread, newest) = scan_all_chats_unread_and_latest_external(&h);
+        assert_eq!(unread, 200);
+        assert_eq!(newest.unwrap().id, "m-0499");
+
         let _ = fs::remove_dir_all(&h);
     }
 }
