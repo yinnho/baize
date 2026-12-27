@@ -24,11 +24,17 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
   var _preEl = null;
   var _preText = "";
   function _applyImeComposition(p) {
+    var commit = (p && typeof p.commit === "string") ? p.commit : "";
+    var pre = (p && typeof p.preedit === "string") ? p.preedit : "";
     var el = document.activeElement;
     if (!el || (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA")) {
-      _preEl = null;
-      _preText = "";
-      return;
+      if (commit === "" && pre === "" && _preEl && _preText) {
+        el = _preEl;
+      } else {
+        _preEl = null;
+        _preText = "";
+        return;
+      }
     }
     if (_preEl !== el) {
       _preEl = el;
@@ -38,12 +44,13 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     if (_preText && v.length >= _preText.length && v.slice(v.length - _preText.length) === _preText) {
       v = v.slice(0, v.length - _preText.length);
     }
-    var commit = (p && typeof p.commit === "string") ? p.commit : "";
-    var pre = (p && typeof p.preedit === "string") ? p.preedit : "";
     var next = v + commit + pre;
     el.value = next;
     _preText = pre;
-    if (el.setSelectionRange) {
+    if (!pre && document.activeElement !== el) {
+      _preEl = null;
+    }
+    if (document.activeElement === el && el.setSelectionRange) {
       try { el.setSelectionRange(next.length, next.length); } catch (e) {}
     }
     try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) {}

@@ -55,7 +55,7 @@ use eye::{
 use gfx::{draw_centered, fill_rect};
 use ppm_tool::{host_ppm, host_ppm_phone, ppm_dump};
 use tui_render::{term_cell_geom, Render};
-use ime_ui::{handle_keyboard_touch, DictationController, KbTouchAction, KeyboardMode};
+use ime_ui::{DictationController, KbInputState, KbTouchAction, KeyboardMode};
 use input::InputEvent;
 use kb::{Kb, KeyReader, Touch, TouchReader, KEY_POWER};
 use pty::{
@@ -424,6 +424,7 @@ fn main() {
     let mut diting = diting_host::DitingHost::new(diting_host::resolve_diting_socket());
     let mut diting_last_xy: (usize, usize) = (0, 0);
     let mut diting_kb_touch = false;
+    let mut kb_state = KbInputState::new();
     let mut web_ime_was_active = false;
 
     let mut eye_on_prev = voice.alive && voice.doc.eye;
@@ -646,42 +647,44 @@ fn main() {
             if let (Some(idx), Some(t_dev)) = (touch_idx, touch.as_mut())
                 && fds[idx].revents & libc::POLLIN != 0
             {
-                let ev = t_dev.poll();
+                let events = t_dev.poll_all();
+                for ev in events {
                     last_input = Instant::now();
                     if blanked {
                         blanked = false;
                         d.dpms(true);
                         redraw = true;
-                    } else {
-                        match ev {
-                            Touch::Down(x, y) => {
+                        continue;
+                    }
+                    match ev {
+                        Touch::Down { slot, x, y } => {
+                            if slot == 0 {
                                 down_y = y;
                                 slide_dx = 0;
                                 slide_dy = 0;
                                 tui_scroll_accum = 0;
                                 voice_bar_hold = false;
                                 eye_dismiss_swallow = false;
-                                match &mut mode {
-                                    Mode::Desktop => {
-                                        if diting.is_active() {
-                                            let web_ime_on = diting.ime_active();
-                                            let kb_mode = KeyboardMode::Web {
-                                                single_line: diting.ime_input_type() != "textarea",
-                                                has_text: diting.ime_has_text(),
-                                            };
-                                            let kb_top = kb_mode.top_y(&kg);
-                                            if web_ime_on && y >= kb_top {
+                            }
+                            match &mut mode {
+                                Mode::Desktop => {
+                                    if diting.is_active() {
+                                        let web_ime_on = diting.ime_active();
+                                        let kb_mode = KeyboardMode::Web {
+                                            single_line: diting.ime_input_type() != "textarea",
+                                            has_text: diting.ime_has_text(),
+                                        };
+                                        let kb_top = kb_mode.top_y(&kg);
+                                        if web_ime_on && y >= kb_top {
+                                            if slot == 0 {
                                                 diting_kb_touch = true;
-                                                match handle_keyboard_touch(
-                                                    w,
-                                                    &kg,
-                                                    &mut kb,
-                                                    &mut ime,
-                                                    &mut dictation,
-                                                    kb_mode,
-                                                    x,
-                                                    y,
-                                                ) {
+                                            }
+                                            let actions = kb_state.on_down(
+                                                w, &kg, &mut kb, &mut ime, &mut dictation,
+                                                kb_mode, slot, x, y,
+                                            );
+                                            for act in actions {
+                                                match act {
                                                     KbTouchAction::Commit { text, preedit } => {
                                                         diting.send_ime_composition(&text, &preedit);
                                                     }
@@ -698,23 +701,26 @@ fn main() {
                                                             held = Some((
                                                                 ev,
                                                                 Instant::now()
-                                                                    + Duration::from_millis(400),
+                                                                    + Duration::from_millis(380),
                                                             ));
                                                         }
                                                     }
                                                     KbTouchAction::Dismiss => {
+                                                        held = None;
                                                         diting.clear_ime();
                                                     }
                                                     KbTouchAction::None => {}
                                                 }
-                                                redraw = true;
-                                            } else {
-                                                diting_kb_touch = false;
-                                                diting_last_xy = (x, y);
-                                                diting.handle_touch("down", x, y, h);
-                                                redraw = true;
                                             }
-                                        } else if phone_shell.handle_reply_overlay_tap(x, y) {
+                                            redraw = true;
+                                        } else if slot == 0 {
+                                            diting_kb_touch = false;
+                                            diting_last_xy = (x, y);
+                                            diting.handle_touch("down", x, y, h);
+                                            redraw = true;
+                                        }
+                                    } else if slot == 0 {
+                                        if phone_shell.handle_reply_overlay_tap(x, y) {
                                             redraw = true;
                                         } else if let Some((idx, act)) = phone_shell.hit_action(x, y) {
                                             if !act.app.is_empty() {
@@ -746,58 +752,61 @@ fn main() {
                                             redraw = true;
                                         }
                                     }
-                                    Mode::TuiApp(sess) => {
-                                        if y < tui_bar_h + 24 {
-                                            sess.toolbar_touch = true;
-                                            match tui_toolbar_hit(x, y, w, tui_bar_h) {
-                                                Some(TuiToolbarBtn::Back) => {
-                                                    let prev = std::mem::replace(&mut mode, Mode::Desktop);
-                                                    if let Mode::TuiApp(s) = prev {
-                                                        terminate_child_async(s.child);
-                                                        if s.return_to_home {
-                                                            diting.resume_home();
-                                                        }
+                                }
+                                Mode::TuiApp(sess) => {
+                                    if slot == 0 && y < tui_bar_h + 24 {
+                                        sess.toolbar_touch = true;
+                                        match tui_toolbar_hit(x, y, w, tui_bar_h) {
+                                            Some(TuiToolbarBtn::Back) => {
+                                                let prev = std::mem::replace(&mut mode, Mode::Desktop);
+                                                if let Mode::TuiApp(s) = prev {
+                                                    terminate_child_async(s.child);
+                                                    if s.return_to_home {
+                                                        diting.resume_home();
                                                     }
-                                                    kb_visible = false;
-                                                    ime.clear();
-                                                    scale = 5;
-                                                    term_cols = cols_for(scale);
-                                                    term = Term::new(term_cols, rows_for(false, scale));
-                                                    parser = vte::Parser::new();
-                                                    redraw = true;
                                                 }
-                                                Some(TuiToolbarBtn::ToggleKb) => {
-                                                    kb_visible = !kb_visible;
-                                                    apply_tui_kb_resize(
-                                                        &mut term,
-                                                        &sess.child,
-                                                        rows_for(kb_visible, scale),
-                                                        term_cols,
-                                                        &mut canvas,
-                                                        pitch,
-                                                        w,
-                                                        h,
-                                                        tui_bar_h,
-                                                    );
-                                                    kb_dirty = true;
-                                                    redraw = true;
-                                                }
-                                                None => {}
+                                                kb_visible = false;
+                                                kb_state.reset(&mut kb);
+                                                ime.clear();
+                                                scale = 5;
+                                                term_cols = cols_for(scale);
+                                                term = Term::new(term_cols, rows_for(false, scale));
+                                                parser = vte::Parser::new();
+                                                redraw = true;
                                             }
-                                        } else {
-                                            sess.toolbar_touch = false;
-                                            let kb_mode = KeyboardMode::Tui;
-                                            if kb_visible && y >= kb_mode.top_y(&kg) {
-                                                match handle_keyboard_touch(
+                                            Some(TuiToolbarBtn::ToggleKb) => {
+                                                kb_visible = !kb_visible;
+                                                if !kb_visible {
+                                                    kb_state.reset(&mut kb);
+                                                }
+                                                apply_tui_kb_resize(
+                                                    &mut term,
+                                                    &sess.child,
+                                                    rows_for(kb_visible, scale),
+                                                    term_cols,
+                                                    &mut canvas,
+                                                    pitch,
                                                     w,
-                                                    &kg,
-                                                    &mut kb,
-                                                    &mut ime,
-                                                    &mut dictation,
-                                                    kb_mode,
-                                                    x,
-                                                    y,
-                                                ) {
+                                                    h,
+                                                    tui_bar_h,
+                                                );
+                                                kb_dirty = true;
+                                                redraw = true;
+                                            }
+                                            None => {}
+                                        }
+                                    } else {
+                                        if slot == 0 {
+                                            sess.toolbar_touch = false;
+                                        }
+                                        let kb_mode = KeyboardMode::Tui;
+                                        if kb_visible && y >= kb_mode.top_y(&kg) {
+                                            let actions = kb_state.on_down(
+                                                w, &kg, &mut kb, &mut ime, &mut dictation,
+                                                kb_mode, slot, x, y,
+                                            );
+                                            for act in actions {
+                                                match act {
                                                     KbTouchAction::Commit { text, .. } => {
                                                         inject_child(
                                                             &mut sess.child,
@@ -817,11 +826,12 @@ fn main() {
                                                             held = Some((
                                                                 ev,
                                                                 Instant::now()
-                                                                    + Duration::from_millis(400),
+                                                                    + Duration::from_millis(380),
                                                             ));
                                                         }
                                                     }
                                                     KbTouchAction::Dismiss => {
+                                                        held = None;
                                                         kb_visible = false;
                                                         apply_tui_kb_resize(
                                                             &mut term,
@@ -838,12 +848,14 @@ fn main() {
                                                     KbTouchAction::Preedit(_)
                                                     | KbTouchAction::None => {}
                                                 }
-                                                kb_dirty = true;
-                                                redraw = true;
                                             }
+                                            kb_dirty = true;
+                                            redraw = true;
                                         }
                                     }
-                                    Mode::Eye => {
+                                }
+                                Mode::Eye => {
+                                    if slot == 0 {
                                         eye_dismiss_swallow = true;
                                         dismiss_eye_mode(
                                             &mut term_eye,
@@ -862,28 +874,79 @@ fn main() {
                                             &mut redraw,
                                         );
                                     }
-                                    Mode::VideoPlayer(_) => {}
                                 }
+                                Mode::VideoPlayer(_) => {}
                             }
-                            Touch::Tap(x, y) => {
+                        }
+                        Touch::Move { slot, x, y } => {
+                            match &mut mode {
+                                Mode::Desktop if diting.is_active() && diting.ime_active() => {
+                                    let kb_mode = KeyboardMode::Web {
+                                        single_line: diting.ime_input_type() != "textarea",
+                                        has_text: diting.ime_has_text(),
+                                    };
+                                    if kb_state.on_move(&kg, &mut kb, kb_mode, slot, x, y) {
+                                        kb_dirty = true;
+                                        redraw = true;
+                                    }
+                                }
+                                Mode::TuiApp(_) if kb_visible => {
+                                    if kb_state.on_move(&kg, &mut kb, KeyboardMode::Tui, slot, x, y) {
+                                        kb_dirty = true;
+                                        redraw = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Touch::Tap { slot, x, y } => {
+                            let tracked_kb = kb_state.is_tracking_slot(slot);
+                            if !kb_state.is_repeating() || tracked_kb {
                                 held = None;
-                                if eye_dismiss_swallow {
-                                    eye_dismiss_swallow = false;
-                                } else {
+                            }
+                            if slot == 0 && eye_dismiss_swallow {
+                                eye_dismiss_swallow = false;
+                            } else {
                                 match &mut mode {
                                     Mode::Desktop => {
                                         if diting.is_active() {
-                                            if kb.clear_pressed_if_any() {
-                                                kb_dirty = true;
-                                            }
-                                            if diting_kb_touch {
-                                                diting_kb_touch = false;
-                                                let _ = dictation.on_mic_up();
-                                            } else {
+                                            if tracked_kb || (slot == 0 && diting_kb_touch) {
+                                                let (actions, vis) = kb_state.on_up(
+                                                    &mut kb, &mut ime, &mut dictation, slot,
+                                                );
+                                                if vis {
+                                                    kb_dirty = true;
+                                                }
+                                                for act in actions {
+                                                    match act {
+                                                        KbTouchAction::Commit { text, preedit } => {
+                                                            diting.send_ime_composition(&text, &preedit);
+                                                        }
+                                                        KbTouchAction::Preedit(pre) => {
+                                                            diting.send_ime_composition("", &pre);
+                                                        }
+                                                        KbTouchAction::Pass { ev, .. } => {
+                                                            dispatch_diting_ime_event(
+                                                                &mut diting,
+                                                                &mut ime,
+                                                                &ev,
+                                                            );
+                                                        }
+                                                        KbTouchAction::Dismiss => {
+                                                            diting.clear_ime();
+                                                        }
+                                                        KbTouchAction::None => {}
+                                                    }
+                                                }
+                                                if slot == 0 {
+                                                    diting_kb_touch = false;
+                                                }
+                                                redraw = true;
+                                            } else if slot == 0 {
                                                 diting.handle_touch("up", x, y, h);
+                                                redraw = true;
                                             }
-                                            redraw = true;
-                                        } else if talk_holding {
+                                        } else if slot == 0 && talk_holding {
                                             talk_holding = false;
                                             voice_bar_hold = false;
                                             talk_hold_clear();
@@ -892,110 +955,187 @@ fn main() {
                                         }
                                     }
                                     Mode::TuiApp(sess) => {
-                                        if kb.clear_pressed_if_any() {
-                                            kb_dirty = true;
-                                            redraw = true;
+                                        if tracked_kb {
+                                            let (actions, vis) = kb_state.on_up(
+                                                &mut kb, &mut ime, &mut dictation, slot,
+                                            );
+                                            let had_actions = !actions.is_empty();
+                                            for act in actions {
+                                                match act {
+                                                    KbTouchAction::Commit { text, .. } => {
+                                                        inject_child(
+                                                            &mut sess.child,
+                                                            &mut term,
+                                                            &mut parser,
+                                                            &InputEvent::Text(text),
+                                                        );
+                                                    }
+                                                    KbTouchAction::Pass { ev, .. } => {
+                                                        inject_child(
+                                                            &mut sess.child,
+                                                            &mut term,
+                                                            &mut parser,
+                                                            &ev,
+                                                        );
+                                                    }
+                                                    KbTouchAction::Dismiss => {
+                                                        kb_visible = false;
+                                                        kb_state.reset(&mut kb);
+                                                        apply_tui_kb_resize(
+                                                            &mut term,
+                                                            &sess.child,
+                                                            rows_for(false, scale),
+                                                            term_cols,
+                                                            &mut canvas,
+                                                            pitch,
+                                                            w,
+                                                            h,
+                                                            tui_bar_h,
+                                                        );
+                                                    }
+                                                    KbTouchAction::Preedit(_)
+                                                    | KbTouchAction::None => {}
+                                                }
+                                            }
+                                            if vis || had_actions {
+                                                kb_dirty = true;
+                                                redraw = true;
+                                            }
                                         }
-                                        if dictation.on_mic_up() {
-                                            kb_dirty = true;
-                                            redraw = true;
+                                        if slot == 0 {
+                                            let kb_bot = if kb_visible {
+                                                KeyboardMode::Tui.top_y(&kg)
+                                            } else {
+                                                h
+                                            };
+                                            let was_toolbar_touch = sess.toolbar_touch;
+                                            sess.toolbar_touch = false;
+                                            if !was_toolbar_touch
+                                                && !tracked_kb
+                                                && down_y >= tui_bar_h + 24
+                                                && y >= tui_bar_h + 24
+                                                && y < kb_bot
+                                                && down_y < kb_bot
+                                            {
+                                                kb_visible = !kb_visible;
+                                                if !kb_visible {
+                                                    kb_state.reset(&mut kb);
+                                                }
+                                                apply_tui_kb_resize(
+                                                    &mut term,
+                                                    &sess.child,
+                                                    rows_for(kb_visible, scale),
+                                                    term_cols,
+                                                    &mut canvas,
+                                                    pitch,
+                                                    w,
+                                                    h,
+                                                    tui_bar_h,
+                                                );
+                                                kb_dirty = true;
+                                                redraw = true;
+                                            }
                                         }
-                                        let kb_bot = if kb_visible {
-                                            KeyboardMode::Tui.top_y(&kg)
-                                        } else {
-                                            h
-                                        };
-                                        let was_toolbar_touch = sess.toolbar_touch;
-                                        sess.toolbar_touch = false;
-                                        if !was_toolbar_touch
-                                            && down_y >= tui_bar_h + 24
-                                            && y >= tui_bar_h + 24
-                                            && y < kb_bot
-                                            && down_y < kb_bot
-                                        {
-                                            kb_visible = !kb_visible;
-                                            apply_tui_kb_resize(
-                                                &mut term,
-                                                &sess.child,
-                                                rows_for(kb_visible, scale),
-                                                term_cols,
+                                    }
+                                    Mode::Eye => {
+                                        if slot == 0 {
+                                            dismiss_eye_mode(
+                                                &mut term_eye,
+                                                &mut eye_for_app_install,
+                                                &mut eye_scan_return,
+                                                &mut mode_before_eye,
+                                                &mut mode,
+                                                &mut diting,
+                                                &phone_shell,
                                                 &mut canvas,
                                                 pitch,
                                                 w,
                                                 h,
-                                                tui_bar_h,
+                                                &mut term,
+                                                &mut kb_dirty,
+                                                &mut redraw,
                                             );
-                                            kb_dirty = true;
-                                            redraw = true;
                                         }
-                                    }
-                                    Mode::Eye => {
-                                        // Fast tap coalesced during camera frame blit
-                                        dismiss_eye_mode(
-                                            &mut term_eye,
-                                            &mut eye_for_app_install,
-                                            &mut eye_scan_return,
-                                            &mut mode_before_eye,
-                                            &mut mode,
-                                            &mut diting,
-                                            &phone_shell,
-                                            &mut canvas,
-                                            pitch,
-                                            w,
-                                            h,
-                                            &mut term,
-                                            &mut kb_dirty,
-                                            &mut redraw,
-                                        );
                                     }
                                     Mode::VideoPlayer(vid) => {
-                                        match vid.handle_tap(x, y) {
-                                            media_player::VideoTouchOutcome::Close => {
-                                                let ret = vid.return_app.take();
-                                                let prev = std::mem::replace(&mut mode, Mode::Desktop);
-                                                drop(prev);
-                                                if let Some((aid, atitle)) = ret {
-                                                    let _ = diting.open_app(
-                                                        &aid,
-                                                        &atitle,
-                                                        &phone_shell.home_dir,
-                                                        w,
-                                                        h,
-                                                        &phone_shell.cfg,
-                                                    );
-                                                } else {
-                                                    diting.resume_home();
+                                        if slot == 0 {
+                                            match vid.handle_tap(x, y) {
+                                                media_player::VideoTouchOutcome::Close => {
+                                                    let ret = vid.return_app.take();
+                                                    let prev = std::mem::replace(&mut mode, Mode::Desktop);
+                                                    drop(prev);
+                                                    if let Some((aid, atitle)) = ret {
+                                                        let _ = diting.open_app(
+                                                            &aid,
+                                                            &atitle,
+                                                            &phone_shell.home_dir,
+                                                            w,
+                                                            h,
+                                                            &phone_shell.cfg,
+                                                        );
+                                                    } else {
+                                                        diting.resume_home();
+                                                    }
+                                                    redraw = true;
                                                 }
-                                                redraw = true;
-                                            }
-                                            media_player::VideoTouchOutcome::Redraw => {
-                                                redraw = true;
+                                                media_player::VideoTouchOutcome::Redraw => {
+                                                    redraw = true;
+                                                }
                                             }
                                         }
                                     }
                                 }
-                                }
                             }
-                            Touch::Up => {
+                        }
+                        Touch::Up { slot, .. } => {
+                            let tracked_kb = kb_state.is_tracking_slot(slot);
+                            if !kb_state.is_repeating() || tracked_kb {
                                 held = None;
-                                if eye_dismiss_swallow {
-                                    eye_dismiss_swallow = false;
-                                } else {
+                            }
+                            if slot == 0 && eye_dismiss_swallow {
+                                eye_dismiss_swallow = false;
+                            } else {
                                 match &mut mode {
                                     Mode::Desktop => {
                                         if diting.is_active() {
-                                            if kb.clear_pressed_if_any() {
-                                                kb_dirty = true;
-                                            }
-                                            if diting_kb_touch {
-                                                diting_kb_touch = false;
-                                                let _ = dictation.on_mic_up();
-                                            } else {
+                                            if tracked_kb || (slot == 0 && diting_kb_touch) {
+                                                let (actions, vis) = kb_state.on_up(
+                                                    &mut kb, &mut ime, &mut dictation, slot,
+                                                );
+                                                if vis {
+                                                    kb_dirty = true;
+                                                }
+                                                for act in actions {
+                                                    match act {
+                                                        KbTouchAction::Commit { text, preedit } => {
+                                                            diting.send_ime_composition(&text, &preedit);
+                                                        }
+                                                        KbTouchAction::Preedit(pre) => {
+                                                            diting.send_ime_composition("", &pre);
+                                                        }
+                                                        KbTouchAction::Pass { ev, .. } => {
+                                                            dispatch_diting_ime_event(
+                                                                &mut diting,
+                                                                &mut ime,
+                                                                &ev,
+                                                            );
+                                                        }
+                                                        KbTouchAction::Dismiss => {
+                                                            diting.clear_ime();
+                                                        }
+                                                        KbTouchAction::None => {}
+                                                    }
+                                                }
+                                                if slot == 0 {
+                                                    diting_kb_touch = false;
+                                                }
+                                                redraw = true;
+                                            } else if slot == 0 {
                                                 let (lx, ly) = diting_last_xy;
                                                 diting.handle_touch("up", lx, ly, h);
+                                                redraw = true;
                                             }
-                                            redraw = true;
-                                        } else if talk_holding {
+                                        } else if slot == 0 && talk_holding {
                                             talk_holding = false;
                                             voice_bar_hold = false;
                                             talk_hold_clear();
@@ -1004,99 +1144,53 @@ fn main() {
                                         }
                                     }
                                     Mode::TuiApp(sess) => {
-                                        sess.toolbar_touch = false;
-                                        if dictation.on_mic_up() {
-                                            kb_dirty = true;
-                                            redraw = true;
+                                        if slot == 0 {
+                                            sess.toolbar_touch = false;
                                         }
-                                        if kb.clear_pressed_if_any() {
-                                            kb_dirty = true;
-                                            redraw = true;
-                                        }
-                                    }
-                                    Mode::Eye => {}
-                                    Mode::VideoPlayer(_) => {}
-                                }
-                                }
-                            }
-                            Touch::Drag(dy, dx) => {
-                                held = None;
-                                match &mut mode {
-                                    Mode::Desktop => {
-                                        if diting.is_active() {
-                                            if !diting_kb_touch {
-                                                let nx = (diting_last_xy.0 as isize + dx)
-                                                    .clamp(0, w.saturating_sub(1) as isize)
-                                                    as usize;
-                                                let ny = (diting_last_xy.1 as isize + dy)
-                                                    .clamp(0, h.saturating_sub(1) as isize)
-                                                    as usize;
-                                                diting_last_xy = (nx, ny);
-                                                diting.handle_touch("move", nx, ny, h);
-                                            }
-                                        } else if talk_holding {
-                                            slide_dx = slide_dx.saturating_add(dx);
-                                            slide_dy = slide_dy.saturating_add(dy);
-                                            let cancel_px = if voice_bar_hold {
-                                                220
-                                            } else {
-                                                SLIDE_CANCEL_PX
-                                            };
-                                            if slide_dx.abs() > cancel_px
-                                                || slide_dy.abs() > cancel_px
-                                            {
-                                                talk_holding = false;
-                                                voice_bar_hold = false;
-                                                talk_hold_clear();
-                                                redraw = true;
-                                            }
-                                        }
-                                    }
-                                    Mode::TuiApp(sess) => {
-                                        let kb_bot = if kb_visible {
-                                            KeyboardMode::Tui.top_y(&kg)
-                                        } else {
-                                            h
-                                        };
-                                        if down_y < kb_bot {
-                                            let cg = term_cell_geom(w, scale);
-                                            tui_scroll_accum = tui_scroll_accum.saturating_add(dy);
-                                            let step = cg.stride as isize;
-                                            let lines = tui_scroll_accum / step;
-                                            if lines != 0 {
-                                                tui_scroll_accum -= lines * step;
-                                                if term.is_alt_screen() {
-                                                    let wheel_up = lines > 0;
-                                                    let count = lines.unsigned_abs().min(6);
-                                                    let col = (term.cols / 2).max(1);
-                                                    let row = (term.rows / 2).max(1);
-                                                    for _ in 0..count {
-                                                        if term.mouse_tracking {
-                                                            let btn = if wheel_up { 64 } else { 65 };
-                                                            if term.mouse_sgr {
-                                                                let seq = format!("\x1b[<{btn};{col};{row}M");
-                                                                let _ = sess.child.master.write_all(seq.as_bytes());
-                                                            } else {
-                                                                let raw = [
-                                                                    0x1b,
-                                                                    b'[',
-                                                                    b'M',
-                                                                    (btn + 32) as u8,
-                                                                    (col.min(223) + 32) as u8,
-                                                                    (row.min(223) + 32) as u8,
-                                                                ];
-                                                                let _ = sess.child.master.write_all(&raw);
-                                                            }
-                                                        } else {
-                                                            let ev = InputEvent::Key(input::KeyEvent::Arrow(
-                                                                if wheel_up { input::Dir::Up } else { input::Dir::Down },
-                                                            ));
-                                                            inject_child(&mut sess.child, &mut term, &mut parser, &ev);
-                                                        }
+                                        if tracked_kb {
+                                            let (actions, vis) = kb_state.on_up(
+                                                &mut kb, &mut ime, &mut dictation, slot,
+                                            );
+                                            let had_actions = !actions.is_empty();
+                                            for act in actions {
+                                                match act {
+                                                    KbTouchAction::Commit { text, .. } => {
+                                                        inject_child(
+                                                            &mut sess.child,
+                                                            &mut term,
+                                                            &mut parser,
+                                                            &InputEvent::Text(text),
+                                                        );
                                                     }
-                                                } else {
-                                                    term.scroll_view(lines);
+                                                    KbTouchAction::Pass { ev, .. } => {
+                                                        inject_child(
+                                                            &mut sess.child,
+                                                            &mut term,
+                                                            &mut parser,
+                                                            &ev,
+                                                        );
+                                                    }
+                                                    KbTouchAction::Dismiss => {
+                                                        kb_visible = false;
+                                                        kb_state.reset(&mut kb);
+                                                        apply_tui_kb_resize(
+                                                            &mut term,
+                                                            &sess.child,
+                                                            rows_for(false, scale),
+                                                            term_cols,
+                                                            &mut canvas,
+                                                            pitch,
+                                                            w,
+                                                            h,
+                                                            tui_bar_h,
+                                                        );
+                                                    }
+                                                    KbTouchAction::Preedit(_)
+                                                    | KbTouchAction::None => {}
                                                 }
+                                            }
+                                            if vis || had_actions {
+                                                kb_dirty = true;
                                                 redraw = true;
                                             }
                                         }
@@ -1105,9 +1199,97 @@ fn main() {
                                     Mode::VideoPlayer(_) => {}
                                 }
                             }
-                            Touch::None => {}
+                        }
+                        Touch::Drag(dy, dx) => {
+                            if !kb_state.is_repeating() {
+                                held = None;
+                            }
+                            match &mut mode {
+                                Mode::Desktop => {
+                                    if diting.is_active() {
+                                        if !diting_kb_touch && !kb_state.is_tracking_slot(0) {
+                                            let nx = (diting_last_xy.0 as isize + dx)
+                                                .clamp(0, w.saturating_sub(1) as isize)
+                                                as usize;
+                                            let ny = (diting_last_xy.1 as isize + dy)
+                                                .clamp(0, h.saturating_sub(1) as isize)
+                                                as usize;
+                                            diting_last_xy = (nx, ny);
+                                            diting.handle_touch("move", nx, ny, h);
+                                        }
+                                    } else if talk_holding {
+                                        slide_dx = slide_dx.saturating_add(dx);
+                                        slide_dy = slide_dy.saturating_add(dy);
+                                        let cancel_px = if voice_bar_hold {
+                                            220
+                                        } else {
+                                            SLIDE_CANCEL_PX
+                                        };
+                                        if slide_dx.abs() > cancel_px
+                                            || slide_dy.abs() > cancel_px
+                                        {
+                                            talk_holding = false;
+                                            voice_bar_hold = false;
+                                            talk_hold_clear();
+                                            redraw = true;
+                                        }
+                                    }
+                                }
+                                Mode::TuiApp(sess) => {
+                                    let kb_bot = if kb_visible {
+                                        KeyboardMode::Tui.top_y(&kg)
+                                    } else {
+                                        h
+                                    };
+                                    if down_y < kb_bot {
+                                        let cg = term_cell_geom(w, scale);
+                                        tui_scroll_accum = tui_scroll_accum.saturating_add(dy);
+                                        let step = cg.stride as isize;
+                                        let lines = tui_scroll_accum / step;
+                                        if lines != 0 {
+                                            tui_scroll_accum -= lines * step;
+                                            if term.is_alt_screen() {
+                                                let wheel_up = lines > 0;
+                                                let count = lines.unsigned_abs().min(6);
+                                                let col = (term.cols / 2).max(1);
+                                                let row = (term.rows / 2).max(1);
+                                                for _ in 0..count {
+                                                    if term.mouse_tracking {
+                                                        let btn = if wheel_up { 64 } else { 65 };
+                                                        if term.mouse_sgr {
+                                                            let seq = format!("\x1b[<{btn};{col};{row}M");
+                                                            let _ = sess.child.master.write_all(seq.as_bytes());
+                                                        } else {
+                                                            let raw = [
+                                                                0x1b,
+                                                                b'[',
+                                                                b'M',
+                                                                (btn + 32) as u8,
+                                                                (col.min(223) + 32) as u8,
+                                                                (row.min(223) + 32) as u8,
+                                                            ];
+                                                            let _ = sess.child.master.write_all(&raw);
+                                                        }
+                                                    } else {
+                                                        let ev = InputEvent::Key(input::KeyEvent::Arrow(
+                                                            if wheel_up { input::Dir::Up } else { input::Dir::Down },
+                                                        ));
+                                                        inject_child(&mut sess.child, &mut term, &mut parser, &ev);
+                                                    }
+                                                }
+                                            } else {
+                                                term.scroll_view(lines);
+                                            }
+                                            redraw = true;
+                                        }
+                                    }
+                                }
+                                Mode::Eye => {}
+                                Mode::VideoPlayer(_) => {}
+                            }
                         }
                     }
+                }
             }
             if let (Some(idx), Some(p_dev)) = (pwr_idx, pwr.as_mut())
                 && fds[idx].revents & libc::POLLIN != 0
@@ -1663,6 +1845,8 @@ fn main() {
         let web_ime_now = matches!(mode, Mode::Desktop) && diting.is_active() && diting.ime_active();
         if web_ime_now && !web_ime_was_active {
             // Default Web inputs to full-sentence Chinese Pinyin (user can tap 🌐 anytime)
+            kb_state.reset(&mut kb);
+            held = None;
             kb.set_pinyin(true);
             ime.clear();
             let kb_h = KeyboardMode::Web {
@@ -1673,8 +1857,14 @@ fn main() {
             diting.notify_ime_shown(kb_h);
             redraw = true;
         } else if !web_ime_now && web_ime_was_active {
+            kb_state.reset(&mut kb);
+            held = None;
+            diting_kb_touch = false;
             ime.clear();
             dictation.cancel();
+            if matches!(mode, Mode::Desktop) && diting.is_active() {
+                diting.notify_ime_hidden();
+            }
             redraw = true;
         }
         web_ime_was_active = web_ime_now;

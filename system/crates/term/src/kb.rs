@@ -23,6 +23,7 @@
 use crate::input::{Dir, InputEvent, KeyEvent};
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 
 /// Whole-panel page, switched by the 123 / #+= / ABC keys (iOS behavior:
@@ -196,6 +197,46 @@ impl KeyGeom {
         let pad = self.span.saturating_sub(cw * n) / 2;
         (cw, pad)
     }
+
+    /// Inner visual gap between `⇧`/`z` and `m`/`⌫` on row 2 (scales with width).
+    pub fn row2_inner_gap(&self) -> usize {
+        let w = self.span + self.x_off * 2;
+        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        (10.0 * sf).round() as usize
+    }
+
+    /// Exact horizontal hit-test span `[x0, x1)` (screen X) for key `idx` in a weighted row.
+    /// Aligns the boundary between `⇧`/`z` and `m`/`⌫` to the exact visual midpoint of the
+    /// widened inner gap so tapping the edge of `z` or `m` never misfires Shift or Backspace.
+    pub fn weighted_hit_bounds(&self, row: &[KeyDef], idx: usize, is_row2: bool) -> (usize, usize) {
+        let units: usize = row.iter().map(|k| k.w).sum();
+        let mut acc = 0usize;
+        for k in &row[..idx] {
+            acc += k.w;
+        }
+        let mut x0 = self.x_off + self.span * acc / units;
+        let mut x1 = self.x_off + self.span * (acc + row[idx].w) / units;
+        if is_row2 && row.len() >= 3 {
+            let half = self.row2_inner_gap() / 2;
+            let last = row.len() - 1;
+            if idx == 0 {
+                x1 = x1.saturating_sub(half);
+            } else if idx == 1 {
+                x0 = x0.saturating_sub(half);
+            } else if idx == last - 1 {
+                x1 = x1.saturating_add(half);
+            } else if idx == last {
+                x0 = x0.saturating_add(half);
+            }
+        }
+        if idx == 0 {
+            x0 = 0; // absorb left screen bezel cleanly (no left-edge dead zone)
+        }
+        if idx + 1 == row.len() {
+            x1 = self.x_off * 2 + self.span; // absorb right screen bezel cleanly
+        }
+        (x0, x1)
+    }
 }
 
 impl Kb {
@@ -225,13 +266,18 @@ impl Kb {
     }
 
     /// Extra-keys row hit test. y in [extra_y, panel_y).
+    #[cfg(test)]
     pub fn extra_key_at(&mut self, g: &KeyGeom, x: usize, y: usize) -> Option<InputEvent> {
-        if y < g.extra_y || y >= g.panel_y || x < g.x_off {
+        if y < g.extra_y || y >= g.panel_y {
             return None;
         }
-        let kw = g.span / EXTRA_KEYS.len();
-        let k = ((x - g.x_off) / kw).min(EXTRA_KEYS.len() - 1);
-        match &EXTRA_KEYS[k].act {
+        let kw = (g.span / EXTRA_KEYS.len()).max(1);
+        let k = (x.saturating_sub(g.x_off) / kw).min(EXTRA_KEYS.len() - 1);
+        self.activate_extra(k)
+    }
+
+    fn activate_extra(&mut self, k: usize) -> Option<InputEvent> {
+        match &EXTRA_KEYS.get(k)?.act {
             Act::Ctrl => {
                 self.ctrl = !self.ctrl;
                 Some(InputEvent::Text(String::new())) // consumed, no output
@@ -275,25 +321,48 @@ impl Kb {
     /// Key at panel coords -> input event. Text keys (page/shift/ctrl
     /// compositing) come back as TextInputEvent; DEL/换行 as KeyEvent.
     /// Modifier toggles and page switches return empty Text (consumed).
+    #[cfg(test)]
     pub fn key_at(&mut self, g: &KeyGeom, x: usize, y: usize) -> Option<InputEvent> {
-        if y < g.panel_y || y >= g.dock_y || x < g.x_off {
-            return None;
+        let key = self.locate_in(g, x, y, false)?;
+        self.activate_key(key)
+    }
+
+    /// Execute the action for a previously located key `(area, row, index)`.
+    pub fn activate_key(&mut self, key: (u8, u8, u8)) -> Option<InputEvent> {
+        let (area, row, idx) = key;
+        if area == AREA_EXTRA {
+            return self.activate_extra(idx as usize);
         }
-        let xr = x - g.x_off;
-        let row = (y - g.panel_y) / g.cell_h;
         match row {
             0 | 1 => {
-                let s = self.grids()[row];
-                let n = s.len();
-                let (cw, pad) = g.grid_row_metrics(n);
-                let col = (xr.saturating_sub(pad) / cw).min(n - 1);
-                let ch = s.as_bytes()[col] as char;
+                let s = self.grids()[row as usize];
+                let ch = *s.as_bytes().get(idx as usize)? as char;
                 self.compose_letter(ch)
             }
-            2 => self.row_act(self.row2(), g, xr),
-            3 => self.row_act(self.row3(), g, xr),
+            2 => self.act_from_def(self.row2().get(idx as usize)?),
+            3 => self.act_from_def(self.row3().get(idx as usize)?),
             _ => None,
         }
+    }
+
+    /// Keys that should fire immediately on finger-down and support hold-to-repeat
+    /// (Backspace `⌫` and TUI directional arrows). All letter/symbol/punctuation/modifier
+    /// keys commit on finger-up (or rollover) so users get iOS slide-to-correct precision.
+    pub fn is_immediate_repeatable(&self, key: (u8, u8, u8)) -> bool {
+        let (area, row, idx) = key;
+        if area == AREA_EXTRA {
+            return matches!(
+                EXTRA_KEYS.get(idx as usize).map(|k| &k.act),
+                Some(Act::Ev(InputEvent::Key(KeyEvent::Arrow(_))))
+            );
+        }
+        if area == AREA_PANEL && row == 2 {
+            return matches!(
+                self.row2().get(idx as usize).map(|k| &k.act),
+                Some(Act::Ev(InputEvent::Key(KeyEvent::Backspace)))
+            );
+        }
+        false
     }
 
     /// A letter under one-shot shift/ctrl (grid rows and row-2 letters).
@@ -311,8 +380,7 @@ impl Kb {
         Some(InputEvent::Text(c.to_string()))
     }
 
-    fn row_act(&mut self, row: &'static [KeyDef], g: &KeyGeom, xr: usize) -> Option<InputEvent> {
-        let kd = weighted_at(row, g, xr);
+    fn act_from_def(&mut self, kd: &KeyDef) -> Option<InputEvent> {
         match kd.act.clone() {
             Act::Letter(ch) => self.compose_letter(ch),
             Act::Text(ch) => Some(InputEvent::Text(ch.to_string())),
@@ -339,10 +407,14 @@ impl Kb {
         self.shift
     }
 
-    /// Remember which key the finger just landed on (touch feedback).
-    /// Call from the Down path; any lift clears it.
-    pub fn press_locate(&mut self, g: &KeyGeom, x: usize, y: usize) {
-        self.pressed = self.locate(g, x, y);
+    /// Explicitly set or clear the visually highlighted pressed keycap.
+    pub fn set_pressed(&mut self, key: Option<(u8, u8, u8)>) -> bool {
+        if self.pressed != key {
+            self.pressed = key;
+            true
+        } else {
+            false
+        }
     }
 
     /// Drop the highlight on finger lift; true if a repaint is needed.
@@ -354,22 +426,66 @@ impl Kb {
         self.pressed
     }
 
-    /// (area, row, index) of the key at panel coords — the same walks
-    /// key_at uses, index instead of event.
-    fn locate(&self, g: &KeyGeom, x: usize, y: usize) -> Option<(u8, u8, u8)> {
-        if x < g.x_off {
-            return None;
+    /// Return the screen hit-box `(x0, y0, x1, y1)` of a key slot (used for slide hysteresis).
+    pub fn key_bounds(&self, g: &KeyGeom, key: (u8, u8, u8)) -> Option<(usize, usize, usize, usize)> {
+        let (area, row, idx) = key;
+        if area == AREA_EXTRA {
+            let kw = (g.span / EXTRA_KEYS.len()).max(1);
+            let i = idx as usize;
+            if i >= EXTRA_KEYS.len() {
+                return None;
+            }
+            let x0 = if i == 0 { 0 } else { g.x_off + i * kw };
+            let x1 = if i + 1 == EXTRA_KEYS.len() {
+                g.x_off * 2 + g.span
+            } else {
+                g.x_off + (i + 1) * kw
+            };
+            return Some((x0, g.extra_y, x1, g.panel_y));
         }
-        if y >= g.extra_y && y < g.panel_y {
-            let kw = g.span / EXTRA_KEYS.len();
-            let k = ((x - g.x_off) / kw).min(EXTRA_KEYS.len() - 1);
+        let r = row as usize;
+        let y0 = g.panel_y + r * g.cell_h;
+        let y1 = y0 + g.cell_h;
+        match r {
+            0 | 1 => {
+                let n = self.grids()[r].len();
+                let c = idx as usize;
+                if c >= n {
+                    return None;
+                }
+                let (cw, pad) = g.grid_row_metrics(n);
+                let x0 = if c == 0 { 0 } else { g.x_off + pad + c * cw };
+                let x1 = if c + 1 == n {
+                    g.x_off * 2 + g.span
+                } else {
+                    g.x_off + pad + (c + 1) * cw
+                };
+                Some((x0, y0, x1, y1))
+            }
+            2 | 3 => {
+                let defs = if r == 2 { self.row2() } else { self.row3() };
+                if (idx as usize) >= defs.len() {
+                    return None;
+                }
+                let (x0, x1) = g.weighted_hit_bounds(defs, idx as usize, r == 2);
+                Some((x0, y0, x1, y1))
+            }
+            _ => None,
+        }
+    }
+
+    /// Locate key `(area, row, index)` at screen coords `(x, y)`.
+    pub fn locate_in(&self, g: &KeyGeom, x: usize, y: usize, show_extra: bool) -> Option<(u8, u8, u8)> {
+        if show_extra && y >= g.extra_y && y < g.panel_y {
+            let kw = (g.span / EXTRA_KEYS.len()).max(1);
+            let k = (x.saturating_sub(g.x_off) / kw).min(EXTRA_KEYS.len() - 1);
             return Some((AREA_EXTRA, 0, k as u8));
         }
         if y < g.panel_y || y >= g.dock_y {
             return None;
         }
         let row = (y - g.panel_y) / g.cell_h;
-        let xr = x - g.x_off;
+        let xr = x.saturating_sub(g.x_off);
         match row {
             0 | 1 => {
                 let s = self.grids()[row];
@@ -380,11 +496,9 @@ impl Kb {
             }
             2 | 3 => {
                 let defs = if row == 2 { self.row2() } else { self.row3() };
-                let units: usize = defs.iter().map(|k| k.w).sum();
-                let mut acc = 0usize;
-                for (i, k) in defs.iter().enumerate() {
-                    acc += k.w;
-                    if xr < g.span * acc / units {
+                for i in 0..defs.len() {
+                    let (x0, x1) = g.weighted_hit_bounds(defs, i, row == 2);
+                    if x >= x0 && x < x1 {
                         return Some((AREA_PANEL, row as u8, i as u8));
                     }
                 }
@@ -414,21 +528,7 @@ impl Kb {
     }
 }
 
-/// The KeyDef covering x-offset `xr` inside a weighted row (each row
-/// normalizes its weights to the full span).
-pub fn weighted_at(row: &'static [KeyDef], g: &KeyGeom, xr: usize) -> &'static KeyDef {
-    let units: usize = row.iter().map(|k| k.w).sum();
-    let mut acc = 0usize;
-    for k in row {
-        acc += k.w;
-        if xr < g.span * acc / units {
-            return k;
-        }
-    }
-    row.last().unwrap()
-}
-
-// ---------------- evdev reader ----------------
+// ---------------- evdev reader (full Linux MT Protocol B) ----------------
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -441,237 +541,307 @@ struct input_event {
 }
 
 const EV_SYN: u16 = 0;
+const SYN_REPORT: u16 = 0;
 const EV_ABS: u16 = 3;
 const ABS_MT_SLOT: u16 = 0x2f;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
+const MAX_MT_SLOTS: usize = 10;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Touch {
-    Down(usize, usize), // finger landed (keys fire here, not at lift)
-    Tap(usize, usize),  // finger lifted without a drag
-    Up,                 // finger lifted after a drag (still ends any hold)
-    Drag(isize, isize), // (dy, dx) signed pixel deltas (positive = down / right)
-    None,
+    /// Finger landed in evdev MT slot `slot` at screen pixel `(x, y)`.
+    Down { slot: u8, x: usize, y: usize },
+    /// Active finger in `slot` moved to settled screen pixel `(x, y)`.
+    Move { slot: u8, x: usize, y: usize },
+    /// Finger lifted in `slot` without dragging, at final settled `(x, y)`.
+    Tap { slot: u8, x: usize, y: usize },
+    /// Finger lifted in `slot` after dragging, at final settled `(x, y)`.
+    Up { slot: u8, x: usize, y: usize },
+    /// Slot-0 drag delta `(dy, dx)` for scrolling/swiping outside the keyboard.
+    Drag(isize, isize),
+}
+
+#[derive(Default, Clone, Copy)]
+struct MtSlot {
+    down: bool,
+    pending_down: bool,
+    pending_up: bool,
+    moved: bool,
+    raw_x: i32,
+    raw_y: i32,
+    x_in_frame: bool,
+    y_in_frame: bool,
+    fresh_x: bool,
+    fresh_y: bool,
+    start_x: i32,
+    start_y: i32,
+    last_x: i32,
+    last_y: i32,
+    frame_dx: isize,
+    frame_dy: isize,
+    dragged: bool,
+}
+
+/// Pure Linux evdev MT Protocol B state machine tracking up to 10 simultaneous finger slots.
+/// Prevents two-thumb rollover from cross-contaminating slot coordinates or silently dropping taps.
+pub struct TouchParser {
+    sx: f32,
+    sy: f32,
+    screen_w: i32,
+    screen_h: i32,
+    cur_slot: usize,
+    slots: [MtSlot; MAX_MT_SLOTS],
+}
+
+impl TouchParser {
+    pub fn new(screen_w: i32, screen_h: i32, touch_max_x: i32, touch_max_y: i32) -> Self {
+        Self {
+            sx: screen_w as f32 / touch_max_x.max(1) as f32,
+            sy: screen_h as f32 / touch_max_y.max(1) as f32,
+            screen_w: screen_w.max(1),
+            screen_h: screen_h.max(1),
+            cur_slot: 0,
+            slots: [MtSlot::default(); MAX_MT_SLOTS],
+        }
+    }
+
+    /// Seed current MT slot and cached per-slot X/Y coordinates (from `EVIOCGABS`/`EVIOCGMTSLOTS`)
+    /// so Linux MT Protocol B's suppression of unchanged X/Y on the first touch after open never
+    /// falls back to `(0, 0)`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn seed_slot_state(&mut self, cur_slot: usize, xs: &[i32], ys: &[i32]) {
+        self.cur_slot = cur_slot.min(MAX_MT_SLOTS - 1);
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(&x) = xs.get(i) {
+                slot.raw_x = x;
+                slot.start_x = x;
+                slot.last_x = x;
+            }
+            if let Some(&y) = ys.get(i) {
+                slot.raw_y = y;
+                slot.start_y = y;
+                slot.last_y = y;
+            }
+        }
+    }
+
+    fn scale_xy(&self, raw_x: i32, raw_y: i32) -> (usize, usize) {
+        let x = (raw_x.max(0) as f32 * self.sx).round() as usize;
+        let y = (raw_y.max(0) as f32 * self.sy).round() as usize;
+        (
+            x.min((self.screen_w - 1) as usize),
+            y.min((self.screen_h - 1) as usize),
+        )
+    }
+
+    pub fn feed(&mut self, type_: u16, code: u16, value: i32, out: &mut Vec<Touch>) {
+        match (type_, code) {
+            (EV_ABS, ABS_MT_SLOT) => {
+                self.cur_slot = if value < 0 {
+                    0
+                } else {
+                    (value as usize).min(MAX_MT_SLOTS - 1)
+                };
+            }
+            (EV_ABS, ABS_MT_TRACKING_ID) => {
+                let s = &mut self.slots[self.cur_slot];
+                if value == -1 {
+                    if s.down {
+                        s.pending_up = true;
+                    }
+                } else {
+                    s.down = true;
+                    s.dragged = false;
+                    s.pending_down = true;
+                    s.pending_up = false;
+                    s.moved = false;
+                    s.frame_dx = 0;
+                    s.frame_dy = 0;
+                    if s.y_in_frame {
+                        s.start_y = s.raw_y;
+                        s.last_y = s.raw_y;
+                        s.fresh_y = false;
+                    } else {
+                        s.fresh_y = true;
+                    }
+                    if s.x_in_frame {
+                        s.start_x = s.raw_x;
+                        s.last_x = s.raw_x;
+                        s.fresh_x = false;
+                    } else {
+                        s.fresh_x = true;
+                    }
+                }
+            }
+            (EV_ABS, ABS_MT_POSITION_X) => {
+                let s = &mut self.slots[self.cur_slot];
+                s.raw_x = value;
+                s.x_in_frame = true;
+                if s.fresh_x {
+                    s.fresh_x = false;
+                    s.start_x = value;
+                    s.last_x = value;
+                } else if s.down {
+                    s.moved = true;
+                    if (s.raw_x - s.start_x).abs() > 30 {
+                        s.dragged = true;
+                    }
+                    if s.dragged {
+                        let dx = s.raw_x - s.last_x;
+                        if dx != 0 {
+                            s.frame_dx = s.frame_dx.saturating_add((dx as f32 * self.sx) as isize);
+                            s.last_x = s.raw_x;
+                        }
+                    }
+                }
+            }
+            (EV_ABS, ABS_MT_POSITION_Y) => {
+                let s = &mut self.slots[self.cur_slot];
+                s.raw_y = value;
+                s.y_in_frame = true;
+                if s.fresh_y {
+                    s.fresh_y = false;
+                    s.start_y = value;
+                    s.last_y = value;
+                } else if s.down {
+                    s.moved = true;
+                    if (s.raw_y - s.start_y).abs() > 30 {
+                        s.dragged = true;
+                    }
+                    if s.dragged {
+                        let dy = s.raw_y - s.last_y;
+                        if dy != 0 {
+                            s.frame_dy = s.frame_dy.saturating_add((dy as f32 * self.sy) as isize);
+                            s.last_y = s.raw_y;
+                        }
+                    }
+                }
+            }
+            (EV_SYN, SYN_REPORT) => {
+                for si in 0..MAX_MT_SLOTS {
+                    let s = self.slots[si];
+                    if !s.pending_down && !s.pending_up && !s.down {
+                        continue;
+                    }
+                    let (x, y) = self.scale_xy(s.raw_x, s.raw_y);
+                    let slot_id = si as u8;
+                    if s.pending_down && s.down {
+                        self.slots[si].pending_down = false;
+                        out.push(Touch::Down { slot: slot_id, x, y });
+                    } else if s.down && !s.pending_up && s.moved {
+                        out.push(Touch::Move { slot: slot_id, x, y });
+                    }
+                    if si == 0 && s.dragged && (s.frame_dy != 0 || s.frame_dx != 0) {
+                        let (dy, dx) = (s.frame_dy, s.frame_dx);
+                        self.slots[si].frame_dy = 0;
+                        self.slots[si].frame_dx = 0;
+                        if let Some(Touch::Drag(pdy, pdx)) = out.last_mut() {
+                            *pdy = pdy.saturating_add(dy);
+                            *pdx = pdx.saturating_add(dx);
+                        } else {
+                            out.push(Touch::Drag(dy, dx));
+                        }
+                    }
+                    if s.pending_up {
+                        self.slots[si].pending_up = false;
+                        if s.down {
+                            if !s.dragged {
+                                out.push(Touch::Tap { slot: slot_id, x, y });
+                            } else {
+                                out.push(Touch::Up { slot: slot_id, x, y });
+                            }
+                        }
+                        self.slots[si].down = false;
+                        self.slots[si].dragged = false;
+                    }
+                    self.slots[si].moved = false;
+                    self.slots[si].x_in_frame = false;
+                    self.slots[si].y_in_frame = false;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct TouchReader {
     fd: std::fs::File,
-    sx: f32,
-    sy: f32,
-    raw_x: i32,
-    raw_y: i32,
-    down: bool,
-    pending_down: bool,
-    /// The y of THIS touch hasn't been seen yet (tracking-id came first):
-    /// the first ABS_MT_POSITION_Y anchors start_y, instead of inheriting
-    /// the previous touch's position and instantly reading as a 30 px
-    /// "drag". Keeps both event orders working — firmware that reports
-    /// positions before tracking-id and synthetic frames after it.
-    fresh: bool,
-    /// A POSITION_Y was already read in the current frame (before its
-    /// tracking-id — real firmware order). Lets the tracking-id handler
-    /// tell "position seen" (anchor now) from "position pending" (anchor
-    /// at the next y, i.e. synthetic-frame order).
-    y_in_frame: bool,
-    start_y: i32,
-    last_y: i32,
-    /// X-axis mirror of `fresh`/`y_in_frame` (刀1): the x of THIS touch
-    /// anchors at its first POSITION_X, never inheriting the previous
-    /// touch's position — both event orders stay safe.
-    fresh_x: bool,
-    x_in_frame: bool,
-    start_x: i32,
-    last_x: i32,
-    /// Per-frame drag deltas (screen-scaled), flushed into one Drag event
-    /// at EV_SYN — a horizontal swipe with zero vertical movement must
-    /// still report (the old y-only emission dropped it).
-    frame_dy: isize,
-    frame_dx: isize,
-    dragged: bool,
-    screen_w: i32,
-    screen_h: i32,
+    parser: TouchParser,
 }
 
 impl TouchReader {
     pub fn open(path: &str, screen_w: i32, screen_h: i32) -> Option<TouchReader> {
-        let fd = OpenOptions::new().read(true).open(path).ok()?;
-        // The touch controller reports its native per-axis range; scale to
-        // actual fb size. Divisors are panel data ([panel] touch_max_*,
-        // D14 — no default; only this device-path fn touches hwd, host
-        // tests never construct a TouchReader).
+        let fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
         let p = &hwd::load_or_exit().panel;
-        Some(TouchReader {
-            fd,
-            sx: screen_w as f32 / p.touch_max_x as f32,
-            sy: screen_h as f32 / p.touch_max_y as f32,
-            raw_x: 0,
-            raw_y: 0,
-            down: false,
-            pending_down: false,
-            fresh: false,
-            y_in_frame: false,
-            start_y: 0,
-            last_y: 0,
-            fresh_x: false,
-            x_in_frame: false,
-            start_x: 0,
-            last_x: 0,
-            frame_dy: 0,
-            frame_dx: 0,
-            dragged: false,
-            screen_w,
-            screen_h,
-        })
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut parser =
+            TouchParser::new(screen_w, screen_h, p.touch_max_x as i32, p.touch_max_y as i32);
+        #[cfg(target_os = "linux")]
+        seed_parser_from_evdev(fd.as_raw_fd(), &mut parser);
+        Some(TouchReader { fd, parser })
     }
 
     pub fn raw_fd(&self) -> i32 {
         self.fd.as_raw_fd()
     }
 
-    pub fn poll(&mut self) -> Touch {
-        let mut buf = [0u8; 24 * 8];
-        let n = match self.fd.read(&mut buf) {
-            Ok(n) => n,
-            Err(_) => return Touch::None,
-        };
-        let mut out = Touch::None;
-        for chunk in buf[..n].as_chunks::<24>().0 {
-            let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const input_event) };
-            match (ev.type_, ev.code) {
-                (EV_ABS, ABS_MT_SLOT) => {
-                    if ev.value != 0 {
-                        return Touch::None; // multi-touch: bail on this frame
+    /// Non-blocking drain of ALL queued evdev frames in exact chronological order.
+    pub fn poll_all(&mut self) -> Vec<Touch> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 24 * 32];
+        for _ in 0..8 {
+            match self.fd.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for chunk in buf[..n].as_chunks::<24>().0 {
+                        let ev =
+                            unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const input_event) };
+                        self.parser.feed(ev.type_, ev.code, ev.value, &mut out);
+                    }
+                    if n < buf.len() {
+                        break;
                     }
                 }
-                (EV_ABS, ABS_MT_TRACKING_ID) => {
-                    if ev.value == -1 {
-                        if std::env::var("AGINX_TERM_DEBUG").is_ok() {
-                            eprintln!("aginx-term: lift: down={} dragged={}", self.down, self.dragged);
-                        }
-                        // finger up — ALWAYS reported (hold-repeat cleanup
-                        // depends on it, even when the gesture was a drag)
-                        self.pending_down = false;
-                        if self.down && !self.dragged {
-                            let x = (self.raw_x as f32 * self.sx) as usize;
-                            let y = (self.raw_y as f32 * self.sy) as usize;
-                            out = Touch::Tap(
-                                x.min(self.screen_w as usize - 1),
-                                y.min(self.screen_h as usize - 1),
-                            );
-                        } else if self.down {
-                            out = Touch::Up;
-                        }
-                        self.down = false;
-                        self.dragged = false;
-                    } else {
-                        self.down = true;
-                        self.dragged = false;
-                        self.pending_down = true;
-                        // Anchor start_y for the drag threshold. Real
-                        // firmware reports position before tracking-id, so
-                        // raw_y is this touch's; synthetic frames put
-                        // tracking-id first and raw_y is the PREVIOUS
-                        // touch's position — anchoring from it would read
-                        // as an instant 30 px drag and kill the tap.
-                        if self.y_in_frame {
-                            self.start_y = self.raw_y;
-                            self.last_y = self.raw_y;
-                            self.fresh = false;
-                        } else {
-                            self.fresh = true; // first y anchors
-                        }
-                        // X anchor mirrors the y_in_frame/fresh pair above.
-                        if self.x_in_frame {
-                            self.start_x = self.raw_x;
-                            self.last_x = self.raw_x;
-                            self.fresh_x = false;
-                        } else {
-                            self.fresh_x = true; // first x anchors
-                        }
-                    }
-                }
-                (EV_ABS, ABS_MT_POSITION_X) => {
-                    self.raw_x = ev.value;
-                    self.x_in_frame = true;
-                    if self.fresh_x {
-                        // first x of this touch: anchor, no drag judgment
-                        self.fresh_x = false;
-                        self.start_x = ev.value;
-                        self.last_x = ev.value;
-                    } else if self.down {
-                        if (self.raw_x - self.start_x).abs() > 30 {
-                            self.dragged = true;
-                        }
-                        if self.dragged {
-                            let dx = self.raw_x - self.last_x;
-                            if dx != 0 {
-                                self.frame_dx = self
-                                    .frame_dx
-                                    .saturating_add((dx as f32 * self.sx) as isize);
-                                self.last_x = self.raw_x;
-                            }
-                        }
-                    }
-                }
-                (EV_ABS, ABS_MT_POSITION_Y) => {
-                    self.raw_y = ev.value;
-                    self.y_in_frame = true;
-                    if self.fresh {
-                        // first y of this touch: anchor, no drag judgment
-                        self.fresh = false;
-                        self.start_y = ev.value;
-                        self.last_y = ev.value;
-                    } else if self.down {
-                        if (self.raw_y - self.start_y).abs() > 30 {
-                            self.dragged = true;
-                        }
-                        if self.dragged {
-                            let dy = self.raw_y - self.last_y;
-                            if dy != 0 {
-                                self.frame_dy = self
-                                    .frame_dy
-                                    .saturating_add((dy as f32 * self.sy) as isize);
-                                self.last_y = self.raw_y;
-                            }
-                        }
-                    }
-                }
-                (EV_SYN, _) => {
-                    // coords for this frame are settled: report the press
-                    if self.pending_down && self.down {
-                        self.pending_down = false;
-                        let x = (self.raw_x as f32 * self.sx) as usize;
-                        let y = (self.raw_y as f32 * self.sy) as usize;
-                        out = Touch::Down(
-                            x.min(self.screen_w as usize - 1),
-                            y.min(self.screen_h as usize - 1),
-                        );
-                    }
-                    // 刀1: both axes flush at the frame boundary. Batches
-                    // that pile up during a decode merge via the Drag(prev)
-                    // arm — same accumulate rule as the old y-only path, so
-                    // scroll totals are unchanged.
-                    if self.dragged && (self.frame_dy != 0 || self.frame_dx != 0) {
-                        let (dy, dx) = (self.frame_dy, self.frame_dx);
-                        self.frame_dy = 0;
-                        self.frame_dx = 0;
-                        out = match out {
-                            Touch::Drag(pdy, pdx) => Touch::Drag(
-                                pdy.saturating_add(dy),
-                                pdx.saturating_add(dx),
-                            ),
-                            _ => Touch::Drag(dy, dx),
-                        };
-                    }
-                    self.y_in_frame = false; // frame boundary
-                    self.x_in_frame = false;
-                }
-                _ => {}
+                Err(_) => break,
             }
         }
         out
     }
+}
+
+#[cfg(target_os = "linux")]
+fn seed_parser_from_evdev(raw_fd: i32, parser: &mut TouchParser) {
+    // EVIOCGABS(ABS_MT_SLOT = 0x2f): _IOR('E', 0x40 + 0x2f, [i32; 6]) -> len = 24
+    const EVIOCGABS_MT_SLOT: u32 = (2u32 << 30) | (24u32 << 16) | (0x45u32 << 8) | 0x6f;
+    // EVIOCGMTSLOTS(len): _IOR('E', 0x0a, [i32; 1 + MAX_MT_SLOTS])
+    const MTSLOTS_LEN: u32 = ((1 + MAX_MT_SLOTS) * 4) as u32;
+    const EVIOCGMTSLOTS: u32 = (2u32 << 30) | (MTSLOTS_LEN << 16) | (0x45u32 << 8) | 0x0a;
+
+    let mut absinfo = [0i32; 6];
+    let cur_slot = if unsafe { libc::ioctl(raw_fd, EVIOCGABS_MT_SLOT as _, absinfo.as_mut_ptr()) }
+        == 0
+    {
+        absinfo[0].clamp(0, (MAX_MT_SLOTS - 1) as i32) as usize
+    } else {
+        0
+    };
+    let mut xs_buf = [0i32; 1 + MAX_MT_SLOTS];
+    xs_buf[0] = ABS_MT_POSITION_X as i32;
+    let xs_ok =
+        unsafe { libc::ioctl(raw_fd, EVIOCGMTSLOTS as _, xs_buf.as_mut_ptr()) } == 0;
+    let mut ys_buf = [0i32; 1 + MAX_MT_SLOTS];
+    ys_buf[0] = ABS_MT_POSITION_Y as i32;
+    let ys_ok =
+        unsafe { libc::ioctl(raw_fd, EVIOCGMTSLOTS as _, ys_buf.as_mut_ptr()) } == 0;
+    let xs = if xs_ok { &xs_buf[1..] } else { &[] };
+    let ys = if ys_ok { &ys_buf[1..] } else { &[] };
+    parser.seed_slot_state(cur_slot, xs, ys);
 }
 
 // ---------------- key events (power / volume) ----------------
@@ -829,5 +999,74 @@ mod tests {
             kb.extra_key_at(&g, g.x_off + g.span - 5, g.extra_y + 5),
             Some(InputEvent::Key(KeyEvent::Arrow(Dir::Right)))
         ));
+    }
+
+    #[test]
+    fn mt_protocol_b_isolates_slots_and_preserves_coalesced_fast_taps() {
+        let mut p = TouchParser::new(1080, 2340, 1080, 2340); // D14-exempt: fixture panel
+        let mut out = Vec::new();
+
+        // 1. Positive: two-thumb rollover (slot 0 down -> slot 1 down -> slot 1 lifts -> slot 0 lifts)
+        //    must NEVER cross-contaminate slot 0's coordinates with slot 1!
+        p.feed(EV_ABS, ABS_MT_SLOT, 0, &mut out);
+        p.feed(EV_ABS, ABS_MT_TRACKING_ID, 10, &mut out);
+        p.feed(EV_ABS, ABS_MT_POSITION_X, 200, &mut out);
+        p.feed(EV_ABS, ABS_MT_POSITION_Y, 1800, &mut out);
+        p.feed(EV_SYN, SYN_REPORT, 0, &mut out);
+
+        // Second thumb lands in slot 1 while slot 0 is still down
+        p.feed(EV_ABS, ABS_MT_SLOT, 1, &mut out);
+        p.feed(EV_ABS, ABS_MT_TRACKING_ID, 11, &mut out);
+        p.feed(EV_ABS, ABS_MT_POSITION_X, 820, &mut out);
+        p.feed(EV_ABS, ABS_MT_POSITION_Y, 1720, &mut out);
+        p.feed(EV_SYN, SYN_REPORT, 0, &mut out);
+
+        // Slot 1 moves slightly and lifts (WITHOUT resending ABS_MT_SLOT=1 — stateful Protocol B!)
+        p.feed(EV_ABS, ABS_MT_POSITION_X, 824, &mut out);
+        p.feed(EV_ABS, ABS_MT_TRACKING_ID, -1, &mut out);
+        p.feed(EV_SYN, SYN_REPORT, 0, &mut out);
+
+        // Slot 0 lifts cleanly at its OWN original (200, 1800) coordinates!
+        p.feed(EV_ABS, ABS_MT_SLOT, 0, &mut out);
+        p.feed(EV_ABS, ABS_MT_TRACKING_ID, -1, &mut out);
+        p.feed(EV_SYN, SYN_REPORT, 0, &mut out);
+
+        assert_eq!(
+            out,
+            vec![
+                Touch::Down { slot: 0, x: 200, y: 1800 },
+                Touch::Down { slot: 1, x: 820, y: 1720 },
+                Touch::Tap { slot: 1, x: 824, y: 1720 },
+                Touch::Tap { slot: 0, x: 200, y: 1800 },
+            ]
+        );
+
+        // 2. Positive: left bezel x=2 hits 'q' (no dead zone), and Row 2 gap between 'm' & DEL
+        //    biases toward 'm' so tapping the right edge of 'm' doesn't misfire Backspace.
+        let g = g();
+        let mut kb = Kb::new();
+        assert_eq!(text_of(kb.key_at(&g, 2, g.panel_y + 20)), "q");
+        let (_, m_end) = g.weighted_hit_bounds(kb.row2(), 7, true);
+        let (del_start, _) = g.weighted_hit_bounds(kb.row2(), 8, true);
+        assert_eq!(m_end, del_start);
+        assert_eq!(text_of(kb.key_at(&g, m_end - 1, g.panel_y + 2 * g.cell_h + 20)), "m");
+
+        // 3. Positive: Kernel MT Protocol B dedup — if a slot lands WITHOUT re-sending unchanged
+        //    ABS_MT_POSITION_X/Y right after open(), seeded coordinates prevent a `(0, 0)` jump.
+        let mut p2 = TouchParser::new(1080, 2340, 1080, 2340); // D14-exempt: fixture panel
+        p2.seed_slot_state(0, &[0, 800], &[0, 1723]);
+        let mut out2 = Vec::new();
+        p2.feed(EV_ABS, ABS_MT_SLOT, 1, &mut out2);
+        p2.feed(EV_ABS, ABS_MT_TRACKING_ID, 77, &mut out2);
+        p2.feed(EV_SYN, SYN_REPORT, 0, &mut out2);
+        p2.feed(EV_ABS, ABS_MT_TRACKING_ID, -1, &mut out2);
+        p2.feed(EV_SYN, SYN_REPORT, 0, &mut out2);
+        assert_eq!(
+            out2,
+            vec![
+                Touch::Down { slot: 1, x: 800, y: 1723 },
+                Touch::Tap { slot: 1, x: 800, y: 1723 },
+            ]
+        );
     }
 }

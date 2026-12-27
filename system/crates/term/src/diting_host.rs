@@ -234,6 +234,20 @@ impl DitingHost {
         }
     }
 
+    /// Notify the active web surface that the overlaid system keyboard has closed (whether via
+    /// host dismiss or `diting` `ime_blur`), so composer bottom insets never stay stuck open.
+    pub fn notify_ime_hidden(&mut self) {
+        let sess = self
+            .shared
+            .lock()
+            .ok()
+            .filter(|s| s.active && !s.session.is_empty())
+            .map(|s| s.session.clone());
+        if let Some(sess) = sess {
+            self.send_host_event(&sess, "ime_dismissed", &json!({}));
+        }
+    }
+
     /// Dismiss the overlaid system keyboard locally (e.g. user tapped `∨` / `ESC` or submitted).
     pub fn clear_ime(&mut self) {
         let mut notify_sess: Option<String> = None;
@@ -1942,9 +1956,14 @@ mod tests {
             assert_eq!(m3["op"], "text_input");
             assert_eq!(m3["submit"], true);
 
-            // Emit ime_blur, then keep socket open until host closes cleanly
+            // Emit ime_blur, verify host notifies page `ime_dismissed`, then wait for close
             writeln!(s, "{}", json!({ "event": "ime_blur", "session": sess })).unwrap();
             s.flush().unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let m4: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(m4["op"], "host_event");
+            assert_eq!(m4["type"], "ime_dismissed");
             line.clear();
             let _ = r.read_line(&mut line);
         });
@@ -1977,6 +1996,7 @@ mod tests {
         }
         assert!(host.is_active());
         assert!(!host.ime_active(), "ime_blur must dismiss keyboard");
+        host.notify_ime_hidden();
 
         // Negative: local clear_ime() dismisses keyboard immediately even without blur
         if let Ok(mut st) = host.shared.lock() {

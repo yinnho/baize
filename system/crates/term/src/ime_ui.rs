@@ -431,105 +431,68 @@ pub enum KbTouchAction {
     Dismiss,
 }
 
-/// Unified touch-down dispatcher shared by `Mode::Desktop` (Web IME) and `Mode::TuiApp` (TUI).
-/// Eliminates Web/TUI logic drift across candidate strip, bottom dock, extra-keys row,
-/// Pinyin page-switch commit, and key highlight tracking.
-#[allow(clippy::too_many_arguments)]
-pub fn handle_keyboard_touch(
-    w: usize,
-    kg: &KeyGeom,
-    kb: &mut Kb,
-    ime: &mut Ime,
-    dictation: &mut DictationController,
-    mode: KeyboardMode,
-    x: usize,
-    y: usize,
-) -> KbTouchAction {
-    let is_inline = matches!(mode, KeyboardMode::Web { .. });
-    let strip_y = mode.strip_y(kg);
-    let keys_top = if mode.show_extra_row() {
-        kg.extra_y
-    } else {
-        kg.panel_y
-    };
+/// Interactive multi-touch keyboard state machine (iOS / WeChat Keyboard semantics):
+/// - Standard keycaps (`q..m`, `⇧`, `123`, `Space`, punctuation, `发送`):
+///   - `on_down(slot)`: shows instant keycap highlight + floating preview bubble; if ANOTHER
+///     thumb is already holding a pending key (fast two-thumb rollover), immediately commits
+///     that earlier key first so `"ni"` never reverses into `"in"` or drops the second thumb.
+///   - `on_move(slot)`: locks onto the current keycap with 14px anti-jitter hysteresis so
+///     thumb micro-tremor never flips adjacent letters, while intentional sliding updates
+///     the preview bubble live (and sliding >40px above the strip cancels cleanly).
+///   - `on_up(slot)`: commits the final settled keycap and clears highlight.
+/// - Immediate repeatable keys (`⌫` Backspace, TUI arrows): fire on `on_down` with hold-repeat.
+/// - Anti-mistap buffers: bottom 14px of idle quick-word strip biases to Row 0 (`q..p`);
+///   top 22px of bottom utility dock biases to Row 3 (`123`/`Space`/`发送`) instead of `🌐`/`🎤`.
+#[derive(Debug, Default)]
+pub struct KbInputState {
+    pending: Option<PendingKey>,
+    repeat_slot: Option<u8>,
+    mic_slot: Option<u8>,
+    strip_slot: Option<u8>,
+}
 
-    // 1. Top predictive / candidate strip (`strip_y .. keys_top`)
-    if y >= strip_y && y < keys_top {
-        let strip = StripLayout::compute(w, strip_y, kb, ime, is_inline);
-        return match strip.hit(x, y) {
-            Some(StripHit::Candidate(idx)) => {
-                if let Some(text) = ime.take_candidate_at(idx) {
-                    KbTouchAction::Commit {
-                        text,
-                        preedit: inline_preedit(ime),
-                    }
-                } else {
-                    KbTouchAction::None
-                }
-            }
-            Some(StripHit::QuickWord(text)) => KbTouchAction::Commit {
-                text,
-                preedit: String::new(),
-            },
-            Some(StripHit::NextPage(vis)) => {
-                ime.next_page_by(vis);
-                KbTouchAction::None
-            }
-            Some(StripHit::ClearIme) => {
-                if ime.is_composing() {
-                    ime.clear();
-                    KbTouchAction::Preedit(String::new())
-                } else {
-                    KbTouchAction::None
-                }
-            }
-            Some(StripHit::DismissKb) => {
-                ime.clear();
-                dictation.cancel();
-                KbTouchAction::Dismiss
-            }
-            None => KbTouchAction::None,
+#[derive(Debug, Clone, Copy)]
+struct PendingKey {
+    slot: u8,
+    key: (u8, u8, u8),
+}
+
+impl KbInputState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True if `slot` originated inside the keyboard sheet and is being tracked here.
+    pub fn is_tracking_slot(&self, slot: u8) -> bool {
+        self.pending.is_some_and(|p| p.slot == slot)
+            || self.repeat_slot == Some(slot)
+            || self.mic_slot == Some(slot)
+            || self.strip_slot == Some(slot)
+    }
+
+    pub fn is_repeating(&self) -> bool {
+        self.repeat_slot.is_some()
+    }
+
+    pub fn reset(&mut self, kb: &mut Kb) {
+        self.pending = None;
+        self.repeat_slot = None;
+        self.mic_slot = None;
+        self.strip_slot = None;
+        let _ = kb.clear_pressed_if_any();
+    }
+
+    fn commit_key(
+        kb: &mut Kb,
+        ime: &mut Ime,
+        key: (u8, u8, u8),
+    ) -> KbTouchAction {
+        let py_was = kb.pinyin_on();
+        let page_was = kb.page();
+        let Some(ev) = kb.activate_key(key) else {
+            return KbTouchAction::None;
         };
-    }
-
-    // 2. Bottom utility dock (`🌐` left, `🎤` right)
-    if y >= kg.dock_y {
-        let dock = DockLayout::compute(w, kg, dictation.is_active());
-        return match dock.hit(x, y) {
-            Some(DockHit::ToggleLang) => {
-                kb.toggle_pinyin();
-                if ime.is_composing() {
-                    ime.clear();
-                    KbTouchAction::Preedit(String::new())
-                } else {
-                    KbTouchAction::None
-                }
-            }
-            Some(DockHit::VoiceMic) => {
-                dictation.on_mic_down();
-                KbTouchAction::None
-            }
-            None => KbTouchAction::None,
-        };
-    }
-
-    // 3. Keycap area (`keys_top .. kg.dock_y`, including optional TUI extra-keys row)
-    if y < keys_top {
-        return KbTouchAction::None;
-    }
-    let py_was = kb.pinyin_on();
-    let page_was = kb.page();
-    let key_ev = if y >= kg.panel_y {
-        kb.key_at(kg, x, y)
-    } else if mode.show_extra_row() {
-        kb.extra_key_at(kg, x, y)
-    } else {
-        None
-    };
-
-    let mut action = KbTouchAction::None;
-    if let Some(ev) = key_ev {
-        // Switching to 123/Sym page while composing commits top candidate first (iOS convention)
+        let mut action;
         if ime.is_composing() && kb.page() != page_was {
             let text = ime.take_candidate_at(0).unwrap_or_default();
             ime.clear();
@@ -565,9 +528,240 @@ pub fn handle_keyboard_touch(
                 action = KbTouchAction::Preedit(String::new());
             }
         }
+        action
     }
-    kb.press_locate(kg, x, y);
-    action
+
+    /// Handle finger-DOWN in evdev MT slot `slot` inside the keyboard sheet.
+    /// Returns 0..=2 ordered actions (e.g. rollover commit of previous thumb + new immediate action).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_down(
+        &mut self,
+        w: usize,
+        kg: &KeyGeom,
+        kb: &mut Kb,
+        ime: &mut Ime,
+        dictation: &mut DictationController,
+        mode: KeyboardMode,
+        slot: u8,
+        x: usize,
+        y: usize,
+    ) -> Vec<KbTouchAction> {
+        let mut actions = Vec::new();
+        let is_inline = matches!(mode, KeyboardMode::Web { .. });
+        let strip_y = mode.strip_y(kg);
+        let keys_top = if mode.show_extra_row() {
+            kg.extra_y
+        } else {
+            kg.panel_y
+        };
+        if y < strip_y {
+            return actions;
+        }
+
+        // Two-thumb fast rollover: commit the earlier finger's pending key BEFORE processing
+        // the new finger so fast sequences (`n` then `i`) preserve exact landing order.
+        if let Some(prev) = self.pending.take()
+            && prev.slot != slot
+        {
+            let _ = kb.clear_pressed_if_any();
+            let act = Self::commit_key(kb, ime, prev.key);
+            if !matches!(act, KbTouchAction::None) {
+                actions.push(act);
+            }
+        }
+
+        // 1. Top predictive / candidate strip (`strip_y .. keys_top`)
+        //    Anti-mistap: when NOT composing (idle quick words), the bottom 14px buffer directly
+        //    above row 0 (`q..p`) biases downward into row 0 so high taps on `q..p` never insert
+        //    accidental "我/好/你" quick words.
+        let idle_q_buffer = !ime.is_composing()
+            && !mode.show_extra_row()
+            && y >= keys_top.saturating_sub(14)
+            && y < keys_top;
+        if y >= strip_y && y < keys_top && !idle_q_buffer {
+            self.strip_slot = Some(slot);
+            let strip = StripLayout::compute(w, strip_y, kb, ime, is_inline);
+            let act = match strip.hit(x, y) {
+                Some(StripHit::Candidate(idx)) => {
+                    if let Some(text) = ime.take_candidate_at(idx) {
+                        KbTouchAction::Commit {
+                            text,
+                            preedit: inline_preedit(ime),
+                        }
+                    } else {
+                        KbTouchAction::None
+                    }
+                }
+                Some(StripHit::QuickWord(text)) => KbTouchAction::Commit {
+                    text,
+                    preedit: String::new(),
+                },
+                Some(StripHit::NextPage(vis)) => {
+                    ime.next_page_by(vis);
+                    KbTouchAction::None
+                }
+                Some(StripHit::ClearIme) => {
+                    if ime.is_composing() {
+                        ime.clear();
+                        KbTouchAction::Preedit(String::new())
+                    } else {
+                        KbTouchAction::None
+                    }
+                }
+                Some(StripHit::DismissKb) => {
+                    ime.clear();
+                    dictation.cancel();
+                    self.reset(kb);
+                    KbTouchAction::Dismiss
+                }
+                None => KbTouchAction::None,
+            };
+            actions.push(act);
+            return actions;
+        }
+
+        // 2. Bottom utility dock (`🌐` left, `🎤` right)
+        //    Anti-mistap: DockLayout insets Globe/Mic 22px below `kg.dock_y`. Touches in that
+        //    22px seam directly below Row 3 (`123`, `Space`, `发送`) bias upward into Row 3!
+        let mut effective_y = if idle_q_buffer { kg.panel_y } else { y };
+        if y >= kg.dock_y {
+            let dock = DockLayout::compute(w, kg, dictation.is_active());
+            match dock.hit(x, y) {
+                Some(DockHit::ToggleLang) => {
+                    self.strip_slot = Some(slot);
+                    kb.toggle_pinyin();
+                    if ime.is_composing() {
+                        ime.clear();
+                        actions.push(KbTouchAction::Preedit(String::new()));
+                    } else {
+                        actions.push(KbTouchAction::None);
+                    }
+                    return actions;
+                }
+                Some(DockHit::VoiceMic) => {
+                    self.mic_slot = Some(slot);
+                    dictation.on_mic_down();
+                    actions.push(KbTouchAction::None);
+                    return actions;
+                }
+                None => {
+                    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+                    let seam_px = (22.0 * sf).round() as usize;
+                    if y < kg.dock_y + seam_px {
+                        effective_y = kg.dock_y.saturating_sub(1);
+                    } else {
+                        self.strip_slot = Some(slot);
+                        return actions;
+                    }
+                }
+            }
+        }
+
+        // 3. Keycap area (`keys_top .. kg.dock_y`)
+        let Some(key) = kb.locate_in(kg, x, effective_y, mode.show_extra_row()) else {
+            return actions;
+        };
+        kb.set_pressed(Some(key));
+        if kb.is_immediate_repeatable(key) {
+            self.repeat_slot = Some(slot);
+            actions.push(Self::commit_key(kb, ime, key));
+        } else {
+            self.pending = Some(PendingKey { slot, key });
+        }
+        actions
+    }
+
+    /// Handle finger-MOVE in evdev MT slot `slot`. Returns `true` when keycap highlight changed.
+    pub fn on_move(
+        &mut self,
+        kg: &KeyGeom,
+        kb: &mut Kb,
+        mode: KeyboardMode,
+        slot: u8,
+        x: usize,
+        y: usize,
+    ) -> bool {
+        let Some(mut p) = self.pending else {
+            return false;
+        };
+        if p.slot != slot {
+            return false;
+        }
+        let strip_y = mode.strip_y(kg);
+        let w = kg.span + kg.x_off * 2;
+        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let cancel_margin = (44.0 * sf).round() as usize;
+        if y + cancel_margin < strip_y {
+            self.pending = None;
+            return kb.clear_pressed_if_any();
+        }
+        // 14px anti-jitter hysteresis around the currently locked keycap so thumb micro-jitter
+        // never flips adjacent keys, while intentional sliding smoothly updates the bubble.
+        let hyst = (14.0 * sf).round() as usize;
+        if let Some((x0, y0, x1, y1)) = kb.key_bounds(kg, p.key)
+            && x >= x0.saturating_sub(hyst)
+            && x < x1.saturating_add(hyst)
+            && y >= y0.saturating_sub(hyst)
+            && y < y1.saturating_add(hyst)
+        {
+            return false;
+        }
+        let keys_top = if mode.show_extra_row() {
+            kg.extra_y
+        } else {
+            kg.panel_y
+        };
+        let clamped_y = y.clamp(keys_top, kg.dock_y.saturating_sub(1));
+        if let Some(new_key) = kb.locate_in(kg, x, clamped_y, mode.show_extra_row())
+            && new_key != p.key
+        {
+            p.key = new_key;
+            self.pending = Some(p);
+            return kb.set_pressed(Some(new_key));
+        }
+        false
+    }
+
+    /// Handle finger-UP (Tap or Up) in evdev MT slot `slot`.
+    /// Commits the final settled pending keycap, or ends mic/repeat hold.
+    pub fn on_up(
+        &mut self,
+        kb: &mut Kb,
+        ime: &mut Ime,
+        dictation: &mut DictationController,
+        slot: u8,
+    ) -> (Vec<KbTouchAction>, bool) {
+        let mut actions = Vec::new();
+        let mut visual_changed = false;
+        if self.mic_slot == Some(slot) {
+            self.mic_slot = None;
+            if dictation.on_mic_up() {
+                visual_changed = true;
+            }
+        }
+        if self.strip_slot == Some(slot) {
+            self.strip_slot = None;
+        }
+        if self.repeat_slot == Some(slot) {
+            self.repeat_slot = None;
+            if kb.clear_pressed_if_any() {
+                visual_changed = true;
+            }
+        }
+        if let Some(p) = self.pending
+            && p.slot == slot
+        {
+            self.pending = None;
+            if kb.clear_pressed_if_any() {
+                visual_changed = true;
+            }
+            let act = Self::commit_key(kb, ime, p.key);
+            if !matches!(act, KbTouchAction::None) {
+                actions.push(act);
+            }
+        }
+        (actions, visual_changed)
+    }
 }
 
 /// Interactive hit result for the airy iOS bottom utility dock (`🌐` left, `🎤` right).
@@ -587,18 +781,22 @@ pub struct DockLayout {
 impl DockLayout {
     pub fn compute(w: usize, kg: &KeyGeom, dictation_active: bool) -> Self {
         let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
-        let side_w = (220.0 * sf).round() as usize;
+        let side_w = (184.0 * sf).round() as usize;
+        // 22px top dead-band prevents bottom-edge taps on Row 3 (`123` / `发送`) from misfiring 🌐 / 🎤.
+        let top_pad = (22.0 * sf).round() as usize;
+        let btn_y = kg.dock_y + top_pad;
+        let btn_h = kg.dock_h.saturating_sub(top_pad);
         let globe_rect = Rect {
             x: 0,
-            y: kg.dock_y,
+            y: btn_y,
             w: side_w,
-            h: kg.dock_h,
+            h: btn_h,
         };
         let mic_rect = Rect {
             x: w.saturating_sub(side_w),
-            y: kg.dock_y,
+            y: btn_y,
             w: side_w,
-            h: kg.dock_h,
+            h: btn_h,
         };
         let status_rect = if dictation_active {
             let sw = w.saturating_sub(side_w * 2).min((440.0 * sf) as usize);
@@ -1038,15 +1236,17 @@ fn paint_key_rows(
     }
 
     // 5. Rows 2-3: weighted keys (`⇧ z..m ⌫` + `123 ， [Space 拼] 。 发送/↑`)
-    let extra_inner_gap = (10.0 * sf).round() as usize;
+    let extra_inner_gap = kg.row2_inner_gap();
     for (r_idx, row_defs) in [kb.row2(), kb.row3()].iter().enumerate() {
         let units: usize = row_defs.iter().map(|k| k.w).sum();
         let mut acc = 0usize;
         let last_idx = row_defs.len().saturating_sub(1);
         for (idx, kd) in row_defs.iter().enumerate() {
-            let mut x0 = m + kg.span * acc / units + hpad;
-            let mut kw = (kg.span * kd.w / units).saturating_sub(hpad * 2);
+            let cell_x0 = m + kg.span * acc / units;
             acc += kd.w;
+            let cell_x1 = m + kg.span * acc / units;
+            let mut x0 = cell_x0 + hpad;
+            let mut kw = cell_x1.saturating_sub(cell_x0).saturating_sub(hpad * 2);
             let Some(pressed) = want(kb::AREA_PANEL, (r_idx + 2) as u8, idx as u8) else {
                 continue;
             };
@@ -1826,18 +2026,19 @@ mod tests {
             PathBuf::from("/tmp/baize-nonexistent-dictated"),
         );
 
-        // Positive 1: Unified touch handler composes pinyin, commits candidate, toggles lang, dismisses
+        // Positive 1: Multi-touch state machine highlights on Down, commits on Up, supports
+        // anti-jitter hysteresis, slide-to-correct, two-thumb rollover, and dead-band buffers!
         let mode = KeyboardMode::Web {
             single_line: true,
             has_text: false,
         };
-        // Tap 'n' (row 2) or 'q' (row 0 col 0) -> Preedit("q")
+        let mut kb_state = KbInputState::new();
+        // Tap 'q' (row 0 col 0): Down highlights only, Up commits Preedit("q")
         let qx = kg.x_off + 20;
         let qy = kg.panel_y + 20;
-        assert_eq!(
-            handle_keyboard_touch(w, &kg, &mut kb, &mut ime, &mut dc, mode, qx, qy),
-            KbTouchAction::Preedit("q".into())
-        );
+        assert!(kb_state.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 0, qx, qy).is_empty());
+        assert!(kb.pressed().is_some(), "key must highlight immediately on Down for preview bubble");
+
         // Positive 2: Offscreen cache hit renders pixel-identical output while a letter key is pressed
         let mut pix_cached = vec![0x00F6_F6F6u32; w * h];
         let mut pix_ref = vec![0x00F6_F6F6u32; w * h];
@@ -1846,6 +2047,8 @@ mod tests {
         pix_cached.fill(0x00F6_F6F6);
         paint_keyboard(&mut pix_cached, w, w, h, &font, &kg, &kb, &ime, &dc, &cfg, mode);
         paint_keyboard_uncached_ref(&mut pix_ref, w, w, h, &font, &kg, &kb, &ime, &dc, mode);
+        let (up_acts, _) = kb_state.on_up(&mut kb, &mut ime, &mut dc, 0);
+        assert_eq!(up_acts, vec![KbTouchAction::Preedit("q".into())]);
         let max_channel_diff = |a: &[u32], b: &[u32]| -> (u32, usize) {
             let mut max_d = 0u32;
             let mut max_i = 0usize;
@@ -1896,15 +2099,83 @@ mod tests {
         let strip = StripLayout::compute(w, mode.strip_y(&kg), &kb, &ime, true);
         if let Some(dr) = strip.dismiss_rect {
             assert_eq!(
-                handle_keyboard_touch(w, &kg, &mut kb, &mut ime, &mut dc, mode, dr.x + 10, dr.y + 10),
-                KbTouchAction::Dismiss
+                kb_state.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 0, dr.x + 10, dr.y + 10),
+                vec![KbTouchAction::Dismiss]
             );
             assert!(!ime.is_composing());
         }
-        // Negative: touch above keyboard sheet returns None without mutating state
-        assert_eq!(
-            handle_keyboard_touch(w, &kg, &mut kb, &mut ime, &mut dc, mode, 100, 10),
-            KbTouchAction::None
+        // Negative: touch above keyboard sheet returns empty without mutating state
+        assert!(kb_state.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 0, 100, 10).is_empty());
+    }
+
+    #[test]
+    fn keyboard_state_handles_rollover_slide_to_correct_hysteresis_and_dead_bands() {
+        let (w, h) = (1080usize, 2340usize); // D14-exempt: fixture panel geometry
+        let kg = Kb::geom(w, h);
+        let mode = KeyboardMode::Web {
+            single_line: true,
+            has_text: false,
+        };
+        let mut kb = Kb::new();
+        kb.set_pinyin(true);
+        let mut ime = Ime::new();
+        let mut dc = DictationController::with_paths(
+            PathBuf::from("/tmp/baize-nonexistent-dictate2"),
+            PathBuf::from("/tmp/baize-nonexistent-dictated2"),
         );
+        let mut st = KbInputState::new();
+
+        // Positive 1: Two-thumb rollover ('n' in slot 0, 'i' in slot 1 BEFORE slot 0 lifts,
+        // even if slot 1 lifts BEFORE slot 0!) -> commits exact order "ni", NEVER "in"!
+        let (n_x0, n_x1) = kg.weighted_hit_bounds(kb.row2(), 6, true); // 'n'
+        let n_x = (n_x0 + n_x1) / 2;
+        let n_y = kg.panel_y + 2 * kg.cell_h + kg.cell_h / 2;
+        let (cw0, pad0) = kg.grid_row_metrics(10);
+        let i_x = kg.x_off + pad0 + 7 * cw0 + cw0 / 2; // 'i' (row 0 col 7)
+        let i_y = kg.panel_y + kg.cell_h / 2;
+
+        assert!(st.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 0, n_x, n_y).is_empty());
+        // Thumb 2 lands on 'i' -> immediately commits slot 0 ('n')!
+        let rollover_acts = st.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 1, i_x, i_y);
+        assert_eq!(rollover_acts, vec![KbTouchAction::Preedit("n".into())]);
+        // Thumb 2 lifts -> commits 'i' -> "ni"!
+        let (up1, _) = st.on_up(&mut kb, &mut ime, &mut dc, 1);
+        assert_eq!(up1, vec![KbTouchAction::Preedit("ni".into())]);
+        // Thumb 1 lifts late -> already committed via rollover, zero duplicate!
+        let (up0, _) = st.on_up(&mut kb, &mut ime, &mut dc, 0);
+        assert!(up0.is_empty());
+        ime.clear();
+
+        // Positive 2: Slide-to-correct + anti-jitter hysteresis + slide-up cancel
+        let q_x = kg.x_off + pad0 + cw0 / 2;
+        let w_x = kg.x_off + pad0 + cw0 + cw0 / 2;
+        let r0_y = kg.panel_y + kg.cell_h / 2;
+        assert!(st.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 0, q_x, r0_y).is_empty());
+        // Micro-jitter 6px past 'q' right edge stays locked on 'q' (14px hysteresis!)
+        assert!(!st.on_move(&kg, &mut kb, mode, 0, kg.x_off + pad0 + cw0 + 6, r0_y));
+        // Deliberate slide onto 'w' center updates preview bubble to 'w'
+        assert!(st.on_move(&kg, &mut kb, mode, 0, w_x, r0_y));
+        let (acts_w, _) = st.on_up(&mut kb, &mut ime, &mut dc, 0);
+        assert_eq!(acts_w, vec![KbTouchAction::Preedit("w".into())]);
+        ime.clear();
+
+        // Negative: sliding >44px above keyboard strip cancels touch cleanly (zero commit on Up)
+        assert!(st.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 0, q_x, r0_y).is_empty());
+        assert!(st.on_move(&kg, &mut kb, mode, 0, q_x, mode.strip_y(&kg) - 60));
+        let (cancel_acts, _) = st.on_up(&mut kb, &mut ime, &mut dc, 0);
+        assert!(cancel_acts.is_empty(), "slide-off cancel must commit nothing");
+
+        // Positive 3 (Anti-mistap buffers):
+        // (a) Tapping 6px above Row 0 ('q') in idle quick-word seam hits 'q', NOT "我"!
+        assert!(st.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 0, q_x, kg.panel_y - 6).is_empty());
+        let (seam_q, _) = st.on_up(&mut kb, &mut ime, &mut dc, 0);
+        assert_eq!(seam_q, vec![KbTouchAction::Preedit("q".into())]);
+        ime.clear();
+        // (b) Tapping 10px below Row 3 ('123') in bottom dock seam hits '123', NOT 🌐 English toggle!
+        assert!(kb.pinyin_on());
+        assert!(st.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 0, 80, kg.dock_y + 10).is_empty());
+        let _ = st.on_up(&mut kb, &mut ime, &mut dc, 0);
+        assert!(kb.pinyin_on(), "bottom seam below 123 must NOT accidentally toggle 🌐 language");
+        assert_eq!(kb.page(), Page::Num, "bottom seam below 123 should cleanly hit 123");
     }
 }

@@ -110,6 +110,19 @@
   /* === Main Tab Panels === */
   .tab-body { flex: 1; min-height: 0; display: none; flex-direction: column; overflow-y: auto; background: var(--jm-bg); }
   .tab-body.active { display: flex; }
+  .tab-body, .msg-scroll, .sub-scroll, .pick-list, .preview-body {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .tab-body::-webkit-scrollbar,
+  .msg-scroll::-webkit-scrollbar,
+  .sub-scroll::-webkit-scrollbar,
+  .pick-list::-webkit-scrollbar,
+  .preview-body::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
 
   /* Live Multi-Channel Status Strip */
   .status-strip {
@@ -323,20 +336,37 @@
   }
   .tab-badge.show { display: flex; }
 
-  /* === Chat Stream (1:1 iPhone WeChat Typography) === */
-  .chat-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--jm-bg); }
-  .msg-scroll {
+  /* === Chat Stream (1:1 iPhone WeChat Typography; JS-translated scroll avoids diting scrollTop text clip) === */
+  #viewChat { position: relative; }
+  #viewChat > .nav { position: absolute; top: 0; left: 0; right: 0; z-index: 25; }
+  .chat-shell {
+    position: relative;
     flex: 1;
     min-height: 0;
-    overflow-x: hidden;
-    overflow-y: auto;
-    padding: 26px 26px 34px;
+    width: 100%;
+    height: 100%;
+    background: var(--jm-bg);
+    overflow: hidden;
+  }
+  .msg-scroll {
+    position: absolute;
+    top: 108px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    overflow: hidden;
+    padding: 26px 26px 0;
+    background: var(--jm-bg);
+    touch-action: none;
+  }
+  .msg-inner {
     display: flex;
     flex-direction: column;
     gap: 30px;
-    background: var(--jm-bg);
+    width: 100%;
+    padding-bottom: 34px;
   }
-  .time-pill { align-self: center; font-size: 32px; color: #9a9aa0; padding: 8px 18px; }
+  .time-pill { width: 100%; text-align: center; flex-shrink: 0; font-size: 32px; color: #9a9aa0; padding: 8px 18px; }
   .empty-chat {
     margin: 48px 18px;
     padding: 46px 36px;
@@ -347,13 +377,14 @@
     align-items: center;
     gap: 22px;
     text-align: center;
+    flex-shrink: 0;
   }
   .empty-title { font-size: 46px; font-weight: 600; color: var(--jm-ink); }
   .empty-desc { font-size: 36px; line-height: 1.55; color: var(--jm-ink-2); }
   .quick-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; margin-top: 10px; }
   .q-chip { padding: 16px 30px; border-radius: 999px; background: #f2f3f5; color: var(--jm-ink); font-size: 34px; font-weight: 500; }
 
-  .m-row { display: flex; align-items: flex-start; gap: 20px; width: 100%; }
+  .m-row { display: flex; align-items: flex-start; gap: 20px; width: 100%; flex-shrink: 0; }
   .m-row.out { justify-content: flex-end; }
   .m-row.in { justify-content: flex-start; }
   .m-av {
@@ -375,27 +406,45 @@
 
   .bubble {
     max-width: 100%;
-    padding: 24px 32px;
+    padding: 24px 30px;
     border-radius: 18px;
     border-top-left-radius: 6px;
-    font-size: 47px;
-    line-height: 1.50;
+    font-size: 46px;
+    line-height: 1.48;
     color: var(--jm-ink);
     background: var(--jm-bubble-in);
     white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    word-break: break-all;
+    overflow-wrap: break-word;
+    word-break: normal;
     user-select: text;
-    min-height: 94px;
+    min-height: 92px;
     display: block;
+  }
+  .bubble .b-pbreak {
+    display: block;
+    height: 22px;
+  }
+  .bubble .b-pre {
+    display: block;
+    margin: 12px 0;
+    padding: 16px 20px;
+    border-radius: 12px;
+    background: var(--jm-code-bg);
+    font-family: monospace;
+    font-size: 34px;
+    line-height: 1.42;
+    color: #262626;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
   }
   .bubble code {
     font-family: monospace;
-    font-size: 40px;
+    font-size: 39px;
     padding: 3px 12px;
     border-radius: 7px;
     background: var(--jm-code-bg);
     color: #333333;
+    overflow-wrap: break-word;
   }
   .m-row.out .bubble {
     background: var(--jm-bubble-out);
@@ -538,13 +587,17 @@
 
   /* === Unified WeChat Composer Bar (1:1 iPhone WeChat — Docks Flush Above Keyboard) === */
   .composer-wrap {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 25;
     background: var(--jm-bar);
     border-top: 1px solid #e4e4e4;
     padding: 18px 24px 26px;
     display: flex;
     flex-direction: column;
     gap: 14px;
-    flex-shrink: 0;
   }
   .attach-pill {
     display: none;
@@ -1074,6 +1127,12 @@
   var initialAutoOpened = false;
   var kbSheetOpen = false;
   var kbHeightPx = 806;
+  var chatScrollY = 0;
+  var chatDragActive = false;
+  var chatDragMoved = false;
+  var chatDragStartY = 0;
+  var chatDragStartScroll = 0;
+  var chatSuppressClickUntil = 0;
   var pendingRefreshAfterKb = false;
   var lastMsgRenderKey = "";
   var markedReadTs = {};
@@ -1088,18 +1147,35 @@
     var clean = String(s || "").replace(/\u0000/g, "");
     // Insert safe `<wbr>` opportunities after URL/path/code delimiters (keeps `://` intact)
     clean = clean.replace(/([\/._\-?&=:;+])(?=[A-Za-z0-9])/g, "$1\u0000");
-    // Fallback wrap inside ultra-long unbroken alphanumeric tokens (>= 16 chars, e.g. hashes/IDs)
-    clean = clean.replace(/[A-Za-z0-9]{16,}/g, function (tok) {
-      return tok.replace(/([A-Za-z0-9]{12})(?=[A-Za-z0-9])/g, "$1\u0000");
+    // Fallback wrap inside long unbroken ASCII tokens (>= 14 chars, e.g. hashes/IDs)
+    clean = clean.replace(/[A-Za-z0-9]{14,}/g, function (tok) {
+      return tok.replace(/([A-Za-z0-9]{10})(?=[A-Za-z0-9])/g, "$1\u0000");
     });
     return esc(clean).replace(/\u0000/g, "<wbr>");
   }
-  function formatBubbleHtml(s) {
-    var h = softBreakHtml(s || "");
+  function formatInlineSegment(seg) {
+    var h = softBreakHtml(seg || "");
+    h = h.replace(/(^|\n)#{1,4}\s+([^\n]+)/g, "$1<strong>$2</strong>");
     h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
     h = h.replace(/(^|\n)[-*]\s+/g, "$1• ");
+    h = h.replace(/\n{2,}/g, '<span class="b-pbreak"></span>');
     return h;
+  }
+  function formatBubbleHtml(s) {
+    var raw = String(s || "").replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+    var out = [], re = /```[^\n]*\n([\s\S]*?)```/g, last = 0, m;
+    while ((m = re.exec(raw)) !== null) {
+      if (m.index > last) out.push(formatInlineSegment(raw.slice(last, m.index).replace(/\n+$/g, "")));
+      out.push('<div class="b-pre">' + softBreakHtml((m[1] || "").replace(/\n+$/g, "")) + '</div>');
+      last = re.lastIndex;
+    }
+    if (last < raw.length) {
+      var tail = raw.slice(last);
+      if (last > 0) tail = tail.replace(/^\n+/g, "");
+      out.push(formatInlineSegment(tail));
+    }
+    return out.join("");
   }
   function fmtSize(n) {
     if (!n || n <= 0) return "";
@@ -1662,22 +1738,58 @@
       parts.push('<div class="m-row in"><div class="m-av" style="background:linear-gradient(145deg,#172b4d,#0b1628)">' + baizeEmblemSvg(52) + '</div><div class="m-col"><div class="bubble thinking">白泽思考中…</div></div></div>');
     }
 
-    box.innerHTML = parts.join("");
+    box.innerHTML = '<div class="msg-inner" id="msgInner">' + parts.join("") + '</div>';
     for (var p = 0; p < pendingImgs.length; p++) {
-      queueLazyImageById(pendingImgs[p].id, pendingImgs[p].path, pendingImgs[p].dim || 360, scrollBottom ? function () {
-        var sc = document.getElementById("msgScroll");
-        if (sc) sc.scrollTop = 999999;
-      } : null, true, pendingImgs[p].metaId || "");
+      queueLazyImageById(pendingImgs[p].id, pendingImgs[p].path, pendingImgs[p].dim || 360, scrollBottom ? scrollChatToBottom : null, true, pendingImgs[p].metaId || "");
     }
     if (scrollBottom) {
-      box.scrollTop = 999999;
-      setTimeout(function () { box.scrollTop = 999999; }, 80);
+      scrollChatToBottom();
+    } else {
+      applyChatScroll(chatScrollY);
     }
     setTimeout(flushMediaQueue, 50);
   }
 
+  function chatVisibleHeight() {
+    var sc = document.getElementById("msgScroll");
+    var cw = document.getElementById("composerWrap");
+    if (!sc) return 1000;
+    var cwH = cw ? (cw.offsetHeight || 154) : 154;
+    var occ = cwH + (kbSheetOpen ? kbHeightPx : 0);
+    return Math.max(200, (sc.clientHeight || 2000) - occ);
+  }
+  function chatMaxScroll() {
+    var inner = document.getElementById("msgInner");
+    if (!inner) return 0;
+    var contentH = Math.max(inner.offsetHeight || 0, inner.scrollHeight || 0) + 26;
+    return Math.max(0, contentH - chatVisibleHeight());
+  }
+  function applyChatScroll(y) {
+    var inner = document.getElementById("msgInner");
+    if (!inner) return;
+    var maxY = chatMaxScroll();
+    chatScrollY = Math.max(0, Math.min(maxY, Math.round(y)));
+    inner.style.marginTop = (-chatScrollY) + "px";
+  }
+  function scrollChatToBottom() {
+    var pin = function () {
+      applyChatScroll(chatMaxScroll());
+    };
+    pin();
+    if (window.requestAnimationFrame) {
+      requestAnimationFrame(function () {
+        pin();
+        requestAnimationFrame(pin);
+      });
+    }
+    setTimeout(pin, 55);
+    setTimeout(pin, 160);
+  }
+
   function openThread(tid) {
     if (tid === "weixin:unbound") { openChannelCodeModal("weixin", true); return; }
+    closeKbSheet(false);
+    chatScrollY = 0;
     activeThreadId = tid;
     lastMsgRenderKey = "";
     clearAttachment();
@@ -1869,27 +1981,41 @@
     });
   }
 
+  var kbGuardTimer = null;
   function openKbSheet(doFocus) {
     if (doFocus === undefined) doFocus = true;
     kbSheetOpen = true;
+    if (kbGuardTimer) { clearTimeout(kbGuardTimer); kbGuardTimer = null; }
     document.getElementById("plusTray").className = "plus-tray";
     var cw = document.getElementById("composerWrap");
-    if (cw) cw.style.paddingBottom = (kbHeightPx + 18) + "px";
-    var sc = document.getElementById("msgScroll");
-    if (sc) setTimeout(function () { sc.scrollTop = sc.scrollHeight; }, 35);
+    if (cw) cw.style.bottom = kbHeightPx + "px";
+    scrollChatToBottom();
     if (doFocus) {
-      setTimeout(function () { try { document.getElementById("msgInput").focus(); } catch (e) {} }, 20);
+      setTimeout(function () {
+        var inp = document.getElementById("msgInput");
+        try { if (inp) inp.focus(); } catch (e) {}
+      }, 20);
+      kbGuardTimer = setTimeout(function () {
+        kbGuardTimer = null;
+        var inp = document.getElementById("msgInput");
+        if (kbSheetOpen && inp && document.activeElement !== inp) {
+          closeKbSheet(false);
+        }
+      }, 320);
     }
   }
   function closeKbSheet(notifyHost) {
+    if (kbGuardTimer) { clearTimeout(kbGuardTimer); kbGuardTimer = null; }
     try { document.getElementById("msgInput").blur(); } catch (e) {}
+    var wasOpen = kbSheetOpen;
     kbSheetOpen = false;
     var cw = document.getElementById("composerWrap");
-    if (cw) cw.style.paddingBottom = "";
+    if (cw) cw.style.bottom = "0px";
     if (notifyHost && window.baize && window.baize.dismissIme) {
       window.baize.dismissIme();
     }
     syncComposerButton();
+    if (wasOpen && curView === "chat") scrollChatToBottom();
     if (pendingRefreshAfterKb) {
       pendingRefreshAfterKb = false;
       refreshOverview();
@@ -2145,6 +2271,7 @@
     if (row && row.getAttribute("data-tid")) openThread(row.getAttribute("data-tid"));
   });
   document.getElementById("msgScroll").addEventListener("click", function (e) {
+    if (Date.now() < chatSuppressClickUntil) return;
     var el = e.target && e.target.closest ? e.target.closest("[data-act]") : null;
     if (!el) return;
     var act = el.getAttribute("data-act") || "", path = el.getAttribute("data-path") || "", name = el.getAttribute("data-name") || "";
@@ -2218,6 +2345,7 @@
     if (kbSheetOpen) closeKbSheet(true);
     var tr = document.getElementById("plusTray");
     tr.className = tr.className.indexOf("open") >= 0 ? "plus-tray" : "plus-tray open";
+    scrollChatToBottom();
   });
   document.getElementById("ptPhoto").addEventListener("click", function () {
     document.getElementById("plusTray").className = "plus-tray"; pickTab = "photos";
@@ -2240,9 +2368,60 @@
   document.getElementById("ptInfo").addEventListener("click", function () { document.getElementById("plusTray").className = "plus-tray"; openChatInfoPage(); });
   document.getElementById("ptHome").addEventListener("click", function () { document.getElementById("plusTray").className = "plus-tray"; if (window.baize && window.baize.close) window.baize.close(); });
 
+  function _evClientY(e) {
+    if (e.touches && e.touches.length > 0) return e.touches[0].clientY;
+    if (e.changedTouches && e.changedTouches.length > 0) return e.changedTouches[0].clientY;
+    return typeof e.clientY === "number" ? e.clientY : 0;
+  }
+  function _startChatDrag(e) {
+    if (chatDragActive) return;
+    chatDragActive = true;
+    chatDragMoved = false;
+    chatDragStartY = _evClientY(e);
+    chatDragStartScroll = chatScrollY;
+  }
+  function _moveChatDrag(e) {
+    if (!chatDragActive) return;
+    var dy = _evClientY(e) - chatDragStartY;
+    if (Math.abs(dy) > 10) chatDragMoved = true;
+    if (chatDragMoved) applyChatScroll(chatDragStartScroll - dy);
+  }
+  function _endChatDrag() {
+    if (!chatDragActive) return;
+    if (chatDragMoved) chatSuppressClickUntil = Date.now() + 260;
+    chatDragActive = false;
+    chatDragMoved = false;
+  }
+  var msgScrollEl = document.getElementById("msgScroll");
+  msgScrollEl.addEventListener("pointerdown", _startChatDrag);
+  window.addEventListener("pointermove", _moveChatDrag);
+  window.addEventListener("pointerup", _endChatDrag);
+  window.addEventListener("pointercancel", _endChatDrag);
+  msgScrollEl.addEventListener("touchstart", _startChatDrag);
+  msgScrollEl.addEventListener("touchmove", _moveChatDrag);
+  msgScrollEl.addEventListener("touchend", _endChatDrag);
+  msgScrollEl.addEventListener("touchcancel", _endChatDrag);
+  msgScrollEl.addEventListener("mousedown", _startChatDrag);
+  window.addEventListener("mousemove", _moveChatDrag);
+  window.addEventListener("mouseup", _endChatDrag);
+
   document.getElementById("wxInputBox").addEventListener("click", function () { openKbSheet(true); });
-  document.getElementById("msgScroll").addEventListener("click", function () { if (kbSheetOpen) closeKbSheet(true); });
+  msgScrollEl.addEventListener("click", function () {
+    if (Date.now() < chatSuppressClickUntil) return;
+    if (kbSheetOpen) closeKbSheet(true);
+    var tr = document.getElementById("plusTray");
+    if (tr && tr.className.indexOf("open") >= 0) {
+      tr.className = "plus-tray";
+      scrollChatToBottom();
+    }
+  });
   document.getElementById("msgInput").addEventListener("focus", function () { if (!kbSheetOpen) openKbSheet(false); });
+  document.getElementById("msgInput").addEventListener("blur", function () {
+    setTimeout(function () {
+      var inp = document.getElementById("msgInput");
+      if (kbSheetOpen && inp && document.activeElement !== inp) closeKbSheet(false);
+    }, 60);
+  });
   document.getElementById("msgInput").addEventListener("input", syncComposerButton);
   document.getElementById("msgInput").addEventListener("keydown", function (e) {
     if (e.key === "Enter") submitComposer();
@@ -2280,7 +2459,7 @@
         if (curView === "chat") openKbSheet(false);
         return;
       }
-      if (type === "ime_dismissed") { if (kbSheetOpen) closeKbSheet(false); return; }
+      if (type === "ime_dismissed") { closeKbSheet(false); return; }
       if (type === "jianmu_updated") {
         var typingOpen = kbSheetOpen || curView === "info" || document.getElementById("modalQr").className.indexOf("open") >= 0;
         if (typingOpen) { pendingRefreshAfterKb = true; return; }
