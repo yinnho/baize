@@ -1132,6 +1132,7 @@ pub fn read_media_data_url(
     home: &Path,
     raw_path: &str,
     max_dim: Option<u32>,
+    crop_square: bool,
 ) -> Result<Value, String> {
     let target = resolve_jailed_file(home, raw_path, true, true, true)?;
     let md = fs::metadata(&target).map_err(|e| format!("读取元数据失败：{e}"))?;
@@ -1140,15 +1141,23 @@ pub fn read_media_data_url(
     }
     let orig_bytes = fs::read(&target).map_err(|e| format!("读取图片失败：{e}"))?;
     let cap_dim = max_dim.filter(|&d| d >= 64).unwrap_or(960).clamp(120, 1440);
-    // Re-encode large images into fast, lightweight JPEGs fitting `cap_dim` so V8 never stalls
-    // past its 50ms synchronous decode budget when rendering multi-photo chats or galleries.
-    let (bytes, mime) = if orig_bytes.len() > 24 * 1024 {
-        let q = if cap_dim <= 520 { 76 } else { 84 };
-        match aginx_img::encode_jpeg_thumb(&orig_bytes, cap_dim, cap_dim, q) {
-            Some(thumb) if !thumb.is_empty() && thumb.len() < orig_bytes.len() => {
-                (thumb, "image/jpeg")
+    // For fullscreen viewer requests (cap_dim >= 960, non-square), fit into the 1080x1800
+    // portrait display box so 3:4 phone photos keep full 1080px screen width instead of
+    // shrinking to 710x946 inside a 1080x1080 square box.
+    let (max_w, max_h) = if crop_square {
+        (cap_dim, cap_dim)
+    } else if cap_dim >= 960 {
+        (cap_dim.min(1080), 1800)
+    } else {
+        (cap_dim, cap_dim)
+    };
+    let (bytes, mime, img_w, img_h) = if crop_square || orig_bytes.len() > 24 * 1024 {
+        let q = if cap_dim <= 520 { 78 } else { 85 };
+        match aginx_img::encode_jpeg_thumb_sized(&orig_bytes, max_w, max_h, q, crop_square) {
+            Some(t) if !t.bytes.is_empty() && (crop_square || t.bytes.len() <= orig_bytes.len()) => {
+                (t.bytes, "image/jpeg", t.w, t.h)
             }
-            _ => {
+            Some(t) => {
                 let ext = jianmu::detect_image_ext(&orig_bytes);
                 let m = match ext {
                     "png" => "image/png",
@@ -1156,10 +1165,23 @@ pub fn read_media_data_url(
                     "gif" => "image/gif",
                     _ => "image/jpeg",
                 };
-                (orig_bytes, m)
+                (orig_bytes, m, t.w, t.h)
+            }
+            None => {
+                let ext = jianmu::detect_image_ext(&orig_bytes);
+                let m = match ext {
+                    "png" => "image/png",
+                    "webp" => "image/webp",
+                    "gif" => "image/gif",
+                    _ => "image/jpeg",
+                };
+                (orig_bytes, m, 0, 0)
             }
         }
     } else {
+        let (dw, dh) = aginx_img::decode_scaled(&orig_bytes, 4096, 4096)
+            .map(|b| (b.w, b.h))
+            .unwrap_or((0, 0));
         let ext = jianmu::detect_image_ext(&orig_bytes);
         let m = match ext {
             "png" => "image/png",
@@ -1167,7 +1189,7 @@ pub fn read_media_data_url(
             "gif" => "image/gif",
             _ => "image/jpeg",
         };
-        (orig_bytes, m)
+        (orig_bytes, m, dw, dh)
     };
     let b64 = jianmu::base64_encode(&bytes);
     let name = target
@@ -1179,6 +1201,8 @@ pub fn read_media_data_url(
         "path": target.to_string_lossy(),
         "mime": mime,
         "size": bytes.len(),
+        "width": img_w,
+        "height": img_h,
         "data_url": format!("data:{mime};base64,{b64}"),
     }))
 }
@@ -1191,12 +1215,14 @@ pub fn preview_file(home: &Path, raw_path: &str) -> Result<Value, String> {
         .unwrap_or_default();
     let size = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
     if is_image_filename(&name) {
-        let img = read_media_data_url(home, raw_path, Some(1080))?;
+        let img = read_media_data_url(home, raw_path, Some(1080), false)?;
         return Ok(json!({
             "kind": "image",
             "name": name,
             "path": target.to_string_lossy(),
             "size": size,
+            "width": img["width"],
+            "height": img["height"],
             "data_url": img["data_url"],
         }));
     }
@@ -1444,13 +1470,16 @@ pub fn camera_capture(home: &Path) -> Result<Value, String> {
         }
     };
     let (saved_path, filename) = jianmu::save_system_photo(home, "cam", &bytes)?;
-    // Keep full-resolution JPEG untouched on disk; send a fast display-sized preview back to UI
-    // so V8 stays well inside its synchronous decode budget even for highly detailed daylight shots.
-    let ui_bytes = if bytes.len() > 160 * 1024 {
-        aginx_img::encode_jpeg_thumb(&bytes, 1080, 1080, 86).unwrap_or_else(|| bytes.clone())
-    } else {
-        bytes.clone()
+    // Keep 100% untouched full-resolution q92 JPEG on disk; emit a crisp portrait-screen
+    // preview (<= 1080x1600, q82) + tiny 160x160 square thumbnail so V8 stays well inside
+    // its synchronous decode budget when opening the post-capture review sheet.
+    let (ui_bytes, ui_w, ui_h) = match aginx_img::encode_jpeg_thumb_sized(&bytes, 1080, 1600, 82, false) {
+        Some(t) if !t.bytes.is_empty() => (t.bytes, t.w, t.h),
+        _ => (bytes.clone(), 1080, 1440),
     };
+    let thumb_url = aginx_img::encode_jpeg_thumb_sized(&bytes, 160, 160, 76, true)
+        .map(|t| format!("data:image/jpeg;base64,{}", jianmu::base64_encode(&t.bytes)))
+        .unwrap_or_default();
     let b64 = jianmu::base64_encode(&ui_bytes);
     Ok(json!({
         "ok": true,
@@ -1458,7 +1487,10 @@ pub fn camera_capture(home: &Path) -> Result<Value, String> {
         "name": filename,
         "path": saved_path.to_string_lossy(),
         "size": bytes.len(),
+        "width": ui_w,
+        "height": ui_h,
         "data_url": format!("data:image/jpeg;base64,{b64}"),
+        "thumb_data_url": thumb_url,
     }))
 }
 
@@ -1553,7 +1585,7 @@ mod tests {
         let prev = preview_file(&h, &file.to_string_lossy()).unwrap();
         assert_eq!(prev["kind"], "text");
         assert_eq!(prev["category"], "credential");
-        let img = read_media_data_url(&h, &chat_img.to_string_lossy(), Some(480)).unwrap();
+        let img = read_media_data_url(&h, &chat_img.to_string_lossy(), Some(480), false).unwrap();
         assert!(img["data_url"].as_str().unwrap().starts_with("data:image/png;base64,"));
 
         // Positive: explicit Save-As exports chat media to /home/photos & /home/files

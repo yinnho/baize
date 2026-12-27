@@ -75,33 +75,94 @@ pub fn decode_scaled(bytes: &[u8], max_w: u32, max_h: u32) -> Option<Bitmap> {
     Some(Bitmap { w, h, pix })
 }
 
-/// Fast NEON DCT-scaled decode + JPEG thumbnail re-encode fitting inside `max_w`×`max_h`.
-/// Shrinks 300KB+ retina screenshots to ~15–25KB thumbnails so V8 UI layers paint in <5ms
-/// without hitting synchronous decode watchdogs.
-pub fn encode_jpeg_thumb(bytes: &[u8], max_w: u32, max_h: u32, quality: i32) -> Option<Vec<u8>> {
-    let mut bm = decode_scaled(bytes, max_w.max(32), max_h.max(32))?;
-    if bm.w > max_w || bm.h > max_h {
-        let sx = max_w as f32 / bm.w as f32;
-        let sy = max_h as f32 / bm.h as f32;
+/// Re-encoded JPEG thumbnail with its exact pixel dimensions.
+pub struct EncodedThumb {
+    pub bytes: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+}
+
+fn bilinear_sample_xrgb(src: &[u32], sw: u32, sh: u32, fx: f32, fy: f32) -> u32 {
+    let x0 = (fx.floor() as i32).clamp(0, sw as i32 - 1) as u32;
+    let y0 = (fy.floor() as i32).clamp(0, sh as i32 - 1) as u32;
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+    let p00 = src[(y0 * sw + x0) as usize];
+    let p10 = src[(y0 * sw + x1) as usize];
+    let p01 = src[(y1 * sw + x0) as usize];
+    let p11 = src[(y1 * sw + x1) as usize];
+    let interp = |shift: u32| -> u32 {
+        let c00 = ((p00 >> shift) & 0xFF) as f32;
+        let c10 = ((p10 >> shift) & 0xFF) as f32;
+        let c01 = ((p01 >> shift) & 0xFF) as f32;
+        let c11 = ((p11 >> shift) & 0xFF) as f32;
+        let top = c00 + (c10 - c00) * wx;
+        let bot = c01 + (c11 - c01) * wx;
+        (top + (bot - top) * wy + 0.5).clamp(0.0, 255.0) as u32
+    };
+    0xFF00_0000 | (interp(16) << 16) | (interp(8) << 8) | interp(0)
+}
+
+/// Fast NEON DCT-scaled decode + bilinear resize (+ optional center 1:1 square crop)
+/// into a crisp JPEG fitting `max_w`×`max_h`, returning bytes and exact dimensions.
+pub fn encode_jpeg_thumb_sized(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    quality: i32,
+    crop_square: bool,
+) -> Option<EncodedThumb> {
+    let mw = max_w.max(32);
+    let mh = max_h.max(32);
+    // Give libjpeg-turbo 2x headroom so DCT k/8 scaling never undershoots the target box
+    // (e.g. 1136x1514 fitting 1080x1800 decodes at 1/1 -> bilinear to exact 1080x1439
+    // instead of stepping down to 5/8 = 710x946).
+    let bm = decode_scaled(bytes, mw.saturating_mul(2), mh.saturating_mul(2))?;
+    let (crop_x0, crop_y0, crop_w, crop_h) = if crop_square {
+        let side = bm.w.min(bm.h);
+        ((bm.w - side) / 2, (bm.h - side) / 2, side, side)
+    } else {
+        (0, 0, bm.w, bm.h)
+    };
+    let (nw, nh) = if crop_square {
+        let side = mw.min(mh).min(crop_w).max(1);
+        (side, side)
+    } else if crop_w > mw || crop_h > mh {
+        let sx = mw as f32 / crop_w as f32;
+        let sy = mh as f32 / crop_h as f32;
         let scale = sx.min(sy).min(1.0);
-        let nw = ((bm.w as f32 * scale).round() as u32).max(1);
-        let nh = ((bm.h as f32 * scale).round() as u32).max(1);
+        (
+            ((crop_w as f32 * scale).round() as u32).max(1),
+            ((crop_h as f32 * scale).round() as u32).max(1),
+        )
+    } else {
+        (crop_w, crop_h)
+    };
+
+    let resized: Vec<u32> = if !crop_square && nw == bm.w && nh == bm.h {
+        bm.pix
+    } else {
         let mut dst = Vec::with_capacity(nw as usize * nh as usize);
+        let x_ratio = crop_w as f32 / nw as f32;
+        let y_ratio = crop_h as f32 / nh as f32;
         for y in 0..nh {
-            let src_y = ((y as u64 * bm.h as u64) / nh as u64).min(bm.h as u64 - 1) as usize;
+            let fy = crop_y0 as f32 + (y as f32 + 0.5) * y_ratio - 0.5;
             for x in 0..nw {
-                let src_x = ((x as u64 * bm.w as u64) / nw as u64).min(bm.w as u64 - 1) as usize;
-                dst.push(bm.pix[src_y * bm.w as usize + src_x]);
+                let fx = crop_x0 as f32 + (x as f32 + 0.5) * x_ratio - 0.5;
+                dst.push(bilinear_sample_xrgb(&bm.pix, bm.w, bm.h, fx, fy));
             }
         }
-        bm = Bitmap { w: nw, h: nh, pix: dst };
-    }
+        dst
+    };
+
     let mut out_len: c_ulong = 0;
     let p = unsafe {
         aginx_img_encode_jpeg(
-            bm.pix.as_ptr(),
-            bm.w,
-            bm.h,
+            resized.as_ptr(),
+            nw,
+            nh,
             quality.clamp(30, 95),
             &mut out_len,
         )
@@ -111,7 +172,18 @@ pub fn encode_jpeg_thumb(bytes: &[u8], max_w: u32, max_h: u32, quality: i32) -> 
     }
     let out = unsafe { std::slice::from_raw_parts(p, out_len as usize) }.to_vec();
     unsafe { free(p.cast()) };
-    Some(out)
+    Some(EncodedThumb {
+        bytes: out,
+        w: nw,
+        h: nh,
+    })
+}
+
+/// Fast NEON DCT-scaled decode + JPEG thumbnail re-encode fitting inside `max_w`×`max_h`.
+/// Shrinks 300KB+ retina screenshots to ~15–25KB thumbnails so V8 UI layers paint in <5ms
+/// without hitting synchronous decode watchdogs.
+pub fn encode_jpeg_thumb(bytes: &[u8], max_w: u32, max_h: u32, quality: i32) -> Option<Vec<u8>> {
+    encode_jpeg_thumb_sized(bytes, max_w, max_h, quality, false).map(|t| t.bytes)
 }
 
 /// PNG 路径（纯 Rust png crate）：全尺寸解码 → 与 JPEG 路同合同（不超箱、
@@ -278,5 +350,19 @@ mod tests {
         assert!(thumb.starts_with(&[0xFF, 0xD8]));
         let decoded = decode_scaled(&thumb, 64, 64).expect("decode thumb");
         assert!(decoded.w <= 32 && decoded.h <= 32);
+    }
+
+    #[test]
+    fn encode_jpeg_thumb_sized_square_crops_and_preserves_aspect() {
+        // FIX is 64x48 (4:3 landscape). Square crop -> exact 32x32!
+        let sq = encode_jpeg_thumb_sized(&FIX[..], 32, 32, 80, true).expect("sq thumb");
+        assert_eq!((sq.w, sq.h), (32, 32));
+        let dec_sq = decode_scaled(&sq.bytes, 64, 64).expect("decode sq");
+        assert_eq!((dec_sq.w, dec_sq.h), (32, 32));
+
+        // Portrait 120x160 PNG fitting 100x160 box preserves exact 3:4 aspect (100x133)
+        let png = encode_png(120, 160, &vec![0x80; 120 * 160 * 4]);
+        let fit = encode_jpeg_thumb_sized(&png, 100, 160, 82, false).expect("fit thumb");
+        assert_eq!((fit.w, fit.h), (100, 133));
     }
 }

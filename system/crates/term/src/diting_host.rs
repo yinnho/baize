@@ -86,7 +86,7 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     cameraStop: function(){ return h.call("camera_stop", {}); },
     photosList: function(){ return h.call("photos_list", {}); },
     filesList: function(){ return h.call("files_list", {}); },
-    mediaRead: function(path, maxDim){ return h.call("media_read", { path: String(path || ""), max_dim: Number(maxDim || 0) }); },
+    mediaRead: function(path, maxDim, cropSquare){ return h.call("media_read", { path: String(path || ""), max_dim: Number(maxDim || 0), crop: Boolean(cropSquare) }); },
     filePreview: function(path){ return h.call("file_preview", { path: String(path || "") }); },
     fileDelete: function(path){ return h.call("file_delete", { path: String(path || "") }); }
   };
@@ -1354,7 +1354,12 @@ impl DitingHost {
                             .and_then(|v| v.as_u64())
                             .filter(|&d| d > 0)
                             .map(|d| d as u32);
-                        match crate::jianmu_host::read_media_data_url(home_dir, p, max_dim) {
+                        let crop = call
+                            .params
+                            .get("crop")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        match crate::jianmu_host::read_media_data_url(home_dir, p, max_dim, crop) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }
