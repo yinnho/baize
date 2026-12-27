@@ -1284,6 +1284,46 @@ static void test_fold(void)
     }
 }
 
+static void test_tenengrad(void)
+{
+    enum { TW = 64, TH = 64, TSTR = (TW / 4) * 5 };
+    uint8_t flat[TH * TSTR];
+    uint8_t sharp[TH * TSTR];
+    uint8_t blur[TH * TSTR];
+    memset(flat, 0, sizeof flat);
+    memset(sharp, 0, sizeof sharp);
+    memset(blur, 0, sizeof blur);
+
+    /* Negative: uniform high-chroma Bayer field (R=50, G=200, B=60) where old
+     * raw |p[x]-p[x-1]| scored ~145 must score exact 0.0 under 2x2-quad luma! */
+    for (uint32_t y = 0; y < TH; y++) {
+        for (uint32_t x = 0; x < TW; x++) {
+            uint8_t v = ((y & 1) == 0 && (x & 1) == 0) ? 50
+                      : ((y & 1) == 1 && (x & 1) == 1) ? 60 : 200;
+            flat[y * TSTR + (x >> 2) * 5 + (x & 3)] = v;
+
+            /* Sharp vertical edge at x = 32 */
+            int bright = (x >= 32) ? 2 : 1;
+            int sv = (v * bright) / 2;
+            sharp[y * TSTR + (x >> 2) * 5 + (x & 3)] = (uint8_t)sv;
+
+            /* Defocused ramp across x = 20..44 */
+            double t = ((double)x - 20.0) / 24.0;
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+            double bv = (double)v * (0.5 + 0.5 * t);
+            blur[y * TSTR + (x >> 2) * 5 + (x & 3)] = (uint8_t)(bv + 0.5);
+        }
+    }
+    double sf = cp_raw10_tenengrad(flat, TW, TH, TSTR, 0.5, 0.5, 0.25, 0.25);
+    double ss = cp_raw10_tenengrad(sharp, TW, TH, TSTR, 0.5, 0.5, 0.25, 0.25);
+    double sb = cp_raw10_tenengrad(blur, TW, TH, TSTR, 0.5, 0.5, 0.25, 0.25);
+    double s_off = cp_raw10_tenengrad(sharp, TW, TH, TSTR, 0.15, 0.5, 0.12, 0.25);
+    CHECK(sf == 0.0, "tenengrad: flat high-chroma Bayer scores exact 0");
+    CHECK(ss > 10.0 && ss > sb * 5.0, "tenengrad: sharp edge decisively beats blurred ramp (>5x, analytical ~6x)");
+    CHECK(s_off == 0.0, "tenengrad: ROI outside edge scores 0");
+}
+
 int main(void)
 {
     test_luts();
@@ -1301,10 +1341,11 @@ int main(void)
     test_look();
     test_box();
     test_fold();
+    test_tenengrad();
     if (fails) {
         printf("campix_test: %d FAIL\n", fails);
         return 1;
     }
-    printf("campix_test: PASS (luts/extract/wb/debayer-rot-scale/crop/ccm/clip/ct-ccm/bayes/smooth/rot-split-blocked/tone/nr/look/box/fold)\n");
+    printf("campix_test: PASS (luts/extract/wb/debayer-rot-scale/crop/ccm/clip/ct-ccm/bayes/smooth/rot-split-blocked/tone/nr/look/box/fold/tenengrad)\n");
     return 0;
 }

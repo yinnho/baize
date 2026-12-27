@@ -3804,9 +3804,13 @@ static int g_ois_fd = -1;      /* teardown closes it (state + cam_vaf ref) */
 #define AF_SCAN_SKIP 2
 #define AF_SCAN_MEAS 1
 #define AF_SCAN_NCOARSE 12
-#define AF_SCAN_NFINE 7
+#define AF_SCAN_NFINE 9
 /* phase 3 stability gate: rung unchanged this many frames. */
 #define AF_AEC_STABLE 6
+static const char *g_af_roi_path;  /* --af-roi <path>: optional tap-to-focus normalized screen "nx ny" */
+static int g_af_roi_on;            /* 1 = use tapped ROI, 0 = default center 50% */
+static double g_af_roi_cx = 0.5;   /* sensor-space ROI center X in [0,1] */
+static double g_af_roi_cy = 0.5;   /* sensor-space ROI center Y in [0,1] */
 struct af_scan_st {
     int phase;      /* 3=aec-wait 1=coarse 2=fine 0=done/idle */
     int step;       /* index within the phase */
@@ -3815,6 +3819,7 @@ struct af_scan_st {
     int nacc;
     double best;    /* best step mean seen */
     int best_code;  /* its 0xF01A code */
+    int coarse_peak;/* frozen coarse peak code used to anchor the fine window */
     double base;    /* coarse step-0 mean (drift sanity line) */
     int last_rung;  /* aec rung one frame back (phase 3 stability watch) */
     int stable;     /* consecutive frames holding that rung */
@@ -5011,6 +5016,29 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
         /* #227 --af-scan + CAF + SIGUSR1 tap-to-refocus (slot 0 only) */
         if (g_af_scan && g_af_act_fd >= 0 && g_af_retrigger) {
             g_af_retrigger = 0;
+            g_af_roi_on = 0;
+            if (g_af_roi_path) {
+                FILE *rf = fopen(g_af_roi_path, "r");
+                if (rf) {
+                    double nx = 0.5, ny = 0.5;
+                    if (fscanf(rf, "%lf %lf", &nx, &ny) == 2 &&
+                        nx >= 0.0 && nx <= 1.0 && ny >= 0.0 && ny <= 1.0) {
+                        /* Map portrait screen (nx, ny) -> sensor (sx, sy) per g_rot */
+                        if (g_rot == 90) {
+                            g_af_roi_cx = ny;
+                            g_af_roi_cy = 1.0 - nx;
+                        } else if (g_rot == 270) {
+                            g_af_roi_cx = 1.0 - ny;
+                            g_af_roi_cy = nx;
+                        } else {
+                            g_af_roi_cx = nx;
+                            g_af_roi_cy = ny;
+                        }
+                        g_af_roi_on = 1;
+                    }
+                    fclose(rf);
+                }
+            }
             if (af_scan_move(g_af_act_session, g_af_act_hdl, video_fd, 0) == 0) {
                 g_afs.phase = 1;
                 g_afs.step = 0;
@@ -5022,7 +5050,11 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                 g_afs.base = 0.0;
                 g_afs.caf_drift = 0;
                 af_state_write("scan\n");
-                printf("af: tap-to-focus triggered\n");
+                if (g_af_roi_on)
+                    printf("af: tap-to-focus triggered (sensor roi %.2f,%.2f)\n",
+                           g_af_roi_cx, g_af_roi_cy);
+                else
+                    printf("af: tap-to-focus triggered (center)\n");
             }
         }
         if (g_af_scan && g_af_act_fd >= 0 && g_afs.phase == 3) {
@@ -5039,6 +5071,7 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                 printf("af: scan start (aec rung %d yavg %.1f, held %d frames)\n",
                        aec.rung, aec.last_y, g_afs.fr);
                 af_state_write("scan\n");
+                (void)af_scan_move(g_af_act_session, g_af_act_hdl, video_fd, 0);
                 g_afs.phase = 1;
                 g_afs.step = 0;
                 g_afs.fr = 0;
@@ -5049,15 +5082,16 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
             }
         } else if (g_af_scan && g_af_act_fd >= 0 && g_afs.phase) {
             double s = frame_sharp(pix_map[slot], width, height, stride);
+            int skip = (g_afs.step == 0) ? (AF_SCAN_SKIP + 1) : AF_SCAN_SKIP;
             g_afs.fr++;
-            if (g_afs.fr > AF_SCAN_SKIP && g_afs.fr <= AF_SCAN_SKIP + AF_SCAN_MEAS) {
+            if (g_afs.fr > skip && g_afs.fr <= skip + AF_SCAN_MEAS) {
                 g_afs.acc += s;
                 g_afs.nacc++;
             }
-            if (g_afs.fr == AF_SCAN_SKIP + AF_SCAN_MEAS) {
+            if (g_afs.fr == skip + AF_SCAN_MEAS) {
                 double v = g_afs.acc / (g_afs.nacc ? g_afs.nacc : 1);
                 int code = af_scan_code(g_afs.phase, g_afs.step,
-                                        g_afs.best_code);
+                                        g_afs.coarse_peak);
                 if (!g_quiet)
                     printf("af: scan %s step %2d code=0x%03x sharp=%.2f%s\n",
                            g_afs.phase == 1 ? "coarse" : "fine  ", g_afs.step,
@@ -5073,16 +5107,17 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                 g_afs.acc = 0.0;
                 g_afs.nacc = 0;
                 if (g_afs.phase == 1 && g_afs.step >= AF_SCAN_NCOARSE) {
+                    g_afs.coarse_peak = g_afs.best_code;
                     g_afs.phase = 2;
                     g_afs.step = 0;
                     if (!g_quiet)
                         printf("af: scan coarse peak 0x%03x (%.2f) — fine pass\n",
-                               g_afs.best_code, g_afs.best);
+                               g_afs.coarse_peak, g_afs.best);
                     if (af_scan_move(g_af_act_session, g_af_act_hdl,
                                      video_fd,
                                      (uint16_t)af_scan_code(g_afs.phase,
                                                             g_afs.step,
-                                                            g_afs.best_code)) != 0) {
+                                                            g_afs.coarse_peak)) != 0) {
                         fprintf(stderr, "af: scan move failed — scan aborted\n");
                         af_state_write("fail\n");
                         g_afs.phase = 0;
@@ -5114,19 +5149,19 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                                         video_fd,
                                         (uint16_t)af_scan_code(g_afs.phase,
                                                               g_afs.step,
-                                                              g_afs.best_code)) != 0) {
+                                                              g_afs.coarse_peak)) != 0) {
                     fprintf(stderr, "af: scan move failed — scan aborted\n");
                     af_state_write("fail\n");
                     g_afs.phase = 0;
                 }
             }
         } else if (g_af_scan && g_af_act_fd >= 0 && g_afs.phase == 0 && g_forever) {
-            /* CAF: monitor scene sharpness/brightness every 4 frames and
+            /* CAF: monitor scene Tenengrad sharpness/brightness every 4 frames and
              * automatically re-focus when aimed at a new subject/distance */
             if ((++g_afs.caf_ticks & 3) == 0 && (!g_aec || aec.last_y >= 4.0)) {
                 double cs = frame_sharp(pix_map[slot], width, height, stride);
-                int s_drop = g_afs.lock_sharp > 0.5 &&
-                             (cs < g_afs.lock_sharp * 0.68 || cs > g_afs.lock_sharp * 1.65);
+                int s_drop = g_afs.lock_sharp > 1.0 &&
+                             (cs < g_afs.lock_sharp * 0.55 || cs > g_afs.lock_sharp * 2.0);
                 int y_jump = fabs(aec.last_y - g_afs.lock_y) >
                              (g_afs.lock_y * 0.45 + 10.0);
                 if (s_drop || y_jump) {
@@ -5134,18 +5169,15 @@ static int run_stream(int slot, const char *out_path, int wait_ms,
                     if (g_afs.caf_drift >= 5) {
                         printf("af: CAF scene shift (sharp %.2f->%.2f, y %.1f->%.1f) — refocusing\n",
                                g_afs.lock_sharp, cs, g_afs.lock_y, aec.last_y);
-                        if (af_scan_move(g_af_act_session, g_af_act_hdl, video_fd, 0) == 0) {
-                            g_afs.phase = 3;
-                            g_afs.fr = g_af_hold;
-                            g_afs.stable = 0;
-                            g_afs.last_rung = aec.rung;
-                            g_afs.best = 0.0;
-                            g_afs.best_code = 0;
-                            g_afs.caf_drift = 0;
-                            af_state_write("scan\n");
-                        } else {
-                            g_afs.caf_drift = 0;
-                        }
+                        g_af_roi_on = 0;
+                        g_afs.phase = 3;
+                        g_afs.fr = g_af_hold;
+                        g_afs.stable = 0;
+                        g_afs.last_rung = aec.rung;
+                        g_afs.best = 0.0;
+                        g_afs.best_code = 0;
+                        g_afs.caf_drift = 0;
+                        af_state_write("scan\n");
                     }
                 } else {
                     g_afs.caf_drift = 0;
@@ -6062,50 +6094,24 @@ static int af_scan_code(int phase, int step, int peak)
         int c = step * 92;
         return c > 0x3ff ? 0x3ff : c;
     }
-    int lo = peak - 36;
+    int lo = peak - 48;
     if (lo < 0) lo = 0;
-    if (lo > 0x3ff - 72) lo = 0x3ff - 72;
+    if (lo > 0x3ff - 96) lo = 0x3ff - 96;
     int c = lo + step * 12;
     if (c > 0x3ff) c = 0x3ff;
     return c;
 }
 
-/* center-crop mean |gradient| (x+y pooled) on the RAW10-packed frame —
- * pixel bytes only: byte i of each 5-byte group IS pixel i's bits[9:2]
- * (raw2jpg's receipt), the 5th byte is carry padding. Walking all 5 as a
- * pixel stream diluted the metric ~5:1 and graded a 22% focus swing as
- * ~1%. Same center-50% geometry as the host python A/B metric (2016x1420
- * -> cols 504..1512, rows 355..1065), so numbers compare across tools */
+/* Bayer-phase-invariant 2x2-quad Sobel Tenengrad focus metric (see campix.h).
+ * Uses a 32%x32% ROI centered on the tapped point when tap-to-focus is active,
+ * or the center 50% crop for initial AF and automatic CAF. */
 static double frame_sharp(const uint8_t *map, uint32_t w, uint32_t h,
                           uint32_t stride)
 {
-    if (!map || w < 8 || h < 8 || stride < w / 4 * 5)
-        return 0.0;
-    uint32_t x0 = w / 4, x1 = w - w / 4, y0 = h / 4, y1 = h - h / 4;
-    uint32_t cw = x1 - x0;
-    uint8_t row[2][2048];        /* compact pixel rows; cw <= 2016 here */
-    if (cw > 2048)
-        return 0.0;
-    double acc = 0.0;
-    uint64_t n = 0;
-    int cur = 0;
-    for (uint32_t y = y0; y < y1; y++) {
-        const uint8_t *src = map + (size_t)y * stride;
-        uint8_t *dst = row[cur];
-        for (uint32_t x = x0; x < x1; x++)
-            dst[x - x0] = src[(x >> 2) * 5 + (x & 3)];
-        if (y > y0) {
-            const uint8_t *p = row[cur ^ 1];
-            for (uint32_t x = 1; x < cw; x++) {
-                int gx = p[x] - p[x - 1];
-                int gy = dst[x] - p[x];
-                acc += (double)(gx < 0 ? -gx : gx) + (double)(gy < 0 ? -gy : gy);
-                n++;
-            }
-        }
-        cur ^= 1;
-    }
-    return n ? acc / (double)n : 0.0;
+    if (g_af_roi_on)
+        return cp_raw10_tenengrad(map, w, h, stride,
+                                  g_af_roi_cx, g_af_roi_cy, 0.16, 0.16);
+    return cp_raw10_tenengrad(map, w, h, stride, 0.5, 0.5, 0.25, 0.25);
 }
 
 /* #227 --ois: drive the cam_ois subdev through its vendor INIT — the
@@ -6612,6 +6618,8 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--af-scan") == 0)
             af_scan = 1;   /* #227: contrast AF sweep (in-stream, ring) */
+        else if (strcmp(argv[i], "--af-roi") == 0 && i + 1 < argc)
+            g_af_roi_path = argv[++i];
         else if (strcmp(argv[i], "--sweep") == 0)
             sweep = 1;
         else {

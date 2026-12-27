@@ -1728,4 +1728,74 @@ static inline void cp_fold_rows(const struct cp_fold *F, const uint8_t *g,
     free(stage);
 }
 
+/* Bayer-phase-invariant 2x2-quad monochrome Sobel Tenengrad focus metric on a
+ * RAW10-packed buffer (byte i of each 5-byte group is pixel i's bits[9:2]).
+ * Adjacent raw Bayer pixels belong to different color channels (R vs G, G vs B),
+ * so raw |p[x]-p[x-1]| measures WB chroma (~95 units indoors) rather than focus
+ * sharpness and can even dip at optical focus. Summing each 2x2 quad (1R+2G+1B)
+ * cancels Bayer chroma to exact 0 on flat fields regardless of Bayer phase and
+ * halves shot noise; squared 3x3 Sobel (gx^2 + gy^2) yields a crisp bell-curve
+ * peak at true optical focus.
+ * cx, cy in [0,1] = sensor-space ROI center; half_w, half_h = ROI half-extent. */
+static inline double cp_raw10_tenengrad(const uint8_t *map, uint32_t w, uint32_t h,
+                                        uint32_t stride,
+                                        double cx, double cy,
+                                        double half_w, double half_h)
+{
+    if (!map || w < 16 || h < 16 || stride < (w / 4) * 5)
+        return 0.0;
+    if (cx < 0.1) cx = 0.1; else if (cx > 0.9) cx = 0.9;
+    if (cy < 0.1) cy = 0.1; else if (cy > 0.9) cy = 0.9;
+    if (half_w < 0.08) half_w = 0.08; else if (half_w > 0.45) half_w = 0.45;
+    if (half_h < 0.08) half_h = 0.08; else if (half_h > 0.45) half_h = 0.45;
+
+    int ix0 = (int)((cx - half_w) * (double)w);
+    int ix1 = (int)((cx + half_w) * (double)w);
+    int iy0 = (int)((cy - half_h) * (double)h);
+    int iy1 = (int)((cy + half_h) * (double)h);
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > (int)w) ix1 = (int)w;
+    if (iy1 > (int)h) iy1 = (int)h;
+    uint32_t x0 = (uint32_t)(ix0 & ~1);
+    uint32_t x1 = (uint32_t)(ix1 & ~1);
+    uint32_t y0 = (uint32_t)(iy0 & ~1);
+    uint32_t y1 = (uint32_t)(iy1 & ~1);
+    if (x1 <= x0 + 6 || y1 <= y0 + 6)
+        return 0.0;
+    uint32_t qw = (x1 - x0) >> 1;
+    uint32_t qh = (y1 - y0) >> 1;
+    if (qw > 1024)
+        qw = 1024;
+    uint16_t qrow[3][1024];
+    double acc = 0.0;
+    uint64_t n = 0;
+    for (uint32_t qy = 0; qy < qh; qy++) {
+        uint32_t sy = y0 + (qy << 1);
+        const uint8_t *s0 = map + (size_t)sy * stride;
+        const uint8_t *s1 = map + (size_t)(sy + 1) * stride;
+        uint16_t *dst = qrow[qy % 3];
+        for (uint32_t qx = 0; qx < qw; qx++) {
+            uint32_t sx = x0 + (qx << 1);
+            size_t o0 = (size_t)(sx >> 2) * 5u + (sx & 3u);
+            dst[qx] = (uint16_t)s0[o0] + (uint16_t)s0[o0 + 1]
+                    + (uint16_t)s1[o0] + (uint16_t)s1[o0 + 1];
+        }
+        if (qy >= 2) {
+            const uint16_t *r0 = qrow[(qy - 2) % 3];
+            const uint16_t *r1 = qrow[(qy - 1) % 3];
+            const uint16_t *r2 = qrow[qy % 3];
+            for (uint32_t qx = 1; qx + 1 < qw; qx++) {
+                int gx = (int)r0[qx + 1] + 2 * (int)r1[qx + 1] + (int)r2[qx + 1]
+                       - (int)r0[qx - 1] - 2 * (int)r1[qx - 1] - (int)r2[qx - 1];
+                int gy = (int)r2[qx - 1] + 2 * (int)r2[qx] + (int)r2[qx + 1]
+                       - (int)r0[qx - 1] - 2 * (int)r0[qx] - (int)r0[qx + 1];
+                acc += (double)gx * (double)gx + (double)gy * (double)gy;
+                n++;
+            }
+        }
+    }
+    return n ? (acc / (double)n) / 1000.0 : 0.0;
+}
+
 #endif /* CAMPIX_H */

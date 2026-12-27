@@ -77,7 +77,11 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     scanQr: function(){ return h.call("scan_install", {}); },
     cameraStart: function(lens){ return h.call("camera_start", { lens: String(lens || "rear") }); },
     cameraFrame: function(sinceMs){ return h.call("camera_frame", { since_ms: Number(sinceMs || 0) }); },
-    cameraFocus: function(){ return h.call("camera_focus", {}); },
+    cameraFocus: function(x, y){
+      var p = {};
+      if (typeof x === "number" && typeof y === "number") { p.x = x; p.y = y; }
+      return h.call("camera_focus", p);
+    },
     cameraCapture: function(){ return h.call("camera_capture", {}); },
     cameraStop: function(){ return h.call("camera_stop", {}); },
     photosList: function(){ return h.call("photos_list", {}); },
@@ -1299,7 +1303,9 @@ impl DitingHost {
                         let _ = self.send_host_reply(&call.session, &call.id, true, v);
                     }
                     "camera_focus" => {
-                        match crate::jianmu_host::camera_focus() {
+                        let nx = call.params.get("x").and_then(|v| v.as_f64());
+                        let ny = call.params.get("y").and_then(|v| v.as_f64());
+                        match crate::jianmu_host::camera_focus(nx, ny) {
                             Ok(v) => {
                                 let _ = self.send_host_reply(&call.session, &call.id, true, v);
                             }

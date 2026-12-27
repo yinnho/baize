@@ -28,6 +28,7 @@ pub const JIANMU_QR_STATE_PATH: &str = "/run/aginx-channels/login.json";
 pub const CAMERA_PREVIEW_JPG: &str = "/run/aginx-camera/preview.jpg";
 pub const CAMERA_CAPTURE_JPG: &str = "/run/aginx-camera/capture.jpg";
 pub const CAMERA_AF_STATE: &str = "/run/aginx-camera/af.state";
+pub const CAMERA_AF_ROI: &str = "/run/aginx-camera/af.roi";
 pub const CAMERA_LOG_PATH: &str = "/run/aginx-camera/cam.log";
 const MAX_MEDIA_READ_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
@@ -1255,6 +1256,7 @@ pub fn camera_stop() {
     let _ = fs::remove_file(CAMERA_PREVIEW_JPG);
     let _ = fs::remove_file(CAMERA_CAPTURE_JPG);
     let _ = fs::remove_file(CAMERA_AF_STATE);
+    let _ = fs::remove_file(CAMERA_AF_ROI);
 }
 
 /// Build the per-lens argv for `/usr/bin/aginx-cam-shot` in the built-in Camera app.
@@ -1286,6 +1288,8 @@ pub(crate) fn camera_spawn_args(lens: &str) -> (&'static str, Vec<&'static str>)
                 "6",
                 "--af-state",
                 CAMERA_AF_STATE,
+                "--af-roi",
+                CAMERA_AF_ROI,
             ]);
         }
     }
@@ -1343,7 +1347,17 @@ pub fn camera_start(lens: &str) -> Result<Value, String> {
 }
 
 /// Trigger instant tap-to-focus (`SIGUSR1`) on the active camera process (rear main AF).
-pub fn camera_focus() -> Result<Value, String> {
+/// Optional `(nx, ny)` in `[0..1]` writes a normalized portrait screen ROI to `CAMERA_AF_ROI`.
+pub fn camera_focus(nx: Option<f64>, ny: Option<f64>) -> Result<Value, String> {
+    if let (Some(x), Some(y)) = (nx, ny) {
+        if x.is_finite() && y.is_finite() {
+            let cx = x.clamp(0.1, 0.9);
+            let cy = y.clamp(0.1, 0.9);
+            let _ = fs::write(CAMERA_AF_ROI, format!("{cx:.3} {cy:.3}\n"));
+        }
+    } else {
+        let _ = fs::remove_file(CAMERA_AF_ROI);
+    }
     if let Ok(guard) = CAMERA_CHILD.lock() {
         if let Some(child) = guard.as_ref() {
             let pid = child.id() as i32;
