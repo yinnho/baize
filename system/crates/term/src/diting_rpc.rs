@@ -107,7 +107,7 @@ impl DitingHost {
         if m.starts_with("dy_") {
             return self.rpc_dy(call, home_dir);
         }
-        if matches!(m, "flow_snapshot" | "research_toggle") {
+        if m == "flow_snapshot" || m.starts_with("research_") {
             return self.rpc_flow(call, home_dir);
         }
         self.rpc_shell_and_apps(
@@ -780,6 +780,7 @@ impl DitingHost {
     }
 
     fn rpc_flow(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        let home = home_dir.to_path_buf();
         match call.method.as_str() {
             "flow_snapshot" => {
                 let flow = call
@@ -787,8 +788,13 @@ impl DitingHost {
                     .get("flow")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
-                    .trim();
-                let allowed = call.session == "home" || call.session == format!("app-{flow}");
+                    .trim()
+                    .to_string();
+                let allowed = call.session == "home"
+                    || call.session == format!("app-{flow}")
+                    || crate::research_host::resolve_project(&flow)
+                        .map(|s| crate::research_host::is_session_allowed(&call.session, s, false))
+                        .unwrap_or(false);
                 if !allowed {
                     let _ = self.send_host_reply(
                         &call.session,
@@ -798,8 +804,81 @@ impl DitingHost {
                     );
                     return NOOP;
                 }
-                let res = flow_snapshot(home_dir, flow);
-                self.reply_result(&call, res);
+                self.spawn_async_reply(&call, move || flow_snapshot(&home, &flow));
+                NOOP
+            }
+            "research_snapshot" => {
+                let name = call
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let query = call
+                    .params
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let Some(spec) = crate::research_host::resolve_project(&name) else {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!(format!("未知研究项目: {name}")),
+                    );
+                    return NOOP;
+                };
+                if !crate::research_host::is_session_allowed(&call.session, spec, false) {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：跨小程序禁止读取其他研究项目数据"),
+                    );
+                    return NOOP;
+                }
+                self.spawn_async_reply(&call, move || {
+                    crate::research_host::research_snapshot(&home, &name, &query)
+                });
+                NOOP
+            }
+            "research_archive" => {
+                let name = call
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let id = call
+                    .params
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let Some(spec) = crate::research_host::resolve_project(&name) else {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!(format!("未知研究项目: {name}")),
+                    );
+                    return NOOP;
+                };
+                if !crate::research_host::is_session_allowed(&call.session, spec, true) {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅对应研究小程序可查阅全文档案"),
+                    );
+                    return NOOP;
+                }
+                self.spawn_async_reply(&call, move || {
+                    crate::research_host::research_archive_detail(&home, &name, id)
+                });
                 NOOP
             }
             "research_toggle" => {
@@ -814,7 +893,16 @@ impl DitingHost {
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if call.session != format!("app-{name}") {
+                let Some(spec) = crate::research_host::resolve_project(name) else {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!(format!("未知研究项目: {name}")),
+                    );
+                    return NOOP;
+                };
+                if !crate::research_host::is_session_allowed(&call.session, spec, true) {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -826,6 +914,75 @@ impl DitingHost {
                 let res = toggle_research(home_dir, name, enabled);
                 self.reply_result(&call, res);
                 (true, None, false, false)
+            }
+            "research_add_question" => {
+                let name = call
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let question = call
+                    .params
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let Some(spec) = crate::research_host::resolve_project(&name) else {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!(format!("未知研究项目: {name}")),
+                    );
+                    return NOOP;
+                };
+                if !crate::research_host::is_session_allowed(&call.session, spec, true) {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅对应研究小程序可添加课题"),
+                    );
+                    return NOOP;
+                }
+                self.spawn_async_reply(&call, move || {
+                    crate::research_host::research_add_question(&home, &name, &question)
+                });
+                NOOP
+            }
+            "research_run_once" => {
+                let name = call
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let Some(spec) = crate::research_host::resolve_project(&name) else {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!(format!("未知研究项目: {name}")),
+                    );
+                    return NOOP;
+                };
+                if !crate::research_host::is_session_allowed(&call.session, spec, true) {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅对应研究小程序可手动启动单轮研究"),
+                    );
+                    return NOOP;
+                }
+                self.spawn_async_reply(&call, move || {
+                    crate::research_host::research_run_once(&home, &name)
+                });
+                NOOP
             }
             _ => NOOP,
         }

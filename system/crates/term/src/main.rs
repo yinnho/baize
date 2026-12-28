@@ -44,6 +44,7 @@ mod phone_ui;
 mod pinyin;
 mod pty;
 mod recorder;
+mod research_host;
 mod safe_shell;
 mod term;
 mod ui_config;

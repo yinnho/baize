@@ -339,11 +339,14 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
             "files" => 3,
             "morning-report" => 4,
             "duanju" => 5,
-            "grok" => 6,
-            "claude" => 7,
-            "codex" => 8,
-            "terminal" => 9,
-            _ => 12,
+            "taishigong" => 6,
+            "shenhua" => 7,
+            "bencao" => 8,
+            "grok" => 9,
+            "claude" => 10,
+            "codex" => 11,
+            "terminal" => 12,
+            _ => 14,
         }
     };
     rows.sort_by(|a, b| {
@@ -390,68 +393,19 @@ pub fn flow_snapshot(home_dir: &Path, flow_id: &str) -> Result<Value, String> {
                 .collect();
             Ok(json!({ "flow": "morning-report", "reports": reports }))
         }
-        "duanju" => {
-            let dir = home_dir.join("research/duanju");
-            let active = dir.join("program.md").is_file();
-            let paused = dir.join("program.md.off").is_file();
-            let assets_count = std::fs::read_dir(dir.join("assets"))
-                .map(|rd| rd.flatten().count())
-                .unwrap_or(0);
-            let db_mb = std::fs::metadata(dir.join("duanju.db"))
-                .map(|m| m.len() / (1024 * 1024))
-                .unwrap_or(0);
-            let log_raw = std::fs::read_to_string(home_dir.join("research/logs/duanju.log"))
-                .unwrap_or_default();
-            let tail: Vec<&str> = log_raw
-                .lines()
-                .rev()
-                .take(24)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            let program_excerpt: String = std::fs::read_to_string(if active {
-                dir.join("program.md")
+        other => {
+            if crate::research_host::resolve_project(other).is_some() {
+                crate::research_host::research_snapshot(home_dir, other, "")
             } else {
-                dir.join("program.md.off")
-            })
-            .unwrap_or_default()
-            .chars()
-            .take(1200)
-            .collect();
-            Ok(json!({
-                "flow": "duanju",
-                "running": active,
-                "paused": !active && paused,
-                "assets_count": assets_count,
-                "db_mb": db_mb,
-                "recent_log": tail.join("\n"),
-                "program_excerpt": program_excerpt,
-            }))
+                Err(format!("未知 Flow: {other}"))
+            }
         }
-        other => Err(format!("未知 Flow: {other}")),
     }
 }
 
 /// Safely pause or resume a `/home/research/<name>/` loop by renaming `program.md` <-> `program.md.off`.
 pub fn toggle_research(home_dir: &Path, name: &str, enabled: bool) -> Result<Value, String> {
-    if !is_valid_app_id(name) {
-        return Err("非法研究名".into());
-    }
-    let dir = home_dir.join("research").join(name);
-    if !dir.is_dir() {
-        return Err(format!("未找到研究目录: {name}"));
-    }
-    let on_p = dir.join("program.md");
-    let off_p = dir.join("program.md.off");
-    if enabled {
-        if !on_p.is_file() && off_p.is_file() {
-            std::fs::rename(&off_p, &on_p).map_err(|e| format!("启用失败: {e}"))?;
-        }
-    } else if on_p.is_file() {
-        std::fs::rename(&on_p, &off_p).map_err(|e| format!("停用失败: {e}"))?;
-    }
-    Ok(json!({ "ok": true, "name": name, "running": on_p.is_file() }))
+    crate::research_host::research_toggle(home_dir, name, enabled)
 }
 
 /// Strictly jailed uninstall: ONLY deletes `<home_dir>/ui/apps/<id>` after verifying canonical
