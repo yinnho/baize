@@ -49,6 +49,10 @@ pub fn gzh_auth(home: &Path, params: &Value) -> Result<Value, String> {
     } else {
         PublishPolicy::parse(&pol_raw).ok_or_else(|| format!("无效发布策略：{pol_raw}"))?
     };
+    let proxy = match params.get("proxy").and_then(|v| v.as_str()) {
+        Some(v) => v.trim().to_string(),
+        None => "relay".to_string(),
+    };
     let req = AuthRequest {
         appid: pstr("appid"),
         secret: pstr("secret"),
@@ -61,7 +65,7 @@ pub fn gzh_auth(home: &Path, params: &Value) -> Result<Value, String> {
         author: pstr("author"),
         theme_color: pstr("theme_color"),
         persona: pstr("persona"),
-        proxy: pstr("proxy"),
+        proxy,
         publish_policy,
         skip_verify: params
             .get("skip_verify")
@@ -235,6 +239,7 @@ mod tests {
         .unwrap();
         assert_eq!(res["account"]["appid"], "wx1111222233334444");
         assert_eq!(res["account"]["publish_policy"], "draft_only");
+        assert_eq!(res["account"]["proxy"], "relay");
 
         let ov = gzh_overview(&dir);
         let dumped = serde_json::to_string(&ov).unwrap();
@@ -249,6 +254,8 @@ mod tests {
 
         let px = gzh_set_proxy(&dir, "AginxOS", "socks5h://127.0.0.1:8800").unwrap();
         assert_eq!(px["proxy"], "socks5h://127.0.0.1:8800");
+        let px_rel = gzh_set_proxy(&dir, "AginxOS", "relay").unwrap();
+        assert_eq!(px_rel["proxy"], "relay");
         assert!(gzh_set_proxy(&dir, "AginxOS", "ftp://bad:1").is_err());
 
         gzh_remove(&dir, "AginxOS").unwrap();

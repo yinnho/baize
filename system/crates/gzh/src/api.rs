@@ -8,19 +8,158 @@
 //! - `draft/delete` (NOT `del`)
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::http::{https_get, https_post_json, https_post_multipart_file};
+use crate::http::{
+    https_get, https_get_with_headers, https_post_json_with_headers,
+    https_post_multipart_file_with_headers,
+};
 use crate::store::{
     clear_cached_token, load_cached_token, load_secret, save_cached_token, GzhAccount,
 };
 
 const WX_HOST: &str = "api.weixin.qq.com";
+const DEFAULT_RELAY_DOMAIN: &str = "relay.aginx.net";
+const DEFAULT_RELAY_CONFIG_PATH: &str = "/etc/aginx/config.toml";
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct AgxConfigFile {
+    relay: Option<RelaySection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RelaySection {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    device_secret: String,
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    server: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelayConfig {
+    pub id: String,
+    pub device_secret: String,
+    pub domain: String,
+}
+
+fn relay_config_path() -> PathBuf {
+    if let Ok(p) = std::env::var("BAIZE_RELAY_CONFIG")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    PathBuf::from(DEFAULT_RELAY_CONFIG_PATH)
+}
+
+pub fn load_relay_config(domain_override: Option<&str>) -> Result<RelayConfig> {
+    let cfg_path = relay_config_path();
+    let raw = fs::read_to_string(&cfg_path).with_context(|| {
+        format!(
+            "读取中继器配置失败（{}）：请确认设备已配对 aginx-relay",
+            cfg_path.display()
+        )
+    })?;
+    let parsed: AgxConfigFile = toml::from_str(&raw)
+        .with_context(|| format!("解析 {} 失败", cfg_path.display()))?;
+    let sec = parsed
+        .relay
+        .ok_or_else(|| anyhow!("{} 缺少 [relay] 配置段", cfg_path.display()))?;
+    let id = sec.id.trim().to_string();
+    let device_secret = sec.device_secret.trim().to_string();
+    if id.is_empty() || device_secret.is_empty() {
+        bail!("{} 的 [relay] 缺少 id 或 device_secret", cfg_path.display());
+    }
+    let domain = domain_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let d = sec.domain.trim();
+            if !d.is_empty() {
+                return Some(d.to_string());
+            }
+            let s = sec.server.trim();
+            if !s.is_empty() {
+                let host = s
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !host.is_empty() {
+                    return Some(host.to_string());
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| DEFAULT_RELAY_DOMAIN.to_string());
+    Ok(RelayConfig {
+        id,
+        device_secret,
+        domain,
+    })
+}
+
+struct WxRoute {
+    host: String,
+    path_prefix: &'static str,
+    headers: Vec<(&'static str, String)>,
+    transport_proxy: String,
+}
+
+impl WxRoute {
+    fn full_path(&self, cgi_path: &str) -> String {
+        format!("{}{}", self.path_prefix, cgi_path)
+    }
+
+    fn header_refs(&self) -> Vec<(&str, &str)> {
+        self.headers.iter().map(|(k, v)| (*k, v.as_str())).collect()
+    }
+}
+
+fn resolve_wx_route(proxy: &str) -> Result<WxRoute> {
+    let p = proxy.trim();
+    if p.eq_ignore_ascii_case("relay") || p.eq_ignore_ascii_case("86quan") {
+        let cfg = load_relay_config(None)?;
+        return Ok(WxRoute {
+            host: cfg.domain,
+            path_prefix: "/wxapi",
+            headers: vec![
+                ("X-Baize-Device-Id", cfg.id),
+                ("X-Baize-Device-Secret", cfg.device_secret),
+            ],
+            transport_proxy: String::new(),
+        });
+    }
+    if let Some(domain) = p.strip_prefix("relay://") {
+        let cfg = load_relay_config(Some(domain.trim().trim_end_matches('/')))?;
+        return Ok(WxRoute {
+            host: cfg.domain,
+            path_prefix: "/wxapi",
+            headers: vec![
+                ("X-Baize-Device-Id", cfg.id),
+                ("X-Baize-Device-Secret", cfg.device_secret),
+            ],
+            transport_proxy: String::new(),
+        });
+    }
+    Ok(WxRoute {
+        host: WX_HOST.to_string(),
+        path_prefix: "",
+        headers: Vec::new(),
+        transport_proxy: p.to_string(),
+    })
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MaterialItem {
@@ -78,7 +217,7 @@ pub fn format_wechat_err(api: &str, code: i64, msg: &str) -> String {
                 .nth(1)
                 .unwrap_or("当前出口 IP");
             format!(
-                "微信 IP 白名单拦截 (40164)：出口 IP `{ip_hint}` 未加入该公众号白名单。请到 mp.weixin.qq.com「设置与开发→基本配置→IP 白名单」添加 `{ip_hint}`，或为该公众号绑定固定 IP 代理。"
+                "微信 IP 白名单拦截 (40164)：出口 IP `{ip_hint}` 未加入该公众号白名单。建议将该号切为「中继固定 IP（relay）」，并在 mp.weixin.qq.com「设置与开发→基本配置→IP 白名单」添加固定 IP `{ip_hint}`。"
             )
         }
         40013 => format!("公众号 AppID 无效 (40013)：请核对 mp.weixin.qq.com 基本配置中的 AppID ({msg})"),
@@ -139,8 +278,16 @@ pub fn fetch_stable_token(
         "secret": secret,
         "force_refresh": force_refresh,
     });
-    let resp = https_post_json(WX_HOST, "/cgi-bin/stable_token", &payload, &acc.proxy)
-        .context("请求微信 stable_token 失败")?;
+    let route = resolve_wx_route(&acc.proxy)?;
+    let hdrs = route.header_refs();
+    let resp = https_post_json_with_headers(
+        &route.host,
+        &route.full_path("/cgi-bin/stable_token"),
+        &hdrs,
+        &payload,
+        &route.transport_proxy,
+    )
+    .context("请求微信 stable_token 失败")?;
     let val = parse_wx_json("stable_token", resp.status, &resp.text())?;
     let token = val
         .get("access_token")
@@ -165,17 +312,20 @@ fn wx_post_json_authed(
     endpoint: &str,
     payload: &Value,
 ) -> Result<Value> {
+    let route = resolve_wx_route(&acc.proxy)?;
+    let hdrs = route.header_refs();
     let (token, _) = fetch_stable_token(home, acc, None, false)?;
-    let path = format!("{endpoint}?access_token={token}");
-    let resp = https_post_json(WX_HOST, &path, payload, &acc.proxy)?;
+    let path = route.full_path(&format!("{endpoint}?access_token={token}"));
+    let resp = https_post_json_with_headers(&route.host, &path, &hdrs, payload, &route.transport_proxy)?;
     let text = resp.text();
     if let Ok(val) = serde_json::from_str::<Value>(&text)
         && errcode_of(&val) == Some(40001)
     {
         clear_cached_token(home, &acc.id);
         let (fresh, _) = fetch_stable_token(home, acc, None, true)?;
-        let path2 = format!("{endpoint}?access_token={fresh}");
-        let resp2 = https_post_json(WX_HOST, &path2, payload, &acc.proxy)?;
+        let path2 = route.full_path(&format!("{endpoint}?access_token={fresh}"));
+        let resp2 =
+            https_post_json_with_headers(&route.host, &path2, &hdrs, payload, &route.transport_proxy)?;
         return parse_wx_json(endpoint, resp2.status, &resp2.text());
     }
     parse_wx_json(endpoint, resp.status, &text)
@@ -226,24 +376,40 @@ pub fn upload_permanent_image(
     file_path: &str,
 ) -> Result<(String, String)> {
     let (fname, mime, bytes) = read_image_file(file_path)?;
+    let route = resolve_wx_route(&acc.proxy)?;
+    let hdrs = route.header_refs();
     let (token, _) = fetch_stable_token(home, acc, None, false)?;
-    let path = format!("/cgi-bin/material/add_material?access_token={token}&type=image");
-    let resp = https_post_multipart_file(WX_HOST, &path, "media", &fname, mime, &bytes, &acc.proxy)?;
+    let path = route.full_path(&format!(
+        "/cgi-bin/material/add_material?access_token={token}&type=image"
+    ));
+    let resp = https_post_multipart_file_with_headers(
+        &route.host,
+        &path,
+        &hdrs,
+        "media",
+        &fname,
+        mime,
+        &bytes,
+        &route.transport_proxy,
+    )?;
     let text = resp.text();
     let val = if let Ok(v) = serde_json::from_str::<Value>(&text)
         && errcode_of(&v) == Some(40001)
     {
         clear_cached_token(home, &acc.id);
         let (fresh, _) = fetch_stable_token(home, acc, None, true)?;
-        let path2 = format!("/cgi-bin/material/add_material?access_token={fresh}&type=image");
-        let resp2 = https_post_multipart_file(
-            WX_HOST,
+        let path2 = route.full_path(&format!(
+            "/cgi-bin/material/add_material?access_token={fresh}&type=image"
+        ));
+        let resp2 = https_post_multipart_file_with_headers(
+            &route.host,
             &path2,
+            &hdrs,
             "media",
             &fname,
             mime,
             &bytes,
-            &acc.proxy,
+            &route.transport_proxy,
         )?;
         parse_wx_json("material/add_material", resp2.status, &resp2.text())?
     } else {
@@ -266,24 +432,36 @@ pub fn upload_permanent_image(
 /// Upload inline article image (`POST /cgi-bin/media/uploadimg`) returning `mmbiz` URL.
 pub fn upload_article_image(home: &Path, acc: &GzhAccount, file_path: &str) -> Result<String> {
     let (fname, mime, bytes) = read_image_file(file_path)?;
+    let route = resolve_wx_route(&acc.proxy)?;
+    let hdrs = route.header_refs();
     let (token, _) = fetch_stable_token(home, acc, None, false)?;
-    let path = format!("/cgi-bin/media/uploadimg?access_token={token}");
-    let resp = https_post_multipart_file(WX_HOST, &path, "media", &fname, mime, &bytes, &acc.proxy)?;
+    let path = route.full_path(&format!("/cgi-bin/media/uploadimg?access_token={token}"));
+    let resp = https_post_multipart_file_with_headers(
+        &route.host,
+        &path,
+        &hdrs,
+        "media",
+        &fname,
+        mime,
+        &bytes,
+        &route.transport_proxy,
+    )?;
     let text = resp.text();
     let val = if let Ok(v) = serde_json::from_str::<Value>(&text)
         && errcode_of(&v) == Some(40001)
     {
         clear_cached_token(home, &acc.id);
         let (fresh, _) = fetch_stable_token(home, acc, None, true)?;
-        let path2 = format!("/cgi-bin/media/uploadimg?access_token={fresh}");
-        let resp2 = https_post_multipart_file(
-            WX_HOST,
+        let path2 = route.full_path(&format!("/cgi-bin/media/uploadimg?access_token={fresh}"));
+        let resp2 = https_post_multipart_file_with_headers(
+            &route.host,
             &path2,
+            &hdrs,
             "media",
             &fname,
             mime,
             &bytes,
-            &acc.proxy,
+            &route.transport_proxy,
         )?;
         parse_wx_json("media/uploadimg", resp2.status, &resp2.text())?
     } else {
@@ -628,6 +806,43 @@ pub fn freepublish_batchget(
     Ok((total, out))
 }
 
+/// Probe the fixed egress IP of the paired `aginx-relay` server (`86quan` -> `relay.aginx.net`).
+pub fn detect_relay_egress_ip() -> Result<(String, String)> {
+    let cfg = load_relay_config(None)?;
+    let hdrs = [
+        ("X-Baize-Device-Id", cfg.id.as_str()),
+        ("X-Baize-Device-Secret", cfg.device_secret.as_str()),
+    ];
+    let resp = https_get_with_headers(&cfg.domain, "/wxapi/_egress_ip", &hdrs, "")
+        .with_context(|| format!("连接中继器 {} 失败", cfg.domain))?;
+    if resp.status != 200 {
+        bail!(
+            "中继器 {} 鉴权或接口返回 HTTP {}：{}",
+            cfg.domain,
+            resp.status,
+            resp.text().chars().take(120).collect::<String>()
+        );
+    }
+    let val: Value = serde_json::from_str(&resp.text())
+        .with_context(|| format!("中继器 {} 返回非 JSON", cfg.domain))?;
+    let ip = val
+        .get("ip")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let relay = val
+        .get("relay")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.domain)
+        .to_string();
+    if ip.is_empty() {
+        bail!("中继器 {} 未返回出口 IP", cfg.domain);
+    }
+    Ok((ip, relay))
+}
+
 /// Detect the current public egress IP (direct or via proxy) to make WeChat 40164 IP whitelist
 /// setup effortless from the Phone GZH Assistant UI.
 pub fn detect_egress_ip(proxy: &str) -> Result<String> {
@@ -646,4 +861,45 @@ pub fn detect_egress_ip(proxy: &str) -> Result<String> {
         }
     }
     bail!("无法探测公网出口 IP（请检查网络连接或代理配置）")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_route_uses_config_credentials_and_direct_skips_relay() {
+        let tmp = std::env::temp_dir().join(format!("baize-relay-cfg-{}.toml", std::process::id()));
+        fs::write(
+            &tmp,
+            "[relay]\nid = \"redfin\"\ndevice_secret = \"test_secret_0123456789\"\n",
+        )
+        .unwrap();
+        // Safety: test-only env var isolated to this unit test
+        unsafe { std::env::set_var("BAIZE_RELAY_CONFIG", &tmp) };
+
+        let r = resolve_wx_route("relay").unwrap();
+        assert_eq!(r.host, "relay.aginx.net");
+        assert_eq!(r.path_prefix, "/wxapi");
+        assert_eq!(r.full_path("/cgi-bin/stable_token"), "/wxapi/cgi-bin/stable_token");
+        assert_eq!(r.transport_proxy, "");
+        assert_eq!(r.headers.len(), 2);
+        assert_eq!(r.headers[0], ("X-Baize-Device-Id", "redfin".to_string()));
+        assert_eq!(
+            r.headers[1],
+            ("X-Baize-Device-Secret", "test_secret_0123456789".to_string())
+        );
+
+        let d = resolve_wx_route("").unwrap();
+        assert_eq!(d.host, "api.weixin.qq.com");
+        assert_eq!(d.path_prefix, "");
+        assert!(d.headers.is_empty());
+
+        // Negative: missing relay secret fails cleanly
+        fs::write(&tmp, "[relay]\nid = \"redfin\"\n").unwrap();
+        assert!(resolve_wx_route("relay").is_err());
+
+        unsafe { std::env::remove_var("BAIZE_RELAY_CONFIG") };
+        let _ = fs::remove_file(&tmp);
+    }
 }

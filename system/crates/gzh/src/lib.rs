@@ -16,10 +16,11 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 
 use crate::api::{
-    detect_egress_ip, draft_add_article, draft_add_newspic, draft_batchget, draft_delete,
-    draft_get, draft_update_cover, fetch_stable_token, freepublish_batchget, freepublish_get,
-    freepublish_submit, list_image_materials, upload_article_image, upload_permanent_image,
-    DraftDetail, DraftSummary, MaterialItem, PublishStatusInfo, PublishedSummary,
+    detect_egress_ip, detect_relay_egress_ip, draft_add_article, draft_add_newspic, draft_batchget,
+    draft_delete, draft_get, draft_update_cover, fetch_stable_token, freepublish_batchget,
+    freepublish_get, freepublish_submit, list_image_materials, upload_article_image,
+    upload_permanent_image, DraftDetail, DraftSummary, MaterialItem, PublishStatusInfo,
+    PublishedSummary,
 };
 use crate::format::{markdown_to_wechat_html, replace_image_placeholders};
 use crate::http::validate_proxy_url;
@@ -454,9 +455,22 @@ pub fn reject_publish_request(home: &Path, req_id: &str) -> Result<PublishReques
 }
 
 pub fn check_egress_ips() -> serde_json::Value {
-    let direct_ip = detect_egress_ip("").unwrap_or_default();
-    let proxy_ip = detect_egress_ip("socks5h://127.0.0.1:8800").unwrap_or_default();
+    let t_relay = std::thread::spawn(detect_relay_egress_ip);
+    let t_direct = std::thread::spawn(|| detect_egress_ip(""));
+    let t_proxy = std::thread::spawn(|| detect_egress_ip("socks5h://127.0.0.1:8800"));
+
+    let (relay_ip, relay_domain, relay_error) = match t_relay.join() {
+        Ok(Ok((ip, dom))) => (ip, dom, String::new()),
+        Ok(Err(e)) => (String::new(), "relay.aginx.net".to_string(), e.to_string()),
+        Err(_) => (String::new(), "relay.aginx.net".to_string(), "中继探测线程异常".to_string()),
+    };
+    let direct_ip = t_direct.join().ok().and_then(|r| r.ok()).unwrap_or_default();
+    let proxy_ip = t_proxy.join().ok().and_then(|r| r.ok()).unwrap_or_default();
+
     serde_json::json!({
+        "relay_ip": relay_ip,
+        "relay_domain": relay_domain,
+        "relay_error": relay_error,
         "direct_ip": direct_ip,
         "proxy_8800_ip": proxy_ip,
     })

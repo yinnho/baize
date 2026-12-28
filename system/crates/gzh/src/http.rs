@@ -72,8 +72,23 @@ pub fn validate_proxy_url(raw: &str) -> Result<String> {
     if s.is_empty() || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("direct") {
         return Ok(String::new());
     }
+    if s.eq_ignore_ascii_case("relay") || s.eq_ignore_ascii_case("86quan") {
+        return Ok("relay".to_string());
+    }
+    if let Some(domain) = s.strip_prefix("relay://") {
+        let host = domain.trim().trim_end_matches('/');
+        if host.is_empty()
+            || host.len() > 128
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            bail!("无效中继器域名：{s}");
+        }
+        return Ok(format!("relay://{host}"));
+    }
     if parse_proxy_url(s).is_none() {
-        bail!("无效代理地址：{s}（支持 socks5h://host:port、http://host:port 或 direct）");
+        bail!("无效代理地址：{s}（支持 relay、socks5h://host:port、http://host:port 或 direct）");
     }
     Ok(s.to_string())
 }
@@ -270,11 +285,12 @@ fn read_http_response<R: Read>(stream: R) -> Result<HttpResponse> {
     Ok(HttpResponse { status, body })
 }
 
-pub fn https_request(
+pub fn https_request_with_headers(
     method: &str,
     host: &str,
     path_and_query: &str,
     content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body: &[u8],
     proxy: &str,
 ) -> Result<HttpResponse> {
@@ -286,6 +302,10 @@ pub fn https_request(
          Accept: application/json, text/plain, */*\r\n\
          Connection: close\r\n"
     );
+    for (k, v) in extra_headers {
+        let clean_v = v.replace(['\r', '\n'], "");
+        head.push_str(&format!("{k}: {clean_v}\r\n"));
+    }
     if let Some(ct) = content_type {
         head.push_str(&format!("Content-Type: {ct}\r\n"));
     }
@@ -301,8 +321,28 @@ pub fn https_request(
     read_http_response(tls)
 }
 
+pub fn https_request(
+    method: &str,
+    host: &str,
+    path_and_query: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+    proxy: &str,
+) -> Result<HttpResponse> {
+    https_request_with_headers(method, host, path_and_query, content_type, &[], body, proxy)
+}
+
 pub fn https_get(host: &str, path_and_query: &str, proxy: &str) -> Result<HttpResponse> {
     https_request("GET", host, path_and_query, None, &[], proxy)
+}
+
+pub fn https_get_with_headers(
+    host: &str,
+    path_and_query: &str,
+    extra_headers: &[(&str, &str)],
+    proxy: &str,
+) -> Result<HttpResponse> {
+    https_request_with_headers("GET", host, path_and_query, None, extra_headers, &[], proxy)
 }
 
 /// POST raw UTF-8 JSON bytes (`serde_json::to_vec` keeps Chinese UTF-8 unescaped — critical for
@@ -313,21 +353,34 @@ pub fn https_post_json(
     payload: &serde_json::Value,
     proxy: &str,
 ) -> Result<HttpResponse> {
+    https_post_json_with_headers(host, path_and_query, &[], payload, proxy)
+}
+
+pub fn https_post_json_with_headers(
+    host: &str,
+    path_and_query: &str,
+    extra_headers: &[(&str, &str)],
+    payload: &serde_json::Value,
+    proxy: &str,
+) -> Result<HttpResponse> {
     let bytes = serde_json::to_vec(payload)?;
-    https_request(
+    https_request_with_headers(
         "POST",
         host,
         path_and_query,
         Some("application/json; charset=utf-8"),
+        extra_headers,
         &bytes,
         proxy,
     )
 }
 
 /// POST `multipart/form-data` with a single file field (`field_name`, e.g. `"media"`).
-pub fn https_post_multipart_file(
+#[allow(clippy::too_many_arguments)]
+pub fn https_post_multipart_file_with_headers(
     host: &str,
     path_and_query: &str,
+    extra_headers: &[(&str, &str)],
     field_name: &str,
     filename: &str,
     mime_type: &str,
@@ -352,7 +405,15 @@ pub fn https_post_multipart_file(
     body.extend_from_slice(file_bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let ct = format!("multipart/form-data; boundary={boundary}");
-    https_request("POST", host, path_and_query, Some(&ct), &body, proxy)
+    https_request_with_headers(
+        "POST",
+        host,
+        path_and_query,
+        Some(&ct),
+        extra_headers,
+        &body,
+        proxy,
+    )
 }
 
 #[cfg(test)]
@@ -373,6 +434,13 @@ mod tests {
         assert_eq!(resp2.text(), "1.2.3.4\r\n!");
 
         assert_eq!(validate_proxy_url("direct").unwrap(), "");
+        assert_eq!(validate_proxy_url("relay").unwrap(), "relay");
+        assert_eq!(validate_proxy_url("86quan").unwrap(), "relay");
+        assert_eq!(
+            validate_proxy_url("relay://relay.aginx.net").unwrap(),
+            "relay://relay.aginx.net"
+        );
+        assert!(validate_proxy_url("relay://bad host!").is_err());
         assert_eq!(
             validate_proxy_url("socks5h://127.0.0.1:8800").unwrap(),
             "socks5h://127.0.0.1:8800"

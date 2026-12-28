@@ -287,7 +287,7 @@
   var bindVerified = false;
   var bindColor = "#07c160";
   var bindPolicy = "draft_only";
-  var bindProxy = "";
+  var bindProxy = "relay";
   var secretVisible = false;
   var bindBusy = false;
 
@@ -322,6 +322,19 @@
     if (p === "auto") return "pill amber";
     if (p === "confirm") return "pill blue";
     return "pill";
+  }
+  function isRelayProxy(p) {
+    return p === "relay" || String(p || "").indexOf("relay://") === 0;
+  }
+  function proxyLabel(p) {
+    if (isRelayProxy(p)) return "中继固定 IP";
+    if (!p) return "直连";
+    return "代理 8800";
+  }
+  function proxyPillClass(p) {
+    if (isRelayProxy(p)) return "pill";
+    if (!p) return "pill gray";
+    return "pill blue";
   }
   function fmtTime(ts) {
     if (!ts) return "";
@@ -462,7 +475,7 @@
             '<div class="acc-sub">' +
               '<span class="' + polClass(acc.publish_policy) + '">' + esc(polLabel(acc.publish_policy)) + '</span>' +
               '<span>' + esc(typeTag) + '</span>' +
-              (acc.proxy ? '<span class="pill blue">代理 8800</span>' : '') +
+              '<span class="' + proxyPillClass(acc.proxy) + '">' + esc(proxyLabel(acc.proxy)) + '</span>' +
             '</div>' +
           '</div>' +
         '</div>' +
@@ -618,11 +631,12 @@
     swatches.push('</div>');
 
     var ipHtml = egressLoading
-      ? '<div class="field-hint">正在探测本机与代理 8800 公网出口 IP…</div>'
+      ? '<div class="field-hint">正在探测中继固定 IP（86quan）与本机出口 IP…</div>'
       : (egressInfo
-          ? '<div><div class="field-hint">直连出口 IP（普通 Wi-Fi）：</div><div class="ip-val">' + esc(egressInfo.direct_ip || "未获取") + '</div></div>' +
-            '<div><div class="field-hint">本机代理 8800 固定出口 IP：</div><div class="ip-val">' + esc(egressInfo.proxy_8800_ip || "未启用") + '</div></div>'
-          : '<div class="field-hint">点右侧「查出口 IP」获取本机/固定代理 IP，填进微信后台 IP 白名单即可防 40164 拦截</div>');
+          ? '<div><div class="field-hint" style="color:#079a4b;font-weight:700">中继固定出口 IP（' + esc(egressInfo.relay_domain || "relay.aginx.net") + ' · 推荐填白名单）：</div>' +
+            '<div class="ip-val">' + esc(egressInfo.relay_ip || (egressInfo.relay_error ? ("不可用：" + egressInfo.relay_error) : "未获取")) + '</div></div>' +
+            (egressInfo.direct_ip ? '<div class="field-hint">本机当前 Wi-Fi IP（仅供参考，换网会变）：' + esc(egressInfo.direct_ip) + '</div>' : '')
+          : '<div class="field-hint">点右侧「查出口 IP」获取 86quan 中继固定 IP，填进微信后台 IP 白名单即可永久防 40164</div>');
 
     var pols = [
       { id: "draft_only", t: "仅落草稿箱（推荐）", d: "白泽写图文/小绿书只存草稿箱，由你人工在手机或微信后台发表" },
@@ -646,7 +660,7 @@
           '<div class="guide-hdr"><span>如何获取公众号 AppID & Secret</span><span>多号隔离</span></div>' +
           '<div class="guide-step">1. 浏览器登录 mp.weixin.qq.com →「设置与开发」→「基本配置」</div>' +
           '<div class="guide-step">2. 复制开发者 ID（AppID）与开发者密码（AppSecret）</div>' +
-          '<div class="guide-step">3. 将下方查到的出口 IP 填入「IP 白名单」并保存</div>' +
+          '<div class="guide-step">3. 将下方「中继固定 IP」填入「IP 白名单」并保存（换网不失效）</div>' +
         '</div>' +
         '<div class="ip-box">' +
           '<div class="row-between"><div style="font-size:32px;font-weight:700;color:#0b57d0">白名单出口 IP 自检</div>' +
@@ -686,9 +700,10 @@
         swatches.join("") +
 
         '<div class="field-lbl"><span>网络出口（防 40164 IP 变动）</span></div>' +
-        '<div class="btn-grid">' +
-          '<div class="btn-sec" style="height:82px;font-size:32px;' + (!bindProxy ? "background:#eefaf3;color:#079a4b;font-weight:700" : "") + '" data-bind-proxy="">直连</div>' +
-          '<div class="btn-sec" style="height:82px;font-size:32px;' + (bindProxy ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-bind-proxy="socks5h://127.0.0.1:8800">本机代理 8800</div>' +
+        '<div class="btn-grid-3">' +
+          '<div class="btn-sec" style="height:82px;font-size:30px;' + (isRelayProxy(bindProxy) ? "background:#eefaf3;color:#079a4b;font-weight:700" : "") + '" data-bind-proxy="relay">中继固定 IP</div>' +
+          '<div class="btn-sec" style="height:82px;font-size:30px;' + (!bindProxy ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-bind-proxy="">本机直连</div>' +
+          '<div class="btn-sec" style="height:82px;font-size:30px;' + (bindProxy && !isRelayProxy(bindProxy) ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-bind-proxy="socks5h://127.0.0.1:8800">代理 8800</div>' +
         '</div>' +
 
         '<div class="field-lbl"><span>白泽发布权限边界</span></div>' +
@@ -738,10 +753,11 @@
               '<div class="btn-sec" style="height:80px;font-size:30px;' + (a.publish_policy === "confirm" ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-set-pol="confirm" data-acc="' + esc(a.id) + '">需确认</div>' +
               '<div class="btn-sec" style="height:80px;font-size:30px;' + (a.publish_policy === "auto" ? "background:#fff7e6;color:#c77700;font-weight:700" : "") + '" data-set-pol="auto" data-acc="' + esc(a.id) + '">允许直发</div>' +
             '</div>' +
-            '<div class="field-lbl"><span>网络出口</span><span class="pill ' + (a.proxy ? 'blue' : '') + '">' + esc(a.proxy ? "代理 8800" : "直连") + '</span></div>' +
-            '<div class="btn-grid">' +
-              '<div class="btn-sec" style="height:80px;font-size:31px;' + (!a.proxy ? "background:#eefaf3;color:#079a4b;font-weight:700" : "") + '" data-set-proxy="direct" data-acc="' + esc(a.id) + '">直连</div>' +
-              '<div class="btn-sec" style="height:80px;font-size:31px;' + (a.proxy ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-set-proxy="socks5h://127.0.0.1:8800" data-acc="' + esc(a.id) + '">本机代理 8800</div>' +
+            '<div class="field-lbl"><span>网络出口</span><span class="' + proxyPillClass(a.proxy) + '">' + esc(proxyLabel(a.proxy)) + '</span></div>' +
+            '<div class="btn-grid-3">' +
+              '<div class="btn-sec" style="height:80px;font-size:29px;' + (isRelayProxy(a.proxy) ? "background:#eefaf3;color:#079a4b;font-weight:700" : "") + '" data-set-proxy="relay" data-acc="' + esc(a.id) + '">中继固定 IP</div>' +
+              '<div class="btn-sec" style="height:80px;font-size:29px;' + (!a.proxy ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-set-proxy="direct" data-acc="' + esc(a.id) + '">本机直连</div>' +
+              '<div class="btn-sec" style="height:80px;font-size:29px;' + (a.proxy && !isRelayProxy(a.proxy) ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-set-proxy="socks5h://127.0.0.1:8800" data-acc="' + esc(a.id) + '">代理 8800</div>' +
             '</div>' +
             '<div class="btn-grid">' +
               '<div class="btn-sec" data-verify-oa="' + esc(a.id) + '">校验 Token</div>' +
@@ -1058,7 +1074,7 @@
     if (prxEl && window.baize) {
       var paid = prxEl.getAttribute("data-acc"), pval = prxEl.getAttribute("data-set-proxy");
       window.baize.gzhSetProxy(paid, pval).then(function () {
-        toast(pval === "direct" ? "已切为直连" : "已绑定本机代理 8800");
+        toast(pval === "relay" ? "已切为中继固定 IP（86quan）" : (pval === "direct" ? "已切为本机直连" : "已切为本机代理 8800"));
         refreshOverview(false);
       }).catch(function (err) { toast("设置失败：" + err); });
       return;
