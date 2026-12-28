@@ -14,12 +14,12 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 
 use crate::imap::{fetch_inbox_headers, read_imap_message, search_inbox_headers, verify_imap, MailHeader};
-use crate::mime::{save_attachment_to_files, MailAttachmentMeta};
+use crate::mime::{load_outbound_attachments, save_attachment_to_files, MailAttachmentMeta};
 use crate::providers::{detect_provider_for_email, find_provider, AuthKind, SendPolicy};
-use crate::smtp::{send_smtp, verify_smtp};
+use crate::smtp::{send_smtp_with_options, verify_smtp};
 use crate::store::{
-    account_slug, create_draft, list_accounts, list_drafts, load_account, load_draft, load_secret,
-    normalize_auth_code, save_account, save_draft, MailAccount, MailDraft,
+    account_slug, create_draft_full, list_accounts, list_drafts, load_account, load_draft,
+    load_secret, normalize_auth_code, save_account, save_draft, MailAccount, MailDraft,
 };
 
 #[derive(Debug, Clone)]
@@ -69,7 +69,7 @@ pub enum SendOutcome {
         subject: String,
     },
     PendingConfirmation {
-        draft: MailDraft,
+        draft: Box<MailDraft>,
         message: String,
     },
 }
@@ -264,10 +264,26 @@ pub fn send_email(
     body: &str,
     from_agent: bool,
 ) -> Result<SendOutcome> {
+    send_email_full(home, account, to, cc, subject, body, "", &[], from_agent)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn send_email_full(
+    home: &Path,
+    account: &str,
+    to: &str,
+    cc: &str,
+    subject: &str,
+    body: &str,
+    in_reply_to: &str,
+    attachments: &[String],
+    from_agent: bool,
+) -> Result<SendOutcome> {
     let acc = load_account(home, account)?;
     if to.trim().is_empty() {
         bail!("收件人不能为空");
     }
+    let loaded_atts = load_outbound_attachments(attachments)?;
     if from_agent {
         match acc.send_policy {
             SendPolicy::ReadOnly => {
@@ -277,13 +293,23 @@ pub fn send_email(
                 );
             }
             SendPolicy::Confirm => {
-                let draft = create_draft(home, &acc, to, cc, subject, body, "白泽")?;
+                let draft = create_draft_full(
+                    home,
+                    &acc,
+                    to,
+                    cc,
+                    subject,
+                    body,
+                    in_reply_to,
+                    attachments,
+                    "白泽",
+                )?;
                 return Ok(SendOutcome::PendingConfirmation {
                     message: format!(
                         "已按安全策略生成待确认草稿（{}），请在手机「邮箱」应用顶部点「确认发送」后才会真正发出。",
                         draft.id
                     ),
-                    draft,
+                    draft: Box::new(draft),
                 });
             }
             SendPolicy::Auto => {}
@@ -291,7 +317,7 @@ pub fn send_email(
     }
 
     let secret = load_secret(home, &acc.id)?;
-    send_smtp(
+    send_smtp_with_options(
         &acc.smtp_host,
         acc.smtp_port,
         acc.smtp_starttls,
@@ -301,6 +327,8 @@ pub fn send_email(
         cc,
         subject,
         body,
+        in_reply_to,
+        &loaded_atts,
     )?;
     Ok(SendOutcome::Sent {
         account_id: acc.id,
@@ -318,7 +346,8 @@ pub fn approve_draft(home: &Path, draft_id: &str) -> Result<MailDraft> {
     }
     let acc = load_account(home, &draft.account_id)?;
     let secret = load_secret(home, &acc.id)?;
-    match send_smtp(
+    let loaded_atts = load_outbound_attachments(&draft.attachments)?;
+    match send_smtp_with_options(
         &acc.smtp_host,
         acc.smtp_port,
         acc.smtp_starttls,
@@ -328,6 +357,8 @@ pub fn approve_draft(home: &Path, draft_id: &str) -> Result<MailDraft> {
         &draft.cc,
         &draft.subject,
         &draft.body,
+        &draft.in_reply_to,
+        &loaded_atts,
     ) {
         Ok(()) => {
             draft.status = "sent".to_string();

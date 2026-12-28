@@ -89,7 +89,7 @@ pub fn mail_tool_definitions(ws: &Workspace) -> Vec<Value> {
         ),
         schema(
             "mail_send",
-            "Send an email or queue a pending confirmation draft depending on the account's permission policy (default: queues draft for owner approval in the Phone Mail app).",
+            "Send an email (with optional reply threading and file attachments) or queue a pending confirmation draft depending on the account's permission policy (default: queues draft for owner approval in the Phone Mail app).",
             json!({
                 "type": "object",
                 "properties": {
@@ -97,6 +97,12 @@ pub fn mail_tool_definitions(ws: &Workspace) -> Vec<Value> {
                     "subject": { "type": "string", "description": "Email subject" },
                     "body": { "type": "string", "description": "Plain-text email body" },
                     "cc": { "type": "string", "description": "Optional CC recipient email address(es)" },
+                    "in_reply_to": { "type": "string", "description": "Optional Message-ID of the email being replied to" },
+                    "attachments": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of local file paths under /home/ to attach (e.g. refund screenshots)"
+                    },
                     "account": { "type": "string", "description": "Optional sender account id or email" }
                 },
                 "required": ["to", "subject", "body"]
@@ -245,6 +251,19 @@ pub async fn try_execute_mail_tool(ws: &Workspace, name: &str, args: &Value) -> 
             let cc = astr("cc", "");
             if !cc.is_empty() {
                 cli_args.extend(["--cc".into(), cc]);
+            }
+            let in_reply_to = astr("in_reply_to", "");
+            if !in_reply_to.is_empty() {
+                cli_args.extend(["--in-reply-to".into(), in_reply_to]);
+            }
+            if let Some(arr) = args.get("attachments").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(p) = item.as_str().map(str::trim)
+                        && !p.is_empty()
+                    {
+                        cli_args.extend(["--attach".into(), p.to_string()]);
+                    }
+                }
             }
             let acc = astr("account", "");
             if !acc.is_empty() {

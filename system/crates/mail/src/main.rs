@@ -10,7 +10,7 @@ use aginx_mail::providers::SendPolicy;
 use aginx_mail::store::{list_accounts, list_drafts, remove_account, update_send_policy};
 use aginx_mail::{
     approve_draft, authorize_account, list_inbox, overview_json, read_email, reject_draft,
-    search_inbox, send_email, verify_existing_account, AuthRequest,
+    search_inbox, send_email_full, verify_existing_account, AuthRequest,
 };
 
 #[derive(Parser)]
@@ -109,6 +109,10 @@ enum Cmd {
         subject: String,
         #[arg(long)]
         body: String,
+        #[arg(long, default_value = "")]
+        in_reply_to: String,
+        #[arg(long = "attach")]
+        attachments: Vec<String>,
         #[arg(long, default_value_t = false)]
         from_agent: bool,
     },
@@ -228,9 +232,19 @@ fn run() -> Result<serde_json::Value> {
             cc,
             subject,
             body,
+            in_reply_to,
+            attachments,
             from_agent,
-        } => Ok(serde_json::to_value(send_email(
-            &home, &account, &to, &cc, &subject, &body, from_agent,
+        } => Ok(serde_json::to_value(send_email_full(
+            &home,
+            &account,
+            &to,
+            &cc,
+            &subject,
+            &body,
+            &in_reply_to,
+            &attachments,
+            from_agent,
         )?)?),
         Cmd::Drafts { all } => Ok(json!({ "drafts": list_drafts(&home, !all) })),
         Cmd::Approve { draft_id } => Ok(serde_json::to_value(approve_draft(&home, &draft_id)?)?),

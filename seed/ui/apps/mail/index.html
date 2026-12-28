@@ -677,11 +677,21 @@
     var drafts = pendingDrafts();
     for (var di = 0; di < drafts.length; di++) {
       var d = drafts[di];
+      var attLine = "";
+      if (Array.isArray(d.attachments) && d.attachments.length > 0) {
+        var names = [];
+        for (var ai = 0; ai < d.attachments.length; ai++) {
+          var p = String(d.attachments[ai] || "");
+          names.push(p.split("/").pop() || p);
+        }
+        attLine = '<div class="draft-meta" style="color:#079a4b;font-weight:500">附件（' + names.length + '）：' + esc(names.join("、")) + '</div>';
+      }
       parts.push(
         '<div class="draft-card">' +
           '<div class="draft-tag">白泽拟发邮件 · 待你确认发送</div>' +
           '<div class="draft-subj">' + esc(d.subject || "（无主题）") + '</div>' +
           '<div class="draft-meta">收件人：' + esc(d.to) + (d.cc ? (" · 抄送：" + esc(d.cc)) : "") + '</div>' +
+          attLine +
           '<div class="draft-body">' + esc((d.body || "").slice(0, 360)) + '</div>' +
           '<div class="btn-grid">' +
             '<div class="btn-sec" data-reject-draft="' + esc(d.id) + '">取消</div>' +

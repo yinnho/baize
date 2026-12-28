@@ -464,6 +464,71 @@ pub fn save_attachment_to_files(home: &Path, filename: &str, data: &[u8]) -> Res
     Ok(cand)
 }
 
+/// Outbound MIME file attachment ready for RFC 5322 `multipart/mixed` encoding.
+#[derive(Debug, Clone)]
+pub struct OutboundAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
+const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+pub fn guess_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("pdf") => "application/pdf",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("csv") => "text/csv; charset=utf-8",
+        Some("txt") | Some("md") | Some("log") => "text/plain; charset=utf-8",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Validate and load outbound attachment files (blocks `.secret` files and enforces 20 MB total cap).
+pub fn load_outbound_attachments(paths: &[String]) -> Result<Vec<OutboundAttachment>> {
+    let mut out = Vec::with_capacity(paths.len());
+    let mut total = 0usize;
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment.bin");
+        if fname == ".secret" || fname.ends_with(".secret") || trimmed.contains("/.secret") {
+            anyhow::bail!("安全限制：禁止将凭证文件作为邮件附件：{trimmed}");
+        }
+        if !p.is_file() {
+            anyhow::bail!("附件文件不存在：{trimmed}");
+        }
+        let data = fs::read(p)
+            .map_err(|e| anyhow::anyhow!("读取附件失败 ({trimmed}): {e}"))?;
+        total = total.saturating_add(data.len());
+        if total > MAX_TOTAL_ATTACHMENT_BYTES {
+            anyhow::bail!("附件总大小超过 20 MB 上限");
+        }
+        out.push(OutboundAttachment {
+            filename: sanitize_filename(fname),
+            content_type: guess_mime_type(p).to_string(),
+            data,
+        });
+    }
+    Ok(out)
+}
+
 /// Encode a UTF-8 header value with RFC 2047 base64 if it contains any non-ASCII byte.
 pub fn encode_rfc2047_utf8(s: &str) -> String {
     let clean = s.replace(['\r', '\n'], " ");
@@ -474,13 +539,35 @@ pub fn encode_rfc2047_utf8(s: &str) -> String {
     format!("=?UTF-8?B?{b64}?=")
 }
 
-/// Compose an RFC 5322 UTF-8 email payload ready for SMTP `DATA` (with CRLF + dot-stuffing).
+fn push_b64_wrapped(out: &mut String, bytes: &[u8]) {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    for chunk in b64.as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push_str("\r\n");
+    }
+}
+
+/// Compose an RFC 5322 UTF-8 email payload ready for SMTP `DATA` (plain text).
 pub fn build_rfc5322_message(
     from_email: &str,
     to: &str,
     cc: &str,
     subject: &str,
     body: &str,
+) -> String {
+    build_rfc5322_message_full(from_email, to, cc, subject, body, "", &[])
+}
+
+/// Compose an RFC 5322 UTF-8 email with optional `In-Reply-To`/`References` and MIME attachments.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rfc5322_message_full(
+    from_email: &str,
+    to: &str,
+    cc: &str,
+    subject: &str,
+    body: &str,
+    in_reply_to: &str,
+    attachments: &[OutboundAttachment],
 ) -> String {
     let date = chrono::Utc::now().to_rfc2822();
     let domain = from_email
@@ -492,7 +579,6 @@ pub fn build_rfc5322_message(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let msg_id = format!("<baize-{now_ms}@{domain}>");
-    let body_b64 = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
 
     let mut msg = String::new();
     msg.push_str(&format!("From: <{}>\r\n", from_email.trim()));
@@ -503,13 +589,45 @@ pub fn build_rfc5322_message(
     msg.push_str(&format!("Subject: {}\r\n", encode_rfc2047_utf8(subject)));
     msg.push_str(&format!("Date: {date}\r\n"));
     msg.push_str(&format!("Message-ID: {msg_id}\r\n"));
+    let reply_id = in_reply_to.trim().replace(['\r', '\n'], "");
+    if !reply_id.is_empty() {
+        msg.push_str(&format!("In-Reply-To: {reply_id}\r\n"));
+        msg.push_str(&format!("References: {reply_id}\r\n"));
+    }
     msg.push_str("MIME-Version: 1.0\r\n");
-    msg.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-    msg.push_str("Content-Transfer-Encoding: base64\r\n");
-    msg.push_str("\r\n");
-    for chunk in body_b64.as_bytes().chunks(76) {
-        msg.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+
+    if attachments.is_empty() {
+        msg.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        msg.push_str("Content-Transfer-Encoding: base64\r\n");
         msg.push_str("\r\n");
+        push_b64_wrapped(&mut msg, body.as_bytes());
+    } else {
+        let boundary = format!("baize-mixed-{now_ms}");
+        msg.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n"
+        ));
+        msg.push_str("\r\n");
+        msg.push_str(&format!("--{boundary}\r\n"));
+        msg.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        msg.push_str("Content-Transfer-Encoding: base64\r\n");
+        msg.push_str("\r\n");
+        push_b64_wrapped(&mut msg, body.as_bytes());
+
+        for att in attachments {
+            let enc_name = encode_rfc2047_utf8(&att.filename);
+            msg.push_str(&format!("--{boundary}\r\n"));
+            msg.push_str(&format!(
+                "Content-Type: {}; name=\"{enc_name}\"\r\n",
+                att.content_type
+            ));
+            msg.push_str(&format!(
+                "Content-Disposition: attachment; filename=\"{enc_name}\"\r\n"
+            ));
+            msg.push_str("Content-Transfer-Encoding: base64\r\n");
+            msg.push_str("\r\n");
+            push_b64_wrapped(&mut msg, &att.data);
+        }
+        msg.push_str(&format!("--{boundary}--\r\n"));
     }
     msg
 }
@@ -554,5 +672,44 @@ mod tests {
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.attachments[0].filename, "report.pdf");
         assert_eq!(parsed.attachments[0].data, b"PDF-DATA");
+    }
+
+    #[test]
+    fn builds_multipart_reply_with_attachments_and_blocks_secret_files() {
+        let dir = std::env::temp_dir().join(format!("baize-mime-att-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jpg = dir.join("退款截图.jpg");
+        let sec = dir.join(".secret");
+        fs::write(&jpg, b"\xFF\xD8\xFF\xE0FAKEJPG").unwrap();
+        fs::write(&sec, b"topsecret").unwrap();
+
+        // Negative: `.secret` and missing files must be rejected
+        assert!(load_outbound_attachments(&[sec.to_string_lossy().into()]).is_err());
+        assert!(load_outbound_attachments(&[dir.join("missing.jpg").to_string_lossy().into()]).is_err());
+
+        // Positive: load jpg, compose multipart/mixed reply with In-Reply-To, roundtrip parse
+        let atts = load_outbound_attachments(&[jpg.to_string_lossy().into()]).unwrap();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].content_type, "image/jpeg");
+        let raw = build_rfc5322_message_full(
+            "4505225@qq.com",
+            "cs@helipay.com",
+            "zhongxiang@helipay.com",
+            "Re: 腾讯投诉-测试",
+            "已完成全额退款，请查收附件。",
+            "<orig-123@helipay>",
+            &atts,
+        );
+        assert!(raw.contains("In-Reply-To: <orig-123@helipay>\r\n"));
+        assert!(raw.contains("References: <orig-123@helipay>\r\n"));
+        let parsed = parse_raw_mail(raw.as_bytes());
+        assert_eq!(parsed.subject, "Re: 腾讯投诉-测试");
+        assert_eq!(parsed.text_body, "已完成全额退款，请查收附件。");
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "退款截图.jpg");
+        assert_eq!(parsed.attachments[0].data, b"\xFF\xD8\xFF\xE0FAKEJPG");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

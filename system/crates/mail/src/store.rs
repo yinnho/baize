@@ -60,6 +60,10 @@ pub struct MailDraft {
     pub subject: String,
     pub body: String,
     #[serde(default)]
+    pub in_reply_to: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
     pub requested_by: String,
     /// `"pending"` | `"sent"` | `"rejected"`
     pub status: String,
@@ -258,6 +262,21 @@ pub fn create_draft(
     body: &str,
     requested_by: &str,
 ) -> Result<MailDraft> {
+    create_draft_full(home, acc, to, cc, subject, body, "", &[], requested_by)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_draft_full(
+    home: &Path,
+    acc: &MailAccount,
+    to: &str,
+    cc: &str,
+    subject: &str,
+    body: &str,
+    in_reply_to: &str,
+    attachments: &[String],
+    requested_by: &str,
+) -> Result<MailDraft> {
     let now = baize_common::jianmu::now_unix_secs();
     let seq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -272,6 +291,8 @@ pub fn create_draft(
         cc: cc.trim().to_string(),
         subject: subject.trim().to_string(),
         body: body.to_string(),
+        in_reply_to: in_reply_to.trim().to_string(),
+        attachments: attachments.to_vec(),
         requested_by: requested_by.to_string(),
         status: "pending".to_string(),
         created_at: now,

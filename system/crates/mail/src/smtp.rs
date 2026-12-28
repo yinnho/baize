@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 
-use crate::mime::build_rfc5322_message;
+use crate::mime::{build_rfc5322_message_full, OutboundAttachment};
 use crate::tls::{connect_tcp, connect_tls, upgrade_tls};
 
 struct SmtpSession<S: Read + Write> {
@@ -86,8 +86,12 @@ impl<S: Read + Write> SmtpSession<S> {
         raw_rfc5322: &str,
     ) -> Result<()> {
         self.cmd(&format!("MAIL FROM:<{}>", from_email.trim()), &[250])?;
+        let mut seen = std::collections::HashSet::new();
         for rcpt in to_list.iter().chain(cc_list.iter()) {
-            self.cmd(&format!("RCPT TO:<{}>", rcpt.trim()), &[250, 251])?;
+            let clean = rcpt.trim();
+            if seen.insert(clean.to_ascii_lowercase()) {
+                self.cmd(&format!("RCPT TO:<{clean}>"), &[250, 251])?;
+            }
         }
         self.cmd("DATA", &[354])?;
         // RFC 5321 dot-stuffing
@@ -194,12 +198,49 @@ pub fn send_smtp(
     subject: &str,
     body: &str,
 ) -> Result<()> {
+    send_smtp_with_options(
+        host,
+        port,
+        starttls,
+        from_email,
+        auth_code,
+        to,
+        cc,
+        subject,
+        body,
+        "",
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn send_smtp_with_options(
+    host: &str,
+    port: u16,
+    starttls: bool,
+    from_email: &str,
+    auth_code: &str,
+    to: &str,
+    cc: &str,
+    subject: &str,
+    body: &str,
+    in_reply_to: &str,
+    attachments: &[OutboundAttachment],
+) -> Result<()> {
     let to_list = parse_recipients(to)?;
     if to_list.is_empty() {
         bail!("收件人不能为空");
     }
     let cc_list = parse_recipients(cc)?;
-    let raw = build_rfc5322_message(from_email, to, cc, subject, body);
+    let raw = build_rfc5322_message_full(
+        from_email,
+        to,
+        cc,
+        subject,
+        body,
+        in_reply_to,
+        attachments,
+    );
     with_smtp(host, port, starttls, from_email, auth_code, |s| {
         s.send_message(from_email, &to_list, &cc_list, &raw)
     })
