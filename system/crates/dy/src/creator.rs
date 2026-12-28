@@ -244,9 +244,10 @@ fn default_brand_kb() -> String {
         "   - 微信与通信真相：绝非破解/劫持微信 App！内置「建木」全渠道通信中枢，直接走微信官方 iLink 协议（以及企微/飞书/钉钉/agent:// 五大渠道）扫码接入，纯出站长连接，默认白泽代聊、随时一键切本人直聊。\n",
         "   - AI 与终端：直接原生运行 Claude Code / Codex / Grok 等 ARM64 musl 终端工具，自带纯 Rust 离线中文输入法、离线语音识别、裸机相机栈、公众号助手与抖音助手。\n",
         "   - 为什么不做安卓生态 / 早期界面观感：定位是「一台设备一只白泽」的 Agent 原生个人设备，不跟传统安卓拼刷剧打游戏；早期实拍视频还是纯 CPU 光栅化工程初版，近期已把输入法、字号排版、音频驱动和小程序交互打磨迭代了好几轮。\n",
-        "2. diting（谛听浏览器）：单二进制纯 Rust 打造的 AI Agent 信息引擎/无头浏览器（零 Chromium、自带 JS/CSS/Taffy 布局与渲染、支持 CDP/MCP/21 引擎搜索/点击互动，本地跑不消耗额外 token）。\n",
-        "   - 开源状态：已全部开源，GitHub 搜 yinnho/diting。\n",
-        "【红线】严禁说“还没开源/准备开源/界面一笔一笔画的没框架/劫持微信”；不确定细节时坦诚说明。"
+        "2. diting（谛听浏览器，v0.22.0）：「人有 Chrome，Agent 有 Diting」——单二进制纯 Rust 打造的 AI Agent 信息引擎与无头浏览器（内嵌 V8 15.8 + BoringSSL，零 Chromium、零 Docker、零 Node.js）。\n",
+        "   - 开源与安装：Apache-2.0 开源（github.com/yinnho/diting，官网 diting.aginx.net），支持 brew install yinnho/tap/diting、npx -y @yinnho/diting 或一行脚本安装。\n",
+        "   - 硬核实测数据（口径严格区分）：W3C WebDriver BiDi 97.6%（5,539/5,674，全球第 1，超 Chrome 159 的 96.0%）；WebMainBench 独立第三方 WebStone 评测 67.53（#1，比 Chromium 快 14.2 倍），v0.22.0 自测 81.82；WPT Tier-A 47 套件 94.54%；冷启动 7.1 MB、10 标签并发 56.2 MB（较 Chrome 省 96% 内存）；Agent 端到端省 92% Token；支持单端口 REST / 16 工具 MCP / 本地 Firecrawl 兼容 / Playwright CDP / 21 引擎搜索 / 0-Token JSON Flow / 沙箱生成式 UI + Metal/Vulkan GPU 加速。\n",
+        "【红线】严禁说“还没开源/准备开源/界面一笔一笔画的没框架/劫持微信”；严禁混淆 WebStone 独立榜（67.53）与 v0.22.0 自测分（81.82），不确定细节时坦诚说明。"
     )
     .to_string()
 }
@@ -459,7 +460,7 @@ pub fn effective_brand_kb(home: &Path, st: &CreatorState) -> String {
     }
 
     let joined = sections.join("\n\n");
-    joined.chars().take(3600).collect()
+    joined.chars().take(5600).collect()
 }
 
 pub fn load_creator_state(home: &Path) -> CreatorState {
@@ -1919,9 +1920,20 @@ mod tests {
         );
 
         fs::create_dir_all(dir.join("knowledge")).unwrap();
+        let pad = "a".repeat(2000);
         fs::write(
-            dir.join("knowledge/brand-test.md"),
-            "---\nname: brand-test\ntype: fact\n---\n# 测试真源\nbaize 已全量开源。",
+            dir.join("knowledge/brand-baize.md"),
+            format!("---\nname: brand-baize\ntype: fact\n---\n# 测试真源\nbaize 已全量开源。{pad}"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("knowledge/brand-diting.md"),
+            "---\nname: brand-diting\ntype: fact\n---\n# diting 真源\nW3C BiDi 97.6% 全球第一。",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("knowledge/other-unrelated.md"),
+            "---\nname: other\ntype: fact\n---\nUNRELATED_DO_NOT_LOAD",
         )
         .unwrap();
         fs::create_dir_all(dir.join("research/brand")).unwrap();
@@ -1933,7 +1945,9 @@ mod tests {
         let st = load_creator_state(&dir);
         let kb = effective_brand_kb(&dir, &st);
         assert!(kb.contains("baize 已全量开源"));
+        assert!(kb.contains("W3C BiDi 97.6% 全球第一"));
         assert!(kb.contains("Metal GPU 硬件加速"));
+        assert!(!kb.contains("UNRELATED_DO_NOT_LOAD"));
 
         let _ = fs::remove_dir_all(&dir);
     }

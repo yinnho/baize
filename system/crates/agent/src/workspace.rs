@@ -291,10 +291,14 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
         parts.push(format!("## EXPERIENCE LESSONS\n\n{exp}"));
     }
 
-    if agent_id == "system"
-        && let Some(pulse_card) = crate::pulse::format_active_pulse_for_prompt(home_dir)
-    {
-        parts.push(format!("## ACTIVE WECHAT PULSE CARD\n\n{pulse_card}"));
+    if agent_id == "system" {
+        let taste_and_kb = crate::pulse::load_owner_taste_notes(home_dir);
+        if !taste_and_kb.is_empty() {
+            parts.push(format!("## CORE PROJECTS & OWNER TASTE\n\n{taste_and_kb}"));
+        }
+        if let Some(pulse_card) = crate::pulse::format_active_pulse_for_prompt(home_dir) {
+            parts.push(format!("## ACTIVE WECHAT PULSE CARD\n\n{pulse_card}"));
+        }
     }
 
     // Include hardware shell mode if a device profile is available on this host/device.

@@ -593,27 +593,36 @@ fn collect_gzh_signals(home: &Path, snap: &mut PulseSnapshot) {
     }
 }
 
-fn load_owner_taste_notes(home: &Path) -> String {
+pub fn load_owner_taste_notes(home: &Path) -> String {
     let kdir = home.join("knowledge");
     let Ok(rd) = fs::read_dir(&kdir) else {
         return String::new();
     };
-    let mut files: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .map(|n| {
-                    (n.starts_with("owner-taste-") || n.starts_with("brand-"))
-                        && n.ends_with(".md")
-                })
-                .unwrap_or(false)
-        })
-        .collect();
-    files.sort();
+    let mut taste_files: Vec<PathBuf> = Vec::new();
+    let mut brand_files: Vec<PathBuf> = Vec::new();
+    for p in rd.flatten().map(|e| e.path()) {
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".md") {
+            continue;
+        }
+        if name.starts_with("owner-taste-") {
+            taste_files.push(p);
+        } else if name.starts_with("brand-") {
+            brand_files.push(p);
+        }
+    }
+    taste_files.sort();
+    brand_files.sort();
+
+    // Always prioritize owner-taste rulings first so longer brand KBs never crowd them out.
+    let ordered = taste_files
+        .into_iter()
+        .take(2)
+        .chain(brand_files.into_iter().take(4));
     let mut out = String::new();
-    for f in files.into_iter().take(4) {
+    for f in ordered {
         if let Ok(raw) = fs::read_to_string(&f) {
             let body = if let Some(rest) = raw.strip_prefix("---") {
                 rest.find("\n---")
@@ -628,7 +637,7 @@ fn load_owner_taste_notes(home: &Path) -> String {
             }
         }
     }
-    out.chars().take(1200).collect()
+    out.chars().take(5200).collect()
 }
 
 /* ========================== WECHAT ILINK PUSH ========================== */
@@ -713,7 +722,7 @@ async fn synthesize_digest(
         "evening" => "现在是晚间轻提醒窗口（20:15）。严格克制：只有在今天确实出现了高价值机会（例如：未处理的重要邮件、留审抖音评论、热点雷达命中、或评论区明显高频痛点值得趁热写一篇公众号草稿/拍续集）时才设 should_notify=true；若今天风平浪静没有真值得打扰的事，必须设 should_notify=false！",
         _ => "现在是即时急事扫描，仅汇总真正紧急事项。",
     };
-    let sys = "你是白泽（baize），主人的个人 AI 分身。你熟知主人的公众号、抖音号（@谛听浏览器）和邮箱，只在恰当的时候用最简练、像老搭档一样克制的话在微信拍主人一下。严禁废话、严禁官腔、严禁编造数据。只输出严格 JSON 对象，不要输出 Markdown 代码块或额外解释。";
+    let sys = "你是白泽（baize），主人的个人 AI 分身。你熟知主人的两大核心开源项目（baize 白泽个人操作系统、diting 谛听浏览器引擎），以及主人的公众号、抖音号（@谛听浏览器）和邮箱，只在恰当的时候用最简练、像老搭档一样克制的话在微信拍主人一下。严禁废话、严禁官腔、严禁编造数据。只输出严格 JSON 对象，不要输出 Markdown 代码块或额外解释。";
     let user = format!(
         "{mode_rule}\n\n\
         【当前多端实时感知快照】：\n{snap_json}\n\n\
@@ -1053,6 +1062,46 @@ mod tests {
         let syn = parse_synthesis_json(raw).unwrap();
         assert!(syn.should_notify);
         assert_eq!(syn.wechat_message, "你好");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_taste_prioritized_before_brand_kb_and_excludes_unrelated_docs() {
+        let dir = std::env::temp_dir().join(format!("baize-pulse-kb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let kdir = dir.join("knowledge");
+        fs::create_dir_all(&kdir).unwrap();
+
+        let pad = "x".repeat(1400);
+        fs::write(
+            kdir.join("brand-baize.md"),
+            format!("---\nname: brand-baize\ntype: fact\n---\nBAIZE_MARKER {pad}"),
+        )
+        .unwrap();
+        fs::write(
+            kdir.join("brand-diting.md"),
+            "---\nname: brand-diting\ntype: fact\n---\nDITING_V022_MARKER W3C BiDi 97.6%",
+        )
+        .unwrap();
+        fs::write(
+            kdir.join("owner-taste-ruling.md"),
+            "---\nname: owner-taste-ruling\ntype: ruling\n---\nOWNER_TASTE_FIRST_MARKER",
+        )
+        .unwrap();
+        fs::write(
+            kdir.join("unrelated-note.md"),
+            "---\nname: unrelated\ntype: fact\n---\nSHOULD_NOT_APPEAR",
+        )
+        .unwrap();
+
+        let loaded = load_owner_taste_notes(&dir);
+        let taste_pos = loaded.find("OWNER_TASTE_FIRST_MARKER").expect("owner taste present");
+        let baize_pos = loaded.find("BAIZE_MARKER").expect("baize kb present");
+        let diting_pos = loaded.find("DITING_V022_MARKER").expect("diting kb present");
+        assert!(taste_pos < baize_pos, "owner-taste must precede brand-*");
+        assert!(baize_pos < diting_pos);
+        assert!(!loaded.contains("SHOULD_NOT_APPEAR"));
 
         let _ = fs::remove_dir_all(&dir);
     }
