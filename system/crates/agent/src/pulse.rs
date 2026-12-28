@@ -394,6 +394,13 @@ fn run_json_cli(bin: &str, args: &[&str], home: &Path, timeout_secs: u64) -> Opt
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
     let deadline = SystemTime::now() + Duration::from_secs(timeout_secs);
     loop {
         if let Ok(Some(_)) = child.try_wait() {
@@ -404,10 +411,11 @@ fn run_json_cli(bin: &str, args: &[&str], home: &Path, timeout_secs: u64) -> Opt
             let _ = child.wait();
             return None;
         }
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(80));
     }
-    let out = child.wait_with_output().ok()?;
-    serde_json::from_slice(&out.stdout).ok()
+    let _ = child.wait();
+    let bytes = reader_handle.join().ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn collect_mail_signals(home: &Path, st: &PulseState, snap: &mut PulseSnapshot) {
@@ -620,7 +628,7 @@ fn load_owner_taste_notes(home: &Path) -> String {
             }
         }
     }
-    out.chars().take(2400).collect()
+    out.chars().take(1200).collect()
 }
 
 /* ========================== WECHAT ILINK PUSH ========================== */
@@ -695,7 +703,11 @@ async fn synthesize_digest(
     mode: &str,
     snap: &PulseSnapshot,
 ) -> Result<PulseSynthesis> {
-    let snap_json = serde_json::to_string_pretty(snap)?;
+    let mut compact = snap.clone();
+    compact.unseen_other_mail.truncate(6);
+    compact.dy_recent_comments_24h.truncate(10);
+    let snap_json = serde_json::to_string(&compact)?;
+    tracing::info!("pulse: synthesizing {mode} digest (snap={}B)", snap_json.len());
     let mode_rule = match mode {
         "morning" => "现在是早间行动卡窗口（08:15）。请把昨晚到今早的邮箱、抖音评论趋势和公众号情况，提炼成 1–3 条今天最值得主人顺手做的事（重点做跨面联动：例如把抖音评论区高频粉丝痛点直接变成某公众号的现成草稿选题或 60 秒回应视频）。若确实全无急事也无新动态，仍可给 1 条精炼创作灵感或设 should_notify=false。",
         "evening" => "现在是晚间轻提醒窗口（20:15）。严格克制：只有在今天确实出现了高价值机会（例如：未处理的重要邮件、留审抖音评论、热点雷达命中、或评论区明显高频痛点值得趁热写一篇公众号草稿/拍续集）时才设 should_notify=true；若今天风平浪静没有真值得打扰的事，必须设 should_notify=false！",
@@ -719,7 +731,10 @@ async fn synthesize_digest(
         json!({"role": "system", "content": sys}),
         json!({"role": "user", "content": user}),
     ];
-    let resp = brain.stream_chat(&msgs, &[], None, |_| {}).await?;
+    let resp = match brain.stream_chat(&msgs, &[], Some("fast"), |_| {}).await {
+        Ok(r) if !r.content.trim().is_empty() => r,
+        _ => brain.stream_chat(&msgs, &[], None, |_| {}).await?,
+    };
     parse_synthesis_json(&resp.content)
 }
 
