@@ -13,6 +13,7 @@ use tokio::process::Command;
 
 use crate::api_leg::{api_tool_definitions, try_execute_api_tool};
 use crate::experience::{ExperienceOutcome, ExperienceStore};
+use crate::gzh_tools::{gzh_tool_definitions, try_execute_gzh_tool};
 use crate::knowledge;
 use crate::mail_tools::{mail_tool_definitions, try_execute_mail_tool};
 use crate::research::ResearchEngine;
@@ -31,6 +32,7 @@ const STRIPPED_ENV_VARS: &[&str] = &[
     "AGINX_JWT_SECRET",
     "AGINX_SECRET_TOKEN",
     "BAIZE_MAIL_AUTH_CODE",
+    "BAIZE_GZH_APP_SECRET",
 ];
 
 #[derive(Debug, Clone)]
@@ -180,6 +182,9 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
     // Append native sandboxed email tools (QQ Mail / IMAP / SMTP with owner-confirm outbox)
     defs.extend(mail_tool_definitions(ws));
 
+    // Append native sandboxed multi-account WeChat Official Account tools (gzh-post / gzh-image / drafts)
+    defs.extend(gzh_tool_definitions(ws));
+
     // Append all allowed, non-admin D17 api-leg tools dynamically from /home/channels/*/leg/api-leg.toml
     defs.extend(api_tool_definitions(ws));
 
@@ -218,8 +223,11 @@ pub fn resolve_sandboxed_path(ws: &Workspace, raw: &str) -> Result<PathBuf> {
             bail!("PermissionDenied: access to protected path {} is forbidden", normalized.display());
         }
     }
-    // Hard-block direct file reads/writes of isolated email authorization secrets
-    if normalized.file_name().and_then(|n| n.to_str()) == Some(".secret") {
+    // Hard-block direct file reads/writes of isolated credential & token files
+    if normalized.file_name().and_then(|n| n.to_str()) == Some(".secret")
+        || normalized.components().any(|c| c.as_os_str() == "tokens")
+            && normalized.components().any(|c| c.as_os_str() == "gzh")
+    {
         bail!(
             "PermissionDenied: direct access to secret credential file {} is forbidden",
             normalized.display()
@@ -458,6 +466,12 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
         }
         other => {
             if let Some(content) = try_execute_mail_tool(ws, other, args).await? {
+                return Ok(ToolOutput {
+                    content,
+                    ui_reload: false,
+                });
+            }
+            if let Some(content) = try_execute_gzh_tool(ws, other, args).await? {
                 return Ok(ToolOutput {
                     content,
                     ui_reload: false,

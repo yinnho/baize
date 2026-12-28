@@ -24,7 +24,7 @@ pub const MINI_CAPSULE_RIGHT_PAD: f32 = 22.0;
 pub fn is_seamless_core_session(session: &str) -> bool {
     matches!(
         session,
-        "app-jianmu" | "app-camera" | "app-photos" | "app-files" | "app-mail"
+        "app-jianmu" | "app-camera" | "app-photos" | "app-files" | "app-mail" | "app-gzh"
     )
 }
 

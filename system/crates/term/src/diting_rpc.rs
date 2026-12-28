@@ -101,6 +101,9 @@ impl DitingHost {
         if m.starts_with("mail_") {
             return self.rpc_mail(call, home_dir);
         }
+        if m.starts_with("gzh_") {
+            return self.rpc_gzh(call, home_dir);
+        }
         if matches!(m, "flow_snapshot" | "research_toggle") {
             return self.rpc_flow(call, home_dir);
         }
@@ -937,6 +940,150 @@ impl DitingHost {
             "mail_reject_draft" => {
                 let draft_id = pstr("draft_id", "");
                 let res = crate::mail_host::mail_reject_draft(&home, &draft_id);
+                self.reply_result(&call, res);
+            }
+            _ => {}
+        }
+        NOOP
+    }
+
+    fn rpc_gzh(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        if call.session != "app-gzh" {
+            let _ = self.send_host_reply(
+                &call.session,
+                &call.id,
+                false,
+                json!("权限拒绝：仅系统公众号助手可访问公众号凭据与草稿箱"),
+            );
+            return NOOP;
+        }
+        let pstr = |k: &str, def: &str| {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or(def)
+                .to_string()
+        };
+        let home = home_dir.to_path_buf();
+        match call.method.as_str() {
+            "gzh_overview" => {
+                let res = crate::gzh_host::gzh_overview(&home);
+                let _ = self.send_host_reply(&call.session, &call.id, true, res);
+            }
+            "gzh_egress_ip" => {
+                self.spawn_async_reply(&call, move || Ok(crate::gzh_host::gzh_egress_ip()));
+            }
+            "gzh_auth" => {
+                let params = call.params.clone();
+                self.spawn_async_reply(&call, move || crate::gzh_host::gzh_auth(&home, &params));
+            }
+            "gzh_verify" => {
+                let acc = pstr("account", "");
+                self.spawn_async_reply(&call, move || crate::gzh_host::gzh_verify(&home, &acc));
+            }
+            "gzh_set_policy" => {
+                let acc = pstr("account", "");
+                let pol = pstr("policy", "draft_only");
+                let res = crate::gzh_host::gzh_set_policy(&home, &acc, &pol);
+                self.reply_result(&call, res);
+            }
+            "gzh_set_proxy" => {
+                let acc = pstr("account", "");
+                let proxy = pstr("proxy", "");
+                let res = crate::gzh_host::gzh_set_proxy(&home, &acc, &proxy);
+                self.reply_result(&call, res);
+            }
+            "gzh_update_profile" => {
+                let params = call.params.clone();
+                let res = crate::gzh_host::gzh_update_profile(&home, &params);
+                self.reply_result(&call, res);
+            }
+            "gzh_remove" => {
+                let acc = pstr("account", "");
+                let res = crate::gzh_host::gzh_remove(&home, &acc);
+                self.reply_result(&call, res);
+            }
+            "gzh_drafts" => {
+                let acc = pstr("account", "");
+                let count = call
+                    .params
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15)
+                    .clamp(1, 20) as usize;
+                self.spawn_async_reply(&call, move || crate::gzh_host::gzh_drafts(&home, &acc, count));
+            }
+            "gzh_draft_get" => {
+                let acc = pstr("account", "");
+                let mid = pstr("media_id", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::gzh_host::gzh_draft_get(&home, &acc, &mid)
+                });
+            }
+            "gzh_draft_delete" => {
+                let acc = pstr("account", "");
+                let mid = pstr("media_id", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::gzh_host::gzh_draft_delete(&home, &acc, &mid)
+                });
+            }
+            "gzh_swap_cover" => {
+                let acc = pstr("account", "");
+                let mid = pstr("media_id", "");
+                let cover = pstr("cover_path", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::gzh_host::gzh_swap_cover(&home, &acc, &mid, &cover)
+                });
+            }
+            "gzh_materials" => {
+                let acc = pstr("account", "");
+                let count = call
+                    .params
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(12)
+                    .clamp(1, 20) as usize;
+                self.spawn_async_reply(&call, move || {
+                    crate::gzh_host::gzh_materials(&home, &acc, count)
+                });
+            }
+            "gzh_published" => {
+                let acc = pstr("account", "");
+                let count = call
+                    .params
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10)
+                    .clamp(1, 20) as usize;
+                self.spawn_async_reply(&call, move || {
+                    crate::gzh_host::gzh_published(&home, &acc, count)
+                });
+            }
+            "gzh_publish" => {
+                let acc = pstr("account", "");
+                let mid = pstr("media_id", "");
+                let title = pstr("title", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::gzh_host::gzh_publish_owner(&home, &acc, &mid, &title)
+                });
+            }
+            "gzh_publish_status" => {
+                let acc = pstr("account", "");
+                let pid = pstr("publish_id", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::gzh_host::gzh_publish_status(&home, &acc, &pid)
+                });
+            }
+            "gzh_approve_request" => {
+                let rid = pstr("request_id", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::gzh_host::gzh_approve_request(&home, &rid)
+                });
+            }
+            "gzh_reject_request" => {
+                let rid = pstr("request_id", "");
+                let res = crate::gzh_host::gzh_reject_request(&home, &rid);
                 self.reply_result(&call, res);
             }
             _ => {}

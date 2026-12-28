@@ -142,7 +142,25 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     mailRead: function(account, uid, saveAttachments){ return h.call("mail_read", { account: String(account || ""), uid: Number(uid || 0), save_attachments: !!saveAttachments }); },
     mailSend: function(account, to, cc, subject, body){ return h.call("mail_send", { account: String(account || ""), to: String(to || ""), cc: String(cc || ""), subject: String(subject || ""), body: String(body || "") }); },
     mailApproveDraft: function(draftId){ return h.call("mail_approve_draft", { draft_id: String(draftId || "") }); },
-    mailRejectDraft: function(draftId){ return h.call("mail_reject_draft", { draft_id: String(draftId || "") }); }
+    mailRejectDraft: function(draftId){ return h.call("mail_reject_draft", { draft_id: String(draftId || "") }); },
+    gzhOverview: function(){ return h.call("gzh_overview", {}); },
+    gzhEgressIp: function(){ return h.call("gzh_egress_ip", {}); },
+    gzhAuth: function(opts){ return h.call("gzh_auth", opts || {}); },
+    gzhVerify: function(account){ return h.call("gzh_verify", { account: String(account || "") }); },
+    gzhSetPolicy: function(account, policy){ return h.call("gzh_set_policy", { account: String(account || ""), policy: String(policy || "draft_only") }); },
+    gzhSetProxy: function(account, proxy){ return h.call("gzh_set_proxy", { account: String(account || ""), proxy: String(proxy || "") }); },
+    gzhUpdateProfile: function(opts){ return h.call("gzh_update_profile", opts || {}); },
+    gzhRemove: function(account){ return h.call("gzh_remove", { account: String(account || "") }); },
+    gzhDrafts: function(account, count){ return h.call("gzh_drafts", { account: String(account || ""), count: Number(count || 15) }); },
+    gzhDraftGet: function(account, mediaId){ return h.call("gzh_draft_get", { account: String(account || ""), media_id: String(mediaId || "") }); },
+    gzhDraftDelete: function(account, mediaId){ return h.call("gzh_draft_delete", { account: String(account || ""), media_id: String(mediaId || "") }); },
+    gzhSwapCover: function(account, mediaId, coverPath){ return h.call("gzh_swap_cover", { account: String(account || ""), media_id: String(mediaId || ""), cover_path: String(coverPath || "") }); },
+    gzhMaterials: function(account, count){ return h.call("gzh_materials", { account: String(account || ""), count: Number(count || 12) }); },
+    gzhPublished: function(account, count){ return h.call("gzh_published", { account: String(account || ""), count: Number(count || 10) }); },
+    gzhPublish: function(account, mediaId, title){ return h.call("gzh_publish", { account: String(account || ""), media_id: String(mediaId || ""), title: String(title || "") }); },
+    gzhPublishStatus: function(account, publishId){ return h.call("gzh_publish_status", { account: String(account || ""), publish_id: String(publishId || "") }); },
+    gzhApproveRequest: function(requestId){ return h.call("gzh_approve_request", { request_id: String(requestId || "") }); },
+    gzhRejectRequest: function(requestId){ return h.call("gzh_reject_request", { request_id: String(requestId || "") }); }
   };
 })();"#;
 

@@ -34,6 +34,7 @@ mod jianmu_host;
 mod jianmu_send;
 mod kb;
 mod launch;
+mod gzh_host;
 mod mail_host;
 mod media_audio;
 mod media_host;
@@ -1581,6 +1582,38 @@ fn main() {
                                         "app": "mail",
                                         "title": "邮箱",
                                         "toast": format!("邮箱授权失败: {err}")
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                        });
+                    } else if let Some(gzh_qr) = payloads
+                        .iter()
+                        .find(|p| gzh_host::is_gzh_auth_qr(p))
+                        .cloned()
+                    {
+                        diting.show_toast("正在验证并绑定公众号…");
+                        let home_clone = phone_shell.home_dir.clone();
+                        std::thread::spawn(move || match gzh_host::gzh_auth_from_qr(&home_clone, &gzh_qr) {
+                            Ok(acc) => {
+                                let _ = std::fs::write(
+                                    home_clone.join("ui/.open_app"),
+                                    serde_json::json!({
+                                        "app": "gzh",
+                                        "title": "公众号助手",
+                                        "toast": format!("公众号绑定成功：{}", acc.nickname)
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("aginx-term: qr gzh auth failed: {err}");
+                                let _ = std::fs::write(
+                                    home_clone.join("ui/.open_app"),
+                                    serde_json::json!({
+                                        "app": "gzh",
+                                        "title": "公众号助手",
+                                        "toast": format!("公众号绑定失败: {err}")
                                     })
                                     .to_string(),
                                 );

@@ -29,13 +29,13 @@ use crate::media_host::{list_files, list_photos, resolve_jailed_file};
 pub fn is_system_session(session: &str) -> bool {
     matches!(
         session,
-        "home" | "app-jianmu" | "app-camera" | "app-photos" | "app-files" | "app-mail"
+        "home" | "app-jianmu" | "app-camera" | "app-photos" | "app-files" | "app-mail" | "app-gzh"
     )
 }
 
 /// Core system app IDs protected from accidental long-press uninstall.
 pub fn is_protected_core_app(id: &str) -> bool {
-    matches!(id, "jianmu" | "camera" | "photos" | "files" | "mail")
+    matches!(id, "jianmu" | "camera" | "photos" | "files" | "mail" | "gzh")
 }
 
 /// never trigger a self-feeding `jianmu_updated` feedback storm.

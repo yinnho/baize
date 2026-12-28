@@ -146,6 +146,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aginx-gzh"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "baize-common",
+ "clap",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "toml",
+ "webpki-roots 1.0.9",
+]
+
+[[package]]
 name = "aginx-home-migrate"
 version = "0.1.0"
 dependencies = [
@@ -272,6 +287,7 @@ name = "aginx-term"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "aginx-gzh",
  "aginx-img",
  "aginx-mail",
  "aginx-qr",

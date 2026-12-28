@@ -8,6 +8,7 @@ pub mod api_leg;
 pub mod brain;
 pub mod evolve;
 pub mod experience;
+pub mod gzh_tools;
 pub mod harness;
 pub mod knowledge;
 pub mod loop_runner;

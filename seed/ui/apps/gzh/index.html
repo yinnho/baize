@@ -1,0 +1,1131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>公众号助手</title>
+<style>
+  :root {
+    --bg: #f3f4f6;
+    --card: #ffffff;
+    --ink: #111827;
+    --ink2: #4b5563;
+    --dim: #8c8c94;
+    --line: #e5e7eb;
+    --green: #07c160;
+    --green-soft: #eefaf3;
+    --blue: #007aff;
+    --blue-soft: #eaf4ff;
+    --amber: #d97706;
+    --amber-soft: #fff7e6;
+    --red: #e53935;
+    --red-soft: #ffebee;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .app { width: 100%; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+  .view { display: none; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; }
+  .view.active { display: flex; }
+
+  /* Header */
+  .hdr {
+    height: 118px; padding: 0 32px; background: var(--card);
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-shrink: 0;
+  }
+  .hdr-l, .hdr-r { display: flex; align-items: center; gap: 18px; min-width: 120px; }
+  .hdr-r { justify-content: flex-end; }
+  .hdr-title {
+    font-size: 46px; font-weight: 700; color: var(--ink);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; flex: 1;
+  }
+  .hdr-btn {
+    height: 76px; padding: 0 22px; border-radius: 38px;
+    font-size: 36px; font-weight: 500; color: var(--green);
+    display: flex; align-items: center; justify-content: center; white-space: nowrap;
+  }
+  .hdr-btn.muted { color: var(--ink2); }
+
+  /* JS-translated virtual scroll (bypasses diting overflow-y clipping) */
+  .vscroll { flex: 1; min-height: 0; overflow: hidden; position: relative; }
+  .vinner { padding: 26px 28px 100px; display: flex; flex-direction: column; gap: 24px; }
+
+  /* Cards & controls */
+  .card {
+    background: var(--card); border-radius: 28px; padding: 30px;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.035);
+    display: flex; flex-direction: column; gap: 20px;
+  }
+  .card-title { font-size: 38px; font-weight: 700; color: var(--ink); }
+  .card-sub { font-size: 30px; color: var(--dim); line-height: 1.5; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+
+  .pill {
+    display: inline-flex; align-items: center; height: 50px; padding: 0 18px;
+    border-radius: 25px; font-size: 27px; font-weight: 600;
+    background: var(--green-soft); color: #05964a; white-space: nowrap;
+  }
+  .pill.blue { background: var(--blue-soft); color: var(--blue); }
+  .pill.amber { background: var(--amber-soft); color: #c77700; }
+  .pill.gray { background: #eceef2; color: var(--ink2); }
+  .pill.red { background: var(--red-soft); color: var(--red); }
+
+  /* Multi-OA switcher chips */
+  .oa-strip { display: flex; flex-wrap: wrap; gap: 14px; }
+  .oa-chip {
+    height: 74px; padding: 0 26px; border-radius: 37px;
+    background: var(--card); border: 2px solid var(--line);
+    color: var(--ink); font-size: 33px; font-weight: 600;
+    display: flex; align-items: center; gap: 12px;
+  }
+  .oa-chip.on { background: var(--green); border-color: var(--green); color: #ffffff; }
+  .oa-dot { width: 20px; height: 20px; border-radius: 50%; flex-shrink: 0; }
+
+  /* Active OA banner */
+  .acc-bar {
+    background: var(--card); border-radius: 26px; padding: 24px 28px;
+    display: flex; align-items: center; justify-content: space-between; gap: 18px;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.03);
+  }
+  .acc-left { display: flex; align-items: center; gap: 20px; min-width: 0; flex: 1; }
+  .acc-av {
+    width: 88px; height: 88px; border-radius: 24px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 36px; font-weight: 700; color: #ffffff; flex-shrink: 0;
+  }
+  .acc-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 8px; }
+  .acc-name { font-size: 38px; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .acc-sub { font-size: 28px; color: var(--dim); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+  /* Inputs */
+  .field-lbl {
+    font-size: 32px; font-weight: 600; color: var(--ink);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .field-hint { font-size: 27px; color: var(--dim); line-height: 1.45; }
+  .inp-wrap {
+    display: flex; align-items: center; gap: 12px;
+    background: #f5f6f8; border: 2px solid #e2e5ea; border-radius: 22px;
+    padding: 0 24px; min-height: 98px;
+  }
+  .inp-wrap.focused { border-color: var(--green); background: #ffffff; }
+  .inp {
+    flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+    font-size: 36px; color: var(--ink); height: 92px;
+    font-family: inherit; user-select: text;
+  }
+  .ta {
+    width: 100%; min-height: 180px; border: 2px solid #e2e5ea; border-radius: 22px;
+    background: #f5f6f8; padding: 22px 24px;
+    font-size: 35px; line-height: 1.5; color: var(--ink);
+    font-family: inherit; outline: none; resize: none; user-select: text;
+  }
+  .ta:focus { border-color: var(--green); background: #ffffff; }
+  .eye-btn { font-size: 31px; color: var(--green); font-weight: 600; padding: 14px 10px; white-space: nowrap; }
+
+  /* Buttons */
+  .btn-primary {
+    height: 108px; border-radius: 26px; background: var(--green); color: #ffffff;
+    font-size: 40px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center; gap: 14px;
+  }
+  .btn-primary.blue { background: var(--blue); }
+  .btn-primary.busy { opacity: 0.6; }
+  .btn-sec {
+    height: 94px; border-radius: 24px; background: #eef0f4; color: var(--ink);
+    font-size: 34px; font-weight: 500;
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+  }
+  .btn-red {
+    height: 94px; border-radius: 24px; background: var(--red-soft); color: var(--red);
+    font-size: 34px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .btn-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+
+  /* Guide & IP box */
+  .guide-box {
+    background: #f2fbf6; border: 1px solid #ccefd9; border-radius: 22px;
+    padding: 24px 26px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .guide-hdr { font-size: 32px; font-weight: 700; color: #058540; display: flex; justify-content: space-between; align-items: center; }
+  .guide-step { font-size: 29px; color: #1f3d2b; line-height: 1.5; }
+  .ip-box {
+    background: #f5f9ff; border: 1px solid #d5e6ff; border-radius: 22px;
+    padding: 22px 26px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .ip-val { font-size: 32px; font-weight: 700; color: #0b57d0; font-family: Menlo, Consolas, monospace; user-select: text; }
+
+  /* Color swatches & policy cards */
+  .swatch-row { display: flex; gap: 18px; flex-wrap: wrap; }
+  .swatch {
+    width: 72px; height: 72px; border-radius: 36px; border: 4px solid transparent;
+    display: flex; align-items: center; justify-content: center; color: #fff; font-size: 34px; font-weight: 700;
+  }
+  .swatch.on { border-color: #111827; }
+
+  .pol-card {
+    border: 2px solid var(--line); border-radius: 22px; padding: 22px 24px;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; background: #fafbfc;
+  }
+  .pol-card.on { border-color: var(--green); background: var(--green-soft); }
+  .pol-t { font-size: 34px; font-weight: 700; color: var(--ink); }
+  .pol-d { font-size: 28px; color: var(--ink2); line-height: 1.45; margin-top: 6px; }
+  .pol-chk { font-size: 38px; color: var(--green); font-weight: 700; }
+
+  /* Pending publish approval card */
+  .req-card {
+    background: #fffdf5; border: 2px solid #f59e0b; border-radius: 26px;
+    padding: 26px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .req-tag { font-size: 28px; font-weight: 700; color: #b45309; }
+  .req-subj { font-size: 36px; font-weight: 700; color: var(--ink); }
+
+  /* Tabs & draft list */
+  .seg-tabs {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
+    background: #e9ecf0; padding: 8px; border-radius: 24px;
+  }
+  .seg-tab {
+    height: 76px; border-radius: 18px; font-size: 34px; font-weight: 600;
+    color: var(--ink2); display: flex; align-items: center; justify-content: center;
+  }
+  .seg-tab.on { background: #ffffff; color: var(--ink); box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
+
+  .list-box { background: var(--card); border-radius: 28px; overflow: hidden; }
+  .d-item {
+    padding: 28px 30px; border-bottom: 1px solid #f0f1f4;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .d-item:last-child { border-bottom: none; }
+  .d-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+  .d-title { font-size: 37px; font-weight: 700; color: var(--ink); line-height: 1.38; flex: 1; min-width: 0; }
+  .d-digest { font-size: 30px; color: var(--ink2); line-height: 1.5; }
+  .d-foot { font-size: 27px; color: var(--dim); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
+  .banner {
+    padding: 20px 24px; border-radius: 20px; font-size: 31px; line-height: 1.5;
+    display: none;
+  }
+  .banner.err { display: block; background: var(--red-soft); color: #b71c1c; }
+  .banner.ok { display: block; background: var(--green-soft); color: #057a3c; }
+  .empty-box { padding: 72px 32px; text-align: center; color: var(--dim); font-size: 33px; line-height: 1.6; }
+  .read-text { font-size: 35px; line-height: 1.75; color: #1f2937; white-space: pre-wrap; word-break: break-word; user-select: text; }
+  .ime-spacer { height: 0; flex-shrink: 0; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- View 1: Multi-OA Workspace (Main) -->
+  <section class="view" id="viewMain">
+    <div class="hdr">
+      <div class="hdr-l"><div class="hdr-btn muted" id="btnManageOas">账号</div></div>
+      <div class="hdr-title">公众号助手</div>
+      <div class="hdr-r"><div class="hdr-btn" id="btnRefreshMain">刷新</div></div>
+    </div>
+    <div class="vscroll" id="scrollMain"><div class="vinner" id="innerMain"></div></div>
+  </section>
+
+  <!-- View 2: Bind New Official Account -->
+  <section class="view" id="viewBind">
+    <div class="hdr">
+      <div class="hdr-l"><div class="hdr-btn muted" id="btnBackFromBind">返回</div></div>
+      <div class="hdr-title">绑定公众号</div>
+      <div class="hdr-r"><div class="hdr-btn" id="btnScanGzhQr">扫码</div></div>
+    </div>
+    <div class="vscroll" id="scrollBind"><div class="vinner" id="innerBind"></div></div>
+  </section>
+
+  <!-- View 3: Multi-Account Manager -->
+  <section class="view" id="viewAccounts">
+    <div class="hdr">
+      <div class="hdr-l"><div class="hdr-btn muted" id="btnBackFromAcc">返回</div></div>
+      <div class="hdr-title">多号管理</div>
+      <div class="hdr-r"><div class="hdr-btn" id="btnAddOa">+ 添加</div></div>
+    </div>
+    <div class="vscroll" id="scrollAccounts"><div class="vinner" id="innerAccounts"></div></div>
+  </section>
+
+  <!-- View 4: Draft Detail & Owner Publish -->
+  <section class="view" id="viewDraft">
+    <div class="hdr">
+      <div class="hdr-l"><div class="hdr-btn muted" id="btnBackFromDraft">返回</div></div>
+      <div class="hdr-title">草稿详情</div>
+      <div class="hdr-r"></div>
+    </div>
+    <div class="vscroll" id="scrollDraft"><div class="vinner" id="innerDraft"></div></div>
+  </section>
+</div>
+
+<script>
+(function () {
+  var THEME_COLORS = ["#07c160", "#2563eb", "#18181b", "#d97706", "#e11d48", "#7c3aed"];
+  var overview = null;
+  var activeAccountId = "";
+  var curTab = "drafts"; // "drafts" | "published"
+  var createMode = "post"; // "post" (gzh-post) | "newspic" (gzh-image)
+  var draftItems = [];
+  var publishedItems = [];
+  var draftTotal = 0;
+  var publishedTotal = 0;
+  var listLoading = false;
+  var listErr = "";
+  var creatingBusy = false;
+  var egressInfo = null;
+  var egressLoading = false;
+  var curDraft = null;
+  var deleteArmedId = "";
+  var removeArmedId = "";
+
+  // Bind form state
+  var bindType = "subscription";
+  var bindVerified = false;
+  var bindColor = "#07c160";
+  var bindPolicy = "draft_only";
+  var bindProxy = "";
+  var secretVisible = false;
+  var bindBusy = false;
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function toast(msg) {
+    if (window.baize && window.baize.toast) window.baize.toast(String(msg));
+  }
+  function accounts() {
+    return (overview && Array.isArray(overview.accounts)) ? overview.accounts : [];
+  }
+  function pendingReqs() {
+    return (overview && Array.isArray(overview.pending_requests)) ? overview.pending_requests : [];
+  }
+  function activeAccount() {
+    var list = accounts();
+    if (!list.length) return null;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === activeAccountId) return list[i];
+    }
+    activeAccountId = list[0].id;
+    return list[0];
+  }
+  function polLabel(p) {
+    if (p === "auto") return "允许直发";
+    if (p === "confirm") return "发表需确认";
+    return "仅落草稿箱";
+  }
+  function polClass(p) {
+    if (p === "auto") return "pill amber";
+    if (p === "confirm") return "pill blue";
+    return "pill";
+  }
+  function fmtTime(ts) {
+    if (!ts) return "";
+    var d = new Date(ts * 1000);
+    var m = d.getMonth() + 1, day = d.getDate();
+    var hh = String(d.getHours()).padStart(2, "0");
+    var mm = String(d.getMinutes()).padStart(2, "0");
+    return m + "/" + day + " " + hh + ":" + mm;
+  }
+  function stripHtml(html) {
+    return String(html || "")
+      .replace(/<style[\s\S]*?<\/style>/gi, "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/(p|div|section|h[1-6]|li)>/gi, "\n")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+      .replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  /* === JS-translated virtual scroller (diting-safe) === */
+  var scrollers = {};
+  function bindVirtualScroll(wrapId, innerId) {
+    var wrap = document.getElementById(wrapId);
+    var inner = document.getElementById(innerId);
+    var st = {
+      y: 0, dragging: false, moved: false, startY: 0, startScroll: 0,
+      setY: function (ny) {
+        var maxY = Math.max(0, inner.scrollHeight - wrap.clientHeight);
+        st.y = Math.max(0, Math.min(maxY, ny));
+        inner.style.marginTop = (-st.y) + "px";
+        wrap.scrollTop = 0;
+      },
+      reset: function () { st.setY(0); }
+    };
+    wrap.addEventListener("pointerdown", function (e) {
+      st.dragging = true; st.moved = false; st.startY = e.clientY; st.startScroll = st.y;
+    });
+    wrap.addEventListener("pointermove", function (e) {
+      if (!st.dragging) return;
+      var dy = e.clientY - st.startY;
+      if (Math.abs(dy) > 10) st.moved = true;
+      if (st.moved) st.setY(st.startScroll - dy);
+    });
+    function endDrag() {
+      if (!st.dragging) return;
+      st.dragging = false;
+      if (st.moved) { st._suppressUntil = Date.now() + 180; st.moved = false; }
+    }
+    wrap.addEventListener("pointerup", endDrag);
+    wrap.addEventListener("pointercancel", endDrag);
+    wrap.addEventListener("wheel", function (e) { e.preventDefault(); st.setY(st.y + e.deltaY); }, { passive: false });
+    scrollers[wrapId] = st;
+    return st;
+  }
+  function isClickSuppressed(wrapId) {
+    var st = scrollers[wrapId];
+    return !!(st && st._suppressUntil && Date.now() < st._suppressUntil);
+  }
+  bindVirtualScroll("scrollMain", "innerMain");
+  bindVirtualScroll("scrollBind", "innerBind");
+  bindVirtualScroll("scrollAccounts", "innerAccounts");
+  bindVirtualScroll("scrollDraft", "innerDraft");
+
+  /* IME keyboard docking */
+  function setImeBottomPad(h) {
+    var spacers = document.querySelectorAll(".ime-spacer");
+    for (var i = 0; i < spacers.length; i++) {
+      spacers[i].style.height = (h > 0 ? (h + 120) : 0) + "px";
+    }
+  }
+  window.__baizeOnImeHeight = function (h) { setImeBottomPad(Number(h) || 0); };
+  document.addEventListener("focusin", function (e) {
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) {
+      var w = e.target.closest(".inp-wrap");
+      if (w) w.classList.add("focused");
+      setImeBottomPad(620);
+      setTimeout(function () {
+        var v = e.target.closest(".vscroll");
+        if (v && scrollers[v.id]) {
+          var rect = e.target.getBoundingClientRect();
+          if (rect.bottom > window.innerHeight - 660) {
+            scrollers[v.id].setY(scrollers[v.id].y + (rect.bottom - (window.innerHeight - 720)));
+          }
+        }
+      }, 80);
+    }
+  });
+  document.addEventListener("focusout", function (e) {
+    if (e.target && e.target.closest) {
+      var w = e.target.closest(".inp-wrap");
+      if (w) w.classList.remove("focused");
+    }
+    setImeBottomPad(0);
+  });
+
+  function setView(name) {
+    var map = { main: "viewMain", bind: "viewBind", accounts: "viewAccounts", draft: "viewDraft" };
+    for (var k in map) {
+      document.getElementById(map[k]).classList.toggle("active", k === name);
+    }
+  }
+
+  function renderMain() {
+    var list = accounts();
+    var acc = activeAccount();
+    if (!acc) {
+      renderBindForm();
+      setView("bind");
+      return;
+    }
+    var parts = [];
+
+    // 1. Multi-OA horizontal quick switcher when >= 2 accounts
+    if (list.length > 1) {
+      var chips = ['<div class="oa-strip">'];
+      for (var i = 0; i < list.length; i++) {
+        var a = list[i];
+        var on = a.id === acc.id;
+        chips.push(
+          '<div class="oa-chip' + (on ? ' on' : '') + '" data-switch-oa="' + esc(a.id) + '">' +
+            '<span class="oa-dot" style="background:' + esc(on ? "#ffffff" : (a.theme_color || "#07c160")) + '"></span>' +
+            esc(a.nickname || a.appid) +
+          '</div>'
+        );
+      }
+      chips.push('</div>');
+      parts.push(chips.join(""));
+    }
+
+    // 2. Active account summary card
+    var typeTag = (acc.account_type === "service" ? "服务号" : "订阅号") + (acc.verified ? " · 已认证" : " · 未认证");
+    parts.push(
+      '<div class="acc-bar" id="btnActiveOaBar">' +
+        '<div class="acc-left">' +
+          '<div class="acc-av" style="background:' + esc(acc.theme_color || "#07c160") + '">' + esc((acc.nickname || "公").slice(0, 1)) + '</div>' +
+          '<div class="acc-meta">' +
+            '<div class="acc-name">' + esc(acc.nickname || acc.appid) + '</div>' +
+            '<div class="acc-sub">' +
+              '<span class="' + polClass(acc.publish_policy) + '">' + esc(polLabel(acc.publish_policy)) + '</span>' +
+              '<span>' + esc(typeTag) + '</span>' +
+              (acc.proxy ? '<span class="pill blue">代理 8800</span>' : '') +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div style="color:#07c160;font-size:33px;font-weight:600;flex-shrink:0">多号 ›</div>' +
+      '</div>'
+    );
+
+    // 3. Pending publish requests awaiting owner confirmation
+    var reqs = pendingReqs();
+    for (var ri = 0; ri < reqs.length; ri++) {
+      var r = reqs[ri];
+      parts.push(
+        '<div class="req-card">' +
+          '<div class="req-tag">白泽请求发表 · 待你确认（' + esc(r.account_name) + '）</div>' +
+          '<div class="req-subj">' + esc(r.title || r.media_id) + '</div>' +
+          '<div class="field-hint">草稿 ID：' + esc(r.media_id) + '</div>' +
+          '<div class="btn-grid">' +
+            '<div class="btn-sec" data-reject-req="' + esc(r.id) + '">取消</div>' +
+            '<div class="btn-primary" style="height:94px;font-size:36px" data-approve-req="' + esc(r.id) + '">确认发表</div>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+
+    // 4. AI Creation Card (gzh-post / gzh-image flow)
+    parts.push(
+      '<div class="card">' +
+        '<div class="row-between">' +
+          '<div class="card-title">一键创作入草稿箱</div>' +
+          '<span class="pill gray">' + esc(createMode === "post" ? "gzh-post 图文" : "gzh-image 小绿书") + '</span>' +
+        '</div>' +
+        (acc.persona ? '<div class="field-hint">当前号定位：' + esc(acc.persona) + '</div>' : '') +
+        '<div class="seg-tabs">' +
+          '<div class="seg-tab' + (createMode === "post" ? ' on' : '') + '" data-create-mode="post">图文文章</div>' +
+          '<div class="seg-tab' + (createMode === "newspic" ? ' on' : '') + '" data-create-mode="newspic">小绿书贴图</div>' +
+        '</div>' +
+        '<textarea id="inpTopic" class="ta" placeholder="' + (createMode === "post"
+          ? "输入选题或大纲，白泽将按当前公众号人设成稿、微信排版并落草稿箱…"
+          : "输入小绿书主题与配图说明（可指定 /home/photos/ 下的图片），白泽将建 newspic 贴图草稿…") + '"></textarea>' +
+        '<div class="btn-primary' + (creatingBusy ? ' busy' : '') + '" id="btnAiCreate">' +
+          (creatingBusy ? '白泽正在写稿并上传草稿箱…' : ('让白泽写到「' + esc(acc.nickname || "当前号") + '」草稿箱')) +
+        '</div>' +
+      '</div>'
+    );
+
+    // 5. Drafts / Published segmented tabs
+    parts.push(
+      '<div class="seg-tabs">' +
+        '<div class="seg-tab' + (curTab === "drafts" ? ' on' : '') + '" data-list-tab="drafts">草稿箱（' + draftTotal + '）</div>' +
+        '<div class="seg-tab' + (curTab === "published" ? ' on' : '') + '" data-list-tab="published">已发表（' + publishedTotal + '）</div>' +
+      '</div>'
+    );
+
+    if (listErr) {
+      parts.push('<div class="banner err">' + esc(listErr) + '</div>');
+    } else if (listLoading) {
+      parts.push('<div class="list-box"><div class="empty-box">正在同步「' + esc(acc.nickname) + '」微信后台数据…</div></div>');
+    } else if (curTab === "drafts") {
+      if (!draftItems.length) {
+        parts.push('<div class="list-box"><div class="empty-box">草稿箱暂无草稿<br/>在上方输入选题，让白泽帮你一键成稿落草稿箱</div></div>');
+      } else {
+        var rows = ['<div class="list-box">'];
+        for (var di = 0; di < draftItems.length; di++) {
+          var d = draftItems[di];
+          var isPic = d.article_type === "newspic";
+          rows.push(
+            '<div class="d-item" data-open-draft="' + esc(d.media_id) + '">' +
+              '<div class="d-top">' +
+                '<div class="d-title">' + esc(d.title) + '</div>' +
+                '<span class="pill ' + (isPic ? 'blue' : '') + '">' + (isPic ? '小绿书' : '图文') + '</span>' +
+              '</div>' +
+              (d.digest ? '<div class="d-digest">' + esc(d.digest.slice(0, 88)) + '</div>' : '') +
+              '<div class="d-foot"><span>' + esc(d.author || acc.author || acc.nickname) + '</span><span>' + esc(fmtTime(d.update_time)) + '</span></div>' +
+            '</div>'
+          );
+        }
+        rows.push('</div>');
+        parts.push(rows.join(""));
+      }
+    } else {
+      if (!publishedItems.length) {
+        parts.push('<div class="list-box"><div class="empty-box">暂无已发表记录（或未认证号无查询权限）</div></div>');
+      } else {
+        var prows = ['<div class="list-box">'];
+        for (var pi = 0; pi < publishedItems.length; pi++) {
+          var p = publishedItems[pi];
+          prows.push(
+            '<div class="d-item">' +
+              '<div class="d-title">' + esc(p.title) + '</div>' +
+              (p.digest ? '<div class="d-digest">' + esc(p.digest.slice(0, 88)) + '</div>' : '') +
+              '<div class="d-foot"><span>' + esc(p.author || acc.nickname) + '</span><span>' + esc(fmtTime(p.update_time)) + '</span></div>' +
+            '</div>'
+          );
+        }
+        prows.push('</div>');
+        parts.push(prows.join(""));
+      }
+    }
+
+    var prevTopicEl = document.getElementById("inpTopic");
+    var prevTopicVal = prevTopicEl ? prevTopicEl.value : "";
+    parts.push('<div class="ime-spacer"></div>');
+    document.getElementById("innerMain").innerHTML = parts.join("");
+    if (prevTopicVal) {
+      var nextTopicEl = document.getElementById("inpTopic");
+      if (nextTopicEl) nextTopicEl.value = prevTopicVal;
+    }
+    scrollers.scrollMain.setY(scrollers.scrollMain.y);
+  }
+
+  function loadActiveList() {
+    var acc = activeAccount();
+    if (!acc || !window.baize) { renderMain(); return; }
+    listLoading = true;
+    listErr = "";
+    renderMain();
+    var req = curTab === "published"
+      ? window.baize.gzhPublished(acc.id, 10)
+      : window.baize.gzhDrafts(acc.id, 15);
+    req.then(function (r) {
+      listLoading = false;
+      if (curTab === "published") {
+        publishedItems = (r && Array.isArray(r.items)) ? r.items : [];
+        publishedTotal = (r && typeof r.total === "number") ? r.total : publishedItems.length;
+      } else {
+        draftItems = (r && Array.isArray(r.drafts)) ? r.drafts : [];
+        draftTotal = (r && typeof r.total === "number") ? r.total : draftItems.length;
+        if (r && Array.isArray(r.pending_requests) && overview) {
+          overview.pending_requests = r.pending_requests;
+        }
+      }
+      renderMain();
+    }).catch(function (err) {
+      listLoading = false;
+      listErr = String(err);
+      renderMain();
+    });
+  }
+
+  function renderBindForm() {
+    var backBtn = document.getElementById("btnBackFromBind");
+    if (backBtn) backBtn.style.display = accounts().length > 0 ? "flex" : "none";
+
+    var swatches = ['<div class="swatch-row">'];
+    for (var i = 0; i < THEME_COLORS.length; i++) {
+      var c = THEME_COLORS[i];
+      swatches.push(
+        '<div class="swatch' + (bindColor === c ? ' on' : '') + '" style="background:' + c + '" data-pick-color="' + c + '">' +
+          (bindColor === c ? '✓' : '') +
+        '</div>'
+      );
+    }
+    swatches.push('</div>');
+
+    var ipHtml = egressLoading
+      ? '<div class="field-hint">正在探测本机与代理 8800 公网出口 IP…</div>'
+      : (egressInfo
+          ? '<div><div class="field-hint">直连出口 IP（普通 Wi-Fi）：</div><div class="ip-val">' + esc(egressInfo.direct_ip || "未获取") + '</div></div>' +
+            '<div><div class="field-hint">本机代理 8800 固定出口 IP：</div><div class="ip-val">' + esc(egressInfo.proxy_8800_ip || "未启用") + '</div></div>'
+          : '<div class="field-hint">点右侧「查出口 IP」获取本机/固定代理 IP，填进微信后台 IP 白名单即可防 40164 拦截</div>');
+
+    var pols = [
+      { id: "draft_only", t: "仅落草稿箱（推荐）", d: "白泽写图文/小绿书只存草稿箱，由你人工在手机或微信后台发表" },
+      { id: "confirm", t: "发表需我确认", d: "白泽发起发表先在顶部出审核卡，你点确认才调 freepublish" },
+      { id: "auto", t: "允许白泽直发（仅已认证号）", d: "白泽建稿后可直接调发表接口（未认证号微信侧仍 48001 拦截）" }
+    ];
+    var polHtml = [];
+    for (var pi = 0; pi < pols.length; pi++) {
+      var po = pols[pi], on = bindPolicy === po.id;
+      polHtml.push(
+        '<div class="pol-card' + (on ? ' on' : '') + '" data-pick-pol="' + po.id + '">' +
+          '<div><div class="pol-t">' + esc(po.t) + '</div><div class="pol-d">' + esc(po.d) + '</div></div>' +
+          (on ? '<div class="pol-chk">✓</div>' : '') +
+        '</div>'
+      );
+    }
+
+    var parts = [
+      '<div class="card">' +
+        '<div class="guide-box">' +
+          '<div class="guide-hdr"><span>如何获取公众号 AppID & Secret</span><span>多号隔离</span></div>' +
+          '<div class="guide-step">1. 浏览器登录 mp.weixin.qq.com →「设置与开发」→「基本配置」</div>' +
+          '<div class="guide-step">2. 复制开发者 ID（AppID）与开发者密码（AppSecret）</div>' +
+          '<div class="guide-step">3. 将下方查到的出口 IP 填入「IP 白名单」并保存</div>' +
+        '</div>' +
+        '<div class="ip-box">' +
+          '<div class="row-between"><div style="font-size:32px;font-weight:700;color:#0b57d0">白名单出口 IP 自检</div>' +
+          '<div class="pill blue" id="btnProbeIp">查出口 IP</div></div>' +
+          ipHtml +
+        '</div>' +
+      '</div>',
+
+      '<div class="card">' +
+        '<div class="banner" id="bindBanner"></div>' +
+        '<div class="field-lbl"><span>公众号名称（多号区分用）</span></div>' +
+        '<div class="inp-wrap"><input id="inpGzhName" class="inp" type="text" placeholder="例如 AginxOS 技术号 / 星象周报" /></div>' +
+
+        '<div class="field-lbl"><span>开发者 ID（AppID）</span></div>' +
+        '<div class="inp-wrap"><input id="inpGzhAppId" class="inp" type="text" placeholder="wx 开头的 18 位 AppID" /></div>' +
+
+        '<div class="field-lbl"><span>开发者密码（AppSecret）</span></div>' +
+        '<div class="inp-wrap">' +
+          '<input id="inpGzhSecret" class="inp" type="' + (secretVisible ? 'text' : 'password') + '" placeholder="32 位 AppSecret（本地 0600 隔离）" />' +
+          '<div class="eye-btn" id="btnToggleGzhSec">' + (secretVisible ? '隐藏' : '显示') + '</div>' +
+        '</div>' +
+
+        '<div class="field-lbl"><span>账号类型与认证状态</span></div>' +
+        '<div class="btn-grid-3">' +
+          '<div class="btn-sec" style="height:82px;font-size:32px;' + (bindType === "subscription" ? "background:#eefaf3;color:#079a4b;font-weight:700" : "") + '" data-bind-type="subscription">订阅号</div>' +
+          '<div class="btn-sec" style="height:82px;font-size:32px;' + (bindType === "service" ? "background:#eefaf3;color:#079a4b;font-weight:700" : "") + '" data-bind-type="service">服务号</div>' +
+          '<div class="btn-sec" style="height:82px;font-size:30px;' + (bindVerified ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" id="btnToggleVerified">' + (bindVerified ? '已认证 ✓' : '未认证（可切）') + '</div>' +
+        '</div>' +
+
+        '<div class="field-lbl"><span>默认署名（Author）</span></div>' +
+        '<div class="inp-wrap"><input id="inpGzhAuthor" class="inp" type="text" placeholder="例如 白泽 / AginxOS" /></div>' +
+
+        '<div class="field-lbl"><span>该号专属定位 / 写作风格（供白泽自动代入）</span></div>' +
+        '<div class="inp-wrap"><input id="inpGzhPersona" class="inp" type="text" placeholder="例如 硬核 AI 系统拆解，克制务实不标题党" /></div>' +
+
+        '<div class="field-lbl"><span>微信排版主题色</span></div>' +
+        swatches.join("") +
+
+        '<div class="field-lbl"><span>网络出口（防 40164 IP 变动）</span></div>' +
+        '<div class="btn-grid">' +
+          '<div class="btn-sec" style="height:82px;font-size:32px;' + (!bindProxy ? "background:#eefaf3;color:#079a4b;font-weight:700" : "") + '" data-bind-proxy="">直连</div>' +
+          '<div class="btn-sec" style="height:82px;font-size:32px;' + (bindProxy ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-bind-proxy="socks5h://127.0.0.1:8800">本机代理 8800</div>' +
+        '</div>' +
+
+        '<div class="field-lbl"><span>白泽发布权限边界</span></div>' +
+        polHtml.join("") +
+
+        '<div class="btn-primary' + (bindBusy ? ' busy' : '') + '" id="btnSubmitBind">' +
+          (bindBusy ? '正在向微信校验 stable_token…' : '验证并绑定公众号') +
+        '</div>' +
+        '<div class="btn-sec" id="btnBindByQr">扫一扫 baize-gzh:// 二维码秒绑</div>' +
+      '</div>',
+      '<div class="ime-spacer"></div>'
+    ];
+
+    document.getElementById("innerBind").innerHTML = parts.join("");
+    scrollers.scrollBind.setY(scrollers.scrollBind.y);
+  }
+
+  function showBindBanner(msg, ok) {
+    var el = document.getElementById("bindBanner");
+    if (!el) return;
+    el.textContent = msg || "";
+    el.className = msg ? ("banner " + (ok ? "ok" : "err")) : "banner";
+  }
+
+  function renderAccounts() {
+    var list = accounts();
+    var parts = [];
+    if (!list.length) {
+      parts.push('<div class="card"><div class="empty-box">暂未绑定任何公众号</div><div class="btn-primary" id="btnAccBindEmpty">立即绑定公众号</div></div>');
+    } else {
+      for (var i = 0; i < list.length; i++) {
+        var a = list[i];
+        var activeTag = a.id === activeAccountId ? ' <span class="pill">当前工作台</span>' : '';
+        parts.push(
+          '<div class="card">' +
+            '<div style="display:flex;align-items:center;gap:20px" data-use-oa="' + esc(a.id) + '">' +
+              '<div class="acc-av" style="background:' + esc(a.theme_color || "#07c160") + '">' + esc((a.nickname || "公").slice(0, 1)) + '</div>' +
+              '<div class="acc-meta">' +
+                '<div class="acc-name">' + esc(a.nickname || a.appid) + '</div>' +
+                '<div class="acc-sub"><span>' + esc(a.appid) + '</span>' + activeTag + '</div>' +
+              '</div>' +
+            '</div>' +
+            (a.persona ? '<div class="field-hint">定位：' + esc(a.persona) + '</div>' : '') +
+            '<div class="field-lbl"><span>发布权限</span><span class="' + polClass(a.publish_policy) + '">' + esc(polLabel(a.publish_policy)) + '</span></div>' +
+            '<div class="btn-grid-3">' +
+              '<div class="btn-sec" style="height:80px;font-size:30px;' + (a.publish_policy === "draft_only" ? "background:#eefaf3;color:#079a4b;font-weight:700" : "") + '" data-set-pol="draft_only" data-acc="' + esc(a.id) + '">仅落草稿</div>' +
+              '<div class="btn-sec" style="height:80px;font-size:30px;' + (a.publish_policy === "confirm" ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-set-pol="confirm" data-acc="' + esc(a.id) + '">需确认</div>' +
+              '<div class="btn-sec" style="height:80px;font-size:30px;' + (a.publish_policy === "auto" ? "background:#fff7e6;color:#c77700;font-weight:700" : "") + '" data-set-pol="auto" data-acc="' + esc(a.id) + '">允许直发</div>' +
+            '</div>' +
+            '<div class="field-lbl"><span>网络出口</span><span class="pill ' + (a.proxy ? 'blue' : '') + '">' + esc(a.proxy ? "代理 8800" : "直连") + '</span></div>' +
+            '<div class="btn-grid">' +
+              '<div class="btn-sec" style="height:80px;font-size:31px;' + (!a.proxy ? "background:#eefaf3;color:#079a4b;font-weight:700" : "") + '" data-set-proxy="direct" data-acc="' + esc(a.id) + '">直连</div>' +
+              '<div class="btn-sec" style="height:80px;font-size:31px;' + (a.proxy ? "background:#eaf4ff;color:#007aff;font-weight:700" : "") + '" data-set-proxy="socks5h://127.0.0.1:8800" data-acc="' + esc(a.id) + '">本机代理 8800</div>' +
+            '</div>' +
+            '<div class="btn-grid">' +
+              '<div class="btn-sec" data-verify-oa="' + esc(a.id) + '">校验 Token</div>' +
+              '<div class="btn-red" data-rm-oa="' + esc(a.id) + '">' + (removeArmedId === a.id ? '再点确认移除' : '移除公众号') + '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      parts.push('<div class="btn-primary" id="btnAccBindMore">+ 绑定更多公众号</div>');
+    }
+    document.getElementById("innerAccounts").innerHTML = parts.join("");
+    scrollers.scrollAccounts.setY(scrollers.scrollAccounts.y);
+  }
+
+  function openDraftDetail(mediaId) {
+    var acc = activeAccount();
+    if (!acc || !window.baize) return;
+    curDraft = null;
+    deleteArmedId = "";
+    document.getElementById("innerDraft").innerHTML = '<div class="card"><div class="empty-box">正在加载草稿正文…</div></div>';
+    setView("draft");
+    window.baize.gzhDraftGet(acc.id, mediaId).then(function (r) {
+      curDraft = r && r.draft ? r.draft : null;
+      renderDraftDetail();
+    }).catch(function (err) {
+      document.getElementById("innerDraft").innerHTML = '<div class="card"><div class="banner err">' + esc(err) + '</div></div>';
+    });
+  }
+
+  function renderDraftDetail() {
+    var acc = activeAccount();
+    if (!curDraft || !acc) return;
+    var first = (curDraft.articles && curDraft.articles[0]) ? curDraft.articles[0] : {};
+    var isPic = first.article_type === "newspic";
+    var bodyText = isPic ? (first.content || "") : stripHtml(first.content || "");
+    var parts = [
+      '<div class="card">' +
+        '<div class="row-between">' +
+          '<span class="pill ' + (isPic ? 'blue' : '') + '">' + (isPic ? '小绿书贴图草稿' : '图文文章草稿') + '</span>' +
+          '<span class="pill gray">' + esc(acc.nickname) + '</span>' +
+        '</div>' +
+        '<div class="card-title">' + esc(first.title || "（无标题）") + '</div>' +
+        '<div class="field-hint">署名：' + esc(first.author || acc.author || "无") + ' · 草稿 ID：' + esc(curDraft.media_id) + '</div>' +
+        (first.digest ? '<div class="field-hint">摘要：' + esc(first.digest) + '</div>' : '') +
+        '<div class="btn-grid">' +
+          '<div class="btn-red" id="btnDeleteDraft">' + (deleteArmedId === curDraft.media_id ? '再点确认删除' : '删除草稿') + '</div>' +
+          '<div class="btn-primary" style="height:94px;font-size:36px" id="btnOwnerPublish">人工发表</div>' +
+        '</div>' +
+      '</div>',
+      '<div class="card">' +
+        '<div class="card-title">正文预览</div>' +
+        '<div class="read-text">' + esc(bodyText || "（草稿暂无文字内容）") + '</div>' +
+      '</div>'
+    ];
+    document.getElementById("innerDraft").innerHTML = parts.join("");
+    scrollers.scrollDraft.reset();
+  }
+
+  function probeEgressIp(silent) {
+    if (!window.baize || !window.baize.gzhEgressIp || egressLoading) return;
+    egressLoading = true;
+    preserveAndRenderBind();
+    window.baize.gzhEgressIp().then(function (info) {
+      egressLoading = false;
+      egressInfo = info;
+      preserveAndRenderBind();
+    }).catch(function (err) {
+      egressLoading = false;
+      if (!silent) toast("探测出口 IP 失败：" + err);
+      preserveAndRenderBind();
+    });
+  }
+
+  function openBindScreen() {
+    renderBindForm();
+    setView("bind");
+    if (!egressInfo && !egressLoading) probeEgressIp(true);
+  }
+
+  function refreshOverview(andLoadList) {
+    if (!window.baize || !window.baize.gzhOverview) {
+      overview = { accounts: [], pending_requests: [] };
+      openBindScreen();
+      return;
+    }
+    window.baize.gzhOverview().then(function (ov) {
+      overview = ov || { accounts: [], pending_requests: [] };
+      var list = accounts();
+      if (!list.length) {
+        activeAccountId = "";
+        openBindScreen();
+        return;
+      }
+      if (!activeAccountId || !list.some(function (a) { return a.id === activeAccountId; })) {
+        activeAccountId = list[0].id;
+      }
+      if (document.getElementById("viewAccounts").classList.contains("active")) {
+        renderAccounts();
+      } else if (!document.getElementById("viewBind").classList.contains("active") &&
+                 !document.getElementById("viewDraft").classList.contains("active")) {
+        setView("main");
+        if (andLoadList) loadActiveList(); else renderMain();
+      }
+    }).catch(function (err) { toast("读取公众号配置失败：" + err); });
+  }
+
+  /* === Header actions === */
+  document.getElementById("btnManageOas").addEventListener("click", function () {
+    removeArmedId = "";
+    renderAccounts();
+    setView("accounts");
+  });
+  document.getElementById("btnRefreshMain").addEventListener("click", function () {
+    loadActiveList();
+  });
+  document.getElementById("btnBackFromBind").addEventListener("click", function () {
+    setView("main");
+    renderMain();
+  });
+  document.getElementById("btnScanGzhQr").addEventListener("click", function () {
+    if (window.baize && window.baize.openApp) window.baize.openApp("camera", "扫码绑定公众号");
+  });
+  document.getElementById("btnBackFromAcc").addEventListener("click", function () {
+    setView("main");
+    renderMain();
+  });
+  document.getElementById("btnAddOa").addEventListener("click", function () {
+    openBindScreen();
+  });
+  document.getElementById("btnBackFromDraft").addEventListener("click", function () {
+    setView("main");
+    renderMain();
+  });
+
+  /* === Main workspace delegated clicks === */
+  document.getElementById("innerMain").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollMain")) return;
+    var sw = e.target.closest("[data-switch-oa]");
+    if (sw) {
+      activeAccountId = sw.getAttribute("data-switch-oa");
+      loadActiveList();
+      return;
+    }
+    if (e.target.closest("#btnActiveOaBar")) {
+      removeArmedId = "";
+      renderAccounts();
+      setView("accounts");
+      return;
+    }
+    var cm = e.target.closest("[data-create-mode]");
+    if (cm) {
+      createMode = cm.getAttribute("data-create-mode");
+      renderMain();
+      return;
+    }
+    var lt = e.target.closest("[data-list-tab]");
+    if (lt) {
+      curTab = lt.getAttribute("data-list-tab");
+      loadActiveList();
+      return;
+    }
+    var dr = e.target.closest("[data-open-draft]");
+    if (dr) {
+      openDraftDetail(dr.getAttribute("data-open-draft"));
+      return;
+    }
+    var ap = e.target.closest("[data-approve-req]");
+    if (ap && window.baize) {
+      var rid = ap.getAttribute("data-approve-req");
+      ap.textContent = "发表中…";
+      window.baize.gzhApproveRequest(rid).then(function () {
+        toast("已提交微信发表队列");
+        refreshOverview(true);
+      }).catch(function (err) {
+        toast("发表失败：" + err);
+        refreshOverview(false);
+      });
+      return;
+    }
+    var rj = e.target.closest("[data-reject-req]");
+    if (rj && window.baize) {
+      window.baize.gzhRejectRequest(rj.getAttribute("data-reject-req")).then(function () {
+        toast("已取消该发表请求");
+        refreshOverview(false);
+      }).catch(function (err) { toast("取消失败：" + err); });
+      return;
+    }
+    if (e.target.closest("#btnAiCreate")) {
+      var acc = activeAccount();
+      var topicEl = document.getElementById("inpTopic");
+      var topic = topicEl ? topicEl.value.trim() : "";
+      if (!topic) { toast("请先输入选题或创作要求"); return; }
+      if (creatingBusy || !acc || !window.baize || !window.baize.ask) return;
+      creatingBusy = true;
+      renderMain();
+      toast("已派给白泽写稿，完成后自动同步草稿箱…");
+      var prompt = createMode === "newspic"
+        ? ("请用 gzh_newspic 工具为公众号「" + acc.nickname + "」（appid=" + acc.appid + "）创作一篇小绿书贴图草稿（不要直接发表）。定位：" + (acc.persona || "简洁清晰") + "。主题与要求：" + topic)
+        : ("请用 gzh_post 工具为公众号「" + acc.nickname + "」（appid=" + acc.appid + "，署名=" + (acc.author || acc.nickname) + "）撰写一篇公众号图文文章并落草稿箱（不要直接发表）。该号定位：" + (acc.persona || "专业清晰") + "。选题与要求：" + topic);
+      window.baize.ask(prompt).then(function () {
+        creatingBusy = false;
+        var tEl = document.getElementById("inpTopic");
+        if (tEl) tEl.value = "";
+        toast("白泽已成稿落入草稿箱");
+        curTab = "drafts";
+        loadActiveList();
+      }).catch(function (err) {
+        creatingBusy = false;
+        toast("创作失败：" + err);
+        renderMain();
+      });
+    }
+  });
+
+  /* === Bind form delegated clicks === */
+  document.getElementById("innerBind").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollBind")) return;
+    if (e.target.closest("#btnProbeIp") && window.baize) {
+      probeEgressIp(false);
+      return;
+    }
+    if (e.target.closest("#btnToggleGzhSec")) {
+      secretVisible = !secretVisible;
+      preserveAndRenderBind();
+      return;
+    }
+    var bt = e.target.closest("[data-bind-type]");
+    if (bt) { bindType = bt.getAttribute("data-bind-type"); preserveAndRenderBind(); return; }
+    if (e.target.closest("#btnToggleVerified")) { bindVerified = !bindVerified; preserveAndRenderBind(); return; }
+    var pc = e.target.closest("[data-pick-color]");
+    if (pc) { bindColor = pc.getAttribute("data-pick-color"); preserveAndRenderBind(); return; }
+    var bp = e.target.closest("[data-bind-proxy]");
+    if (bp) { bindProxy = bp.getAttribute("data-bind-proxy"); preserveAndRenderBind(); return; }
+    var pp = e.target.closest("[data-pick-pol]");
+    if (pp) { bindPolicy = pp.getAttribute("data-pick-pol"); preserveAndRenderBind(); return; }
+    if (e.target.closest("#btnBindByQr")) {
+      if (window.baize && window.baize.openApp) window.baize.openApp("camera", "扫码绑定公众号");
+      return;
+    }
+    if (e.target.closest("#btnSubmitBind")) {
+      if (bindBusy || !window.baize) return;
+      var nickname = ((document.getElementById("inpGzhName") || {}).value || "").trim();
+      var appid = ((document.getElementById("inpGzhAppId") || {}).value || "").trim();
+      var secret = ((document.getElementById("inpGzhSecret") || {}).value || "").trim();
+      var author = ((document.getElementById("inpGzhAuthor") || {}).value || "").trim();
+      var persona = ((document.getElementById("inpGzhPersona") || {}).value || "").trim();
+      if (!appid || !secret) {
+        showBindBanner("请填写公众号 AppID 和 AppSecret", false);
+        return;
+      }
+      bindBusy = true;
+      showBindBanner("正在连接 api.weixin.qq.com 校验 stable_token…", true);
+      window.baize.gzhAuth({
+        appid: appid,
+        secret: secret,
+        nickname: nickname || appid,
+        account_type: bindType,
+        verified: bindVerified,
+        author: author,
+        theme_color: bindColor,
+        persona: persona,
+        proxy: bindProxy,
+        policy: bindPolicy
+      }).then(function (rep) {
+        bindBusy = false;
+        if (rep && rep.account) activeAccountId = rep.account.id;
+        toast("公众号绑定成功（草稿箱 " + ((rep && rep.draft_count) || 0) + " 篇）");
+        setView("main");
+        refreshOverview(true);
+      }).catch(function (err) {
+        bindBusy = false;
+        showBindBanner(String(err), false);
+      });
+    }
+  });
+
+  function preserveAndRenderBind() {
+    var vals = {};
+    ["inpGzhName", "inpGzhAppId", "inpGzhSecret", "inpGzhAuthor", "inpGzhPersona"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) vals[id] = el.value;
+    });
+    renderBindForm();
+    for (var id in vals) {
+      var el = document.getElementById(id);
+      if (el) el.value = vals[id];
+    }
+  }
+
+  /* === Accounts manager delegated clicks === */
+  document.getElementById("innerAccounts").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollAccounts")) return;
+    if (e.target.closest("#btnAccBindEmpty") || e.target.closest("#btnAccBindMore")) {
+      openBindScreen();
+      return;
+    }
+    var useEl = e.target.closest("[data-use-oa]");
+    if (useEl) {
+      activeAccountId = useEl.getAttribute("data-use-oa");
+      setView("main");
+      loadActiveList();
+      return;
+    }
+    var polEl = e.target.closest("[data-set-pol]");
+    if (polEl && window.baize) {
+      var aid = polEl.getAttribute("data-acc"), pol = polEl.getAttribute("data-set-pol");
+      window.baize.gzhSetPolicy(aid, pol).then(function () {
+        toast("已切换发布权限为「" + polLabel(pol) + "」");
+        refreshOverview(false);
+      }).catch(function (err) { toast("修改失败：" + err); });
+      return;
+    }
+    var prxEl = e.target.closest("[data-set-proxy]");
+    if (prxEl && window.baize) {
+      var paid = prxEl.getAttribute("data-acc"), pval = prxEl.getAttribute("data-set-proxy");
+      window.baize.gzhSetProxy(paid, pval).then(function () {
+        toast(pval === "direct" ? "已切为直连" : "已绑定本机代理 8800");
+        refreshOverview(false);
+      }).catch(function (err) { toast("设置失败：" + err); });
+      return;
+    }
+    var verEl = e.target.closest("[data-verify-oa]");
+    if (verEl && window.baize) {
+      var vid = verEl.getAttribute("data-verify-oa");
+      verEl.textContent = "校验中…";
+      window.baize.gzhVerify(vid).then(function (rep) {
+        toast("校验通过（草稿箱 " + ((rep && rep.draft_count) || 0) + " 篇）");
+        refreshOverview(false);
+      }).catch(function (err) {
+        toast("校验失败：" + err);
+        renderAccounts();
+      });
+      return;
+    }
+    var rmEl = e.target.closest("[data-rm-oa]");
+    if (rmEl && window.baize) {
+      var rid = rmEl.getAttribute("data-rm-oa");
+      if (removeArmedId !== rid) { removeArmedId = rid; renderAccounts(); return; }
+      removeArmedId = "";
+      window.baize.gzhRemove(rid).then(function () {
+        toast("已移除该公众号与本地凭据");
+        if (activeAccountId === rid) activeAccountId = "";
+        refreshOverview(true);
+      }).catch(function (err) { toast("移除失败：" + err); });
+    }
+  });
+
+  /* === Draft detail delegated clicks === */
+  document.getElementById("innerDraft").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollDraft")) return;
+    var acc = activeAccount();
+    if (!acc || !curDraft || !window.baize) return;
+    if (e.target.closest("#btnDeleteDraft")) {
+      if (deleteArmedId !== curDraft.media_id) {
+        deleteArmedId = curDraft.media_id;
+        renderDraftDetail();
+        return;
+      }
+      deleteArmedId = "";
+      window.baize.gzhDraftDelete(acc.id, curDraft.media_id).then(function () {
+        toast("草稿已删除");
+        setView("main");
+        loadActiveList();
+      }).catch(function (err) { toast("删除失败：" + err); });
+      return;
+    }
+    if (e.target.closest("#btnOwnerPublish")) {
+      var btn = document.getElementById("btnOwnerPublish");
+      var title = (curDraft.articles && curDraft.articles[0] && curDraft.articles[0].title) || "";
+      if (btn) btn.textContent = "发表中…";
+      window.baize.gzhPublish(acc.id, curDraft.media_id, title).then(function (res) {
+        toast((res && res.message) || "已提交微信发表队列");
+        setView("main");
+        curTab = "published";
+        loadActiveList();
+      }).catch(function (err) {
+        if (btn) btn.textContent = "人工发表";
+        toast(String(err));
+      });
+    }
+  });
+
+  refreshOverview(true);
+})();
+</script>
+</body>
+</html>

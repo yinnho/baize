@@ -561,6 +561,7 @@
   function paletteFor(app) {
     var key = (app.icon || app.id || "").toLowerCase();
     if (key.indexOf("mail") >= 0) return ["#38bdf8", "#007aff", "#ffffff"];
+    if (key.indexOf("gzh") >= 0 || key.indexOf("wechat") >= 0) return ["#34d399", "#07c160", "#ffffff"];
     if (key.indexOf("morning") >= 0) return ["#f59e0b", "#d97706", "#ffffff"];
     if (key.indexOf("duanju") >= 0) return ["#ec4899", "#7c3aed", "#ffffff"];
     if (key.indexOf("claude") >= 0) return ["#e88358", "#c25027", "#ffffff"];
@@ -581,6 +582,12 @@
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
         '<rect x="8" y="15" width="48" height="34" rx="7" fill="#ffffff"/>' +
         '<path d="M11 19 L32 35 L53 19" stroke="#007aff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (id.indexOf("gzh") >= 0 || title.indexOf("公众号") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="11" y="11" width="42" height="42" rx="10" fill="#ffffff"/>' +
+        '<path d="M20 23 H44 M20 33 H38 M20 43 H31" stroke="#07c160" stroke-width="4.4" stroke-linecap="round"/>' +
+        '<circle cx="42" cy="42" r="5" fill="#07c160"/></svg>';
     }
     if (id.indexOf("morning") >= 0 || title.indexOf("晨报") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
