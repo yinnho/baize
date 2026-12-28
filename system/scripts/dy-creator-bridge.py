@@ -37,10 +37,12 @@ CHROMIUM_BIN = os.environ.get("DY_CHROMIUM_BIN", "/snap/bin/chromium")
 PROFILE_DIR = os.environ.get("DY_PROFILE_DIR", "/data/www/aginx-dy-creator/profile")
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
 
+# Match the real 86quan host OS (Linux x86_64) and Chromium major version (159) —
+# only removing "HeadlessChrome" so User-Agent, sec-ch-ua, and navigator.platform match 100%!
 DESKTOP_UA = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "Mozilla/5.0 (X11; Linux x86_64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Chrome/159.0.0.0 Safari/537.36"
 )
 
 
@@ -997,8 +999,10 @@ class CreatorBrowser:
             self._require_logged_in(cdp)
             cdp.events.clear()
             cdp.send("Network.enable")
-            self._navigate(cdp, "https://creator.douyin.com/creator-micro/interactive/comment", 4.5)
-            cdp.drain_events(1.5)
+            cur_url = cdp.eval_js("location.href") or ""
+            if "/creator-micro/interactive/comment" not in cur_url:
+                self._navigate(cdp, "https://creator.douyin.com/creator-micro/interactive/comment", 4.5)
+                cdp.drain_events(1.5)
 
             # Locate the target comment card in the live creator page by user_name + comment_text snippet
             # (scroll down if needed to load older comments in the list).
