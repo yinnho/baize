@@ -31,6 +31,7 @@ members = [
     "crates/usage",
     "crates/mail",
     "crates/gzh",
+    "crates/dy",
 ]
 # 默认检查/测试排除重量级可选 SIP 包（crates/call → rvoip-sip）与 Linux 专属监督守护（crates/svc），
 # 二者保留在 members 中可按需 `-p aginx-call` / `-p aginx-svc` 单独构建。
@@ -61,6 +62,7 @@ default-members = [
     "crates/usage",
     "crates/mail",
     "crates/gzh",
+    "crates/dy",
 ]
 
 [workspace.package]

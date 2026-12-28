@@ -160,7 +160,17 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     gzhPublish: function(account, mediaId, title){ return h.call("gzh_publish", { account: String(account || ""), media_id: String(mediaId || ""), title: String(title || "") }); },
     gzhPublishStatus: function(account, publishId){ return h.call("gzh_publish_status", { account: String(account || ""), publish_id: String(publishId || "") }); },
     gzhApproveRequest: function(requestId){ return h.call("gzh_approve_request", { request_id: String(requestId || "") }); },
-    gzhRejectRequest: function(requestId){ return h.call("gzh_reject_request", { request_id: String(requestId || "") }); }
+    gzhRejectRequest: function(requestId){ return h.call("gzh_reject_request", { request_id: String(requestId || "") }); },
+    dyOverview: function(){ return h.call("dy_overview", {}); },
+    dyTrending: function(limit, filter){ return h.call("dy_trending", { limit: Number(limit || 30), filter: String(filter || "") }); },
+    dySearch: function(query, limit){ return h.call("dy_search", { query: String(query || ""), limit: Number(limit || 4) }); },
+    dyParse: function(input, download, transcribe){ return h.call("dy_parse", { input: String(input || ""), download: !!download, transcribe: !!transcribe }); },
+    dyDownload: function(awemeId){ return h.call("dy_download", { aweme_id: String(awemeId || "") }); },
+    dyTranscribe: function(awemeId){ return h.call("dy_transcribe", { aweme_id: String(awemeId || "") }); },
+    dyDelete: function(awemeId){ return h.call("dy_delete", { aweme_id: String(awemeId || "") }); },
+    dyRadarAdd: function(topic){ return h.call("dy_radar_add", { topic: String(topic || "") }); },
+    dyRadarRemove: function(topic){ return h.call("dy_radar_remove", { topic: String(topic || "") }); },
+    dyRadarScan: function(topic){ return h.call("dy_radar_scan", { topic: String(topic || "") }); }
   };
 })();"#;
 

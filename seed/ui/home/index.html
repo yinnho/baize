@@ -562,6 +562,7 @@
     var key = (app.icon || app.id || "").toLowerCase();
     if (key.indexOf("mail") >= 0) return ["#38bdf8", "#007aff", "#ffffff"];
     if (key.indexOf("gzh") >= 0 || key.indexOf("wechat") >= 0) return ["#34d399", "#07c160", "#ffffff"];
+    if (key.indexOf("douyin") >= 0 || key === "dy") return ["#262635", "#111118", "#ffffff"];
     if (key.indexOf("morning") >= 0) return ["#f59e0b", "#d97706", "#ffffff"];
     if (key.indexOf("duanju") >= 0) return ["#ec4899", "#7c3aed", "#ffffff"];
     if (key.indexOf("claude") >= 0) return ["#e88358", "#c25027", "#ffffff"];
@@ -588,6 +589,12 @@
         '<rect x="11" y="11" width="42" height="42" rx="10" fill="#ffffff"/>' +
         '<path d="M20 23 H44 M20 33 H38 M20 43 H31" stroke="#07c160" stroke-width="4.4" stroke-linecap="round"/>' +
         '<circle cx="42" cy="42" r="5" fill="#07c160"/></svg>';
+    }
+    if (id.indexOf("douyin") >= 0 || title.indexOf("抖音") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M36 14 V39 C36 45 31 50 25 50 C19.5 50 15.5 46 15.5 40.5 C15.5 35.5 19.5 31.5 24.5 31.5 C26.3 31.5 28 32 29.2 32.8" stroke="#25f4ee" stroke-width="5.2" stroke-linecap="round" transform="translate(-2,-1.5)"/>' +
+        '<path d="M36 14 C37.5 20.5 42 25 48.5 25.5" stroke="#fe2c55" stroke-width="5.2" stroke-linecap="round" transform="translate(2,1.5)"/>' +
+        '<path d="M36 14 V39 C36 45 31 50 25 50 C19.5 50 15.5 46 15.5 40.5 C15.5 35.5 19.5 31.5 24.5 31.5 C26.3 31.5 28 32 29.2 32.8 M36 14 C37.5 20.5 42 25 48.5 25.5" stroke="#ffffff" stroke-width="4.6" stroke-linecap="round"/></svg>';
     }
     if (id.indexOf("morning") >= 0 || title.indexOf("晨报") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +

@@ -6,6 +6,7 @@
 
 pub mod api_leg;
 pub mod brain;
+pub mod dy_tools;
 pub mod evolve;
 pub mod experience;
 pub mod gzh_tools;

@@ -1,0 +1,23 @@
+[package]
+name = "aginx-dy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Douyin Assistant engine for baize: anti-algorithm radar, trending, share-link no-watermark parser, on-device symphonia+ASR transcript extraction, and GZH cross-publish pipeline"
+
+[[bin]]
+name = "aginx-dy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+baize-common = { path = "../common" }
+clap.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde.workspace = true
+serde_json.workspace = true
+symphonia = { version = "0.5", default-features = false, features = ["isomp4", "aac", "mp3", "pcm", "wav"] }
+toml.workspace = true
+webpki-roots = "1"

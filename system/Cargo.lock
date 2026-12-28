@@ -139,6 +139,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aginx-dy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "baize-common",
+ "clap",
+ "flate2",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "toml",
+ "webpki-roots 1.0.9",
+]
+
+[[package]]
 name = "aginx-fg"
 version = "0.1.0"
 dependencies = [
@@ -287,6 +304,7 @@ name = "aginx-term"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "aginx-dy",
  "aginx-gzh",
  "aginx-img",
  "aginx-mail",

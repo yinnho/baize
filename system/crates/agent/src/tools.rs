@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::api_leg::{api_tool_definitions, try_execute_api_tool};
+use crate::dy_tools::{dy_tool_definitions, try_execute_dy_tool};
 use crate::experience::{ExperienceOutcome, ExperienceStore};
 use crate::gzh_tools::{gzh_tool_definitions, try_execute_gzh_tool};
 use crate::knowledge;
@@ -185,6 +186,9 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
     // Append native sandboxed multi-account WeChat Official Account tools (gzh-post / gzh-image / drafts)
     defs.extend(gzh_tool_definitions(ws));
 
+    // Append native sandboxed Douyin Assistant tools (anti-algorithm radar / breakdown / ASR transcript)
+    defs.extend(dy_tool_definitions(ws));
+
     // Append all allowed, non-admin D17 api-leg tools dynamically from /home/channels/*/leg/api-leg.toml
     defs.extend(api_tool_definitions(ws));
 
@@ -223,10 +227,12 @@ pub fn resolve_sandboxed_path(ws: &Workspace, raw: &str) -> Result<PathBuf> {
             bail!("PermissionDenied: access to protected path {} is forbidden", normalized.display());
         }
     }
-    // Hard-block direct file reads/writes of isolated credential & token files
-    if normalized.file_name().and_then(|n| n.to_str()) == Some(".secret")
-        || normalized.components().any(|c| c.as_os_str() == "tokens")
-            && normalized.components().any(|c| c.as_os_str() == "gzh")
+    // Hard-block direct file reads/writes of isolated credential, cookie & token files
+    if matches!(
+        normalized.file_name().and_then(|n| n.to_str()),
+        Some(".secret") | Some(".cookie")
+    ) || normalized.components().any(|c| c.as_os_str() == "tokens")
+        && normalized.components().any(|c| c.as_os_str() == "gzh")
     {
         bail!(
             "PermissionDenied: direct access to secret credential file {} is forbidden",
@@ -472,6 +478,12 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                 });
             }
             if let Some(content) = try_execute_gzh_tool(ws, other, args).await? {
+                return Ok(ToolOutput {
+                    content,
+                    ui_reload: false,
+                });
+            }
+            if let Some(content) = try_execute_dy_tool(ws, other, args).await? {
                 return Ok(ToolOutput {
                     content,
                     ui_reload: false,

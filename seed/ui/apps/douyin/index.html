@@ -1,0 +1,1070 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>抖音助手 · baize</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #f3f4f6; color: #161823;
+    font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    font-size: 36px; line-height: 1.45;
+  }
+  .view { position: fixed; inset: 0; display: none; flex-direction: column; background: #f3f4f6; }
+  .view.active { display: flex; }
+
+  /* Header */
+  .hdr {
+    height: 112px; padding: 0 28px; background: #ffffff;
+    border-bottom: 1px solid #e5e7eb; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .hdr-title { font-size: 42px; font-weight: 700; color: #161823; letter-spacing: 0.4px; }
+  .hdr-btn {
+    min-width: 112px; height: 76px; padding: 0 18px; border-radius: 16px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 34px; font-weight: 600; color: #374151;
+  }
+  .hdr-btn.accent { color: #fe2c55; }
+  .hdr-btn.danger { color: #dc2626; }
+  .hdr-btn:active { background: #f3f4f6; }
+
+  /* Top 3-tab bar */
+  .top-tabs {
+    display: flex; gap: 12px; padding: 16px 24px 14px; background: #ffffff;
+    border-bottom: 1px solid #e5e7eb; flex-shrink: 0;
+  }
+  .top-tab {
+    flex: 1; height: 78px; border-radius: 18px; background: #f3f4f6;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 33px; font-weight: 600; color: #4b5563;
+  }
+  .top-tab.on { background: #161823; color: #ffffff; font-weight: 700; }
+
+  /* Virtual scroll container */
+  .vscroll { flex: 1; position: relative; overflow: hidden; touch-action: none; }
+  .vinner {
+    position: absolute; left: 0; right: 0; top: 0;
+    padding: 22px 24px 120px; will-change: transform;
+  }
+
+  /* Cards & blocks */
+  .card {
+    background: #ffffff; border-radius: 24px; padding: 26px 26px;
+    margin-bottom: 20px; box-shadow: 0 2px 12px rgba(0,0,0,0.035);
+  }
+  .card-dark {
+    background: linear-gradient(135deg, #161823 0%, #242636 100%);
+    color: #ffffff; border-radius: 24px; padding: 26px 26px; margin-bottom: 20px;
+  }
+  .card-title { font-size: 36px; font-weight: 700; color: #161823; margin-bottom: 10px; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+  .sub-txt { font-size: 29px; color: #6b7280; line-height: 1.45; }
+
+  /* Pills & badges */
+  .pill {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 4px 14px; border-radius: 10px; font-size: 25px; font-weight: 700;
+    background: #fff1f2; color: #e11d48; flex-shrink: 0;
+  }
+  .pill.green { background: #eefaf3; color: #079a4b; }
+  .pill.blue { background: #eaf4ff; color: #0b57d0; }
+  .pill.amber { background: #fff7e6; color: #b45309; }
+  .pill.dark { background: #161823; color: #ffffff; }
+  .pill.gray { background: #f3f4f6; color: #4b5563; }
+
+  /* Horizontal chip strip */
+  .chip-strip {
+    display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 18px;
+  }
+  .chip {
+    height: 68px; padding: 0 22px; border-radius: 34px;
+    background: #ffffff; border: 2px solid #e5e7eb;
+    display: inline-flex; align-items: center; gap: 10px;
+    font-size: 30px; font-weight: 600; color: #374151;
+  }
+  .chip.on { background: #fe2c55; border-color: #fe2c55; color: #ffffff; }
+  .chip.preset { background: #f9fafb; border-style: dashed; color: #4b5563; }
+
+  /* Inputs */
+  .inp-row { display: flex; gap: 14px; align-items: center; }
+  .inp-wrap {
+    flex: 1; min-width: 0; display: flex; align-items: center; background: #f3f4f6;
+    border-radius: 18px; padding: 0 20px; min-height: 96px; border: 2px solid #e5e7eb;
+  }
+  .inp-wrap.focused { border-color: #fe2c55; background: #ffffff; }
+  .inp {
+    flex: 1; min-width: 0; width: 100%; height: 90px; border: none; outline: none; background: transparent;
+    font-size: 33px; color: #161823; font-family: inherit; user-select: text;
+  }
+  .ta {
+    width: 100%; min-height: 170px; border-radius: 18px; background: #f3f4f6;
+    border: 2px solid #e5e7eb; padding: 20px; font-size: 33px; line-height: 1.45;
+    color: #161823; outline: none; resize: none; user-select: text; font-family: inherit;
+  }
+  .ta:focus { border-color: #fe2c55; background: #ffffff; }
+
+  /* Buttons */
+  .btn-primary {
+    width: 100%; height: 96px; border-radius: 20px; background: #fe2c55; color: #ffffff;
+    font-size: 35px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+    margin-top: 16px;
+  }
+  .btn-primary.busy { opacity: 0.6; }
+  .btn-dark {
+    width: 100%; height: 92px; border-radius: 20px; background: #161823; color: #ffffff;
+    font-size: 34px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+    margin-top: 14px;
+  }
+  .btn-green {
+    width: 100%; height: 90px; border-radius: 18px; background: #07c160; color: #ffffff;
+    font-size: 33px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+    margin-top: 12px; gap: 10px;
+  }
+  .btn-sec {
+    width: 100%; height: 86px; border-radius: 18px; background: #f3f4f6; color: #161823;
+    font-size: 32px; font-weight: 600; display: flex; align-items: center; justify-content: center;
+    padding: 0 16px;
+  }
+  .btn-sm {
+    height: 76px; padding: 0 24px; border-radius: 16px; background: #161823; color: #ffffff;
+    font-size: 31px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+  .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 16px; }
+  .btn-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-top: 14px; }
+
+  /* Hot list items */
+  .list-box { background: #ffffff; border-radius: 24px; overflow: hidden; margin-bottom: 20px; }
+  .hot-item {
+    padding: 24px 24px; border-bottom: 1px solid #f0f1f4;
+    display: flex; align-items: flex-start; gap: 18px;
+  }
+  .hot-item:last-child { border-bottom: none; }
+  .rank-num {
+    width: 52px; height: 52px; border-radius: 14px; background: #f3f4f6; color: #4b5563;
+    font-size: 30px; font-weight: 800; display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0; margin-top: 2px;
+  }
+  .rank-num.top1 { background: #fe2c55; color: #ffffff; }
+  .rank-num.top2 { background: #ff6b35; color: #ffffff; }
+  .rank-num.top3 { background: #f59e0b; color: #ffffff; }
+  .hot-body { flex: 1; min-width: 0; }
+  .hot-word {
+    font-size: 35px; font-weight: 700; color: #161823;
+    line-height: 1.35; word-break: break-word;
+  }
+  .hot-meta {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 12px;
+    margin-top: 8px; font-size: 27px; color: #6b7280;
+  }
+  .hot-acts { display: flex; gap: 10px; margin-top: 12px; }
+  .mini-btn {
+    padding: 8px 18px; border-radius: 12px; background: #f3f4f6; color: #161823;
+    font-size: 27px; font-weight: 600;
+  }
+  .mini-btn.coral { background: #fff1f2; color: #e11d48; }
+  .mini-btn.green { background: #eefaf3; color: #079a4b; }
+
+  /* Video card item */
+  .v-card {
+    padding: 26px 24px; border-bottom: 1px solid #f0f1f4;
+  }
+  .v-card:last-child { border-bottom: none; }
+  .v-title {
+    font-size: 35px; font-weight: 700; color: #161823; line-height: 1.4;
+    word-break: break-word; margin-bottom: 10px;
+  }
+  .v-stats {
+    display: flex; flex-wrap: wrap; gap: 16px; font-size: 27px; color: #4b5563;
+    margin-top: 10px;
+  }
+  .v-badges { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+
+  /* Detail stats 4-grid */
+  .stat-grid {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px;
+    margin: 18px 0; text-align: center;
+  }
+  .stat-cell { background: #f8f9fb; border-radius: 16px; padding: 16px 8px; }
+  .stat-val { font-size: 34px; font-weight: 800; color: #161823; }
+  .stat-lbl { font-size: 24px; color: #6b7280; margin-top: 4px; }
+
+  /* Transcript / Breakdown reading box */
+  .read-box {
+    font-size: 32px; line-height: 1.65; color: #1f2937;
+    white-space: pre-wrap; word-break: break-word; user-select: text;
+    background: #f9fafb; border-radius: 16px; padding: 20px; margin-top: 12px;
+  }
+  .hook-box {
+    background: #fff1f2; border-left: 8px solid #fe2c55; border-radius: 14px;
+    padding: 18px 20px; margin-top: 12px; font-size: 32px; color: #9f1239; font-weight: 600;
+  }
+
+  .banner {
+    padding: 18px 22px; border-radius: 16px; font-size: 30px; line-height: 1.45;
+    margin-bottom: 16px; word-break: break-word;
+  }
+  .banner.err { background: #fff2f0; color: #cf1322; }
+  .banner.ok { background: #eefaf3; color: #079a4b; }
+
+  .empty-box { padding: 64px 28px; text-align: center; color: #6b7280; font-size: 33px; line-height: 1.6; }
+  .ime-spacer { height: 0; transition: height 0.12s ease; }
+</style>
+</head>
+<body>
+
+<!-- VIEW 1: MAIN 3-TAB WORKSPACE -->
+<div class="view active" id="viewMain">
+  <div class="hdr">
+    <div class="hdr-btn" id="btnToRadar">雷达</div>
+    <div class="hdr-title">抖音助手</div>
+    <div class="hdr-btn accent" id="btnRefreshMain">刷新</div>
+  </div>
+  <div class="top-tabs">
+    <div class="top-tab on" data-main-tab="feed">替我刷</div>
+    <div class="top-tab" data-main-tab="lab">拆爆款</div>
+    <div class="top-tab" data-main-tab="radar">关注雷达</div>
+  </div>
+  <div class="vscroll" id="scrollMain"><div class="vinner" id="innerMain"></div></div>
+</div>
+
+<!-- VIEW 2: VIDEO DETAIL / TRANSCRIPT / BREAKDOWN / GZH HANDOFF -->
+<div class="view" id="viewDetail">
+  <div class="hdr">
+    <div class="hdr-btn" id="btnBackDetail">‹ 返回</div>
+    <div class="hdr-title">作品拆解</div>
+    <div class="hdr-btn danger" id="btnDeleteCard">删除</div>
+  </div>
+  <div class="vscroll" id="scrollDetail"><div class="vinner" id="innerDetail"></div></div>
+</div>
+
+<script>
+(function () {
+  var PRESET_TOPICS = ["AI", "Agent", "广州", "科技", "开源", "短剧", "新能源", "商业", "效率"];
+
+  var curTab = "feed"; // feed | lab | radar
+  var overview = null;
+  var trending = null;
+  var trendLoading = false;
+  var trendErr = "";
+  var feedFilter = "__all__"; // __all__ | __radar__ | <topic>
+  var searchQuery = "";
+  var searchBusy = false;
+  var searchItems = [];
+  var searchErr = "";
+
+  var parseBusy = false;
+  var parseStatus = "";
+  var parseErr = "";
+  var aiBusy = false;
+
+  var detailCard = null;
+  var detailBusyMsg = "";
+  var deleteArmedId = "";
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function toast(m) {
+    if (window.baize && window.baize.toast) window.baize.toast(String(m));
+  }
+  function fmtNum(n) {
+    n = Number(n || 0);
+    if (n >= 100000000) return (n / 100000000).toFixed(1) + "亿";
+    if (n >= 10000) return (n / 10000).toFixed(1) + "万";
+    return String(n);
+  }
+  function fmtDur(ms) {
+    var s = Math.round(Number(ms || 0) / 1000);
+    if (!s) return "图文";
+    var m = Math.floor(s / 60), r = s % 60;
+    return m + ":" + String(r).padStart(2, "0");
+  }
+  function radarTopics() {
+    return (overview && overview.radar && Array.isArray(overview.radar.topics)) ? overview.radar.topics : [];
+  }
+  function libraryItems() {
+    return (overview && Array.isArray(overview.library)) ? overview.library : [];
+  }
+  function gzhAccounts() {
+    return (overview && Array.isArray(overview.gzh_accounts)) ? overview.gzh_accounts : [];
+  }
+
+  /* Virtual scroll (diting-safe translate3d) */
+  var scrollers = {};
+  function bindVirtualScroll(wrapId, innerId) {
+    var wrap = document.getElementById(wrapId);
+    var inner = document.getElementById(innerId);
+    var st = {
+      y: 0, dragging: false, moved: false, startY: 0, startScroll: 0, _suppressUntil: 0,
+      maxScroll: function () { return Math.max(0, inner.scrollHeight - wrap.clientHeight); },
+      setY: function (v) {
+        var max = st.maxScroll();
+        st.y = Math.max(0, Math.min(max, v));
+        inner.style.transform = "translate3d(0," + (-st.y) + "px,0)";
+        wrap.scrollTop = 0;
+      },
+      reset: function () { st.setY(0); }
+    };
+    wrap.addEventListener("pointerdown", function (e) {
+      st.dragging = true; st.moved = false; st.startY = e.clientY; st.startScroll = st.y;
+    });
+    wrap.addEventListener("pointermove", function (e) {
+      if (!st.dragging) return;
+      var dy = e.clientY - st.startY;
+      if (Math.abs(dy) > 10) st.moved = true;
+      if (st.moved) st.setY(st.startScroll - dy);
+    });
+    function endDrag() {
+      if (!st.dragging) return;
+      st.dragging = false;
+      if (st.moved) { st._suppressUntil = Date.now() + 180; st.moved = false; }
+    }
+    wrap.addEventListener("pointerup", endDrag);
+    wrap.addEventListener("pointercancel", endDrag);
+    wrap.addEventListener("wheel", function (e) { e.preventDefault(); st.setY(st.y + e.deltaY); }, { passive: false });
+    scrollers[wrapId] = st;
+    return st;
+  }
+  function isClickSuppressed(wrapId) {
+    var st = scrollers[wrapId];
+    return !!(st && st._suppressUntil && Date.now() < st._suppressUntil);
+  }
+  bindVirtualScroll("scrollMain", "innerMain");
+  bindVirtualScroll("scrollDetail", "innerDetail");
+
+  /* IME docking */
+  function setImeBottomPad(h) {
+    var spacers = document.querySelectorAll(".ime-spacer");
+    for (var i = 0; i < spacers.length; i++) {
+      spacers[i].style.height = (h > 0 ? (h + 120) : 0) + "px";
+    }
+  }
+  window.__baizeOnImeHeight = function (h) { setImeBottomPad(Number(h) || 0); };
+  document.addEventListener("focusin", function (e) {
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) {
+      var w = e.target.closest(".inp-wrap");
+      if (w) w.classList.add("focused");
+      setImeBottomPad(620);
+      setTimeout(function () {
+        var v = e.target.closest(".vscroll");
+        if (v && scrollers[v.id]) {
+          var rect = e.target.getBoundingClientRect();
+          if (rect.bottom > window.innerHeight - 660) {
+            scrollers[v.id].setY(scrollers[v.id].y + (rect.bottom - (window.innerHeight - 720)));
+          }
+        }
+      }, 80);
+    }
+  });
+  document.addEventListener("focusout", function (e) {
+    if (e.target && e.target.closest) {
+      var w = e.target.closest(".inp-wrap");
+      if (w) w.classList.remove("focused");
+    }
+    setImeBottomPad(0);
+  });
+
+  function setView(name) {
+    document.getElementById("viewMain").classList.toggle("active", name === "main");
+    document.getElementById("viewDetail").classList.toggle("active", name === "detail");
+  }
+
+  function updateTabBar() {
+    var els = document.querySelectorAll("[data-main-tab]");
+    for (var i = 0; i < els.length; i++) {
+      els[i].classList.toggle("on", els[i].getAttribute("data-main-tab") === curTab);
+    }
+  }
+
+  function preserveInputs(fn) {
+    var ids = ["inpSearchDy", "inpDyUrl", "inpRadarTopic"];
+    var saved = {};
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (el) saved[ids[i]] = el.value;
+    }
+    fn();
+    for (var k in saved) {
+      var el2 = document.getElementById(k);
+      if (el2) el2.value = saved[k];
+    }
+  }
+
+  /* === RENDER TAB 1: ANTI-ALGORITHM FEED === */
+  function renderFeedTab(parts) {
+    var topics = radarTopics();
+    var allHot = (trending && Array.isArray(trending.items)) ? trending.items : [];
+    var rising = (trending && Array.isArray(trending.rising)) ? trending.rising : [];
+    var matchedCount = allHot.filter(function (it) { return it.matched_topics && it.matched_topics.length > 0; }).length;
+
+    // Anti-algorithm hero bar
+    parts.push(
+      '<div class="card-dark">' +
+        '<div class="row-between">' +
+          '<div style="font-size:38px;font-weight:800">反算法情报流</div>' +
+          '<span class="pill" style="background:rgba(254,44,85,0.25);color:#ff8fa3">零登录只读</span>' +
+        '</div>' +
+        '<div style="font-size:29px;color:#d1d5db;margin-top:8px">白泽按你的关注词替你筛抖音热榜与视频，不吃算法投喂</div>' +
+        '<div class="btn-primary' + (aiBusy ? ' busy' : '') + '" id="btnAiBriefDy" style="margin-top:18px;height:86px;font-size:33px">' +
+          (aiBusy ? '白泽正在提纯今日抖音情报…' : '让白泽替我刷并总结今日热点') +
+        '</div>' +
+      '</div>'
+    );
+
+    // Real-time topic video search card
+    parts.push(
+      '<div class="card">' +
+        '<div class="card-title">按主题搜真实抖音视频</div>' +
+        '<div class="inp-row">' +
+          '<div class="inp-wrap"><input id="inpSearchDy" class="inp" type="text" placeholder="输入关键词，如 AI Agent / 广州通勤" value="' + esc(searchQuery) + '" /></div>' +
+          '<div class="btn-sm" id="btnDoSearchDy">' + (searchBusy ? '搜中…' : '搜视频') + '</div>' +
+        '</div>' +
+        (searchErr ? '<div class="banner err" style="margin-top:14px;margin-bottom:0">' + esc(searchErr) + '</div>' : '') +
+      '</div>'
+    );
+
+    if (searchItems.length) {
+      var srows = ['<div class="list-box">'];
+      for (var si = 0; si < searchItems.length; si++) {
+        var vc = searchItems[si];
+        srows.push(
+          '<div class="v-card">' +
+            '<div class="v-title">' + esc(vc.desc || ("作品 " + vc.aweme_id)) + '</div>' +
+            '<div class="sub-txt">@' + esc(vc.author_name) + ' · ' + esc(fmtDur(vc.duration_ms)) + '</div>' +
+            '<div class="v-stats">' +
+              '<span>赞 ' + fmtNum(vc.stats && vc.stats.digg_count) + '</span>' +
+              '<span>评 ' + fmtNum(vc.stats && vc.stats.comment_count) + '</span>' +
+              '<span>藏 ' + fmtNum(vc.stats && vc.stats.collect_count) + '</span>' +
+              '<span>转 ' + fmtNum(vc.stats && vc.stats.share_count) + '</span>' +
+            '</div>' +
+            '<div class="hot-acts">' +
+              '<div class="mini-btn coral" data-ingest-id="' + esc(vc.aweme_id) + '">下载并入拆解库</div>' +
+              '<div class="mini-btn green" data-ingest-transcribe="' + esc(vc.aweme_id) + '">抽口播逐字稿</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      srows.push('</div>');
+      parts.push(srows.join(""));
+    }
+
+    // Topic filter chips
+    var chips = ['<div class="chip-strip">'];
+    chips.push('<div class="chip' + (feedFilter === "__all__" ? ' on' : '') + '" data-feed-filter="__all__">全部热榜（' + allHot.length + '）</div>');
+    chips.push('<div class="chip' + (feedFilter === "__radar__" ? ' on' : '') + '" data-feed-filter="__radar__">雷达命中（' + matchedCount + '）</div>');
+    for (var ti = 0; ti < topics.length; ti++) {
+      var tp = topics[ti];
+      chips.push('<div class="chip' + (feedFilter === tp ? ' on' : '') + '" data-feed-filter="' + esc(tp) + '">' + esc(tp) + '</div>');
+    }
+    chips.push('</div>');
+    parts.push(chips.join(""));
+
+    if (trendErr) {
+      parts.push('<div class="banner err">' + esc(trendErr) + '</div>');
+    } else if (trendLoading && !allHot.length) {
+      parts.push('<div class="list-box"><div class="empty-box">正在同步实时抖音热榜…</div></div>');
+    } else {
+      var shown = allHot.filter(function (it) {
+        if (feedFilter === "__all__") return true;
+        if (feedFilter === "__radar__") return it.matched_topics && it.matched_topics.length > 0;
+        return String(it.word || "").toLowerCase().indexOf(feedFilter.toLowerCase()) >= 0;
+      });
+      if (!shown.length) {
+        parts.push(
+          '<div class="list-box"><div class="empty-box">当前热榜暂未直接命中「' +
+          esc(feedFilter === "__radar__" ? "关注雷达词" : feedFilter) +
+          '」<br/>点击上方搜索框可直接搜该主题的在架抖音视频</div></div>'
+        );
+      } else {
+        var hrows = ['<div class="list-box">'];
+        if (trending && trending.active_time) {
+          hrows.push('<div style="padding:18px 24px 10px;font-size:26px;color:#6b7280;border-bottom:1px solid #f0f1f4">抖音实时热榜 · 更新于 ' + esc(trending.active_time) + (rising.length ? (' · 上升热词 ' + rising.length + ' 条') : '') + '</div>');
+        }
+        for (var hi = 0; hi < shown.length; hi++) {
+          var h = shown[hi];
+          var rcls = h.rank === 1 ? " top1" : (h.rank === 2 ? " top2" : (h.rank === 3 ? " top3" : ""));
+          var mtags = "";
+          if (h.matched_topics && h.matched_topics.length) {
+            mtags = ' <span class="pill green">命中 ' + esc(h.matched_topics.join("/")) + '</span>';
+          }
+          hrows.push(
+            '<div class="hot-item">' +
+              '<div class="rank-num' + rcls + '">' + h.rank + '</div>' +
+              '<div class="hot-body">' +
+                '<div class="hot-word">' + esc(h.word) + '</div>' +
+                '<div class="hot-meta">' +
+                  (h.label_text ? '<span class="pill">' + esc(h.label_text) + '</span>' : '') +
+                  mtags +
+                  '<span>热度 ' + fmtNum(h.hot_value) + '</span>' +
+                  (h.video_count ? '<span>' + h.video_count + ' 条视频</span>' : '') +
+                '</div>' +
+                '<div class="hot-acts">' +
+                  '<div class="mini-btn" data-hot-search="' + esc(h.word) + '">搜相关视频</div>' +
+                  '<div class="mini-btn green" data-hot-gzh="' + esc(h.word) + '">写成公众号草稿</div>' +
+                '</div>' +
+              '</div>' +
+            '</div>'
+          );
+        }
+        hrows.push('</div>');
+        parts.push(hrows.join(""));
+      }
+    }
+  }
+
+  /* === RENDER TAB 2: VIRAL BREAKDOWN LAB === */
+  function renderLabTab(parts) {
+    var items = libraryItems();
+    parts.push(
+      '<div class="card">' +
+        '<div class="row-between">' +
+          '<div class="card-title">丢链接 30 秒拆爆款</div>' +
+          '<span class="pill blue">无水印 + 离线 ASR</span>' +
+        '</div>' +
+        '<div class="sub-txt" style="margin-bottom:14px">直接粘贴抖音 App 复制的整段分享口令、`v.douyin.com` 短链或视频 ID</div>' +
+        (parseErr ? '<div class="banner err">' + esc(parseErr) + '</div>' : '') +
+        (parseStatus ? '<div class="banner ok">' + esc(parseStatus) + '</div>' : '') +
+        '<textarea id="inpDyUrl" class="ta" placeholder="例如：6.41 复制打开抖音，看看【某博主的作品】 https://v.douyin.com/..."></textarea>' +
+        '<div class="btn-primary' + (parseBusy ? ' busy' : '') + '" id="btnParseTranscribe">' +
+          (parseBusy ? '正在解析无水印视频并抽口播逐字稿…' : '解析无水印 + 抽口播逐字稿') +
+        '</div>' +
+        '<div class="btn-sec" style="margin-top:12px" id="btnParseQuick">仅解析元数据与封面（秒出）</div>' +
+      '</div>'
+    );
+
+    parts.push(
+      '<div class="row-between" style="padding:4px 8px 14px">' +
+        '<div style="font-size:34px;font-weight:700;color:#161823">我的爆款拆解库（' + items.length + '）</div>' +
+        '<span class="sub-txt">点卡片播放 / 转写公众号</span>' +
+      '</div>'
+    );
+
+    if (!items.length) {
+      parts.push(
+        '<div class="list-box"><div class="empty-box">拆解库还是空的<br/>在上方贴一个抖音链接，或在「替我刷」搜视频收入拆解库</div></div>'
+      );
+    } else {
+      var rows = ['<div class="list-box">'];
+      for (var i = 0; i < items.length; i++) {
+        var c = items[i];
+        rows.push(
+          '<div class="v-card" data-open-card="' + esc(c.aweme_id) + '">' +
+            '<div class="v-title">' + esc(c.desc || ("抖音作品 " + c.aweme_id)) + '</div>' +
+            '<div class="sub-txt">@' + esc(c.author_name) + ' · ' + esc(fmtDur(c.duration_ms)) + ' · ID ' + esc(c.aweme_id.slice(-8)) + '</div>' +
+            '<div class="v-stats">' +
+              '<span>赞 ' + fmtNum(c.stats && c.stats.digg_count) + '</span>' +
+              '<span>评 ' + fmtNum(c.stats && c.stats.comment_count) + '</span>' +
+              '<span>藏 ' + fmtNum(c.stats && c.stats.collect_count) + '</span>' +
+              '<span>转 ' + fmtNum(c.stats && c.stats.share_count) + '</span>' +
+            '</div>' +
+            '<div class="v-badges">' +
+              (c.video_local_path ? '<span class="pill green">已下无水印 MP4</span>' : '<span class="pill gray">未下载视频</span>') +
+              (c.transcript ? '<span class="pill blue">已有口播逐字稿</span>' : '') +
+              (c.breakdown_md ? '<span class="pill amber">已有爆款拆解</span>' : '') +
+              (c.pushed_gzh_note ? '<span class="pill green">' + esc(c.pushed_gzh_note) + '</span>' : '') +
+            '</div>' +
+          '</div>'
+        );
+      }
+      rows.push('</div>');
+      parts.push(rows.join(""));
+    }
+  }
+
+  /* === RENDER TAB 3: RADAR SETTINGS === */
+  function renderRadarTab(parts) {
+    var topics = radarTopics();
+    var stats = (overview && overview.stats) || {};
+    parts.push(
+      '<div class="card">' +
+        '<div class="card-title">关注雷达关键词</div>' +
+        '<div class="sub-txt" style="margin-bottom:16px">热榜与巡检自动标出命中这些主题的内容，屏蔽无关娱乐八卦</div>' +
+        '<div class="inp-row">' +
+          '<div class="inp-wrap"><input id="inpRadarTopic" class="inp" type="text" placeholder="添加关注词，如 具身智能 / 广州公交" /></div>' +
+          '<div class="btn-sm" id="btnAddRadarTopic">+ 添加</div>' +
+        '</div>' +
+        '<div style="font-size:28px;color:#6b7280;margin:20px 0 10px">当前已订阅（点词移除）：</div>' +
+        '<div class="chip-strip">' +
+          (topics.length
+            ? topics.map(function (t) {
+                return '<div class="chip on" data-rm-topic="' + esc(t) + '">' + esc(t) + ' ×</div>';
+              }).join("")
+            : '<div class="sub-txt">暂无关注词</div>') +
+        '</div>' +
+        '<div style="font-size:28px;color:#6b7280;margin:14px 0 10px">推荐词一键加：</div>' +
+        '<div class="chip-strip">' +
+          PRESET_TOPICS.map(function (p) {
+            return '<div class="chip preset" data-quick-topic="' + esc(p) + '">+ ' + esc(p) + '</div>';
+          }).join("") +
+        '</div>' +
+      '</div>'
+    );
+
+    parts.push(
+      '<div class="card">' +
+        '<div class="card-title">本地素材与隐私边界</div>' +
+        '<div class="stat-grid" style="grid-template-columns:repeat(3,1fr)">' +
+          '<div class="stat-cell"><div class="stat-val">' + (stats.library_count || 0) + '</div><div class="stat-lbl">拆解库作品</div></div>' +
+          '<div class="stat-cell"><div class="stat-val">' + (stats.downloaded_count || 0) + '</div><div class="stat-lbl">无水印 MP4</div></div>' +
+          '<div class="stat-cell"><div class="stat-val">' + (stats.transcript_count || 0) + '</div><div class="stat-lbl">离线逐字稿</div></div>' +
+        '</div>' +
+        '<div class="sub-txt">· 热榜/搜视频/短链解析/离线逐字稿均零登录运行，不绑定风险脚本<br/>· 无水印视频与封面保存在 /home/files/douyin/，可直接原生播放或用作公众号封面</div>' +
+      '</div>'
+    );
+  }
+
+  function renderMain() {
+    updateTabBar();
+    preserveInputs(function () {
+      var parts = [];
+      if (curTab === "feed") renderFeedTab(parts);
+      else if (curTab === "lab") renderLabTab(parts);
+      else renderRadarTab(parts);
+      parts.push('<div class="ime-spacer"></div>');
+      document.getElementById("innerMain").innerHTML = parts.join("");
+      scrollers.scrollMain.setY(scrollers.scrollMain.y);
+    });
+  }
+
+  /* === RENDER VIEW 2: VIDEO DETAIL === */
+  function renderDetail() {
+    var c = detailCard;
+    var delBtn = document.getElementById("btnDeleteCard");
+    if (delBtn) delBtn.textContent = (c && deleteArmedId === c.aweme_id) ? "确认删" : "删除";
+    if (!c) return;
+
+    var gzhList = gzhAccounts();
+    var gzhBtns = [];
+    if (gzhList.length) {
+      for (var i = 0; i < gzhList.length; i++) {
+        var g = gzhList[i];
+        gzhBtns.push(
+          '<div class="btn-green" style="background:' + esc(g.theme_color || "#07c160") + '" data-to-gzh="' + esc(g.id) + '">' +
+            '转写进「' + esc(g.nickname || g.appid) + '」草稿箱' +
+          '</div>'
+        );
+      }
+    } else {
+      gzhBtns.push('<div class="sub-txt">尚未绑定公众号，请先在「公众号助手」绑定后再一键转写</div>');
+    }
+
+    var tagsHtml = (c.hashtags && c.hashtags.length)
+      ? '<div class="v-badges">' + c.hashtags.map(function (t) { return '<span class="pill gray">#' + esc(t) + '</span>'; }).join("") + '</div>'
+      : '';
+
+    var parts = [
+      (detailBusyMsg ? '<div class="banner ok">' + esc(detailBusyMsg) + '</div>' : ''),
+      '<div class="card">' +
+        '<div class="row-between">' +
+          '<span class="pill dark">@' + esc(c.author_name) + '</span>' +
+          '<span class="pill blue">' + esc(c.is_note ? "图文笔记" : ("视频 " + fmtDur(c.duration_ms))) + '</span>' +
+        '</div>' +
+        '<div class="v-title" style="margin-top:16px">' + esc(c.desc || ("作品 " + c.aweme_id)) + '</div>' +
+        tagsHtml +
+        '<div class="stat-grid">' +
+          '<div class="stat-cell"><div class="stat-val">' + fmtNum(c.stats && c.stats.digg_count) + '</div><div class="stat-lbl">点赞</div></div>' +
+          '<div class="stat-cell"><div class="stat-val">' + fmtNum(c.stats && c.stats.comment_count) + '</div><div class="stat-lbl">评论</div></div>' +
+          '<div class="stat-cell"><div class="stat-val">' + fmtNum(c.stats && c.stats.collect_count) + '</div><div class="stat-lbl">收藏</div></div>' +
+          '<div class="stat-cell"><div class="stat-val">' + fmtNum(c.stats && c.stats.share_count) + '</div><div class="stat-lbl">转发</div></div>' +
+        '</div>' +
+        (!c.is_note
+          ? '<div class="btn-grid">' +
+              '<div class="btn-primary" style="margin-top:0;height:88px;font-size:32px" id="btnPlayNoWm">' +
+                (c.video_local_path ? '▶ 播放无水印视频' : '下载并原生播放') +
+              '</div>' +
+              '<div class="btn-dark" style="margin-top:0;height:88px;font-size:32px" id="btnRunTranscribe">' +
+                (c.transcript ? '重抽口播逐字稿' : '离线抽口播逐字稿') +
+              '</div>' +
+            '</div>'
+          : '') +
+        '<div class="btn-sec" style="margin-top:14px" id="btnAiBreakdown">让白泽深度拆解爆款结构与钩子</div>' +
+      '</div>',
+
+      '<div class="card">' +
+        '<div class="row-between">' +
+          '<div class="card-title" style="margin-bottom:0">抖 → 微 跨平台成稿</div>' +
+          '<span class="pill green">86quan 固定 IP</span>' +
+        '</div>' +
+        '<div class="sub-txt" style="margin-top:8px">自动带入本条口播逐字稿 + 封面图，按公众号人设改写并落入微信草稿箱（不自动群发）</div>' +
+        gzhBtns.join("") +
+      '</div>',
+
+      '<div class="card">' +
+        '<div class="row-between">' +
+          '<div class="card-title" style="margin-bottom:0">口播逐字稿</div>' +
+          '<span class="pill gray">' + esc(c.transcribe_engine || "待提取") + '</span>' +
+        '</div>' +
+        (c.transcript
+          ? '<div class="read-box">' + esc(c.transcript) + '</div>'
+          : '<div class="sub-txt" style="margin-top:12px">点击上方「离线抽口播逐字稿」，由本机纯 Rust 音频解码 + aginx-asr 离线抽出全文</div>') +
+      '</div>'
+    ];
+
+    if (c.hook_3s || c.breakdown_md) {
+      parts.push(
+        '<div class="card">' +
+          '<div class="card-title">白泽爆款拆解报告</div>' +
+          (c.hook_3s ? '<div class="hook-box">黄金 3 秒钩子：' + esc(c.hook_3s) + '</div>' : '') +
+          (c.breakdown_md ? '<div class="read-box">' + esc(c.breakdown_md) + '</div>' : '') +
+        '</div>'
+      );
+    }
+
+    parts.push('<div class="ime-spacer"></div>');
+    document.getElementById("innerDetail").innerHTML = parts.join("");
+    scrollers.scrollDetail.setY(scrollers.scrollDetail.y);
+  }
+
+  /* === DATA LOADING === */
+  function refreshOverview(andTrending) {
+    if (!window.baize || !window.baize.dyOverview) {
+      overview = { radar: { topics: ["AI", "广州", "科技"] }, library: [], gzh_accounts: [], stats: {} };
+      renderMain();
+      return;
+    }
+    window.baize.dyOverview().then(function (ov) {
+      overview = ov || { radar: { topics: [] }, library: [], gzh_accounts: [], stats: {} };
+      if (detailCard) {
+        var lib = libraryItems();
+        for (var i = 0; i < lib.length; i++) {
+          if (lib[i].aweme_id === detailCard.aweme_id) { detailCard = lib[i]; break; }
+        }
+        if (document.getElementById("viewDetail").classList.contains("active")) renderDetail();
+      }
+      renderMain();
+      if (andTrending) loadTrending();
+    }).catch(function (err) { toast("读取抖音助手数据失败：" + err); });
+  }
+
+  function loadTrending() {
+    if (!window.baize || !window.baize.dyTrending) return;
+    trendLoading = true;
+    trendErr = "";
+    renderMain();
+    window.baize.dyTrending(30, "").then(function (rep) {
+      trendLoading = false;
+      trending = rep;
+      renderMain();
+    }).catch(function (err) {
+      trendLoading = false;
+      trendErr = String(err);
+      renderMain();
+    });
+  }
+
+  function runTopicSearch(q) {
+    q = String(q || "").trim();
+    if (!q || !window.baize) { toast("请先输入搜索主题"); return; }
+    searchQuery = q;
+    searchBusy = true;
+    searchErr = "";
+    renderMain();
+    window.baize.dySearch(q, 4).then(function (res) {
+      searchBusy = false;
+      searchItems = (res && Array.isArray(res.items)) ? res.items : [];
+      if (!searchItems.length) searchErr = "未搜到「" + q + "」对应的在架视频链接，可换个关键词或直接去「拆爆款」贴链接";
+      renderMain();
+    }).catch(function (err) {
+      searchBusy = false;
+      searchErr = String(err);
+      renderMain();
+    });
+  }
+
+  function openDetail(card) {
+    detailCard = card;
+    detailBusyMsg = "";
+    deleteArmedId = "";
+    setView("detail");
+    scrollers.scrollDetail.reset();
+    renderDetail();
+  }
+
+  /* === HEADER & TAB CLICKS === */
+  document.getElementById("btnToRadar").addEventListener("click", function () {
+    curTab = "radar";
+    scrollers.scrollMain.reset();
+    renderMain();
+  });
+  document.getElementById("btnRefreshMain").addEventListener("click", function () {
+    refreshOverview(curTab === "feed");
+  });
+  document.getElementById("btnBackDetail").addEventListener("click", function () {
+    deleteArmedId = "";
+    setView("main");
+    refreshOverview(false);
+  });
+  document.getElementById("btnDeleteCard").addEventListener("click", function () {
+    if (!detailCard || !window.baize) return;
+    if (deleteArmedId !== detailCard.aweme_id) {
+      deleteArmedId = detailCard.aweme_id;
+      renderDetail();
+      return;
+    }
+    var id = detailCard.aweme_id;
+    deleteArmedId = "";
+    window.baize.dyDelete(id).then(function () {
+      toast("已删除该作品及本地视频缓存");
+      detailCard = null;
+      setView("main");
+      refreshOverview(false);
+    }).catch(function (err) { toast("删除失败：" + err); });
+  });
+
+  var topTabs = document.querySelectorAll("[data-main-tab]");
+  for (var ti = 0; ti < topTabs.length; ti++) {
+    topTabs[ti].addEventListener("click", function () {
+      curTab = this.getAttribute("data-main-tab");
+      scrollers.scrollMain.reset();
+      renderMain();
+      if (curTab === "feed" && !trending && !trendLoading) loadTrending();
+    });
+  }
+
+  /* === MAIN DELEGATED CLICKS === */
+  document.getElementById("innerMain").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollMain")) return;
+
+    var ff = e.target.closest("[data-feed-filter]");
+    if (ff) { feedFilter = ff.getAttribute("data-feed-filter"); renderMain(); return; }
+
+    if (e.target.closest("#btnDoSearchDy")) {
+      var el = document.getElementById("inpSearchDy");
+      runTopicSearch(el ? el.value : searchQuery);
+      return;
+    }
+
+    var hs = e.target.closest("[data-hot-search]");
+    if (hs) {
+      var word = hs.getAttribute("data-hot-search");
+      scrollers.scrollMain.reset();
+      runTopicSearch(word);
+      return;
+    }
+
+    var hg = e.target.closest("[data-hot-gzh]");
+    if (hg && window.baize && window.baize.ask) {
+      var hw = hg.getAttribute("data-hot-gzh");
+      var gzh = gzhAccounts()[0];
+      var accHint = gzh ? ("目标公众号为「" + gzh.nickname + "」（appid=" + gzh.appid + "）") : "请先调用 gzh_accounts 选择合适公众号";
+      toast("已派给白泽将热点「" + hw.slice(0, 12) + "」写成公众号草稿…");
+      window.baize.ask(
+        "抖音实时热榜出现热点「" + hw + "」。请先结合该热点搜集背景事实，再用 gzh_post 工具写成一篇深度原创公众号文章并落入草稿箱（绝不自动群发）。" + accHint + "。"
+      ).then(function () {
+        toast("白泽已将热点文章写入公众号草稿箱");
+      }).catch(function (err) { toast("创作失败：" + err); });
+      return;
+    }
+
+    if (e.target.closest("#btnAiBriefDy") && window.baize && window.baize.ask) {
+      if (aiBusy) return;
+      aiBusy = true;
+      renderMain();
+      toast("白泽正在替你刷今日抖音并过滤垃圾内容…");
+      var topics = radarTopics().join("、") || "AI、科技、广州";
+      window.baize.ask(
+        "请调用 dy_trending 获取今日抖音实时热榜，并按我的关注主题（" + topics + "）过滤掉八卦娱乐水内容，给我输出一份 5 条以内的《今日抖音反算法高价值情报简报》（每条写清为什么值得看、以及适合哪个公众号切入选题）。"
+      ).then(function () {
+        aiBusy = false;
+        toast("今日抖音情报简报已生成（在建木可回看）");
+        renderMain();
+      }).catch(function (err) {
+        aiBusy = false;
+        toast("生成简报失败：" + err);
+        renderMain();
+      });
+      return;
+    }
+
+    var ing = e.target.closest("[data-ingest-id]");
+    if (ing && window.baize) {
+      var id = ing.getAttribute("data-ingest-id");
+      ing.textContent = "下载中…";
+      window.baize.dyParse(id, true, false).then(function (out) {
+        toast("已下载无水印视频并收入拆解库");
+        refreshOverview(false);
+        if (out && out.card) openDetail(out.card);
+      }).catch(function (err) { toast("收入失败：" + err); renderMain(); });
+      return;
+    }
+
+    var ingT = e.target.closest("[data-ingest-transcribe]");
+    if (ingT && window.baize) {
+      var id2 = ingT.getAttribute("data-ingest-transcribe");
+      ingT.textContent = "提取逐字稿中…";
+      window.baize.dyParse(id2, true, true).then(function (out) {
+        toast(out && out.transcript_error ? ("已入库：" + out.transcript_error) : "已下载并抽出中文口播逐字稿");
+        refreshOverview(false);
+        if (out && out.card) openDetail(out.card);
+      }).catch(function (err) { toast("提取失败：" + err); renderMain(); });
+      return;
+    }
+
+    if (e.target.closest("#btnParseTranscribe") || e.target.closest("#btnParseQuick")) {
+      if (parseBusy || !window.baize) return;
+      var wantTr = !!e.target.closest("#btnParseTranscribe");
+      var inp = document.getElementById("inpDyUrl");
+      var val = inp ? inp.value.trim() : "";
+      if (!val) { toast("请先粘贴抖音分享口令或链接"); return; }
+      parseBusy = true;
+      parseErr = "";
+      parseStatus = wantTr ? "正在解析短链、下载无水印 MP4 并用本机离线 ASR 提取口播…" : "正在秒速解析作品元数据与封面…";
+      renderMain();
+      window.baize.dyParse(val, true, wantTr).then(function (out) {
+        parseBusy = false;
+        parseStatus = "";
+        if (inp) inp.value = "";
+        toast(out && out.transcript_error ? ("解析完成（" + out.transcript_error + "）") : "作品已收入拆解库");
+        refreshOverview(false);
+        if (out && out.card) openDetail(out.card);
+      }).catch(function (err) {
+        parseBusy = false;
+        parseStatus = "";
+        parseErr = String(err);
+        renderMain();
+      });
+      return;
+    }
+
+    var oc = e.target.closest("[data-open-card]");
+    if (oc) {
+      var cid = oc.getAttribute("data-open-card");
+      var lib = libraryItems();
+      for (var i = 0; i < lib.length; i++) {
+        if (lib[i].aweme_id === cid) { openDetail(lib[i]); return; }
+      }
+      return;
+    }
+
+    if (e.target.closest("#btnAddRadarTopic") && window.baize) {
+      var tel = document.getElementById("inpRadarTopic");
+      var tv = tel ? tel.value.trim() : "";
+      if (!tv) { toast("请输入关注词"); return; }
+      window.baize.dyRadarAdd(tv).then(function () {
+        if (tel) tel.value = "";
+        toast("已加入关注雷达：" + tv);
+        refreshOverview(true);
+      }).catch(function (err) { toast("添加失败：" + err); });
+      return;
+    }
+
+    var qt = e.target.closest("[data-quick-topic]");
+    if (qt && window.baize) {
+      var qv = qt.getAttribute("data-quick-topic");
+      window.baize.dyRadarAdd(qv).then(function () {
+        toast("已订阅：" + qv);
+        refreshOverview(true);
+      }).catch(function (err) { toast("添加失败：" + err); });
+      return;
+    }
+
+    var rt = e.target.closest("[data-rm-topic]");
+    if (rt && window.baize) {
+      var rv = rt.getAttribute("data-rm-topic");
+      window.baize.dyRadarRemove(rv).then(function () {
+        if (feedFilter === rv) feedFilter = "__all__";
+        toast("已移除关注词：" + rv);
+        refreshOverview(true);
+      }).catch(function (err) { toast("移除失败：" + err); });
+    }
+  });
+
+  /* === DETAIL DELEGATED CLICKS === */
+  document.getElementById("innerDetail").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollDetail") || !detailCard || !window.baize) return;
+    var c = detailCard;
+
+    if (e.target.closest("#btnPlayNoWm")) {
+      if (c.video_local_path) {
+        window.baize.playVideo(c.video_local_path, (c.desc || c.author_name || "抖音无水印视频").slice(0, 28));
+      } else {
+        detailBusyMsg = "正在下载无水印高清 MP4 到本地…";
+        renderDetail();
+        window.baize.dyDownload(c.aweme_id).then(function (out) {
+          detailBusyMsg = "";
+          if (out && out.card) {
+            detailCard = out.card;
+            renderDetail();
+            if (detailCard.video_local_path) {
+              window.baize.playVideo(detailCard.video_local_path, (detailCard.desc || detailCard.author_name).slice(0, 28));
+            }
+          }
+        }).catch(function (err) {
+          detailBusyMsg = "";
+          toast("下载失败：" + err);
+          renderDetail();
+        });
+      }
+      return;
+    }
+
+    if (e.target.closest("#btnRunTranscribe")) {
+      detailBusyMsg = "正在用本机纯 Rust 解码音轨 + aginx-asr 离线提取中文口播逐字稿（视时长约 10–40 秒）…";
+      renderDetail();
+      window.baize.dyTranscribe(c.aweme_id).then(function (out) {
+        detailBusyMsg = "";
+        if (out && out.card) detailCard = out.card;
+        toast("口播逐字稿提取完成");
+        renderDetail();
+        refreshOverview(false);
+      }).catch(function (err) {
+        detailBusyMsg = "";
+        toast("提取失败：" + err);
+        renderDetail();
+      });
+      return;
+    }
+
+    if (e.target.closest("#btnAiBreakdown") && window.baize.ask) {
+      detailBusyMsg = "白泽正在深度拆解黄金 3 秒钩子、叙事结构与可复用脚本文案…";
+      renderDetail();
+      var prompt =
+        "请用 dy_library(aweme_id=\"" + c.aweme_id + "\") 读取这条抖音作品的完整信息与口播逐字稿（若尚无逐字稿先调 dy_parse(input=\"" + c.aweme_id + "\", download=true, transcribe=true) 提取），然后做专业爆款拆解（含：1.黄金3秒钩子 2.叙事与情绪节奏 3.高互动评论爆点 4.可直接套用的同款口播模板），最后务必调用 dy_save_breakdown(aweme_id=\"" + c.aweme_id + "\", hook_3s=..., markdown=...) 把结果写回卡片！";
+      window.baize.ask(prompt).then(function () {
+        detailBusyMsg = "";
+        toast("爆款拆解已写入卡片");
+        refreshOverview(false);
+      }).catch(function (err) {
+        detailBusyMsg = "";
+        toast("拆解失败：" + err);
+        renderDetail();
+      });
+      return;
+    }
+
+    var tg = e.target.closest("[data-to-gzh]");
+    if (tg && window.baize.ask) {
+      var gid = tg.getAttribute("data-to-gzh");
+      var gzh = null;
+      var glist = gzhAccounts();
+      for (var i = 0; i < glist.length; i++) {
+        if (glist[i].id === gid) { gzh = glist[i]; break; }
+      }
+      if (!gzh) return;
+      detailBusyMsg = "白泽正在基于该抖音视频口播，为「" + gzh.nickname + "」改写原创公众号文章并落草稿箱…";
+      renderDetail();
+      var covHint = c.cover_local_path ? ("，封面图可直接使用本地路径 " + c.cover_local_path) : "";
+      var prompt2 =
+        "请先用 dy_library(aweme_id=\"" + c.aweme_id + "\") 读取该抖音爆款视频的标题、标签和口播逐字稿（如尚未提取逐字稿请先 dy_parse(input=\"" + c.aweme_id + "\", download=true, transcribe=true)），然后结合公众号「" + gzh.nickname + "」（appid=" + gzh.appid + "，定位：" + (gzh.persona || "专业清晰") + "）的风格，将其改写为一篇有深度、有观点的原创微信图文文章（不要机械搬运口播，要升维重构），调用 gzh_post 写入该公众号草稿箱（不要自动发表" + covHint + "），完成后顺手调用 dy_save_breakdown(aweme_id=\"" + c.aweme_id + "\", markdown=..., pushed_gzh=\"已落 " + gzh.nickname + " 草稿箱\") 记录状态。";
+      window.baize.ask(prompt2).then(function () {
+        detailBusyMsg = "";
+        toast("已为「" + gzh.nickname + "」成稿落入微信草稿箱");
+        refreshOverview(false);
+      }).catch(function (err) {
+        detailBusyMsg = "";
+        toast("转写失败：" + err);
+        renderDetail();
+      });
+    }
+  });
+
+  refreshOverview(true);
+})();
+</script>
+</body>
+</html>

@@ -34,6 +34,7 @@ mod jianmu_host;
 mod jianmu_send;
 mod kb;
 mod launch;
+mod dy_host;
 mod gzh_host;
 mod mail_host;
 mod media_audio;

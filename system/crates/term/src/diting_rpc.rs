@@ -104,6 +104,9 @@ impl DitingHost {
         if m.starts_with("gzh_") {
             return self.rpc_gzh(call, home_dir);
         }
+        if m.starts_with("dy_") {
+            return self.rpc_dy(call, home_dir);
+        }
         if matches!(m, "flow_snapshot" | "research_toggle") {
             return self.rpc_flow(call, home_dir);
         }
@@ -1085,6 +1088,102 @@ impl DitingHost {
                 let rid = pstr("request_id", "");
                 let res = crate::gzh_host::gzh_reject_request(&home, &rid);
                 self.reply_result(&call, res);
+            }
+            _ => {}
+        }
+        NOOP
+    }
+
+    fn rpc_dy(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        if call.session != "app-douyin" {
+            let _ = self.send_host_reply(
+                &call.session,
+                &call.id,
+                false,
+                json!("权限拒绝：仅系统抖音助手可访问抖音解析与拆解库"),
+            );
+            return NOOP;
+        }
+        let pstr = |k: &str, def: &str| {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or(def)
+                .to_string()
+        };
+        let home = home_dir.to_path_buf();
+        match call.method.as_str() {
+            "dy_overview" => {
+                let res = crate::dy_host::dy_overview(&home);
+                let _ = self.send_host_reply(&call.session, &call.id, true, res);
+            }
+            "dy_trending" => {
+                let limit = call
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30)
+                    .clamp(1, 50) as usize;
+                let filter = pstr("filter", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::dy_host::dy_trending(&home, limit, &filter)
+                });
+            }
+            "dy_search" => {
+                let query = pstr("query", "");
+                let limit = call
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4)
+                    .clamp(1, 6) as usize;
+                self.spawn_async_reply(&call, move || crate::dy_host::dy_search(&query, limit));
+            }
+            "dy_parse" => {
+                let input = pstr("input", "");
+                let download = call
+                    .params
+                    .get("download")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let transcribe = call
+                    .params
+                    .get("transcribe")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.spawn_async_reply(&call, move || {
+                    crate::dy_host::dy_parse(&home, &input, download, transcribe)
+                });
+            }
+            "dy_download" => {
+                let id = pstr("aweme_id", "");
+                self.spawn_async_reply(&call, move || crate::dy_host::dy_download(&home, &id));
+            }
+            "dy_transcribe" => {
+                let id = pstr("aweme_id", "");
+                self.spawn_async_reply(&call, move || crate::dy_host::dy_transcribe(&home, &id));
+            }
+            "dy_delete" => {
+                let id = pstr("aweme_id", "");
+                let res = crate::dy_host::dy_delete(&home, &id);
+                self.reply_result(&call, res);
+            }
+            "dy_radar_add" => {
+                let topic = pstr("topic", "");
+                let res = crate::dy_host::dy_radar_add(&home, &topic);
+                self.reply_result(&call, res);
+            }
+            "dy_radar_remove" => {
+                let topic = pstr("topic", "");
+                let res = crate::dy_host::dy_radar_remove(&home, &topic);
+                self.reply_result(&call, res);
+            }
+            "dy_radar_scan" => {
+                let topic = pstr("topic", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::dy_host::dy_radar_scan(&home, &topic)
+                });
             }
             _ => {}
         }
