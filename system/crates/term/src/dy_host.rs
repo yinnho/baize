@@ -9,8 +9,8 @@ use std::path::Path;
 use aginx_dy::api::search_videos;
 use aginx_dy::creator::{
     approve_and_send_comment, cancel_publish_task, creator_2fa_sms, creator_2fa_verify,
-    creator_logout, creator_poll, creator_qr, creator_set_persona, creator_status,
-    creator_videos, draft_comment_reply, ignore_comment, prepare_publish_task,
+    creator_logout, creator_poll, creator_qr, creator_set_brand_kb, creator_set_persona,
+    creator_status, creator_videos, draft_comment_reply, ignore_comment, prepare_publish_task,
     submit_publish_task, sync_comments, update_publish_task,
 };
 use aginx_dy::{
@@ -123,6 +123,11 @@ pub fn dy_creator_logout(home: &Path) -> Result<Value, String> {
 
 pub fn dy_creator_persona(home: &Path, persona: &str) -> Result<Value, String> {
     let st = creator_set_persona(home, persona).map_err(|e| e.to_string())?;
+    serde_json::to_value(st).map_err(|e| e.to_string())
+}
+
+pub fn dy_creator_brand_kb(home: &Path, kb: &str) -> Result<Value, String> {
+    let st = creator_set_brand_kb(home, kb).map_err(|e| e.to_string())?;
     serde_json::to_value(st).map_err(|e| e.to_string())
 }
 

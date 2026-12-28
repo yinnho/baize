@@ -272,6 +272,7 @@ class CreatorBrowser:
         self.proc = None
         self.cdp = None
         self.cached_account = {}
+        self.video_titles = {}
         self.last_qr_at = 0.0
 
     def _ensure_profile_dir(self):
@@ -797,10 +798,13 @@ class CreatorBrowser:
                                 if ul:
                                     cov = ul[0]
                                     break
+                            vtitle = (it.get("desc") or it.get("item_title") or "").strip()
+                            if vtitle:
+                                self.video_titles[vid] = vtitle
                             videos.append(
                                 {
                                     "item_id": vid,
-                                    "title": (it.get("desc") or it.get("item_title") or "").strip(),
+                                    "title": vtitle,
                                     "cover_url": cov,
                                     "create_time": int(it.get("create_time") or 0),
                                     "play_count": int(st.get("play_count") or 0),
@@ -890,6 +894,7 @@ class CreatorBrowser:
                                 (c.get("item_info") or {}).get("title")
                                 or (c.get("item_info") or {}).get("desc")
                                 or c.get("video_title")
+                                or self.video_titles.get(vid, "")
                                 or ""
                             )
                             comments.append(

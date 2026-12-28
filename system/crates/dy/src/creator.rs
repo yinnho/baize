@@ -214,7 +214,23 @@ pub fn publish_queue_path(home: &Path) -> PathBuf {
 }
 
 fn default_reply_persona() -> String {
-    "真诚自然、简短有人味、像本人回复朋友，不官腔不机械；遇到提问给出实在回答，遇到杠精礼貌带过或建议忽略。".to_string()
+    "你是「谛听浏览器」账号主理人本人（不是客服、不卑不亢、不画大饼、不瞎编）。说话真诚干练、带一点极客热情和幽默感，1–3 句讲透重点；回答技术/开源/微信/渲染问题必须严格以「账号产品知识库」为准，绝不编造未开源或错误架构。".to_string()
+}
+
+fn default_brand_kb() -> String {
+    concat!(
+        "【账号身份】抖音号 @谛听浏览器（aginx），核心开源作品为两大纯 Rust 项目：\n",
+        "1. baize（白泽）：纯 Rust 打造的 Agent 原生个人操作系统（零 Android、零 Chromium、零 Electron），已在 Pixel 5 / OnePlus 6 / Panther X2 真机在役。\n",
+        "   - 开源状态：已全部开源（Apache-2.0），GitHub 搜 yinnho/baize。\n",
+        "   - 架构真相：Linux 内核之上直接用纯 Rust 编写 DRM/KMS 合成壳（aginx-term）+ evdev 触控驱动 OLED 屏；上层微应用由自研纯 Rust 渲染引擎 diting（谛听）CPU 光栅化渲染 HTML/CSS/JS，支持一句话让白泽现场自造小程序（/home/ui/ 千人千面）。\n",
+        "   - 微信与通信真相：绝非破解/劫持微信 App！内置「建木」全渠道通信中枢，直接走微信官方 iLink 协议（以及企微/飞书/钉钉/agent:// 五大渠道）扫码接入，纯出站长连接，默认白泽代聊、随时一键切本人直聊。\n",
+        "   - AI 与终端：直接原生运行 Claude Code / Codex / Grok 等 ARM64 musl 终端工具，自带纯 Rust 离线中文输入法、离线语音识别、裸机相机栈、公众号助手与抖音助手。\n",
+        "   - 为什么不做安卓生态 / 早期界面观感：定位是「一台设备一只白泽」的 Agent 原生个人设备，不跟传统安卓拼刷剧打游戏；早期实拍视频还是纯 CPU 光栅化工程初版，近期已经把输入法、字号排版、音频驱动和小程序交互打磨迭代了好几轮。\n",
+        "2. diting（谛听浏览器）：单二进制纯 Rust 打造的 AI Agent 信息引擎/无头浏览器（零 Chromium、自带 JS/CSS/Taffy 布局与 CPU 渲染、支持 CDP/MCP/21 引擎搜索/点击互动，本地跑不消耗额外 token）。\n",
+        "   - 开源状态：已全部开源，GitHub 搜 yinnho/diting。\n",
+        "【红线】严禁说“还没开源/准备开源/界面一笔一笔画的没框架/劫持微信”；不确定细节时坦诚说明。"
+    )
+    .to_string()
 }
 
 fn default_publish_mode() -> String {
@@ -247,6 +263,10 @@ pub struct CreatorState {
     pub last_synced_at: u64,
     #[serde(default = "default_reply_persona")]
     pub reply_persona: String,
+    #[serde(default = "default_brand_kb")]
+    pub brand_kb: String,
+    #[serde(default)]
+    pub video_titles: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_publish_mode")]
     pub default_publish_mode: String,
 }
@@ -266,6 +286,8 @@ impl Default for CreatorState {
             signature: String::new(),
             last_synced_at: 0,
             reply_persona: default_reply_persona(),
+            brand_kb: default_brand_kb(),
+            video_titles: std::collections::BTreeMap::new(),
             default_publish_mode: default_publish_mode(),
         }
     }
@@ -589,6 +611,7 @@ pub fn creator_logout(home: &Path) -> Result<CreatorState> {
     let prev = load_creator_state(home);
     let st = CreatorState {
         reply_persona: prev.reply_persona,
+        brand_kb: prev.brand_kb,
         default_publish_mode: prev.default_publish_mode,
         ..CreatorState::default()
     };
@@ -598,8 +621,8 @@ pub fn creator_logout(home: &Path) -> Result<CreatorState> {
 
 pub fn creator_set_persona(home: &Path, persona: &str) -> Result<CreatorState> {
     let clean = persona.trim();
-    if clean.is_empty() || clean.chars().count() > 240 {
-        bail!("回复口吻人设长度需在 1–240 字之间");
+    if clean.is_empty() || clean.chars().count() > 400 {
+        bail!("回复口吻人设长度需在 1–400 字之间");
     }
     let mut st = load_creator_state(home);
     st.reply_persona = clean.to_string();
@@ -607,16 +630,53 @@ pub fn creator_set_persona(home: &Path, persona: &str) -> Result<CreatorState> {
     Ok(st)
 }
 
+pub fn creator_set_brand_kb(home: &Path, kb: &str) -> Result<CreatorState> {
+    let clean = kb.trim();
+    if clean.is_empty() || clean.chars().count() > 4000 {
+        bail!("账号产品知识库长度需在 1–4000 字之间");
+    }
+    let mut st = load_creator_state(home);
+    st.brand_kb = clean.to_string();
+    save_creator_state(home, &st)?;
+    Ok(st)
+}
+
 pub fn creator_videos(home: &Path, count: usize) -> Result<Value> {
     let lim = count.clamp(1, 50);
     let v = bridge_get(&format!("/videos?count={lim}"), "拉取我的抖音作品列表")?;
-    if v.get("account").is_some() {
-        let mut st = load_creator_state(home);
-        if let Some(acc) = v.get("account").and_then(|x| x.as_object())
-            && !acc.is_empty()
-        {
-            apply_account_json(&mut st, &json!({"logged_in": true, "state": "logged_in", "account": acc}));
-            let _ = save_creator_state(home, &st);
+    let mut st = load_creator_state(home);
+    let mut dirty = false;
+    if let Some(acc) = v.get("account").and_then(|x| x.as_object())
+        && !acc.is_empty()
+    {
+        apply_account_json(&mut st, &json!({"logged_in": true, "state": "logged_in", "account": acc}));
+        dirty = true;
+    }
+    if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+        for it in items {
+            let vid = it.get("item_id").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let title = it.get("title").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if !vid.is_empty() && !title.is_empty() {
+                st.video_titles.insert(vid.to_string(), title.to_string());
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        let _ = save_creator_state(home, &st);
+        // Backfill missing video_title on existing local comments
+        let mut queue = load_comment_queue(home);
+        let mut qdirty = false;
+        for c in &mut queue {
+            if c.video_title.is_empty()
+                && let Some(t) = st.video_titles.get(&c.item_id)
+            {
+                c.video_title = t.clone();
+                qdirty = true;
+            }
+        }
+        if qdirty {
+            let _ = save_comment_queue(home, &queue);
         }
     }
     Ok(v)
@@ -638,6 +698,7 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
         .cloned()
         .unwrap_or_default();
 
+    let st = load_creator_state(home);
     let mut queue = load_comment_queue(home);
     let mut new_count = 0usize;
     let ts = now_secs();
@@ -664,12 +725,17 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
             .unwrap_or("")
             .trim()
             .to_string();
-        let vtitle = raw
+        let mut vtitle = raw
             .get("video_title")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .trim()
             .to_string();
+        if vtitle.is_empty()
+            && let Some(cached) = st.video_titles.get(&vid)
+        {
+            vtitle = cached.clone();
+        }
         let uname = raw
             .get("user_name")
             .and_then(|x| x.as_str())
@@ -731,6 +797,13 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
         "new_count": new_count,
         "pending_count": pending_count,
         "total_count": sorted.len(),
+        "account_context": {
+            "nickname": st.nickname,
+            "douyin_id": st.douyin_id,
+            "signature": st.signature,
+            "reply_persona": st.reply_persona,
+            "brand_kb": st.brand_kb,
+        },
         "comments": sorted,
     }))
 }

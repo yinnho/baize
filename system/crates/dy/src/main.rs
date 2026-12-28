@@ -7,9 +7,10 @@ use serde_json::json;
 use aginx_dy::api::search_videos;
 use aginx_dy::creator::{
     approve_and_send_comment, cancel_publish_task, creator_2fa_sms, creator_2fa_verify,
-    creator_logout, creator_overview_json, creator_poll, creator_qr, creator_set_persona,
-    creator_status, creator_videos, draft_comment_reply, ignore_comment, load_comment_queue,
-    prepare_publish_task, submit_publish_task, sync_comments, update_publish_task,
+    creator_logout, creator_overview_json, creator_poll, creator_qr, creator_set_brand_kb,
+    creator_set_persona, creator_status, creator_videos, draft_comment_reply, ignore_comment,
+    load_comment_queue, load_creator_state, prepare_publish_task, submit_publish_task,
+    sync_comments, update_publish_task,
 };
 use aginx_dy::store::{list_cards, load_card, load_radar};
 use aginx_dy::{
@@ -118,6 +119,10 @@ enum Cmd {
     /// 设置白泽拟回复评论的口吻人设
     CreatorPersona {
         persona: String,
+    },
+    /// 设置账号产品知识库（白泽答复粉丝的真实产品事实依据）
+    CreatorBrandKb {
+        kb: String,
     },
     /// 拉取已绑定抖音号最近发布的视频作品
     CreatorVideos {
@@ -240,21 +245,33 @@ fn run() -> Result<serde_json::Value> {
         Cmd::Creator2faVerify { code } => creator_2fa_verify(&home, &code),
         Cmd::CreatorLogout => Ok(serde_json::to_value(creator_logout(&home)?)?),
         Cmd::CreatorPersona { persona } => Ok(serde_json::to_value(creator_set_persona(&home, &persona)?)?),
+        Cmd::CreatorBrandKb { kb } => Ok(serde_json::to_value(creator_set_brand_kb(&home, &kb)?)?),
         Cmd::CreatorVideos { count } => creator_videos(&home, count),
         Cmd::CommentsSync { item_id, count } => sync_comments(&home, &item_id, count),
         Cmd::CommentsList { status } => {
-            let st = status.trim().to_ascii_lowercase();
+            let st_filter = status.trim().to_ascii_lowercase();
+            let creator = load_creator_state(&home);
             let all = load_comment_queue(&home);
-            let items: Vec<_> = if st.is_empty() || st == "all" {
+            let items: Vec<_> = if st_filter.is_empty() || st_filter == "all" {
                 all
-            } else if st == "pending" {
+            } else if st_filter == "pending" {
                 all.into_iter()
                     .filter(|c| c.status == "new" || c.status == "drafted")
                     .collect()
             } else {
-                all.into_iter().filter(|c| c.status == st).collect()
+                all.into_iter().filter(|c| c.status == st_filter).collect()
             };
-            Ok(json!({ "count": items.len(), "comments": items }))
+            Ok(json!({
+                "count": items.len(),
+                "account_context": {
+                    "nickname": creator.nickname,
+                    "douyin_id": creator.douyin_id,
+                    "signature": creator.signature,
+                    "reply_persona": creator.reply_persona,
+                    "brand_kb": creator.brand_kb,
+                },
+                "comments": items,
+            }))
         }
         Cmd::CommentDraft {
             comment_id,

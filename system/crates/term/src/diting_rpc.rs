@@ -1217,6 +1217,11 @@ impl DitingHost {
                 let res = crate::dy_host::dy_creator_persona(&home, &persona);
                 self.reply_result(&call, res);
             }
+            "dy_creator_brand_kb" => {
+                let kb = pstr("kb", "");
+                let res = crate::dy_host::dy_creator_brand_kb(&home, &kb);
+                self.reply_result(&call, res);
+            }
             "dy_creator_videos" => {
                 let count = call
                     .params
