@@ -94,6 +94,36 @@ enum Command {
         #[arg(long)]
         home: Option<PathBuf>,
     },
+    /// 主动感知与微信轻提醒大脑（整合邮箱/抖音/公众号/热榜雷达，按三档注意力纪律通过 iLink 微信拍主人）
+    Pulse {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// auto | urgent | morning | evening
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// 配置主动提醒总开关、免打扰时段与每日上限
+    PulseConfig {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        quiet_start: Option<u8>,
+        #[arg(long)]
+        quiet_end: Option<u8>,
+        #[arg(long)]
+        max_daily: Option<usize>,
+    },
+    /// 查看白泽主动大脑状态、免打扰配置与当前有效微信建议卡
+    PulseStatus {
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
 }
 
 fn resolve_home(explicit: Option<PathBuf>) -> PathBuf {
@@ -285,6 +315,59 @@ async fn main() -> Result<()> {
                     println!("hwd: unavailable ({e}) -> default shell=terminal profile=box");
                 }
             }
+        }
+        Command::Pulse {
+            home,
+            mode,
+            dry_run,
+            force,
+        } => {
+            let home_dir = resolve_home(home);
+            let brain_opt = if mode.eq_ignore_ascii_case("urgent") {
+                None
+            } else {
+                BrainClient::new(BrainConfig::from_env()).ok()
+            };
+            let out = aginx_agent::pulse::run_pulse(
+                &home_dir,
+                brain_opt.as_ref(),
+                &mode,
+                dry_run,
+                force,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Command::PulseConfig {
+            home,
+            enabled,
+            quiet_start,
+            quiet_end,
+            max_daily,
+        } => {
+            let home_dir = resolve_home(home);
+            let cfg = aginx_agent::pulse::set_pulse_config(
+                &home_dir,
+                enabled,
+                quiet_start,
+                quiet_end,
+                max_daily,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+        }
+        Command::PulseStatus { home } => {
+            let home_dir = resolve_home(home);
+            let cfg = aginx_agent::pulse::load_pulse_config(&home_dir);
+            let st = aginx_agent::pulse::load_pulse_state(&home_dir);
+            let card = aginx_agent::pulse::format_active_pulse_for_prompt(&home_dir);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "config": cfg,
+                    "state": st,
+                    "active_card_prompt": card,
+                }))?
+            );
         }
     }
     Ok(())

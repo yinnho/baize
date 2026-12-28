@@ -291,6 +291,12 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
         parts.push(format!("## EXPERIENCE LESSONS\n\n{exp}"));
     }
 
+    if agent_id == "system"
+        && let Some(pulse_card) = crate::pulse::format_active_pulse_for_prompt(home_dir)
+    {
+        parts.push(format!("## ACTIVE WECHAT PULSE CARD\n\n{pulse_card}"));
+    }
+
     // Include hardware shell mode if a device profile is available on this host/device.
     if let Ok(dev) = hwd::from_path(&hwd::default_path()) {
         let caps = dev.capabilities();

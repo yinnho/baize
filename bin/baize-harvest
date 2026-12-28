@@ -87,6 +87,48 @@ if [ -s "$CUES_TMP" ]; then cat "$CUES_TMP" >> "$HINTS"; else echo "- (none)" >>
 if [ -s "$FP_TMP" ]; then cat "$FP_TMP" >> "$HINTS"; else echo "- (none)" >> "$HINTS"; fi
 rm -f "$CUES_TMP" "$FP_TMP"
 
+# 补充收割主人跨面行为偏好（原生 aginx-agent 发言 + 抖音人工改稿/忽略 + 主动提醒回执）
+# 供每晚 baize-day 沉淀为「越来越懂主人」的 owner-taste 正典；秘密一律打码、仅留本地 traces。
+SIGNALS="$T/$DAY-owner-signals.md"
+SIG_TMP=$(mktemp /tmp/.bh.sig.XXXXXX)
+: > "$SIG_TMP"
+if [ -s "$T/$DAY-agent.md" ]; then
+  {
+    echo "## 原生白泽对话（主人侧）"
+    grep '^- user:' "$T/$DAY-agent.md" 2>/dev/null | redact | tail -n 30 | head -c 4000
+    echo
+  } >> "$SIG_TMP"
+fi
+if [ -s "$H/dy/comment_queue.json" ] && command -v jq >/dev/null 2>&1; then
+  DY_SIG=$(jq -r '
+    .[] | select(.status=="sent" or .status=="ignored") |
+    "- [" + .status + "] @" + (.user_name // "") + "「" + ((.text // "")[0:32]) + "」" +
+    (if .status=="sent" and (.sent_reply // "") != "" then " → 回复：" + ((.sent_reply // "")[0:60]) else "" end)
+  ' "$H/dy/comment_queue.json" 2>/dev/null | redact | head -n 20)
+  if [ -n "$DY_SIG" ]; then
+    {
+      echo "## 抖音评论回复与忽略偏好"
+      printf '%s\n\n' "$DY_SIG"
+    } >> "$SIG_TMP"
+  fi
+fi
+if [ -s "$H/pulse/history.jsonl" ]; then
+  {
+    echo "## 主动微信提醒记录"
+    tail -n 10 "$H/pulse/history.jsonl" 2>/dev/null | redact
+    echo
+  } >> "$SIG_TMP"
+fi
+if [ -s "$SIG_TMP" ]; then
+  {
+    echo "# owner-signals $DAY"
+    echo "# baize-harvest 跨面主人偏好信号（抖音/公众号/邮箱/对话），仅留本地 traces"
+    echo
+    head -c 10000 "$SIG_TMP"
+  } > "$SIGNALS"
+fi
+rm -f "$SIG_TMP"
+
 if [ $n -eq 0 ]; then
   echo "baize-harvest: 今日无会话"
   # 仍落空 hints，方便 day/t2_scan 认当日文件存在
