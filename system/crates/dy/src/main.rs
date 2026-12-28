@@ -5,6 +5,12 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use aginx_dy::api::search_videos;
+use aginx_dy::creator::{
+    approve_and_send_comment, cancel_publish_task, creator_logout, creator_overview_json,
+    creator_poll, creator_qr, creator_set_persona, creator_status, creator_videos,
+    draft_comment_reply, ignore_comment, load_comment_queue, prepare_publish_task,
+    submit_publish_task, sync_comments, update_publish_task,
+};
 use aginx_dy::store::{list_cards, load_card, load_radar};
 use aginx_dy::{
     download_library_card, get_trending, overview_json, parse_and_save, radar_add, radar_remove,
@@ -92,6 +98,93 @@ enum Cmd {
         #[arg(long)]
         topic: Option<String>,
     },
+    /// 查看创作者中心登录状态（经 86quan 鉴权网桥实时核验）
+    CreatorStatus,
+    /// 获取创作者中心扫码登录二维码（PNG base64）
+    CreatorQr {
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// 轮询创作者中心扫码登录结果
+    CreatorPoll,
+    /// 退出创作者中心绑定并清除网桥会话
+    CreatorLogout,
+    /// 设置白泽拟回复评论的口吻人设
+    CreatorPersona {
+        persona: String,
+    },
+    /// 拉取已绑定抖音号最近发布的视频作品
+    CreatorVideos {
+        #[arg(long, default_value_t = 20)]
+        count: usize,
+    },
+    /// 从创作者中心同步新评论到本地待审队列
+    CommentsSync {
+        #[arg(long, default_value = "")]
+        item_id: String,
+        #[arg(long, default_value_t = 30)]
+        count: usize,
+    },
+    /// 列出本地评论值守队列（new | drafted | sent | ignored | all）
+    CommentsList {
+        #[arg(long, default_value = "all")]
+        status: String,
+    },
+    /// 为单条评论保存白泽起草的待审回复（仅存草稿，绝不直接发送）
+    CommentDraft {
+        comment_id: String,
+        #[arg(long)]
+        reply: String,
+        #[arg(long, default_value = "")]
+        category: String,
+    },
+    /// 主人确认后正式发送评论回复
+    CommentSend {
+        comment_id: String,
+        #[arg(long)]
+        reply: Option<String>,
+    },
+    /// 忽略该条评论（移出待审）
+    CommentIgnore {
+        comment_id: String,
+    },
+    /// 查看待确认视频投稿队列与本机可发布 MP4 列表
+    PublishList,
+    /// 准备一条待确认投稿卡片（默认存草稿，绝不直接发布）
+    PublishPrepare {
+        #[arg(long)]
+        video: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        desc: String,
+        #[arg(long, default_value = "")]
+        tags: String,
+        #[arg(long, default_value = "draft")]
+        mode: String,
+    },
+    /// 更新一条待确认投稿卡片的标题/文案/标签/模式
+    PublishUpdate {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        desc: Option<String>,
+        #[arg(long)]
+        tags: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// 主人确认后将视频流式上传至抖音创作者中心（存草稿或发布）
+    PublishSubmit {
+        id: String,
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// 取消/移除待确认投稿卡片
+    PublishCancel {
+        id: String,
+    },
 }
 
 fn run() -> Result<serde_json::Value> {
@@ -134,6 +227,84 @@ fn run() -> Result<serde_json::Value> {
         Cmd::RadarAdd { topic } => Ok(serde_json::to_value(radar_add(&home, &topic)?)?),
         Cmd::RadarRemove { topic } => Ok(serde_json::to_value(radar_remove(&home, &topic)?)?),
         Cmd::RadarScan { topic } => Ok(serde_json::to_value(scan_radar(&home, topic.as_deref())?)?),
+        Cmd::CreatorStatus => Ok(serde_json::to_value(creator_status(&home)?)?),
+        Cmd::CreatorQr { force } => creator_qr(&home, force),
+        Cmd::CreatorPoll => creator_poll(&home),
+        Cmd::CreatorLogout => Ok(serde_json::to_value(creator_logout(&home)?)?),
+        Cmd::CreatorPersona { persona } => Ok(serde_json::to_value(creator_set_persona(&home, &persona)?)?),
+        Cmd::CreatorVideos { count } => creator_videos(&home, count),
+        Cmd::CommentsSync { item_id, count } => sync_comments(&home, &item_id, count),
+        Cmd::CommentsList { status } => {
+            let st = status.trim().to_ascii_lowercase();
+            let all = load_comment_queue(&home);
+            let items: Vec<_> = if st.is_empty() || st == "all" {
+                all
+            } else if st == "pending" {
+                all.into_iter()
+                    .filter(|c| c.status == "new" || c.status == "drafted")
+                    .collect()
+            } else {
+                all.into_iter().filter(|c| c.status == st).collect()
+            };
+            Ok(json!({ "count": items.len(), "comments": items }))
+        }
+        Cmd::CommentDraft {
+            comment_id,
+            reply,
+            category,
+        } => Ok(serde_json::to_value(draft_comment_reply(
+            &home,
+            &comment_id,
+            &reply,
+            &category,
+        )?)?),
+        Cmd::CommentSend { comment_id, reply } => Ok(serde_json::to_value(
+            approve_and_send_comment(&home, &comment_id, reply.as_deref())?,
+        )?),
+        Cmd::CommentIgnore { comment_id } => {
+            Ok(serde_json::to_value(ignore_comment(&home, &comment_id)?)?)
+        }
+        Cmd::PublishList => Ok(creator_overview_json(&home)),
+        Cmd::PublishPrepare {
+            video,
+            title,
+            desc,
+            tags,
+            mode,
+        } => {
+            let tag_vec = if tags.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![tags]
+            };
+            Ok(serde_json::to_value(prepare_publish_task(
+                &home, &video, &title, &desc, &tag_vec, &mode,
+            )?)?)
+        }
+        Cmd::PublishUpdate {
+            id,
+            title,
+            desc,
+            tags,
+            mode,
+        } => {
+            let tag_vec = tags.map(|t| vec![t]);
+            Ok(serde_json::to_value(update_publish_task(
+                &home,
+                &id,
+                title.as_deref(),
+                desc.as_deref(),
+                tag_vec.as_deref(),
+                mode.as_deref(),
+            )?)?)
+        }
+        Cmd::PublishSubmit { id, mode } => {
+            Ok(serde_json::to_value(submit_publish_task(&home, &id, mode.as_deref())?)?)
+        }
+        Cmd::PublishCancel { id } => {
+            cancel_publish_task(&home, &id)?;
+            Ok(json!({ "cancelled": id }))
+        }
     }
 }
 

@@ -1185,6 +1185,140 @@ impl DitingHost {
                     crate::dy_host::dy_radar_scan(&home, &topic)
                 });
             }
+            "dy_creator_status" => {
+                self.spawn_async_reply(&call, move || crate::dy_host::dy_creator_status(&home));
+            }
+            "dy_creator_qr" => {
+                let force = call
+                    .params
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.spawn_async_reply(&call, move || crate::dy_host::dy_creator_qr(&home, force));
+            }
+            "dy_creator_poll" => {
+                self.spawn_async_reply(&call, move || crate::dy_host::dy_creator_poll(&home));
+            }
+            "dy_creator_logout" => {
+                self.spawn_async_reply(&call, move || crate::dy_host::dy_creator_logout(&home));
+            }
+            "dy_creator_persona" => {
+                let persona = pstr("persona", "");
+                let res = crate::dy_host::dy_creator_persona(&home, &persona);
+                self.reply_result(&call, res);
+            }
+            "dy_creator_videos" => {
+                let count = call
+                    .params
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(20)
+                    .clamp(1, 50) as usize;
+                self.spawn_async_reply(&call, move || {
+                    crate::dy_host::dy_creator_videos(&home, count)
+                });
+            }
+            "dy_comments_sync" => {
+                let item_id = pstr("item_id", "");
+                let count = call
+                    .params
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30)
+                    .clamp(1, 60) as usize;
+                self.spawn_async_reply(&call, move || {
+                    crate::dy_host::dy_comments_sync(&home, &item_id, count)
+                });
+            }
+            "dy_comment_draft" => {
+                let comment_id = pstr("comment_id", "");
+                let reply = pstr("reply", "");
+                let category = pstr("category", "");
+                let res = crate::dy_host::dy_comment_draft(&home, &comment_id, &reply, &category);
+                self.reply_result(&call, res);
+            }
+            "dy_comment_send" => {
+                let comment_id = pstr("comment_id", "");
+                let reply = pstr("reply", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::dy_host::dy_comment_send(&home, &comment_id, &reply)
+                });
+            }
+            "dy_comment_ignore" => {
+                let comment_id = pstr("comment_id", "");
+                let res = crate::dy_host::dy_comment_ignore(&home, &comment_id);
+                self.reply_result(&call, res);
+            }
+            "dy_publish_prepare" => {
+                let video_path = pstr("video_path", "");
+                let title = pstr("title", "");
+                let description = pstr("description", "");
+                let mode = pstr("mode", "draft");
+                let hashtags: Vec<String> = call
+                    .params
+                    .get("hashtags")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        let s = pstr("tags", "");
+                        if s.is_empty() { Vec::new() } else { vec![s] }
+                    });
+                let res = crate::dy_host::dy_publish_prepare(
+                    &home,
+                    &video_path,
+                    &title,
+                    &description,
+                    &hashtags,
+                    &mode,
+                );
+                self.reply_result(&call, res);
+            }
+            "dy_publish_update" => {
+                let id = pstr("id", "");
+                let title = call.params.get("title").and_then(|v| v.as_str());
+                let description = call.params.get("description").and_then(|v| v.as_str());
+                let mode = call.params.get("mode").and_then(|v| v.as_str());
+                let tags_vec: Option<Vec<String>> = call
+                    .params
+                    .get("hashtags")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .or_else(|| {
+                        call.params
+                            .get("tags")
+                            .and_then(|v| v.as_str())
+                            .map(|s| vec![s.to_string()])
+                    });
+                let res = crate::dy_host::dy_publish_update(
+                    &home,
+                    &id,
+                    title,
+                    description,
+                    tags_vec.as_deref(),
+                    mode,
+                );
+                self.reply_result(&call, res);
+            }
+            "dy_publish_submit" => {
+                let id = pstr("id", "");
+                let mode = pstr("mode", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::dy_host::dy_publish_submit(&home, &id, &mode)
+                });
+            }
+            "dy_publish_cancel" => {
+                let id = pstr("id", "");
+                let res = crate::dy_host::dy_publish_cancel(&home, &id);
+                self.reply_result(&call, res);
+            }
             _ => {}
         }
         NOOP

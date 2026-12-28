@@ -170,7 +170,21 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     dyDelete: function(awemeId){ return h.call("dy_delete", { aweme_id: String(awemeId || "") }); },
     dyRadarAdd: function(topic){ return h.call("dy_radar_add", { topic: String(topic || "") }); },
     dyRadarRemove: function(topic){ return h.call("dy_radar_remove", { topic: String(topic || "") }); },
-    dyRadarScan: function(topic){ return h.call("dy_radar_scan", { topic: String(topic || "") }); }
+    dyRadarScan: function(topic){ return h.call("dy_radar_scan", { topic: String(topic || "") }); },
+    dyCreatorStatus: function(){ return h.call("dy_creator_status", {}); },
+    dyCreatorQr: function(force){ return h.call("dy_creator_qr", { force: !!force }); },
+    dyCreatorPoll: function(){ return h.call("dy_creator_poll", {}); },
+    dyCreatorLogout: function(){ return h.call("dy_creator_logout", {}); },
+    dyCreatorPersona: function(persona){ return h.call("dy_creator_persona", { persona: String(persona || "") }); },
+    dyCreatorVideos: function(count){ return h.call("dy_creator_videos", { count: Number(count || 20) }); },
+    dyCommentsSync: function(itemId, count){ return h.call("dy_comments_sync", { item_id: String(itemId || ""), count: Number(count || 30) }); },
+    dyCommentDraft: function(commentId, reply, category){ return h.call("dy_comment_draft", { comment_id: String(commentId || ""), reply: String(reply || ""), category: String(category || "") }); },
+    dyCommentSend: function(commentId, reply){ return h.call("dy_comment_send", { comment_id: String(commentId || ""), reply: String(reply || "") }); },
+    dyCommentIgnore: function(commentId){ return h.call("dy_comment_ignore", { comment_id: String(commentId || "") }); },
+    dyPublishPrepare: function(opts){ return h.call("dy_publish_prepare", opts || {}); },
+    dyPublishUpdate: function(opts){ return h.call("dy_publish_update", opts || {}); },
+    dyPublishSubmit: function(id, mode){ return h.call("dy_publish_submit", { id: String(id || ""), mode: String(mode || "") }); },
+    dyPublishCancel: function(id){ return h.call("dy_publish_cancel", { id: String(id || "") }); }
   };
 })();"#;
 

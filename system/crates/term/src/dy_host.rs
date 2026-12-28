@@ -7,6 +7,11 @@
 use std::path::Path;
 
 use aginx_dy::api::search_videos;
+use aginx_dy::creator::{
+    approve_and_send_comment, cancel_publish_task, creator_logout, creator_poll, creator_qr,
+    creator_set_persona, creator_status, creator_videos, draft_comment_reply, ignore_comment,
+    prepare_publish_task, submit_publish_task, sync_comments, update_publish_task,
+};
 use aginx_dy::{
     download_library_card, get_trending, overview_json, parse_and_save, radar_add, radar_remove,
     remove_library_card, scan_radar, transcribe_library_card,
@@ -87,6 +92,107 @@ pub fn dy_radar_scan(home: &Path, topic: &str) -> Result<Value, String> {
     };
     let rep = scan_radar(home, opt).map_err(|e| e.to_string())?;
     serde_json::to_value(rep).map_err(|e| e.to_string())
+}
+
+pub fn dy_creator_status(home: &Path) -> Result<Value, String> {
+    let st = creator_status(home).map_err(|e| e.to_string())?;
+    serde_json::to_value(st).map_err(|e| e.to_string())
+}
+
+pub fn dy_creator_qr(home: &Path, force: bool) -> Result<Value, String> {
+    creator_qr(home, force).map_err(|e| e.to_string())
+}
+
+pub fn dy_creator_poll(home: &Path) -> Result<Value, String> {
+    creator_poll(home).map_err(|e| e.to_string())
+}
+
+pub fn dy_creator_logout(home: &Path) -> Result<Value, String> {
+    let st = creator_logout(home).map_err(|e| e.to_string())?;
+    serde_json::to_value(st).map_err(|e| e.to_string())
+}
+
+pub fn dy_creator_persona(home: &Path, persona: &str) -> Result<Value, String> {
+    let st = creator_set_persona(home, persona).map_err(|e| e.to_string())?;
+    serde_json::to_value(st).map_err(|e| e.to_string())
+}
+
+pub fn dy_creator_videos(home: &Path, count: usize) -> Result<Value, String> {
+    creator_videos(home, count).map_err(|e| e.to_string())
+}
+
+pub fn dy_comments_sync(home: &Path, item_id: &str, count: usize) -> Result<Value, String> {
+    sync_comments(home, item_id, count).map_err(|e| e.to_string())
+}
+
+pub fn dy_comment_draft(
+    home: &Path,
+    comment_id: &str,
+    reply: &str,
+    category: &str,
+) -> Result<Value, String> {
+    let item = draft_comment_reply(home, comment_id, reply, category).map_err(|e| e.to_string())?;
+    serde_json::to_value(item).map_err(|e| e.to_string())
+}
+
+pub fn dy_comment_send(
+    home: &Path,
+    comment_id: &str,
+    reply: &str,
+) -> Result<Value, String> {
+    let ov = if reply.trim().is_empty() {
+        None
+    } else {
+        Some(reply.trim())
+    };
+    let item = approve_and_send_comment(home, comment_id, ov).map_err(|e| e.to_string())?;
+    serde_json::to_value(item).map_err(|e| e.to_string())
+}
+
+pub fn dy_comment_ignore(home: &Path, comment_id: &str) -> Result<Value, String> {
+    let item = ignore_comment(home, comment_id).map_err(|e| e.to_string())?;
+    serde_json::to_value(item).map_err(|e| e.to_string())
+}
+
+pub fn dy_publish_prepare(
+    home: &Path,
+    video_path: &str,
+    title: &str,
+    description: &str,
+    hashtags: &[String],
+    mode: &str,
+) -> Result<Value, String> {
+    let task = prepare_publish_task(home, video_path, title, description, hashtags, mode)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(task).map_err(|e| e.to_string())
+}
+
+pub fn dy_publish_update(
+    home: &Path,
+    id: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+    hashtags: Option<&[String]>,
+    mode: Option<&str>,
+) -> Result<Value, String> {
+    let task = update_publish_task(home, id, title, description, hashtags, mode)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(task).map_err(|e| e.to_string())
+}
+
+pub fn dy_publish_submit(home: &Path, id: &str, mode: &str) -> Result<Value, String> {
+    let ov = if mode.trim().is_empty() {
+        None
+    } else {
+        Some(mode.trim())
+    };
+    let task = submit_publish_task(home, id, ov).map_err(|e| e.to_string())?;
+    serde_json::to_value(task).map_err(|e| e.to_string())
+}
+
+pub fn dy_publish_cancel(home: &Path, id: &str) -> Result<Value, String> {
+    cancel_publish_task(home, id).map_err(|e| e.to_string())?;
+    Ok(json!({ "cancelled": id }))
 }
 
 #[cfg(test)]

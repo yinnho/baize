@@ -412,6 +412,86 @@ pub fn http_post_json(
     http_request("POST", url, &hdrs, &bytes, true)
 }
 
+/// Stream a local file (e.g. MP4 up to 150 MB) as raw HTTP/HTTPS POST body without buffering
+/// the whole video in memory. Uses an extended 180s I/O timeout for creator uploads.
+pub fn http_post_file_stream(
+    url: &str,
+    headers: &[(&str, &str)],
+    file_path: &Path,
+    max_bytes: u64,
+) -> Result<HttpResponse> {
+    let meta = fs::metadata(file_path)
+        .with_context(|| format!("读取待上传文件失败：{}", file_path.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        bail!("待上传视频文件不存在或为空：{}", file_path.display());
+    }
+    if meta.len() > max_bytes {
+        bail!(
+            "视频文件过大（{:.1} MB，上限 {:.0} MB）",
+            meta.len() as f64 / (1024.0 * 1024.0),
+            max_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    let parsed = parse_url(url)?;
+    let sock = connect_tcp(&parsed.host, parsed.port)?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(180)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(180)));
+    let mut stream = if parsed.https {
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|_| anyhow!("非法 TLS 主机名：{}", parsed.host))?;
+        let conn = ClientConnection::new(tls_client_config(), server_name)
+            .with_context(|| format!("TLS 初始化失败：{}", parsed.host))?;
+        Transport::Tls(Box::new(StreamOwned::new(conn, sock)))
+    } else {
+        Transport::Plain(sock)
+    };
+
+    let host_hdr = if (parsed.https && parsed.port == 443) || (!parsed.https && parsed.port == 80) {
+        parsed.host.clone()
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+    let mut req = format!(
+        "POST {} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         Accept: application/json\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Length: {}\r\n\
+         User-Agent: {UA_DESKTOP}\r\n\
+         Connection: close\r\n",
+        parsed.path_and_query,
+        meta.len()
+    );
+    for (k, v) in headers {
+        let clean = v.replace(['\r', '\n'], "");
+        req.push_str(&format!("{k}: {clean}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes())?;
+
+    let mut f = File::open(file_path)?;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n])?;
+    }
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let head = read_headers(&mut reader)?;
+    let body = read_body_to_vec(&mut reader, &head, MAX_MEM_BODY_BYTES)?;
+    Ok(HttpResponse {
+        status: head.status,
+        location: head.location,
+        content_type: head.content_type,
+        body,
+    })
+}
+
 /// Stream a remote binary (MP4 video or cover image) directly to `dest`, following redirects
 /// and stripping sensitive headers on CDN hops.
 pub fn http_download_to_file(

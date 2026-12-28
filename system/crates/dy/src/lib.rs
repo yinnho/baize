@@ -6,6 +6,7 @@
 //! 3. Douyin → WeChat Official Account cross-platform content pipeline (cover + verbatim transcript → `gzh_post`)
 
 pub mod api;
+pub mod creator;
 pub mod http;
 pub mod store;
 pub mod transcribe;
@@ -204,14 +205,19 @@ pub fn overview_json(home: &Path) -> serde_json::Value {
         .filter(|c| !c.video_local_path.is_empty())
         .count();
     let transcript_count = library.iter().filter(|c| !c.transcript.is_empty()).count();
+    let creator = creator::creator_overview_json(home);
     serde_json::json!({
         "radar": radar,
         "library": library,
+        "creator": creator,
         "stats": {
             "library_count": library.len(),
             "downloaded_count": video_count,
             "transcript_count": transcript_count,
             "has_cookie": has_cookie(home),
+            "creator_logged_in": creator["account"]["logged_in"],
+            "pending_comments": creator["pending_comments"],
+            "pending_publish": creator["pending_publish"],
         }
     })
 }
