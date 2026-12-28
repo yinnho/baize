@@ -202,6 +202,55 @@ where
         }
     }
 
+    // Never return a silent empty reply on `max_steps` (or blank model stop): run one final
+    // no-tools wrap-up call so the user always gets an honest summary of progress & findings.
+    if stop_reason == "max_steps" && final_reply.trim().is_empty() {
+        let mut wrap_messages = session.assemble_messages(&ws.system_prompt)?;
+        wrap_messages.push(serde_json::json!({
+            "role": "user",
+            "content": "[系统提示：本轮工具调用已达步数上限，请立即停止调用工具，直接用简洁中文向主人汇报你已经查到的结论、已执行的操作，以及如果还有未完成项接下来建议怎么做。]"
+        }));
+        match brain
+            .stream_chat(&wrap_messages, &[], chosen_model.as_deref(), |delta| {
+                on_event(AgentEvent::Chunk {
+                    text: delta.to_string(),
+                });
+            })
+            .await
+        {
+            Ok(wrap_resp) if !wrap_resp.content.trim().is_empty() => {
+                if wrap_resp.usage.is_some() {
+                    last_usage = wrap_resp.usage.clone();
+                }
+                final_reply = wrap_resp.content;
+            }
+            Ok(_) => {
+                final_reply = format!(
+                    "（本轮工具排查已达步数上限 {steps} 步，前期检查已执行但未能自动收尾；回复「继续」我会接着汇报并处理。）"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, steps, "max_steps wrap-up summary failed; using fallback");
+                final_reply = format!(
+                    "（本轮工具排查已达步数上限 {steps} 步，前期检查已执行但汇总失败；回复「继续」我会接着汇报并处理。）"
+                );
+            }
+        }
+        let _ = session.append(SessionEntry {
+            seq: 0,
+            ts: Utc::now().to_rfc3339(),
+            role: "assistant".to_string(),
+            content: Some(final_reply.clone()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            usage: last_usage.clone(),
+        });
+    } else if final_reply.trim().is_empty() {
+        final_reply = "（本轮执行完成但未生成正文回复，回复「继续」可让我接着处理。）".to_string();
+    }
+
     // Best-effort redacted trace for nightly reflection.
     let _ = append_trace(&ws.home_dir, &ws.agent_id, user_message, &final_reply);
 
@@ -343,5 +392,145 @@ mod tests {
         assert_eq!(choose_turn_model(&ws, "你好").as_deref(), Some("opus"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_mock_brain(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = captured.clone();
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some(pos) = req.find("\r\n\r\n")
+                    && let Ok(v) = serde_json::from_str::<Value>(&req[pos + 4..])
+                {
+                    cap_clone.lock().unwrap().push(v);
+                }
+                let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+                let ct = if status == 200 {
+                    "text/event-stream"
+                } else {
+                    "text/plain"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    fn sse_tool_call(id: &str, cmd: &str) -> String {
+        let args = serde_json::json!({ "command": cmd }).to_string();
+        let chunk = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": "bash", "arguments": args }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        });
+        let end = serde_json::json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] });
+        format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+    }
+
+    fn sse_text(text: &str) -> String {
+        let chunk = serde_json::json!({
+            "choices": [{ "delta": { "content": text }, "finish_reason": null }]
+        });
+        let end = serde_json::json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] });
+        format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+    }
+
+    #[tokio::test]
+    async fn max_steps_triggers_no_tool_wrap_up_and_never_returns_empty_reply() {
+        use crate::brain::BrainConfig;
+        use std::time::Duration;
+
+        // Positive: hitting max_steps=2 runs a 3rd wrap-up call with tools omitted and returns summary
+        let (base_url, reqs) = spawn_mock_brain(vec![
+            (200, sse_tool_call("c1", "echo step1")),
+            (200, sse_tool_call("c2", "echo step2")),
+            (200, sse_text("已完成排查：晨报触发器正常，四条研究线已停。")),
+        ])
+        .await;
+        let dir = std::env::temp_dir().join(format!("baize-maxsteps-pos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ws = Workspace::load(&dir, "system");
+        ws.policy.max_steps = 2;
+        ws.policy.allow_bash = Some(true);
+        let brain = BrainClient::new(BrainConfig {
+            base_url,
+            api_key: "test".into(),
+            model: "opus".into(),
+            connect_timeout: Duration::from_secs(5),
+            first_token_timeout: Duration::from_secs(5),
+            frame_timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let mut session = SessionStore::open(&dir, "system", "conv-pos").unwrap();
+        let res = run_turn(&brain, &ws, &mut session, "排查晨报和研究线", |_| {})
+            .await
+            .unwrap();
+        assert_eq!(res.stop_reason, "max_steps");
+        assert_eq!(res.steps, 2);
+        assert!(res.reply.contains("已完成排查"), "reply={}", res.reply);
+        {
+            let captured = reqs.lock().unwrap();
+            assert_eq!(captured.len(), 3, "2 tool steps + 1 wrap-up summary call");
+            assert!(captured[2].get("tools").is_none(), "wrap-up call must omit tools");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Negative: even if wrap-up call returns HTTP 500, reply is STILL a clear non-empty fallback
+        let (base_url2, _) = spawn_mock_brain(vec![
+            (200, sse_tool_call("c1", "echo step1")),
+            (500, "upstream down".into()),
+        ])
+        .await;
+        let dir2 = std::env::temp_dir().join(format!("baize-maxsteps-neg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut ws2 = Workspace::load(&dir2, "system");
+        ws2.policy.max_steps = 1;
+        ws2.policy.allow_bash = Some(true);
+        let brain2 = BrainClient::new(BrainConfig {
+            base_url: base_url2,
+            api_key: "test".into(),
+            model: "opus".into(),
+            connect_timeout: Duration::from_secs(5),
+            first_token_timeout: Duration::from_secs(5),
+            frame_timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let mut session2 = SessionStore::open(&dir2, "system", "conv-neg").unwrap();
+        let res2 = run_turn(&brain2, &ws2, &mut session2, "排查晨报", |_| {})
+            .await
+            .unwrap();
+        assert_eq!(res2.stop_reason, "max_steps");
+        assert!(
+            !res2.reply.trim().is_empty() && res2.reply.contains("步数上限"),
+            "fallback reply must be non-empty: {}",
+            res2.reply
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

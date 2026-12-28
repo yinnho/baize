@@ -667,13 +667,13 @@ fn run_agent_reply(
 
     info!(channel = %channel_type, sender = %sender_id, agent = %agent, conversation = %conv_id, "bridge turn");
     let agent_sock = PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET);
-    let (reply_text, reply_media) = if agent_sock.exists() {
+    let (mut reply_text, reply_media) = if agent_sock.exists() {
         match baize_common::send_agent_prompt(
             &agent_sock,
             &agent,
             &conv_id,
             prompt_for_agent,
-            std::time::Duration::from_secs(180),
+            std::time::Duration::from_secs(300),
             |_| {},
         ) {
             Ok(r) => {
@@ -712,6 +712,11 @@ fn run_agent_reply(
             }
         }
     };
+
+    if reply_text.trim().is_empty() && reply_media.is_empty() {
+        warn!(channel = %channel_type, sender = %sender_id, "engine reply empty — sending honest fallback");
+        reply_text = "（白泽本轮执行完毕但未生成正文回复，回复「继续」即可接着处理。）".to_string();
+    }
 
     if !reply_text.trim().is_empty() {
         match channel_type {
@@ -792,9 +797,6 @@ fn run_agent_reply(
                 },
             );
         }
-    }
-    if reply_text.trim().is_empty() && reply_media.is_empty() {
-        info!(channel = %channel_type, sender = %sender_id, "engine reply empty — nothing to send");
     }
     Ok(())
 }

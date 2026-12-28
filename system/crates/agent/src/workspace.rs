@@ -67,7 +67,7 @@ impl Default for AgentPolicy {
             judge_model: "opus".to_string(),
             meta_model: "opus".to_string(),
             allow_bash: None,
-            max_steps: 16,
+            max_steps: 24,
             compact_trigger_bytes: 48 * 1024,
             retain_turns: 6,
             api_legs: Vec::new(),
