@@ -196,6 +196,12 @@ fi
 # seals the subdev registry); camera-bringup encodes that order.
 [ -x /etc/init.d/camera-bringup ] && /etc/init.d/camera-bringup &
 
+# GPU bring-up (Adreno Vulkan) — backgrounded: waits for radio-bringup's
+# subsys-pil-tz (kgsl-hyp), loads LLCC + GPU CC + devfreq governors before
+# devfreq_devbw/msm_adreno, mounts runtime/vndk APEXes zero-copy, and stamps
+# /run/gpu.ready for hardware-accelerated diting.
+[ -x /etc/init.d/gpu-bringup ] && /etc/init.d/gpu-bringup &
+
 # Network bring-up (M5 → #246 phase split) — backgrounded: phase 1 waits
 # for wlan0 from radio-bringup plus the sibling local verdicts, then
 # writes `done` (the boot verdict no longer waits for the net); phase 2

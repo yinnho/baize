@@ -1,0 +1,107 @@
+#!/bin/sh
+# Adreno 620 Vulkan GPU bring-up for Pixel 5 (redfin / SM7250 / lito, kernel 4.19.278).
+# First light 2026-12-29: zero-Android stock Adreno 620 Vulkan (diting_gpu).
+#
+# Three load-bearing ordering invariants (each proven by real kernel Oopses):
+#  1. Wait for radio-bringup to load subsys-pil-tz (soc:qcom,kgsl-hyp/driver)
+#     and subsystem_restart — NEVER insmod subsys-pil-tz early here or modem
+#     (mss) probes before its QRTR services and wedges OFFLINING.
+#  2. llcc-slice + llcc-lito MUST load BEFORE msm_adreno (otherwise adreno_probe
+#     derefs NULL drv_data + 0x10 inside llcc_slice_getd).
+#  3. governor_bw_vbif + governor_gpubw_mon + governor_msm_adreno_tz MUST load
+#     BEFORE devfreq_devbw and msm_adreno (otherwise soc:qcom,gpubw fails
+#     "Unable to find governor", leaving drvdata=NULL and causing a NULL+0xc8
+#     Oops in devfreq_resume_devbw on the first open(/dev/kgsl-3d0)).
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+LOG=/var/gpu.log
+exec >>"$LOG" 2>&1
+echo "=== gpu bring-up $(date) ==="
+
+R=/lib/modules
+M=/vendor_a/lib/modules
+/bin/busybox rm -f /run/gpu.ready
+[ -d "$M" ] || { echo "gpu fail no-vendor"; echo "gpu fail no-vendor" >>/run/boot.state; exit 1; }
+
+# Ensure kernel firmware search path reaches /vendor_a/firmware (a620_zap.*).
+echo /vendor_a/firmware > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+
+# 1. Wait for subsys-pil-tz to bind soc:qcom,kgsl-hyp (owned by radio-bringup).
+if [ -x /etc/init.d/radio-bringup ]; then
+  n=0
+  while [ $n -lt 70 ]; do
+    [ -e /sys/bus/platform/devices/soc:qcom,kgsl-hyp/driver ] && break
+    /bin/busybox usleep 500000 2>/dev/null || sleep 1
+    n=$((n + 1))
+  done
+  if [ -e /sys/bus/platform/devices/soc:qcom,kgsl-hyp/driver ]; then
+    echo "kgsl-hyp bound (wait ticks=$n)"
+  else
+    echo "warn: kgsl-hyp driver not bound after wait, continuing"
+  fi
+fi
+
+loaded() { /bin/busybox grep -q "^$(echo "$1" | /bin/busybox tr -- '-.' '__') " /proc/modules 2>/dev/null; }
+FAILED=0
+load() {
+  loaded "$1" && { echo "have $1"; return 0; }
+  mn=$(echo "$1" | /bin/busybox tr -- '-' '_')
+  loaded "$mn" && { echo "have $mn"; return 0; }
+  for f in "$R/$1.ko" "$M/$1.ko" "$M/$mn.ko"; do
+    [ -e "$f" ] || continue
+    /bin/busybox insmod "$f" 2>/dev/null && { echo "ok $1"; return 0; }
+  done
+  echo "FAIL $1"; FAILED=$((FAILED + 1))
+}
+
+# 2. Exact governor-first, LLCC-first load order (see header).
+for m in llcc-slice llcc-lito gpucc-lito \
+         governor_bw_vbif governor_gpubw_mon governor_msm_adreno_tz \
+         devfreq_devbw msm_adreno; do
+  load "$m"
+done
+
+# 3d00000.qcom,kgsl-3d0 finishes deferred probe asynchronously on kworker
+# ~10-200ms after insmod msm_adreno returns; poll mdev -s just like camera-bringup.
+n=0
+while [ $n -lt 50 ]; do
+  /bin/busybox mdev -s 2>/dev/null || true
+  if [ -c /dev/kgsl-3d0 ] && [ -e /sys/class/devfreq/soc:qcom,gpubw ]; then
+    break
+  fi
+  /bin/busybox usleep 200000 2>/dev/null || sleep 1
+  n=$((n + 1))
+done
+
+# Mandatory gate: refuse to mark ready unless BOTH /dev/kgsl-3d0 AND
+# soc:qcom,gpubw devfreq bound cleanly (guards against devfreq_resume_devbw Oops).
+if [ ! -c /dev/kgsl-3d0 ] || [ ! -e /sys/class/devfreq/soc:qcom,gpubw ]; then
+  /bin/busybox rm -f /run/gpu.ready
+  echo "gpu fail missing-node-or-gpubw (failed=$FAILED, wait=$n)"
+  echo "gpu fail missing-node-or-gpubw" >>/run/boot.state
+  exit 1
+fi
+
+# 3. Zero-copy mount Android APEX images needed by /system_a/system/lib64/libvulkan.so
+#    (apex_payload.img sits uncompressed at ZIP data offset 4096).
+mount_apex() {
+  src="$1"; dst="$2"
+  [ -f "$src" ] || { echo "warn: missing apex $src"; return 1; }
+  /bin/busybox mkdir -p "$dst"
+  /bin/busybox mountpoint -q "$dst" && return 0
+  /bin/busybox mount -t ext4 -o ro,loop,offset=4096 "$src" "$dst"
+}
+mount_apex /system_a/system/apex/com.android.runtime.apex /apex/com.android.runtime || true
+mount_apex /system_a/system/apex/com.android.vndk.current.apex /apex/com.android.vndk.current || true
+
+# 4. Vulkan HAL symlink + Bionic /system/etc/hosts bridge.
+/bin/busybox mkdir -p /system/lib64/hw /system/etc
+[ -e /vendor/lib64/hw/vulkan.adreno.so ] && \
+  /bin/busybox ln -sf /vendor/lib64/hw/vulkan.adreno.so /system/lib64/hw/vulkan.default.so
+[ -e /etc/hosts ] || echo "127.0.0.1 localhost" > /etc/hosts
+[ -e /system/etc/hosts ] || /bin/busybox ln -sf /etc/hosts /system/etc/hosts
+
+MODEL=$(/bin/busybox cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || echo Adreno620)
+GOV=$(/bin/busybox cat /sys/class/devfreq/soc:qcom,gpubw/governor 2>/dev/null || echo unknown)
+echo "$MODEL" > /run/gpu.ready
+echo "gpu ok $MODEL gpubw=$GOV"
+echo "gpu ok $MODEL" >>/run/boot.state
