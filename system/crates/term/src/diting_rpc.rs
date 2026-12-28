@@ -1334,6 +1334,45 @@ impl DitingHost {
                 let res = crate::dy_host::dy_publish_cancel(&home, &id);
                 self.reply_result(&call, res);
             }
+            "dy_auto_config" => {
+                let enabled = call.params.get("enabled").and_then(|v| v.as_bool());
+                let mode = call.params.get("mode").and_then(|v| v.as_str());
+                let max_per_run = call
+                    .params
+                    .get("max_per_run")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let daily_limit = call
+                    .params
+                    .get("daily_limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let notify = call.params.get("notify").and_then(|v| v.as_str());
+                let res = crate::dy_host::dy_auto_config(
+                    &home,
+                    enabled,
+                    mode,
+                    max_per_run,
+                    daily_limit,
+                    notify,
+                );
+                self.reply_result(&call, res);
+            }
+            "dy_auto_run" => {
+                let force = call
+                    .params
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let dry_run = call
+                    .params
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.spawn_async_reply(&call, move || {
+                    crate::dy_host::dy_auto_run(&home, force, dry_run)
+                });
+            }
             _ => {}
         }
         NOOP

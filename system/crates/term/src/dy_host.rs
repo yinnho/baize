@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use aginx_dy::api::search_videos;
+use aginx_dy::auto_reply::{run_auto_reply, set_auto_reply_config};
 use aginx_dy::creator::{
     approve_and_send_comment, cancel_publish_task, creator_2fa_sms, creator_2fa_verify,
     creator_logout, creator_poll, creator_qr, creator_set_brand_kb, creator_set_persona,
@@ -215,8 +216,31 @@ pub fn dy_publish_submit(home: &Path, id: &str, mode: &str) -> Result<Value, Str
 }
 
 pub fn dy_publish_cancel(home: &Path, id: &str) -> Result<Value, String> {
-    cancel_publish_task(home, id).map_err(|e| e.to_string())?;
+    cancel_publish_task(home, id).map_err(|e| log_dy_err("publish_cancel", e))?;
     Ok(json!({ "cancelled": id }))
+}
+
+pub fn dy_auto_config(
+    home: &Path,
+    enabled: Option<bool>,
+    mode: Option<&str>,
+    max_per_run: Option<usize>,
+    daily_limit: Option<usize>,
+    notify: Option<&str>,
+) -> Result<Value, String> {
+    let cfg = set_auto_reply_config(home, enabled, mode, max_per_run, daily_limit, notify)
+        .map_err(|e| log_dy_err("auto_config", e))?;
+    eprintln!(
+        "aginx-term: dy_host auto_config ok enabled={} mode={} notify={}",
+        cfg.enabled, cfg.mode, cfg.notify
+    );
+    serde_json::to_value(cfg).map_err(|e| log_dy_err("auto_config_ser", e))
+}
+
+pub fn dy_auto_run(home: &Path, force: bool, dry_run: bool) -> Result<Value, String> {
+    let out = run_auto_reply(home, force, dry_run).map_err(|e| log_dy_err("auto_run", e))?;
+    eprintln!("aginx-term: dy_host auto_run ok force={force} dry_run={dry_run}");
+    Ok(out)
 }
 
 #[cfg(test)]

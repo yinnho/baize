@@ -187,7 +187,9 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     dyPublishPrepare: function(opts){ return h.call("dy_publish_prepare", opts || {}); },
     dyPublishUpdate: function(opts){ return h.call("dy_publish_update", opts || {}); },
     dyPublishSubmit: function(id, mode){ return h.call("dy_publish_submit", { id: String(id || ""), mode: String(mode || "") }); },
-    dyPublishCancel: function(id){ return h.call("dy_publish_cancel", { id: String(id || "") }); }
+    dyPublishCancel: function(id){ return h.call("dy_publish_cancel", { id: String(id || "") }); },
+    dyAutoConfig: function(opts){ return h.call("dy_auto_config", opts || {}); },
+    dyAutoRun: function(force, dryRun){ return h.call("dy_auto_run", { force: force !== false, dry_run: !!dryRun }); }
   };
 })();"#;
 

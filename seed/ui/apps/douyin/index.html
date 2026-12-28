@@ -93,6 +93,7 @@
 
   /* Horizontal chip strip */
   .chip-strip { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 10px; }
   .chip {
     height: 68px; padding: 0 22px; border-radius: 34px;
     background: #ffffff; border: 2px solid #e5e7eb;
@@ -101,6 +102,18 @@
   }
   .chip.on { background: #fe2c55; border-color: #fe2c55; color: #ffffff; }
   .chip.preset { background: #f9fafb; border-style: dashed; color: #4b5563; }
+  .card-dark .chip {
+    height: 58px; padding: 0 18px; font-size: 26px;
+    background: rgba(255,255,255,0.10); border-color: rgba(255,255,255,0.20); color: #e5e7eb;
+  }
+  .card-dark .chip.on { background: #fe2c55; border-color: #fe2c55; color: #ffffff; }
+  .btn-ghost {
+    width: 100%; height: 82px; border-radius: 18px;
+    background: rgba(255,255,255,0.12); border: 2px solid rgba(255,255,255,0.22);
+    color: #ffffff; font-size: 29px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+  }
+  .btn-ghost.busy { opacity: 0.55; }
 
   /* Inputs (explicit 90px height for diting) */
   .inp-row { display: flex; gap: 14px; align-items: center; }
@@ -309,6 +322,8 @@
   var commentSendingId = "";
   var commentBanner = "";
   var commentErr = "";
+  var autoRunBusy = false;
+  var autoLogOpen = false;
 
   // Video publish state
   var selectedVideoPath = "";
@@ -604,23 +619,78 @@
         '</div>'
       );
     } else {
+      var ar = (acc && acc.auto_reply) || {};
+      var arOn = !!ar.enabled;
+      var arMode = ar.mode || "smart";
+      var arNotify = ar.notify || "alert_only";
+      var arSent = Number(ar.today_sent || 0);
+      var arCap = Number(ar.daily_limit || 30);
+      var arLogs = Array.isArray(creatorObj().auto_reply_log) ? creatorObj().auto_reply_log : [];
+      var modeDesc = arMode === "smart"
+        ? "智能分层：正常提问/互动直接自动发，水评自动忽略，负面/合作/敏感仅存草稿并微信提醒"
+        : (arMode === "all" ? "全自动直发：除纯水评自动忽略外，其余新评论全部自动拟稿并直发" : "仅起草模式：定时拉评论并拟好草稿，绝不自动发送");
       parts.push(
         '<div class="card-dark">' +
           '<div class="row-between">' +
             '<div style="font-size:36px;font-weight:800">@' + esc(acc.nickname || "我的抖音号") + ' · 评论值守</div>' +
-            '<span class="pill green">人工确认门禁</span>' +
+            '<span class="pill ' + (arOn ? 'green' : 'gray') + '">' + (arOn ? '自动运行中 · 每15分' : '自动已暂停') + '</span>' +
           '</div>' +
-          '<div style="font-size:28px;color:#d1d5db;margin-top:8px">白泽只拉评论和起草回复，绝不擅自发送；你点「确认发送」才提交</div>' +
+          '<div style="font-size:27px;color:#d1d5db;margin-top:8px">' + esc(modeDesc) + '</div>' +
+          '<div style="font-size:25px;color:#9ca3af;margin-top:8px">' +
+            '今日自动回复 ' + arSent + '/' + arCap + ' · 单轮上限 ' + Number(ar.max_per_run || 5) + ' 条（间隔 20–35s 防风控）' +
+            (ar.last_summary ? ('<br/>上次巡检：' + esc(fmtTime(ar.last_run_at)) + ' · ' + esc(ar.last_summary)) : '') +
+            (ar.last_error ? ('<br/><span style="color:#fda4af">异常：' + esc(ar.last_error.slice(0, 72)) + '</span>') : '') +
+          '</div>' +
           '<div class="btn-grid">' +
-            '<div class="btn-primary' + (commentSyncBusy ? ' busy' : '') + '" id="btnSyncComments" style="margin-top:0;height:84px;font-size:31px">' +
-              (commentSyncBusy ? '同步中…' : '拉取新评论') +
+            '<div class="' + (arOn ? 'btn-ghost' : 'btn-green') + '" id="btnToggleAutoReply" style="margin-top:0;height:82px;font-size:30px">' +
+              (arOn ? '暂停自动回复' : '开启自动回复') +
             '</div>' +
-            '<div class="btn-green' + (commentAiBusy ? ' busy' : '') + '" id="btnAiDraftAll" style="margin-top:0;height:84px;font-size:31px">' +
-              (commentAiBusy ? '白泽拟稿中…' : '白泽批量拟回复') +
+            '<div class="btn-primary' + (autoRunBusy ? ' busy' : '') + '" id="btnRunAutoNow" style="margin-top:0;height:82px;font-size:30px">' +
+              (autoRunBusy ? '巡检执行中…' : '立即巡检一轮') +
             '</div>' +
           '</div>' +
+          '<div class="chip-row" style="margin-top:16px">' +
+            '<div class="chip' + (arMode === 'smart' ? ' on' : '') + '" data-auto-mode="smart">智能分层</div>' +
+            '<div class="chip' + (arMode === 'all' ? ' on' : '') + '" data-auto-mode="all">全自动直发</div>' +
+            '<div class="chip' + (arMode === 'draft_only' ? ' on' : '') + '" data-auto-mode="draft_only">仅起草</div>' +
+          '</div>' +
+          '<div class="chip-row" style="margin-top:10px">' +
+            '<div class="chip' + (arNotify === 'alert_only' ? ' on' : '') + '" data-auto-notify="alert_only">微信: 留审/异常提醒</div>' +
+            '<div class="chip' + (arNotify === 'always' ? ' on' : '') + '" data-auto-notify="always">微信: 每轮简报</div>' +
+            '<div class="chip' + (arNotify === 'off' ? ' on' : '') + '" data-auto-notify="off">微信静音</div>' +
+          '</div>' +
+          '<div class="btn-grid" style="margin-top:16px">' +
+            '<div class="btn-ghost' + (commentSyncBusy ? ' busy' : '') + '" id="btnSyncComments" style="margin-top:0;height:74px;font-size:28px">' +
+              (commentSyncBusy ? '同步中…' : '手动拉新评论') +
+            '</div>' +
+            '<div class="btn-ghost' + (commentAiBusy ? ' busy' : '') + '" id="btnAiDraftAll" style="margin-top:0;height:74px;font-size:28px">' +
+              (commentAiBusy ? '白泽拟稿中…' : '手动批量拟回复') +
+            '</div>' +
+          '</div>' +
+          (arLogs.length ? (
+            '<div style="margin-top:14px;font-size:25px;color:#93c5fd;text-align:right" id="btnToggleAutoLog">' +
+              (autoLogOpen ? '收起自动处理记录 ▲' : ('查看最近自动处理记录（' + arLogs.length + '）▼')) +
+            '</div>'
+          ) : '') +
         '</div>'
       );
+      if (autoLogOpen && arLogs.length) {
+        var logHtml = '<div class="card"><div class="card-title" style="font-size:30px">最近自动处理记录</div>';
+        for (var li = 0; li < Math.min(arLogs.length, 8); li++) {
+          var lg = arLogs[li];
+          var badge = lg.action === "sent" ? '<span class="pill green">自动已发</span>'
+            : (lg.action === "hold" || lg.action === "quota_hold" ? '<span class="pill amber">留审草稿</span>'
+            : (lg.action === "ignored" ? '<span class="pill gray">已忽略</span>' : '<span class="pill" style="background:#fee2e2;color:#b91c1c">失败</span>'));
+          logHtml += '<div style="padding:12px 0;border-top:1px solid #eef0f4">' +
+            '<div class="row-between"><div style="font-size:27px;font-weight:700">@' + esc(lg.user_name) + '</div>' + badge + '</div>' +
+            '<div class="sub-txt" style="margin-top:4px">' + esc((lg.comment_text || "").slice(0, 40)) + ' · ' + esc(fmtTime(lg.ts)) + '</div>' +
+            (lg.reply ? ('<div style="font-size:25px;color:#374151;margin-top:4px">回复：' + esc(lg.reply.slice(0, 70)) + '</div>') : '') +
+            (lg.reason ? ('<div style="font-size:23px;color:#6b7280;margin-top:2px">' + esc(lg.reason) + '</div>') : '') +
+          '</div>';
+        }
+        logHtml += '</div>';
+        parts.push(logHtml);
+      }
     }
 
     if (commentErr) parts.push('<div class="banner err">' + esc(commentErr) + '</div>');
@@ -1415,6 +1485,63 @@
     // ---- COMMENTS TAB ----
     var cf = e.target.closest("[data-cmt-filter]");
     if (cf) { commentFilter = cf.getAttribute("data-cmt-filter"); renderMain(); return; }
+
+    if (e.target.closest("#btnToggleAutoLog")) {
+      autoLogOpen = !autoLogOpen;
+      renderMain();
+      return;
+    }
+
+    if (e.target.closest("#btnToggleAutoReply") && window.baize && window.baize.dyAutoConfig) {
+      var curEn = !!(creatorAcc().auto_reply && creatorAcc().auto_reply.enabled);
+      window.baize.dyAutoConfig({ enabled: !curEn }).then(function () {
+        toast(!curEn ? "已开启每15分钟自动回复" : "已暂停自动回复");
+        refreshOverview(false);
+      }).catch(function (err) { toast("切换失败：" + err); });
+      return;
+    }
+
+    var am = e.target.closest("[data-auto-mode]");
+    if (am && window.baize && window.baize.dyAutoConfig) {
+      var nm = am.getAttribute("data-auto-mode");
+      window.baize.dyAutoConfig({ mode: nm }).then(function () {
+        toast("已切换策略：" + (nm === "smart" ? "智能分层" : (nm === "all" ? "全自动直发" : "仅起草")));
+        refreshOverview(false);
+      }).catch(function (err) { toast("设置失败：" + err); });
+      return;
+    }
+
+    var an = e.target.closest("[data-auto-notify]");
+    if (an && window.baize && window.baize.dyAutoConfig) {
+      var nn = an.getAttribute("data-auto-notify");
+      window.baize.dyAutoConfig({ notify: nn }).then(function () {
+        toast("微信通知已更新");
+        refreshOverview(false);
+      }).catch(function (err) { toast("设置失败：" + err); });
+      return;
+    }
+
+    if (e.target.closest("#btnRunAutoNow") && window.baize && window.baize.dyAutoRun) {
+      if (autoRunBusy) return;
+      autoRunBusy = true; commentErr = ""; commentBanner = "白泽正在巡检新评论并按分层策略处理…"; renderMain();
+      window.baize.dyAutoRun(true, false).then(function (res) {
+        autoRunBusy = false;
+        if (res && res.auto_reply && res.auto_reply.last_summary) {
+          commentBanner = "巡检完成：" + res.auto_reply.last_summary;
+        } else if (res && res.error) {
+          commentErr = String(res.error);
+        } else {
+          commentBanner = "巡检完成";
+        }
+        clearCommentDirty();
+        refreshOverview(false);
+      }).catch(function (err) {
+        autoRunBusy = false;
+        commentErr = String(err);
+        renderMain();
+      });
+      return;
+    }
 
     if (e.target.closest("#btnSyncComments") && window.baize) {
       if (commentSyncBusy) return;

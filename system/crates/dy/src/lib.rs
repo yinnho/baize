@@ -6,6 +6,7 @@
 //! 3. Douyin → WeChat Official Account cross-platform content pipeline (cover + verbatim transcript → `gzh_post`)
 
 pub mod api;
+pub mod auto_reply;
 pub mod creator;
 pub mod http;
 pub mod store;

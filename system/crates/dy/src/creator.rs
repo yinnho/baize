@@ -255,6 +255,71 @@ fn default_publish_mode() -> String {
     "draft".to_string()
 }
 
+fn default_auto_mode() -> String {
+    "smart".to_string()
+}
+
+fn default_max_per_run() -> usize {
+    5
+}
+
+fn default_daily_limit() -> usize {
+    30
+}
+
+fn default_notify_mode() -> String {
+    "alert_only".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoReplyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// `smart` (default) | `all` | `draft_only`
+    #[serde(default = "default_auto_mode")]
+    pub mode: String,
+    #[serde(default = "default_max_per_run")]
+    pub max_per_run: usize,
+    #[serde(default = "default_daily_limit")]
+    pub daily_limit: usize,
+    /// `alert_only` (default) | `always` | `off`
+    #[serde(default = "default_notify_mode")]
+    pub notify: String,
+    #[serde(default)]
+    pub today_date: String,
+    #[serde(default)]
+    pub today_sent: usize,
+    #[serde(default)]
+    pub last_run_at: u64,
+    #[serde(default)]
+    pub last_summary: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub last_alert_key: String,
+    #[serde(default)]
+    pub last_alert_at: u64,
+}
+
+impl Default for AutoReplyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: default_auto_mode(),
+            max_per_run: default_max_per_run(),
+            daily_limit: default_daily_limit(),
+            notify: default_notify_mode(),
+            today_date: String::new(),
+            today_sent: 0,
+            last_run_at: 0,
+            last_summary: String::new(),
+            last_error: String::new(),
+            last_alert_key: String::new(),
+            last_alert_at: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatorState {
     #[serde(default)]
@@ -289,6 +354,8 @@ pub struct CreatorState {
     pub video_titles: BTreeMap<String, String>,
     #[serde(default = "default_publish_mode")]
     pub default_publish_mode: String,
+    #[serde(default)]
+    pub auto_reply: AutoReplyConfig,
 }
 
 impl Default for CreatorState {
@@ -310,6 +377,7 @@ impl Default for CreatorState {
             brand_kb: default_brand_kb(),
             video_titles: BTreeMap::new(),
             default_publish_mode: default_publish_mode(),
+            auto_reply: AutoReplyConfig::default(),
         }
     }
 }
@@ -936,10 +1004,13 @@ pub fn creator_logout(home: &Path) -> Result<CreatorState> {
     let del_url = format!("{}/accounts/{DITING_ACCOUNT_NAME}", diting_base_url());
     let _ = http_request("DELETE", &del_url, &[], &[], false);
 
+    let mut kept_auto = prev.auto_reply;
+    kept_auto.enabled = false;
     let st = CreatorState {
         reply_persona: prev.reply_persona,
         brand_kb: prev.brand_kb,
         default_publish_mode: prev.default_publish_mode,
+        auto_reply: kept_auto,
         ..CreatorState::default()
     };
     save_creator_state(home, &st)?;
@@ -1756,6 +1827,7 @@ pub fn cancel_publish_task(home: &Path, id: &str) -> Result<()> {
 pub fn creator_overview_json(home: &Path) -> Value {
     let mut state = load_creator_state(home);
     state.brand_kb = effective_brand_kb(home, &state);
+    crate::auto_reply::roll_daily_quota(&mut state.auto_reply, now_secs());
     let comments = load_comment_queue(home);
     let pending_comments = comments
         .iter()
@@ -1765,6 +1837,7 @@ pub fn creator_overview_json(home: &Path) -> Value {
     let publish_queue = load_publish_queue(home);
     let pending_publish = publish_queue.iter().filter(|p| p.status == "pending").count();
     let local_videos = list_local_videos(home);
+    let auto_reply_log = crate::auto_reply::load_auto_log(home);
     json!({
         "account": state,
         "comments": comments,
@@ -1773,6 +1846,7 @@ pub fn creator_overview_json(home: &Path) -> Value {
         "publish_queue": publish_queue,
         "pending_publish": pending_publish,
         "local_videos": local_videos,
+        "auto_reply_log": auto_reply_log,
     })
 }
 

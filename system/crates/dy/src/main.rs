@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use aginx_dy::api::search_videos;
+use aginx_dy::auto_reply::{run_auto_reply, set_auto_reply_config};
 use aginx_dy::creator::{
     approve_and_send_comment, cancel_publish_task, creator_2fa_sms, creator_2fa_verify,
     creator_logout, creator_overview_json, creator_poll, creator_qr, creator_set_brand_kb,
@@ -196,6 +197,26 @@ enum Cmd {
     PublishCancel {
         id: String,
     },
+    /// 配置定时自动回复评论开关、分层策略、节流上限与微信提醒模式
+    AutoConfig {
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        max_per_run: Option<usize>,
+        #[arg(long)]
+        daily_limit: Option<usize>,
+        #[arg(long)]
+        notify: Option<String>,
+    },
+    /// 执行一轮自动评论巡检、白泽智能分流与防风控自动回复（供 crond 每 15 分钟或手动触发）
+    AutoRun {
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 fn run() -> Result<serde_json::Value> {
@@ -331,6 +352,21 @@ fn run() -> Result<serde_json::Value> {
             cancel_publish_task(&home, &id)?;
             Ok(json!({ "cancelled": id }))
         }
+        Cmd::AutoConfig {
+            enabled,
+            mode,
+            max_per_run,
+            daily_limit,
+            notify,
+        } => Ok(serde_json::to_value(set_auto_reply_config(
+            &home,
+            enabled,
+            mode.as_deref(),
+            max_per_run,
+            daily_limit,
+            notify.as_deref(),
+        )?)?),
+        Cmd::AutoRun { force, dry_run } => run_auto_reply(&home, force, dry_run),
     }
 }
 
