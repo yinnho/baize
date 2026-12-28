@@ -146,10 +146,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     --ink2: #52525b;
     --dim: #8e8e93;
     --line: #e5e5ea;
-    --accent: __ACCENT__;
-    --accent-soft: __ACCENT_SOFT__;
-    --accent-border: __ACCENT_BORDER__;
-    --accent-dark: __ACCENT_DARK__;
+    --brand: __ACCENT__;
+    --brand-soft: __ACCENT_SOFT__;
+    --brand-border: __ACCENT_BORDER__;
+    --brand-dark: __ACCENT_DARK__;
     --green: #07c160;
     --amber: #d97706;
     --red: #e5484d;
@@ -185,7 +185,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .nav-ico-box {
     width: 64px; height: 64px;
     border-radius: 18px;
-    background: var(--accent);
+    background: var(--brand);
     display: flex; align-items: center; justify-content: center;
     flex-shrink: 0;
   }
@@ -207,7 +207,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     height: 72px;
     padding: 0 20px;
     border-radius: 16px;
-    color: var(--accent);
+    color: var(--brand);
     font-size: 36px;
     font-weight: 600;
     display: flex; align-items: center; gap: 6px;
@@ -272,9 +272,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .btn-sec {
     height: 82px;
     border-radius: 22px;
-    background: var(--accent-soft);
-    border: 2px solid var(--accent-border);
-    color: var(--accent-dark);
+    background: var(--brand-soft);
+    border: 2px solid var(--brand-border);
+    color: var(--brand-dark);
     font-size: 32px;
     font-weight: 700;
     display: flex; align-items: center; justify-content: center; gap: 8px;
@@ -311,16 +311,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .dom-strip { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
   .dom-strip.cols4 { grid-template-columns: repeat(2, 1fr); }
   .dom-pill {
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
+    background: var(--brand-soft);
+    border: 1px solid var(--brand-border);
     border-radius: 18px;
     padding: 18px 20px;
     display: flex;
     flex-direction: column;
     gap: 4px;
   }
-  .dom-lbl { font-size: 25px; color: var(--accent-dark); font-weight: 600; }
-  .dom-val { font-size: 38px; font-weight: 800; color: var(--accent); }
+  .dom-lbl { font-size: 25px; color: var(--brand-dark); font-weight: 600; }
+  .dom-val { font-size: 38px; font-weight: 800; color: var(--brand); }
 
   /* Segmented Tabs */
   .tabs {
@@ -341,7 +341,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   }
   .tab.active {
     background: #ffffff;
-    color: var(--accent);
+    color: var(--brand);
     font-weight: 700;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
   }
@@ -376,7 +376,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     height: 78px;
     padding: 0 28px;
     border-radius: 18px;
-    background: var(--accent);
+    background: var(--brand);
     color: #ffffff;
     font-size: 31px;
     font-weight: 700;
@@ -410,8 +410,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .chip-tag {
     padding: 6px 16px;
     border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent);
+    background: var(--brand-soft);
+    color: var(--brand);
     font-size: 25px;
     font-weight: 700;
     flex-shrink: 0;
@@ -434,8 +434,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .arch-id {
     padding: 4px 14px;
     border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent-dark);
+    background: var(--brand-soft);
+    color: var(--brand-dark);
     font-weight: 700;
   }
   .arch-title { font-size: 35px; font-weight: 700; color: var(--ink); line-height: 1.38; word-break: break-word; }
