@@ -163,6 +163,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aginx-mail"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "baize-common",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "encoding_rs",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "toml",
+ "webpki-roots 1.0.9",
+]
+
+[[package]]
 name = "aginx-netgate"
 version = "0.1.1"
 dependencies = [
@@ -255,6 +273,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "aginx-img",
+ "aginx-mail",
  "aginx-qr",
  "baize-common",
  "flate2",

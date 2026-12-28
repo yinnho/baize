@@ -34,6 +34,7 @@ mod jianmu_host;
 mod jianmu_send;
 mod kb;
 mod launch;
+mod mail_host;
 mod media_audio;
 mod media_host;
 mod media_player;
@@ -1553,6 +1554,38 @@ fn main() {
                                 diting.show_toast(format!("添加好友失败: {e}"));
                             }
                         }
+                    } else if let Some(mail_qr) = payloads
+                        .iter()
+                        .find(|p| mail_host::is_mail_auth_qr(p))
+                        .cloned()
+                    {
+                        diting.show_toast("正在验证并授权邮箱…");
+                        let home_clone = phone_shell.home_dir.clone();
+                        std::thread::spawn(move || match mail_host::mail_auth_from_qr(&home_clone, &mail_qr) {
+                            Ok(acc) => {
+                                let _ = std::fs::write(
+                                    home_clone.join("ui/.open_app"),
+                                    serde_json::json!({
+                                        "app": "mail",
+                                        "title": "邮箱",
+                                        "toast": format!("邮箱授权成功：{}", acc.email)
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("aginx-term: qr mail auth failed: {err}");
+                                let _ = std::fs::write(
+                                    home_clone.join("ui/.open_app"),
+                                    serde_json::json!({
+                                        "app": "mail",
+                                        "title": "邮箱",
+                                        "toast": format!("邮箱授权失败: {err}")
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                        });
                     } else if let Some(qr_payload) = payloads
                         .iter()
                         .find(|p| apps_host::is_app_install_qr(p))

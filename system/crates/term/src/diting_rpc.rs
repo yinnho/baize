@@ -98,6 +98,9 @@ impl DitingHost {
         ) {
             return self.rpc_media_playback(call, home_dir);
         }
+        if m.starts_with("mail_") {
+            return self.rpc_mail(call, home_dir);
+        }
         if matches!(m, "flow_snapshot" | "research_toggle") {
             return self.rpc_flow(call, home_dir);
         }
@@ -819,5 +822,119 @@ impl DitingHost {
             }
             _ => NOOP,
         }
+    }
+
+    fn rpc_mail(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        if call.session != "app-mail" {
+            let _ = self.send_host_reply(
+                &call.session,
+                &call.id,
+                false,
+                json!("权限拒绝：仅系统邮箱应用可访问邮箱授权与邮件"),
+            );
+            return NOOP;
+        }
+        let pstr = |k: &str, def: &str| {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or(def)
+                .to_string()
+        };
+        let home = home_dir.to_path_buf();
+        match call.method.as_str() {
+            "mail_overview" => {
+                let res = crate::mail_host::mail_overview(&home);
+                let _ = self.send_host_reply(&call.session, &call.id, true, res);
+            }
+            "mail_auth" => {
+                let params = call.params.clone();
+                self.spawn_async_reply(&call, move || crate::mail_host::mail_auth(&home, &params));
+            }
+            "mail_verify" => {
+                let acc = pstr("account", "");
+                self.spawn_async_reply(&call, move || crate::mail_host::mail_verify(&home, &acc));
+            }
+            "mail_set_policy" => {
+                let acc = pstr("account", "");
+                let pol = pstr("policy", "confirm");
+                let res = crate::mail_host::mail_set_policy(&home, &acc, &pol);
+                self.reply_result(&call, res);
+            }
+            "mail_remove" => {
+                let acc = pstr("account", "");
+                let res = crate::mail_host::mail_remove(&home, &acc);
+                self.reply_result(&call, res);
+            }
+            "mail_inbox" => {
+                let acc = pstr("account", "");
+                let folder = pstr("folder", "INBOX");
+                let limit = call
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(25)
+                    .clamp(1, 50) as usize;
+                self.spawn_async_reply(&call, move || {
+                    crate::mail_host::mail_inbox(&home, &acc, &folder, limit)
+                });
+            }
+            "mail_search" => {
+                let acc = pstr("account", "");
+                let folder = pstr("folder", "INBOX");
+                let query = pstr("query", "");
+                let limit = call
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(25)
+                    .clamp(1, 50) as usize;
+                self.spawn_async_reply(&call, move || {
+                    crate::mail_host::mail_search(&home, &acc, &folder, &query, limit)
+                });
+            }
+            "mail_read" => {
+                let acc = pstr("account", "");
+                let folder = pstr("folder", "INBOX");
+                let uid = call.params.get("uid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let save_att = call
+                    .params
+                    .get("save_attachments")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.spawn_async_reply(&call, move || {
+                    crate::mail_host::mail_read(&home, &acc, &folder, uid, save_att)
+                });
+            }
+            "mail_send" => {
+                let acc = pstr("account", "");
+                let to = pstr("to", "");
+                let cc = pstr("cc", "");
+                let subject = pstr("subject", "");
+                let body = call
+                    .params
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.spawn_async_reply(&call, move || {
+                    crate::mail_host::mail_send_owner(&home, &acc, &to, &cc, &subject, &body)
+                });
+            }
+            "mail_approve_draft" => {
+                let draft_id = pstr("draft_id", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::mail_host::mail_approve_draft(&home, &draft_id)
+                });
+            }
+            "mail_reject_draft" => {
+                let draft_id = pstr("draft_id", "");
+                let res = crate::mail_host::mail_reject_draft(&home, &draft_id);
+                self.reply_result(&call, res);
+            }
+            _ => {}
+        }
+        NOOP
     }
 }

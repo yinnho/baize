@@ -11,6 +11,7 @@ pub mod experience;
 pub mod harness;
 pub mod knowledge;
 pub mod loop_runner;
+pub mod mail_tools;
 pub mod research;
 pub mod serve;
 pub mod session;

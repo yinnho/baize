@@ -27,6 +27,7 @@ hwd = { path = "../hwd" }
 # C6: 扫码配网——QR payload 分诊（parse_pair_payload/parse_wifi_payload 纯
 # 解析）。feature 纪律同 voice：绝不选 jpeg（quircs/aginx-img 不进 term）。
 aginx-qr = { path = "../qr", default-features = false }
+aginx-mail = { path = "../mail" }
 baize-common = { path = "../common" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Native audio (MP3/AAC/FLAC/WAV/OGG) + MP4 container demuxer (100% pure Rust)

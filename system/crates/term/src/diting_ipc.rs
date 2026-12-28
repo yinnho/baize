@@ -130,7 +130,18 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     audioStop: function(){ return h.call("audio_stop", {}); },
     audioStatus: function(){ return h.call("audio_status", {}); },
     flowSnapshot: function(flow){ return h.call("flow_snapshot", { flow: String(flow || "") }); },
-    researchToggle: function(name, enabled){ return h.call("research_toggle", { name: String(name || ""), enabled: !!enabled }); }
+    researchToggle: function(name, enabled){ return h.call("research_toggle", { name: String(name || ""), enabled: !!enabled }); },
+    mailOverview: function(){ return h.call("mail_overview", {}); },
+    mailAuth: function(opts){ return h.call("mail_auth", opts || {}); },
+    mailVerify: function(account){ return h.call("mail_verify", { account: String(account || "") }); },
+    mailSetPolicy: function(account, policy){ return h.call("mail_set_policy", { account: String(account || ""), policy: String(policy || "confirm") }); },
+    mailRemove: function(account){ return h.call("mail_remove", { account: String(account || "") }); },
+    mailInbox: function(account, folder, limit){ return h.call("mail_inbox", { account: String(account || ""), folder: String(folder || "INBOX"), limit: Number(limit || 25) }); },
+    mailSearch: function(account, query, limit){ return h.call("mail_search", { account: String(account || ""), query: String(query || ""), limit: Number(limit || 25) }); },
+    mailRead: function(account, uid, saveAttachments){ return h.call("mail_read", { account: String(account || ""), uid: Number(uid || 0), save_attachments: !!saveAttachments }); },
+    mailSend: function(account, to, cc, subject, body){ return h.call("mail_send", { account: String(account || ""), to: String(to || ""), cc: String(cc || ""), subject: String(subject || ""), body: String(body || "") }); },
+    mailApproveDraft: function(draftId){ return h.call("mail_approve_draft", { draft_id: String(draftId || "") }); },
+    mailRejectDraft: function(draftId){ return h.call("mail_reject_draft", { draft_id: String(draftId || "") }); }
   };
 })();"#;
 

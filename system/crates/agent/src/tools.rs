@@ -14,6 +14,7 @@ use tokio::process::Command;
 use crate::api_leg::{api_tool_definitions, try_execute_api_tool};
 use crate::experience::{ExperienceOutcome, ExperienceStore};
 use crate::knowledge;
+use crate::mail_tools::{mail_tool_definitions, try_execute_mail_tool};
 use crate::research::ResearchEngine;
 use crate::workspace::Workspace;
 
@@ -29,6 +30,7 @@ const STRIPPED_ENV_VARS: &[&str] = &[
     "AGINX_RELAY_SECRET",
     "AGINX_JWT_SECRET",
     "AGINX_SECRET_TOKEN",
+    "BAIZE_MAIL_AUTH_CODE",
 ];
 
 #[derive(Debug, Clone)]
@@ -175,6 +177,9 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
         ));
     }
 
+    // Append native sandboxed email tools (QQ Mail / IMAP / SMTP with owner-confirm outbox)
+    defs.extend(mail_tool_definitions(ws));
+
     // Append all allowed, non-admin D17 api-leg tools dynamically from /home/channels/*/leg/api-leg.toml
     defs.extend(api_tool_definitions(ws));
 
@@ -212,6 +217,13 @@ pub fn resolve_sandboxed_path(ws: &Workspace, raw: &str) -> Result<PathBuf> {
         if normalized.starts_with(forbidden) {
             bail!("PermissionDenied: access to protected path {} is forbidden", normalized.display());
         }
+    }
+    // Hard-block direct file reads/writes of isolated email authorization secrets
+    if normalized.file_name().and_then(|n| n.to_str()) == Some(".secret") {
+        bail!(
+            "PermissionDenied: direct access to secret credential file {} is forbidden",
+            normalized.display()
+        );
     }
 
     let allowed_root = if ws.agent_id == "system" {
@@ -324,6 +336,9 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
             for entry in rd.flatten() {
                 let p = entry.path();
                 let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".secret" {
+                    continue;
+                }
                 let kind = if p.is_dir() { "dir" } else { "file" };
                 let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                 entries.push(json!({ "name": name, "kind": kind, "size": size }));
@@ -442,6 +457,12 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
             })
         }
         other => {
+            if let Some(content) = try_execute_mail_tool(ws, other, args).await? {
+                return Ok(ToolOutput {
+                    content,
+                    ui_reload: false,
+                });
+            }
             if let Some(content) = try_execute_api_tool(ws, other, args).await? {
                 return Ok(ToolOutput {
                     content,

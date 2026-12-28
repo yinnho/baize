@@ -560,6 +560,7 @@
   }
   function paletteFor(app) {
     var key = (app.icon || app.id || "").toLowerCase();
+    if (key.indexOf("mail") >= 0) return ["#38bdf8", "#007aff", "#ffffff"];
     if (key.indexOf("morning") >= 0) return ["#f59e0b", "#d97706", "#ffffff"];
     if (key.indexOf("duanju") >= 0) return ["#ec4899", "#7c3aed", "#ffffff"];
     if (key.indexOf("claude") >= 0) return ["#e88358", "#c25027", "#ffffff"];
@@ -576,6 +577,11 @@
   function iconSvgFor(app, stroke, sz) {
     var id = (app.icon || app.id || "").toLowerCase();
     var title = app.title || "";
+    if (id.indexOf("mail") >= 0 || title.indexOf("邮箱") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="8" y="15" width="48" height="34" rx="7" fill="#ffffff"/>' +
+        '<path d="M11 19 L32 35 L53 19" stroke="#007aff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
     if (id.indexOf("morning") >= 0 || title.indexOf("晨报") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
         '<circle cx="32" cy="27" r="10" fill="#fef3c7"/>' +

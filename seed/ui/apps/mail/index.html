@@ -1,0 +1,1093 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>邮箱</title>
+<style>
+  :root {
+    --bg: #f2f2f7;
+    --card: #ffffff;
+    --ink: #191919;
+    --ink2: #6e6e73;
+    --dim: #9a9aa0;
+    --line: #e5e5ea;
+    --blue: #007aff;
+    --qq: #1e88e5;
+    --green: #07c160;
+    --amber: #f59e0b;
+    --red: #fa5151;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .app { width: 100%; height: 100%; position: relative; background: var(--bg); overflow: hidden; }
+  .view { display: none; position: absolute; inset: 0; background: var(--bg); overflow: hidden; }
+  .view.active { display: block; }
+
+  /* Seamless Top Nav */
+  .nav {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 108px;
+    padding: 0 28px;
+    background: #ffffff;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    z-index: 20;
+  }
+  .nav-left { display: flex; align-items: center; gap: 12px; min-width: 140px; z-index: 2; }
+  .nav-center {
+    position: absolute;
+    left: 160px; right: 160px;
+    display: flex; align-items: center; justify-content: center; gap: 12px;
+    pointer-events: none;
+  }
+  .nav-title { font-size: 46px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; }
+  .nav-right { display: flex; align-items: center; justify-content: flex-end; gap: 14px; min-width: 140px; z-index: 2; }
+  .nav-btn {
+    height: 74px;
+    padding: 0 20px;
+    border-radius: 16px;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    font-size: 36px; font-weight: 500; color: var(--blue);
+  }
+  .nav-ico {
+    width: 74px; height: 74px;
+    border-radius: 16px;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--ink);
+  }
+
+  /* Custom JS-translated viewport (scrollTop stays 0 to bypass diting scroll-clip bug) */
+  .vscroll {
+    position: absolute;
+    top: 108px; left: 0; right: 0; bottom: 0;
+    overflow: hidden;
+    background: var(--bg);
+    touch-action: none;
+  }
+  .vinner {
+    width: 100%;
+    padding: 26px 26px 80px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  /* Cards & Grouped Rows */
+  .card {
+    background: var(--card);
+    border-radius: 24px;
+    padding: 30px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    border: 1px solid rgba(0, 0, 0, 0.04);
+  }
+  .card-title { font-size: 42px; font-weight: 600; color: var(--ink); }
+  .card-sub { font-size: 34px; color: var(--ink2); line-height: 1.5; }
+  .sec-lbl { font-size: 33px; font-weight: 600; color: var(--ink2); padding: 6px 12px 0; }
+
+  /* Provider Tabs */
+  .prov-grid { display: flex; flex-wrap: wrap; gap: 14px; }
+  .prov-chip {
+    padding: 16px 28px;
+    border-radius: 999px;
+    background: #eef1f6;
+    color: #3a3a3c;
+    font-size: 35px;
+    font-weight: 500;
+  }
+  .prov-chip.on { background: var(--qq); color: #ffffff; font-weight: 600; }
+
+  /* Guide Box */
+  .guide-box {
+    border-radius: 18px;
+    background: #f0f7ff;
+    border: 1px solid #d6e9ff;
+    padding: 24px 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .guide-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 36px; font-weight: 600; color: #0b63ce;
+  }
+  .guide-step { font-size: 33px; color: #2c4a70; line-height: 1.52; }
+
+  /* Inputs */
+  .field { display: flex; flex-direction: column; gap: 12px; }
+  .field-lbl { font-size: 34px; font-weight: 500; color: var(--ink); display: flex; justify-content: space-between; align-items: center; }
+  .field-hint { font-size: 30px; color: var(--ink2); }
+  .inp-wrap {
+    height: 108px;
+    border-radius: 18px;
+    background: #f5f6f8;
+    border: 2px solid #e2e4ea;
+    padding: 0 24px;
+    display: flex; align-items: center; gap: 14px;
+  }
+  .inp {
+    flex: 1; min-width: 0; height: 100%;
+    border: none; background: transparent;
+    color: var(--ink); font-size: 42px;
+    outline: none; user-select: text;
+  }
+  .txtarea {
+    width: 100%; min-height: 360px;
+    border-radius: 18px;
+    background: #f5f6f8;
+    border: 2px solid #e2e4ea;
+    padding: 24px;
+    color: var(--ink); font-size: 42px; line-height: 1.5;
+    outline: none; user-select: text; resize: none;
+    font-family: inherit;
+  }
+  .inp-act { font-size: 32px; font-weight: 500; color: var(--blue); flex-shrink: 0; padding: 10px; }
+  .row-2 { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+
+  /* Permission Policy Cards */
+  .pol-list { display: flex; flex-direction: column; gap: 14px; }
+  .pol-opt {
+    padding: 22px 24px;
+    border-radius: 18px;
+    background: #f5f6f8;
+    border: 2px solid transparent;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .pol-opt.on { background: #eefaf3; border-color: var(--green); }
+  .pol-name { font-size: 37px; font-weight: 600; color: var(--ink); }
+  .pol-desc { font-size: 31px; color: var(--ink2); margin-top: 6px; line-height: 1.42; }
+  .pol-check { font-size: 42px; font-weight: 700; color: var(--green); flex-shrink: 0; }
+
+  /* Buttons */
+  .btn-primary {
+    height: 112px;
+    border-radius: 20px;
+    background: var(--blue);
+    color: #ffffff;
+    font-size: 42px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .btn-primary.green { background: var(--green); }
+  .btn-primary.busy { opacity: 0.6; }
+  .btn-sec {
+    height: 98px;
+    border-radius: 18px;
+    background: #ebedf2;
+    color: var(--ink);
+    font-size: 37px; font-weight: 500;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .btn-red {
+    height: 98px;
+    border-radius: 18px;
+    background: #fff0f0;
+    color: var(--red);
+    font-size: 37px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+
+  /* Account Bar & Search */
+  .acc-bar {
+    background: #ffffff;
+    border-radius: 22px;
+    padding: 24px 28px;
+    display: flex; align-items: center; justify-content: space-between; gap: 18px;
+  }
+  .acc-left { display: flex; align-items: center; gap: 20px; min-width: 0; flex: 1; }
+  .acc-av {
+    width: 96px; height: 96px; border-radius: 22px;
+    background: var(--qq); color: #ffffff;
+    font-size: 40px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .acc-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 6px; }
+  .acc-email { font-size: 39px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; }
+  .acc-sub { font-size: 31px; color: var(--ink2); display: flex; align-items: center; gap: 12px; }
+  .pill {
+    display: inline-block;
+    padding: 4px 16px; border-radius: 999px;
+    font-size: 27px; font-weight: 600;
+    background: #eefaf3; color: #079a4b;
+  }
+  .pill.amber { background: #fff7e6; color: #c77700; }
+  .pill.gray { background: #eef0f4; color: #5c5c66; }
+
+  .search-row { display: grid; grid-template-columns: 1fr 154px; gap: 14px; }
+  .search-btn {
+    height: 108px; border-radius: 18px;
+    background: var(--blue); color: #ffffff;
+    font-size: 36px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+
+  /* Pending Confirmation Draft Card */
+  .draft-card {
+    background: #fffaf0;
+    border: 2px solid #f6c453;
+    border-radius: 22px;
+    padding: 26px 28px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .draft-tag { font-size: 32px; font-weight: 700; color: #b45309; }
+  .draft-subj { font-size: 41px; font-weight: 600; color: var(--ink); }
+  .draft-meta { font-size: 32px; color: var(--ink2); word-break: break-all; }
+  .draft-body {
+    background: #ffffff; border-radius: 14px; padding: 20px;
+    font-size: 35px; line-height: 1.5; color: var(--ink);
+    white-space: pre-wrap; overflow-wrap: break-word;
+  }
+
+  /* Mail List */
+  .mail-list {
+    background: #ffffff;
+    border-radius: 24px;
+    overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+  .m-item {
+    padding: 26px 28px;
+    display: flex; align-items: flex-start; gap: 22px;
+    border-bottom: 1px solid #f0f0f5;
+  }
+  .m-item:last-child { border-bottom: none; }
+  .m-dot-col { width: 22px; padding-top: 32px; flex-shrink: 0; display: flex; justify-content: center; }
+  .m-dot { width: 18px; height: 18px; border-radius: 999px; background: var(--blue); }
+  .m-av {
+    width: 88px; height: 88px; border-radius: 999px;
+    background: #e5effd; color: #007aff;
+    font-size: 38px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .m-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .m-top { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
+  .m-from { font-size: 40px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; flex: 1; }
+  .m-date { font-size: 29px; color: var(--dim); flex-shrink: 0; }
+  .m-subj { font-size: 38px; color: #2c2c2e; line-height: 1.38; overflow-wrap: break-word; }
+
+  /* Mail Reader */
+  .read-subj { font-size: 46px; font-weight: 700; color: var(--ink); line-height: 1.36; overflow-wrap: break-word; }
+  .read-meta { font-size: 33px; color: var(--ink2); line-height: 1.55; word-break: break-all; }
+  .read-text {
+    font-size: 42px; line-height: 1.56; color: var(--ink);
+    white-space: pre-wrap; overflow-wrap: break-word; user-select: text;
+  }
+  .att-row {
+    padding: 20px 22px; border-radius: 16px; background: #f5f6f8;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .att-name { font-size: 34px; font-weight: 500; color: var(--ink); word-break: break-all; flex: 1; }
+  .att-act { font-size: 33px; font-weight: 600; color: var(--green); flex-shrink: 0; padding: 8px 14px; }
+
+  .empty-box {
+    padding: 84px 36px; text-align: center;
+    font-size: 38px; color: var(--ink2); line-height: 1.6;
+  }
+  .status-banner {
+    padding: 20px 24px; border-radius: 16px;
+    background: #fff2f2; color: #c81e1e;
+    font-size: 34px; line-height: 1.5;
+    display: none;
+  }
+  .status-banner.show { display: block; }
+  .status-banner.ok { background: #eefaf3; color: #078a44; }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- VIEW 1: Inbox (Main) -->
+  <div class="view active" id="viewInbox">
+    <div class="nav">
+      <div class="nav-left">
+        <div class="nav-btn" id="btnOpenAccounts">授权管理</div>
+      </div>
+      <div class="nav-center"><div class="nav-title">邮箱</div></div>
+      <div class="nav-right">
+        <div class="nav-ico" id="btnRefreshInbox">
+          <svg width="46" height="46" viewBox="0 0 24 24" fill="none">
+            <path d="M20 12 A8 8 0 1 1 17.6 6.3 M20 4 V9 H15" stroke="#191919" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="nav-ico" id="btnCompose">
+          <svg width="46" height="46" viewBox="0 0 24 24" fill="none">
+            <path d="M4 20 H20 M15.5 4.5 L19.5 8.5 L9.5 18.5 H5.5 V14.5 Z" stroke="#007aff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="vscroll" id="scrollInbox">
+      <div class="vinner" id="innerInbox"></div>
+    </div>
+  </div>
+
+  <!-- VIEW 2: Authorize New Email (QQ Mail First-Class) -->
+  <div class="view" id="viewAuth">
+    <div class="nav">
+      <div class="nav-left">
+        <div class="nav-btn" id="btnBackFromAuth">返回</div>
+      </div>
+      <div class="nav-center"><div class="nav-title">邮箱授权</div></div>
+      <div class="nav-right">
+        <div class="nav-btn" id="btnScanMailQr">扫码</div>
+      </div>
+    </div>
+    <div class="vscroll" id="scrollAuth">
+      <div class="vinner" id="innerAuth">
+        <div class="card">
+          <div class="card-title">选择邮箱服务商</div>
+          <div class="prov-grid" id="provGrid"></div>
+          <div class="guide-box" id="guideBox"></div>
+        </div>
+
+        <div class="card">
+          <div class="field">
+            <div class="field-lbl"><span>邮箱地址</span><span class="field-hint" id="serverHint">imap.qq.com:993 · smtp.qq.com:465</span></div>
+            <div class="inp-wrap"><input id="authEmail" class="inp" type="text" placeholder="例如 12345678@qq.com" /></div>
+          </div>
+
+          <div class="field">
+            <div class="field-lbl"><span>授权码（非登录密码）</span></div>
+            <div class="inp-wrap">
+              <input id="authCode" class="inp" type="password" placeholder="粘贴或输入 16 位授权码" />
+              <div class="inp-act" id="btnToggleCodeVis">显示</div>
+            </div>
+            <div class="field-hint" id="codeHint">16 位 QQ 邮箱专用授权码，仅存于本机隔离凭证区，随时可吊销</div>
+          </div>
+
+          <div id="customServerBox" style="display:none;flex-direction:column;gap:18px">
+            <div class="row-2">
+              <div class="field"><div class="field-lbl"><span>IMAP 服务器</span></div><div class="inp-wrap"><input id="authImapHost" class="inp" type="text" placeholder="imap.example.com" /></div></div>
+              <div class="field"><div class="field-lbl"><span>端口</span></div><div class="inp-wrap"><input id="authImapPort" class="inp" type="text" value="993" /></div></div>
+            </div>
+            <div class="row-2">
+              <div class="field"><div class="field-lbl"><span>SMTP 服务器</span></div><div class="inp-wrap"><input id="authSmtpHost" class="inp" type="text" placeholder="smtp.example.com" /></div></div>
+              <div class="field"><div class="field-lbl"><span>端口</span></div><div class="inp-wrap"><input id="authSmtpPort" class="inp" type="text" value="465" /></div></div>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-lbl"><span>白泽操作权限边界</span></div>
+            <div class="pol-list" id="authPolicyList">
+              <div class="pol-opt on" data-pol="confirm">
+                <div><div class="pol-name">读/搜自主 · 发信需我确认（推荐）</div><div class="pol-desc">白泽可自主查信、搜验证码与存附件；发邮件先生成待确认草稿，防邮件提示词注入</div></div>
+                <div class="pol-check">✓</div>
+              </div>
+              <div class="pol-opt" data-pol="auto">
+                <div><div class="pol-name">全权限（读/搜/发均可直通）</div><div class="pol-desc">白泽可直接通过授权码替你收发邮件</div></div>
+                <div class="pol-check"></div>
+              </div>
+              <div class="pol-opt" data-pol="read_only">
+                <div><div class="pol-name">仅只读授权</div><div class="pol-desc">白泽只能查收邮件与附件，禁止任何外发邮件</div></div>
+                <div class="pol-check"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="status-banner" id="authBanner"></div>
+          <div class="btn-primary" id="btnSubmitAuth">验证并授权 QQ 邮箱</div>
+          <div class="btn-sec" id="btnScanMailQr2">扫一扫导入授权码二维码</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- VIEW 3: Read Email -->
+  <div class="view" id="viewRead">
+    <div class="nav">
+      <div class="nav-left"><div class="nav-btn" id="btnBackFromRead">‹ 收件箱</div></div>
+      <div class="nav-center"><div class="nav-title">邮件正文</div></div>
+      <div class="nav-right"><div class="nav-btn" id="btnReplyMail">回复</div></div>
+    </div>
+    <div class="vscroll" id="scrollRead">
+      <div class="vinner" id="innerRead"></div>
+    </div>
+  </div>
+
+  <!-- VIEW 4: Compose Email -->
+  <div class="view" id="viewCompose">
+    <div class="nav">
+      <div class="nav-left"><div class="nav-btn" id="btnBackFromCompose">取消</div></div>
+      <div class="nav-center"><div class="nav-title">写邮件</div></div>
+      <div class="nav-right"><div class="nav-btn" id="btnDoSend" style="color:#07c160;font-weight:600">发送</div></div>
+    </div>
+    <div class="vscroll" id="scrollCompose">
+      <div class="vinner" id="innerCompose">
+        <div class="card">
+          <div class="field"><div class="field-lbl"><span>收件人</span></div><div class="inp-wrap"><input id="compTo" class="inp" type="text" placeholder="recipient@qq.com" /></div></div>
+          <div class="field"><div class="field-lbl"><span>抄送（可选）</span></div><div class="inp-wrap"><input id="compCc" class="inp" type="text" placeholder="可选" /></div></div>
+          <div class="field"><div class="field-lbl"><span>主题</span></div><div class="inp-wrap"><input id="compSubj" class="inp" type="text" placeholder="输入邮件主题" /></div></div>
+          <div class="field"><div class="field-lbl"><span>正文</span></div><textarea id="compBody" class="txtarea" placeholder="输入邮件正文…"></textarea></div>
+          <div class="status-banner" id="compBanner"></div>
+          <div class="btn-primary green" id="btnDoSendBig">立即发送</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- VIEW 5: Accounts & Permission Management -->
+  <div class="view" id="viewAccounts">
+    <div class="nav">
+      <div class="nav-left"><div class="nav-btn" id="btnBackFromAccs">‹ 返回</div></div>
+      <div class="nav-center"><div class="nav-title">已授权邮箱</div></div>
+      <div class="nav-right"><div class="nav-btn" id="btnAddMoreAcc">+ 新增</div></div>
+    </div>
+    <div class="vscroll" id="scrollAccounts">
+      <div class="vinner" id="innerAccounts"></div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+(function () {
+  var overview = null;
+  var curView = "inbox";
+  var activeAccountId = "";
+  var inboxMsgs = [];
+  var inboxTotal = 0;
+  var inboxLoading = false;
+  var searchQuery = "";
+  var curMail = null;
+  var selectedProvider = "qq";
+  var selectedPolicy = "confirm";
+  var authBusy = false;
+  var sendBusy = false;
+  var removeArmedId = "";
+  var kbHeightPx = 806;
+  var kbOpen = false;
+
+  // Per-view virtual scroll controller (keeps scrollTop === 0 to bypass diting scroll-clip bug)
+  var scrollers = {};
+  function bindVScroll(scrollId, innerId) {
+    var box = document.getElementById(scrollId);
+    var inner = document.getElementById(innerId);
+    var st = { box: box, inner: inner, y: 0, dragging: false, moved: false, startY: 0, startScroll: 0, suppressUntil: 0 };
+    scrollers[scrollId] = st;
+
+    function maxScroll() {
+      var ch = box.clientHeight || 2000;
+      var ih = Math.max(inner.offsetHeight || 0, inner.scrollHeight || 0);
+      return Math.max(0, ih - ch);
+    }
+    st.setY = function (ny) {
+      st.y = Math.max(0, Math.min(maxScroll(), Math.round(ny)));
+      inner.style.marginTop = (-st.y) + "px";
+    };
+    st.reset = function () { st.setY(0); };
+
+    function evY(e) {
+      if (e.touches && e.touches.length) return e.touches[0].clientY;
+      if (e.changedTouches && e.changedTouches.length) return e.changedTouches[0].clientY;
+      return typeof e.clientY === "number" ? e.clientY : 0;
+    }
+    function onDown(e) {
+      if (st.dragging) return;
+      st.dragging = true; st.moved = false; st.startY = evY(e); st.startScroll = st.y;
+    }
+    function onMove(e) {
+      if (!st.dragging) return;
+      var dy = evY(e) - st.startY;
+      if (Math.abs(dy) > 10) st.moved = true;
+      if (st.moved) st.setY(st.startScroll - dy);
+    }
+    function onUp() {
+      if (!st.dragging) return;
+      if (st.moved) st.suppressUntil = Date.now() + 250;
+      st.dragging = false; st.moved = false;
+    }
+    box.addEventListener("pointerdown", onDown);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    box.addEventListener("touchstart", onDown);
+    box.addEventListener("touchmove", onMove);
+    box.addEventListener("touchend", onUp);
+    box.addEventListener("mousedown", onDown);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  ["Inbox", "Auth", "Read", "Compose", "Accounts"].forEach(function (k) {
+    bindVScroll("scroll" + k, "inner" + k);
+  });
+
+  function isClickSuppressed(scrollId) {
+    var st = scrollers[scrollId];
+    return st && Date.now() < st.suppressUntil;
+  }
+  function applyKbPadding() {
+    var pad = kbOpen ? (kbHeightPx + 120) + "px" : "80px";
+    Object.keys(scrollers).forEach(function (k) {
+      scrollers[k].inner.style.paddingBottom = pad;
+      scrollers[k].setY(scrollers[k].y);
+    });
+  }
+  function ensureFocusedVisible() {
+    var el = document.activeElement;
+    if (!el || (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA")) return;
+    var activeScrollId = curView === "auth" ? "scrollAuth" : (curView === "compose" ? "scrollCompose" : "scrollInbox");
+    var st = scrollers[activeScrollId];
+    if (!st) return;
+    setTimeout(function () {
+      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      var visBot = (window.innerHeight || 2200) - kbHeightPx - 80;
+      if (rect && rect.bottom > visBot) {
+        st.setY(st.y + (rect.bottom - visBot) + 40);
+      }
+    }, 60);
+  }
+
+  function esc(s) {
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function toast(m) { if (window.baize && window.baize.toast) window.baize.toast(m); }
+  function fmtSize(n) {
+    if (!n || n <= 0) return "";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+  function polLabel(p) {
+    if (p === "auto") return "全权限直发";
+    if (p === "read_only") return "仅只读";
+    return "发信需确认";
+  }
+  function polPillClass(p) {
+    if (p === "auto") return "pill amber";
+    if (p === "read_only") return "pill gray";
+    return "pill";
+  }
+  function shortFrom(from) {
+    var s = String(from || "").trim();
+    var m = s.match(/^"?([^"<]+)"?\s*</);
+    if (m && m[1].trim()) return m[1].trim();
+    return s.replace(/[<>]/g, "") || "未知发件人";
+  }
+  function shortDate(d) {
+    var s = String(d || "").trim();
+    if (!s) return "";
+    var dt = new Date(s);
+    if (isNaN(dt.getTime())) return s.slice(0, 16);
+    var m = dt.getMonth() + 1, day = dt.getDate();
+    var hh = String(dt.getHours()).padStart(2, "0"), mm = String(dt.getMinutes()).padStart(2, "0");
+    return m + "/" + day + " " + hh + ":" + mm;
+  }
+
+  function providers() { return (overview && overview.providers) || []; }
+  function accounts() { return (overview && overview.accounts) || []; }
+  function pendingDrafts() { return (overview && overview.pending_drafts) || []; }
+  function findProvider(id) {
+    var list = providers();
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    return list[0] || { id: "qq", name: "QQ 邮箱", short_name: "QQ", color: "#1E88E5", imap_host: "imap.qq.com", imap_port: 993, smtp_host: "smtp.qq.com", smtp_port: 465, code_hint: "16 位授权码", setup_steps: [] };
+  }
+  function activeAccount() {
+    var list = accounts();
+    for (var i = 0; i < list.length; i++) if (list[i].id === activeAccountId) return list[i];
+    return list[0] || null;
+  }
+
+  function setView(name) {
+    curView = name;
+    var map = { inbox: "viewInbox", auth: "viewAuth", read: "viewRead", compose: "viewCompose", accounts: "viewAccounts" };
+    Object.keys(map).forEach(function (k) {
+      document.getElementById(map[k]).className = k === name ? "view active" : "view";
+    });
+    var sid = "scroll" + name.charAt(0).toUpperCase() + name.slice(1);
+    if (scrollers[sid]) scrollers[sid].reset();
+  }
+
+  function renderAuthForm() {
+    var list = providers();
+    var grid = document.getElementById("provGrid");
+    var html = [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i], on = p.id === selectedProvider;
+      var sty = on ? (' style="background:' + esc(p.color) + ';color:#ffffff"') : "";
+      html.push('<div class="prov-chip' + (on ? " on" : "") + '" data-pid="' + esc(p.id) + '"' + sty + '>' + esc(p.name) + '</div>');
+    }
+    grid.innerHTML = html.join("");
+    var cur = findProvider(selectedProvider);
+    var steps = Array.isArray(cur.setup_steps) ? cur.setup_steps : [];
+    document.getElementById("guideBox").innerHTML =
+      '<div class="guide-head"><span>如何获取 ' + esc(cur.name) + ' 授权码</span><span>SSL 加密</span></div>' +
+      steps.map(function (st) { return '<div class="guide-step">' + esc(st) + '</div>'; }).join("");
+    document.getElementById("codeHint").textContent = cur.code_hint || "填写邮箱授权码";
+    document.getElementById("serverHint").textContent = cur.imap_host ? (cur.imap_host + ":" + cur.imap_port + " · " + cur.smtp_host + ":" + cur.smtp_port) : "自定义服务器";
+    document.getElementById("customServerBox").style.display = selectedProvider === "custom" ? "flex" : "none";
+    document.getElementById("btnSubmitAuth").textContent = authBusy ? "正在双向校验 IMAP + SMTP…" : ("验证并授权 " + cur.name);
+    document.getElementById("btnSubmitAuth").className = authBusy ? "btn-primary busy" : "btn-primary";
+    document.getElementById("btnBackFromAuth").style.display = accounts().length > 0 ? "flex" : "none";
+
+    var pols = document.querySelectorAll("#authPolicyList .pol-opt");
+    for (var j = 0; j < pols.length; j++) {
+      var onP = pols[j].getAttribute("data-pol") === selectedPolicy;
+      pols[j].className = onP ? "pol-opt on" : "pol-opt";
+      pols[j].querySelector(".pol-check").textContent = onP ? "✓" : "";
+    }
+  }
+
+  function showBanner(id, msg, ok) {
+    var b = document.getElementById(id);
+    if (!msg) { b.className = "status-banner"; b.textContent = ""; return; }
+    b.textContent = msg;
+    b.className = ok ? "status-banner show ok" : "status-banner show";
+  }
+
+  function renderInbox() {
+    var inner = document.getElementById("innerInbox");
+    var acc = activeAccount();
+    if (!acc) {
+      selectedProvider = "qq";
+      renderAuthForm();
+      setView("auth");
+      return;
+    }
+    var prov = findProvider(acc.provider);
+    var parts = [];
+
+    // 1. Account header pill
+    parts.push(
+      '<div class="acc-bar" id="accHeaderBar">' +
+        '<div class="acc-left">' +
+          '<div class="acc-av" style="background:' + esc(prov.color || "#1E88E5") + '">' + esc(prov.short_name || "邮") + '</div>' +
+          '<div class="acc-meta">' +
+            '<div class="acc-email">' + esc(acc.email) + '</div>' +
+            '<div class="acc-sub"><span class="' + polPillClass(acc.send_policy) + '">' + esc(polLabel(acc.send_policy)) + '</span><span>收件箱 ' + inboxTotal + ' 封</span></div>' +
+          '</div>' +
+        '</div>' +
+        '<div style="color:#007aff;font-size:34px;font-weight:500;flex-shrink:0">切换 ›</div>' +
+      '</div>'
+    );
+
+    // 2. Pending confirmation outbound drafts from 白泽
+    var drafts = pendingDrafts();
+    for (var di = 0; di < drafts.length; di++) {
+      var d = drafts[di];
+      parts.push(
+        '<div class="draft-card">' +
+          '<div class="draft-tag">白泽拟发邮件 · 待你确认发送</div>' +
+          '<div class="draft-subj">' + esc(d.subject || "（无主题）") + '</div>' +
+          '<div class="draft-meta">收件人：' + esc(d.to) + (d.cc ? (" · 抄送：" + esc(d.cc)) : "") + '</div>' +
+          '<div class="draft-body">' + esc((d.body || "").slice(0, 360)) + '</div>' +
+          '<div class="btn-grid">' +
+            '<div class="btn-sec" data-reject-draft="' + esc(d.id) + '">取消</div>' +
+            '<div class="btn-primary green" style="height:98px;font-size:38px" data-approve-draft="' + esc(d.id) + '">确认发送</div>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+
+    // 3. Search box
+    parts.push(
+      '<div class="search-row">' +
+        '<div class="inp-wrap" style="background:#ffffff"><input id="inboxSearchInp" class="inp" type="text" placeholder="搜发件人、主题、验证码…" value="' + esc(searchQuery) + '" /></div>' +
+        '<div class="search-btn" id="btnRunSearch">' + (searchQuery ? "清除" : "搜索") + '</div>' +
+      '</div>'
+    );
+
+    // 4. Mail list
+    if (inboxLoading) {
+      parts.push('<div class="mail-list"><div class="empty-box">正在通过 TLS 拉取 ' + esc(prov.name) + ' 收件箱…</div></div>');
+    } else if (!inboxMsgs || inboxMsgs.length === 0) {
+      parts.push('<div class="mail-list"><div class="empty-box">' + (searchQuery ? ("未找到包含「" + esc(searchQuery) + "」的邮件") : "收件箱暂无邮件，点右上角刷新试试") + '</div></div>');
+    } else {
+      var rows = ['<div class="mail-list">'];
+      for (var i = 0; i < inboxMsgs.length; i++) {
+        var m = inboxMsgs[i];
+        var sender = shortFrom(m.from);
+        rows.push(
+          '<div class="m-item" data-uid="' + m.uid + '">' +
+            '<div class="m-dot-col">' + (m.unseen ? '<div class="m-dot"></div>' : '') + '</div>' +
+            '<div class="m-av">' + esc(sender.slice(0, 1).toUpperCase()) + '</div>' +
+            '<div class="m-body">' +
+              '<div class="m-top"><div class="m-from">' + esc(sender) + '</div><div class="m-date">' + esc(shortDate(m.date)) + '</div></div>' +
+              '<div class="m-subj">' + esc(m.subject || "（无主题）") + '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      rows.push('</div>');
+      parts.push(rows.join(""));
+    }
+
+    inner.innerHTML = parts.join("");
+    scrollers.scrollInbox.setY(scrollers.scrollInbox.y);
+  }
+
+  function loadInbox() {
+    var acc = activeAccount();
+    if (!acc || !window.baize) { renderInbox(); return; }
+    inboxLoading = true;
+    renderInbox();
+    var p = searchQuery
+      ? window.baize.mailSearch(acc.id, searchQuery, 25)
+      : window.baize.mailInbox(acc.id, "INBOX", 25);
+    p.then(function (r) {
+      inboxLoading = false;
+      inboxMsgs = (r && Array.isArray(r.messages)) ? r.messages : [];
+      if (r && typeof r.total === "number") inboxTotal = r.total;
+      if (r && Array.isArray(r.pending_drafts) && overview) overview.pending_drafts = r.pending_drafts;
+      renderInbox();
+    }).catch(function (err) {
+      inboxLoading = false;
+      inboxMsgs = [];
+      renderInbox();
+      toast("拉取邮件失败：" + err);
+    });
+  }
+
+  function openEmail(uid) {
+    var acc = activeAccount();
+    if (!acc || !window.baize) return;
+    curMail = null;
+    document.getElementById("innerRead").innerHTML = '<div class="card"><div class="empty-box">正在加载邮件正文…</div></div>';
+    setView("read");
+    window.baize.mailRead(acc.id, uid, false).then(function (m) {
+      curMail = m;
+      renderReadMail(m);
+    }).catch(function (err) {
+      document.getElementById("innerRead").innerHTML = '<div class="card"><div class="empty-box">读取失败：' + esc(err) + '</div></div>';
+    });
+  }
+
+  function renderReadMail(m) {
+    var parts = [];
+    parts.push(
+      '<div class="card">' +
+        '<div class="read-subj">' + esc(m.subject || "（无主题）") + '</div>' +
+        '<div class="read-meta">发件人：' + esc(m.from) + '<br/>收件人：' + esc(m.to) + (m.date ? ("<br/>时间：" + esc(m.date)) : "") + '</div>' +
+      '</div>'
+    );
+    if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+      var attHtml = ['<div class="card"><div class="card-title">附件（' + m.attachments.length + '）</div>'];
+      for (var i = 0; i < m.attachments.length; i++) {
+        var a = m.attachments[i];
+        attHtml.push(
+          '<div class="att-row"><div class="att-name">' + esc(a.filename) + ' <span style="color:#9a9aa0">(' + esc(fmtSize(a.size)) + ')</span></div>' +
+          '<div class="att-act" data-save-atts="1">' + (a.saved_path ? "已存文件" : "存到文件") + '</div></div>'
+        );
+      }
+      attHtml.push('</div>');
+      parts.push(attHtml.join(""));
+    }
+    parts.push('<div class="card"><div class="read-text">' + esc(m.body || "（邮件无纯文本正文）") + '</div></div>');
+    document.getElementById("innerRead").innerHTML = parts.join("");
+    scrollers.scrollRead.reset();
+  }
+
+  function renderAccountsView() {
+    var list = accounts();
+    var parts = [];
+    if (list.length === 0) {
+      parts.push('<div class="card"><div class="empty-box">暂未授权任何邮箱</div><div class="btn-primary" id="btnAccAddEmpty">立即授权 QQ 邮箱</div></div>');
+    } else {
+      for (var i = 0; i < list.length; i++) {
+        var a = list[i], p = findProvider(a.provider);
+        var activeTag = (a.id === activeAccountId) ? ' <span class="pill">当前收件箱</span>' : '';
+        parts.push(
+          '<div class="card">' +
+            '<div style="display:flex;align-items:center;gap:20px" data-use-acc="' + esc(a.id) + '">' +
+              '<div class="acc-av" style="background:' + esc(p.color || "#1E88E5") + '">' + esc(p.short_name || "邮") + '</div>' +
+              '<div class="acc-meta"><div class="acc-email">' + esc(a.email) + '</div><div class="acc-sub">' + esc(p.name) + activeTag + '</div></div>' +
+            '</div>' +
+            '<div class="field-lbl"><span>白泽发信权限</span><span class="' + polPillClass(a.send_policy) + '">' + esc(polLabel(a.send_policy)) + '</span></div>' +
+            '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px">' +
+              '<div class="btn-sec" style="height:82px;font-size:32px;' + (a.send_policy === "confirm" ? "background:#eefaf3;color:#079a4b;font-weight:600" : "") + '" data-set-pol="confirm" data-acc="' + esc(a.id) + '">发信需确认</div>' +
+              '<div class="btn-sec" style="height:82px;font-size:32px;' + (a.send_policy === "auto" ? "background:#fff7e6;color:#c77700;font-weight:600" : "") + '" data-set-pol="auto" data-acc="' + esc(a.id) + '">全权限</div>' +
+              '<div class="btn-sec" style="height:82px;font-size:32px;' + (a.send_policy === "read_only" ? "background:#e5e7eb;color:#111827;font-weight:600" : "") + '" data-set-pol="read_only" data-acc="' + esc(a.id) + '">仅只读</div>' +
+            '</div>' +
+            '<div class="btn-grid">' +
+              '<div class="btn-sec" data-verify-acc="' + esc(a.id) + '">测通 IMAP/SMTP</div>' +
+              '<div class="btn-red" data-rm-acc="' + esc(a.id) + '">' + (removeArmedId === a.id ? "再点确认吊销" : "移除授权") + '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+      parts.push('<div class="btn-primary" id="btnAccAddMore">+ 授权更多邮箱（QQ / 163 / Gmail）</div>');
+    }
+    document.getElementById("innerAccounts").innerHTML = parts.join("");
+    scrollers.scrollAccounts.setY(scrollers.scrollAccounts.y);
+  }
+
+  function refreshOverview(andLoadInbox) {
+    if (!window.baize || !window.baize.mailOverview) return;
+    window.baize.mailOverview().then(function (ov) {
+      overview = ov;
+      var list = accounts();
+      if (list.length > 0 && !activeAccount()) activeAccountId = list[0].id;
+      if (list.length === 0) {
+        selectedProvider = "qq";
+        renderAuthForm();
+        setView("auth");
+      } else {
+        if (curView === "accounts") renderAccountsView();
+        else if (curView === "auth" && andLoadInbox) { setView("inbox"); loadInbox(); }
+        else if (curView === "inbox") { if (andLoadInbox) loadInbox(); else renderInbox(); }
+      }
+    }).catch(function (e) { toast("加载邮箱失败：" + e); });
+  }
+
+  // === Event Handlers ===
+  document.getElementById("provGrid").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollAuth")) return;
+    var el = e.target && e.target.closest ? e.target.closest("[data-pid]") : null;
+    if (!el) return;
+    selectedProvider = el.getAttribute("data-pid") || "qq";
+    renderAuthForm();
+  });
+  document.getElementById("authPolicyList").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollAuth")) return;
+    var el = e.target && e.target.closest ? e.target.closest("[data-pol]") : null;
+    if (!el) return;
+    selectedPolicy = el.getAttribute("data-pol") || "confirm";
+    renderAuthForm();
+  });
+  document.getElementById("btnToggleCodeVis").addEventListener("click", function () {
+    var inp = document.getElementById("authCode");
+    if (inp.type === "password") { inp.type = "text"; this.textContent = "隐藏"; }
+    else { inp.type = "password"; this.textContent = "显示"; }
+  });
+  function triggerScanQr() {
+    if (window.baize && window.baize.scanQr) window.baize.scanQr();
+  }
+  document.getElementById("btnScanMailQr").addEventListener("click", triggerScanQr);
+  document.getElementById("btnScanMailQr2").addEventListener("click", triggerScanQr);
+  document.getElementById("btnBackFromAuth").addEventListener("click", function () {
+    if (accounts().length > 0) { setView("inbox"); renderInbox(); }
+  });
+  document.getElementById("btnSubmitAuth").addEventListener("click", function () {
+    if (authBusy || isClickSuppressed("scrollAuth")) return;
+    var email = (document.getElementById("authEmail").value || "").trim();
+    var code = (document.getElementById("authCode").value || "").trim();
+    if (!email || email.indexOf("@") < 0) { showBanner("authBanner", "请输入完整的邮箱地址（例如 12345678@qq.com）", false); return; }
+    if (code.replace(/\s+/g, "").length < 6) { showBanner("authBanner", "请输入 16 位邮箱授权码（非 QQ 登录密码）", false); return; }
+    authBusy = true;
+    showBanner("authBanner", "正在通过 SSL 双向校验 IMAP + SMTP 授权码…", true);
+    renderAuthForm();
+    var payload = {
+      provider: selectedProvider,
+      email: email,
+      auth_code: code,
+      policy: selectedPolicy
+    };
+    if (selectedProvider === "custom") {
+      payload.imap_host = (document.getElementById("authImapHost").value || "").trim();
+      payload.imap_port = Number(document.getElementById("authImapPort").value) || 993;
+      payload.smtp_host = (document.getElementById("authSmtpHost").value || "").trim();
+      payload.smtp_port = Number(document.getElementById("authSmtpPort").value) || 465;
+    }
+    window.baize.mailAuth(payload).then(function (rep) {
+      authBusy = false;
+      document.getElementById("authCode").value = "";
+      showBanner("authBanner", "", false);
+      if (rep && rep.account && rep.account.id) activeAccountId = rep.account.id;
+      toast("授权成功！收件箱共 " + ((rep && rep.inbox_count) || 0) + " 封邮件");
+      refreshOverview(true);
+    }).catch(function (err) {
+      authBusy = false;
+      showBanner("authBanner", String(err), false);
+      renderAuthForm();
+    });
+  });
+
+  // Inbox interactions
+  document.getElementById("btnOpenAccounts").addEventListener("click", function () { removeArmedId = ""; setView("accounts"); renderAccountsView(); });
+  document.getElementById("btnRefreshInbox").addEventListener("click", function () { refreshOverview(true); });
+  document.getElementById("btnCompose").addEventListener("click", function () {
+    document.getElementById("compTo").value = "";
+    document.getElementById("compCc").value = "";
+    document.getElementById("compSubj").value = "";
+    document.getElementById("compBody").value = "";
+    showBanner("compBanner", "", false);
+    setView("compose");
+  });
+  document.getElementById("innerInbox").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollInbox")) return;
+    if (e.target && e.target.closest && e.target.closest("#accHeaderBar")) {
+      removeArmedId = ""; setView("accounts"); renderAccountsView(); return;
+    }
+    if (e.target && e.target.closest && e.target.closest("#btnRunSearch")) {
+      var inp = document.getElementById("inboxSearchInp");
+      var q = inp ? (inp.value || "").trim() : "";
+      if (searchQuery && q === searchQuery) searchQuery = "";
+      else searchQuery = q;
+      loadInbox();
+      return;
+    }
+    var appBtn = e.target && e.target.closest ? e.target.closest("[data-approve-draft]") : null;
+    if (appBtn) {
+      var did = appBtn.getAttribute("data-approve-draft");
+      appBtn.textContent = "发送中…";
+      window.baize.mailApproveDraft(did).then(function () {
+        toast("已确认并发送邮件");
+        refreshOverview(true);
+      }).catch(function (err) {
+        toast("发送失败：" + err);
+        refreshOverview(false);
+      });
+      return;
+    }
+    var rejBtn = e.target && e.target.closest ? e.target.closest("[data-reject-draft]") : null;
+    if (rejBtn) {
+      var rdid = rejBtn.getAttribute("data-reject-draft");
+      window.baize.mailRejectDraft(rdid).then(function () {
+        toast("已取消该草稿");
+        refreshOverview(false);
+      }).catch(function (err) { toast("取消失败：" + err); });
+      return;
+    }
+    var item = e.target && e.target.closest ? e.target.closest("[data-uid]") : null;
+    if (item) openEmail(Number(item.getAttribute("data-uid")));
+  });
+
+  // Read view interactions
+  document.getElementById("btnBackFromRead").addEventListener("click", function () { setView("inbox"); });
+  document.getElementById("btnReplyMail").addEventListener("click", function () {
+    if (!curMail) return;
+    var m = String(curMail.from || "").match(/<([^>]+)>/);
+    document.getElementById("compTo").value = m ? m[1] : String(curMail.from || "");
+    document.getElementById("compCc").value = "";
+    var s = String(curMail.subject || "");
+    document.getElementById("compSubj").value = s.toLowerCase().indexOf("re:") === 0 ? s : ("Re: " + s);
+    document.getElementById("compBody").value = "";
+    showBanner("compBanner", "", false);
+    setView("compose");
+  });
+  document.getElementById("innerRead").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollRead")) return;
+    var btn = e.target && e.target.closest ? e.target.closest("[data-save-atts]") : null;
+    if (btn && curMail) {
+      btn.textContent = "保存中…";
+      window.baize.mailRead(curMail.account_id, curMail.uid, true).then(function (m) {
+        curMail = m;
+        renderReadMail(m);
+        toast("附件已保存到「文件」");
+      }).catch(function (err) { toast("保存失败：" + err); });
+    }
+  });
+
+  // Compose interactions
+  document.getElementById("btnBackFromCompose").addEventListener("click", function () { setView("inbox"); });
+  function doSendCompose() {
+    if (sendBusy) return;
+    var acc = activeAccount();
+    if (!acc) return;
+    var to = (document.getElementById("compTo").value || "").trim();
+    var cc = (document.getElementById("compCc").value || "").trim();
+    var subj = (document.getElementById("compSubj").value || "").trim();
+    var body = document.getElementById("compBody").value || "";
+    if (!to || !subj) { showBanner("compBanner", "请填写收件人和主题", false); return; }
+    sendBusy = true;
+    showBanner("compBanner", "正在通过 SMTP TLS 发送…", true);
+    window.baize.mailSend(acc.id, to, cc, subj, body).then(function () {
+      sendBusy = false;
+      toast("邮件已发出");
+      setView("inbox");
+      loadInbox();
+    }).catch(function (err) {
+      sendBusy = false;
+      showBanner("compBanner", "发送失败：" + err, false);
+    });
+  }
+  document.getElementById("btnDoSend").addEventListener("click", doSendCompose);
+  document.getElementById("btnDoSendBig").addEventListener("click", doSendCompose);
+
+  // Accounts view interactions
+  document.getElementById("btnBackFromAccs").addEventListener("click", function () { setView("inbox"); renderInbox(); });
+  document.getElementById("btnAddMoreAcc").addEventListener("click", function () {
+    selectedProvider = "qq";
+    showBanner("authBanner", "", false);
+    renderAuthForm();
+    setView("auth");
+  });
+  document.getElementById("innerAccounts").addEventListener("click", function (e) {
+    if (isClickSuppressed("scrollAccounts")) return;
+    if (e.target && e.target.closest && (e.target.closest("#btnAccAddEmpty") || e.target.closest("#btnAccAddMore"))) {
+      selectedProvider = "qq"; showBanner("authBanner", "", false); renderAuthForm(); setView("auth"); return;
+    }
+    var useEl = e.target && e.target.closest ? e.target.closest("[data-use-acc]") : null;
+    if (useEl) {
+      activeAccountId = useEl.getAttribute("data-use-acc");
+      searchQuery = "";
+      setView("inbox");
+      loadInbox();
+      return;
+    }
+    var polEl = e.target && e.target.closest ? e.target.closest("[data-set-pol]") : null;
+    if (polEl) {
+      var accId = polEl.getAttribute("data-acc"), pol = polEl.getAttribute("data-set-pol");
+      window.baize.mailSetPolicy(accId, pol).then(function () {
+        toast("已切换权限为「" + polLabel(pol) + "」");
+        refreshOverview(false);
+      }).catch(function (err) { toast("修改失败：" + err); });
+      return;
+    }
+    var verEl = e.target && e.target.closest ? e.target.closest("[data-verify-acc]") : null;
+    if (verEl) {
+      var vid = verEl.getAttribute("data-verify-acc");
+      verEl.textContent = "校验中…";
+      window.baize.mailVerify(vid).then(function (rep) {
+        toast("IMAP + SMTP 校验通过（收件箱 " + ((rep && rep.inbox_count) || 0) + " 封）");
+        refreshOverview(false);
+      }).catch(function (err) {
+        toast("校验失败：" + err);
+        renderAccountsView();
+      });
+      return;
+    }
+    var rmEl = e.target && e.target.closest ? e.target.closest("[data-rm-acc]") : null;
+    if (rmEl) {
+      var rid = rmEl.getAttribute("data-rm-acc");
+      if (removeArmedId !== rid) { removeArmedId = rid; renderAccountsView(); return; }
+      removeArmedId = "";
+      window.baize.mailRemove(rid).then(function () {
+        toast("已移除邮箱授权与本地凭证");
+        if (activeAccountId === rid) activeAccountId = "";
+        refreshOverview(true);
+      }).catch(function (err) { toast("移除失败：" + err); });
+    }
+  });
+
+  // Keyboard docking
+  document.addEventListener("focusin", function () { ensureFocusedVisible(); });
+  document.addEventListener("focusout", function () {
+    setTimeout(function () {
+      var a = document.activeElement;
+      if (!a || (a.tagName !== "INPUT" && a.tagName !== "TEXTAREA")) {
+        if (kbOpen) { kbOpen = false; applyKbPadding(); }
+      }
+    }, 80);
+  });
+  if (window.baize && window.baize.onEvent) {
+    window.baize.onEvent(function (type, payload) {
+      if (type === "ime_shown") {
+        if (payload && typeof payload.height === "number" && payload.height > 200) kbHeightPx = Math.round(payload.height);
+        kbOpen = true;
+        applyKbPadding();
+        ensureFocusedVisible();
+      } else if (type === "ime_dismissed") {
+        kbOpen = false;
+        applyKbPadding();
+      }
+    });
+  }
+
+  refreshOverview(true);
+})();
+</script>
+</body>
+</html>
