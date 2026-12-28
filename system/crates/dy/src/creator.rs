@@ -1,28 +1,34 @@
-//! Douyin Creator Account Takeover Engine (方案 A — 个人号 · 评论值守 · 发新视频).
+//! Douyin Creator Account Takeover Engine — 100% On-Device via Local `diting` (`127.0.0.1:8089`).
 //!
-//! Talks to the paired `86quan` authenticated bridge (`https://relay.aginx.net/dyapi/*`)
-//! using the device's `[relay]` credentials from `/etc/aginx/config.toml` (exact same
-//! constant-time SHA-256 device auth as `aginx-gzh`'s `/wxapi/`).
+//! Runs directly on Pixel 5's own local `diting` browser engine (zero Chromium, zero 86quan cloud IP,
+//! zero secrets leaving the phone!). Uses `diting`'s named persistent account store
+//! (`account: "douyin_creator"`, `persistent: true`, `keepalive: true`) on the user's own Wi-Fi/5G IP.
 //!
 //! Safety-first local approval gates (`/home/dy/` mode `0600`):
-//! - `/home/dy/creator.json`        — Cached account profile, login state, reply persona
+//! - `/home/dy/creator.json`        — Cached account profile, session ID, reply persona, video titles
 //! - `/home/dy/comment_queue.json`  — Synced comments + AI reply drafts (human-approved before send!)
 //! - `/home/dy/publish_queue.json`  — Prepared video publish cards (default mode=`draft`, human-approved!)
+//!
+//! Living product knowledge base (`effective_brand_kb`):
+//! Dynamically aggregates `/home/knowledge/brand-*.md` + `/home/research/brand/` (`notes.jsonl` & briefs)
+//! + optional manual addendum in `/home/dy/creator.json`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::http::{http_get, http_post_file_stream, http_post_json};
+use crate::http::{http_get, http_post_json, http_request};
 use crate::store::dy_root;
 
-const DEFAULT_RELAY_DOMAIN: &str = "relay.aginx.net";
-const DEFAULT_RELAY_CONFIG_PATH: &str = "/etc/aginx/config.toml";
-const MAX_UPLOAD_BYTES: u64 = 148 * 1024 * 1024;
+const DEFAULT_DITING_URL: &str = "http://127.0.0.1:8089";
+const DITING_ACCOUNT_NAME: &str = "douyin_creator";
+const MAX_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_COMMENT_QUEUE: usize = 120;
 const MAX_PUBLISH_QUEUE: usize = 40;
 
@@ -73,130 +79,120 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-#[derive(Debug, Deserialize)]
-struct AgxConfigFile {
-    relay: Option<RelaySection>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RelaySection {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    device_secret: String,
-    #[serde(default)]
-    domain: String,
-    #[serde(default)]
-    server: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct BridgeTarget {
-    pub base_url: String,
-    pub device_id: String,
-    pub device_secret: String,
-}
-
-pub fn resolve_bridge_target() -> Result<BridgeTarget> {
-    // Allow explicit override for local loopback testing (BAIZE_DY_BRIDGE_URL=http://127.0.0.1:8602)
-    if let Ok(explicit) = std::env::var("BAIZE_DY_BRIDGE_URL")
-        && !explicit.trim().is_empty()
-    {
-        let base = explicit.trim().trim_end_matches('/').to_string();
-        return Ok(BridgeTarget {
-            base_url: base,
-            device_id: std::env::var("BAIZE_DY_DEVICE_ID").unwrap_or_default(),
-            device_secret: std::env::var("BAIZE_DY_DEVICE_SECRET").unwrap_or_default(),
-        });
-    }
-
-    let cfg_path = std::env::var("BAIZE_RELAY_CONFIG")
+pub fn diting_base_url() -> String {
+    std::env::var("DITING_URL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_RELAY_CONFIG_PATH));
-    let raw = fs::read_to_string(&cfg_path).with_context(|| {
-        format!(
-            "读取中继器配置失败（{}）：请确认设备已配对 aginx-relay",
-            cfg_path.display()
-        )
-    })?;
-    let parsed: AgxConfigFile =
-        toml::from_str(&raw).with_context(|| format!("解析 {} 失败", cfg_path.display()))?;
-    let sec = parsed
-        .relay
-        .ok_or_else(|| anyhow!("{} 缺少 [relay] 配置段", cfg_path.display()))?;
-    let id = sec.id.trim().to_string();
-    let secret = sec.device_secret.trim().to_string();
-    if id.is_empty() || secret.is_empty() {
-        bail!("{} 的 [relay] 缺少 id 或 device_secret", cfg_path.display());
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_DITING_URL.to_string())
+}
+
+fn diting_post(path: &str, payload: &Value, action: &str) -> Result<Value> {
+    let url = format!("{}{}", diting_base_url(), path);
+    let resp = http_post_json(&url, &[], payload)
+        .with_context(|| format!("连接本机谛听（{url}）失败：{action}"))?;
+    let body = resp.text();
+    if resp.status >= 200 && resp.status < 300 {
+        if body.trim().is_empty() {
+            return Ok(json!({ "ok": true }));
+        }
+        return serde_json::from_str(&body).or_else(|_| Ok(json!({ "raw": body })));
     }
-    let domain = if !sec.domain.trim().is_empty() {
-        sec.domain.trim().to_string()
-    } else if !sec.server.trim().is_empty() {
-        sec.server
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .split(':')
-            .next()
-            .unwrap_or(DEFAULT_RELAY_DOMAIN)
-            .trim()
-            .to_string()
-    } else {
-        DEFAULT_RELAY_DOMAIN.to_string()
-    };
-    Ok(BridgeTarget {
-        base_url: format!("https://{domain}/dyapi"),
-        device_id: id,
-        device_secret: secret,
+    if let Ok(v) = serde_json::from_str::<Value>(&body)
+        && let Some(err) = v.get("error").and_then(|x| x.as_str())
+    {
+        bail!("{action}失败（谛听 HTTP {}）：{err}", resp.status);
+    }
+    let clip: String = body.chars().take(180).collect();
+    bail!("{action}失败（谛听 HTTP {}）：{clip}", resp.status)
+}
+
+fn diting_get_text(path: &str, action: &str) -> Result<String> {
+    let url = format!("{}{}", diting_base_url(), path);
+    let resp = http_get(&url, &[], false)
+        .with_context(|| format!("连接本机谛听（{url}）失败：{action}"))?;
+    let body = resp.text();
+    if resp.status >= 200 && resp.status < 300 {
+        return Ok(body);
+    }
+    let clip: String = body.chars().take(180).collect();
+    bail!("{action}失败（谛听 HTTP {}）：{clip}", resp.status)
+}
+
+fn diting_eval_str(sid: &str, script: &str, timeout_ms: u64) -> Result<String> {
+    let v = diting_post(
+        &format!("/session/{sid}/eval"),
+        &json!({ "script": script, "timeout_ms": timeout_ms }),
+        "执行创作者页面脚本",
+    )?;
+    if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+        bail!("页面脚本执行失败：{err}");
+    }
+    match v.get("result") {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Null) | None => Ok(String::new()),
+        Some(other) => Ok(other.to_string()),
+    }
+}
+
+fn diting_eval_json(sid: &str, script: &str, timeout_ms: u64) -> Result<Value> {
+    let raw = diting_eval_str(sid, script, timeout_ms)?;
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&raw).with_context(|| {
+        let clip: String = raw.chars().take(160).collect();
+        format!("解析创作者页面 JSON 失败：{clip}")
     })
 }
 
-fn bridge_headers(t: &BridgeTarget) -> Vec<(&'static str, &str)> {
-    let mut h = Vec::new();
-    if !t.device_id.is_empty() {
-        h.push(("X-Baize-Device-Id", t.device_id.as_str()));
-    }
-    if !t.device_secret.is_empty() {
-        h.push(("X-Baize-Device-Secret", t.device_secret.as_str()));
-    }
-    h
+fn diting_navigate(sid: &str, url: &str) -> Result<()> {
+    let _ = diting_post(
+        &format!("/session/{sid}/navigate"),
+        &json!({ "url": url, "wait_until": "networkidle2" }),
+        "跳转创作者中心页面",
+    )?;
+    Ok(())
 }
 
-fn parse_bridge_json(status: u16, body: &str, action: &str) -> Result<Value> {
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
-        if status >= 200 && status < 300 && v.get("ok").and_then(|x| x.as_bool()) != Some(false) {
-            return Ok(v);
+fn ensure_diting_session(home: &Path, force_new: bool, initial_url: &str) -> Result<String> {
+    let mut st = load_creator_state(home);
+    if !force_new && !st.diting_session_id.trim().is_empty() {
+        let sid = st.diting_session_id.trim().to_string();
+        if let Ok(cur_url) = diting_eval_str(&sid, "location.href", 4000)
+            && cur_url.contains("creator.douyin.com")
+        {
+            return Ok(sid);
         }
-        let msg = v
-            .get("error")
-            .and_then(|x| x.as_str())
-            .unwrap_or("创作者网桥返回失败");
-        bail!("{action}失败（HTTP {status}）：{msg}");
+        // Session dead or left origin — close silently if still present
+        let _ = diting_post(&format!("/session/{sid}/close"), &json!({}), "关闭旧会话");
     }
-    if status == 401 {
-        bail!("{action}鉴权失败（HTTP 401）：请检查本机中继凭据或重新扫码绑定抖音号");
+
+    let created = diting_post(
+        "/session/create",
+        &json!({
+            "url": initial_url,
+            "account": DITING_ACCOUNT_NAME,
+            "persistent": true,
+            "keepalive": true,
+            "width": 1440,
+            "height": 960
+        }),
+        "启动本机谛听创作者会话",
+    )?;
+    let sid = created
+        .get("session_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if sid.is_empty() {
+        bail!("本机谛听未返回 session_id");
     }
-    let snippet: String = body.chars().take(180).collect();
-    bail!("{action}失败（HTTP {status}）：{snippet}")
-}
-
-fn bridge_get(path_and_query: &str, action: &str) -> Result<Value> {
-    let t = resolve_bridge_target()?;
-    let url = format!("{}{}", t.base_url, path_and_query);
-    let hdrs = bridge_headers(&t);
-    let resp = http_get(&url, &hdrs, false).with_context(|| format!("请求抖音创作者网桥失败：{action}"))?;
-    parse_bridge_json(resp.status, &resp.text(), action)
-}
-
-fn bridge_post(path: &str, payload: &Value, action: &str) -> Result<Value> {
-    let t = resolve_bridge_target()?;
-    let url = format!("{}{}", t.base_url, path);
-    let hdrs = bridge_headers(&t);
-    let resp = http_post_json(&url, &hdrs, payload)
-        .with_context(|| format!("请求抖音创作者网桥失败：{action}"))?;
-    parse_bridge_json(resp.status, &resp.text(), action)
+    st.diting_session_id = sid.clone();
+    let _ = save_creator_state(home, &st);
+    thread::sleep(Duration::from_secs(2));
+    Ok(sid)
 }
 
 /* ========================== PERSISTENT STORAGE ========================== */
@@ -222,11 +218,11 @@ fn default_brand_kb() -> String {
         "【账号身份】抖音号 @谛听浏览器（aginx），核心开源作品为两大纯 Rust 项目：\n",
         "1. baize（白泽）：纯 Rust 打造的 Agent 原生个人操作系统（零 Android、零 Chromium、零 Electron），已在 Pixel 5 / OnePlus 6 / Panther X2 真机在役。\n",
         "   - 开源状态：已全部开源（Apache-2.0），GitHub 搜 yinnho/baize。\n",
-        "   - 架构真相：Linux 内核之上直接用纯 Rust 编写 DRM/KMS 合成壳（aginx-term）+ evdev 触控驱动 OLED 屏；上层微应用由自研纯 Rust 渲染引擎 diting（谛听）CPU 光栅化渲染 HTML/CSS/JS，支持一句话让白泽现场自造小程序（/home/ui/ 千人千面）。\n",
+        "   - 架构真相：Linux 内核之上直接用纯 Rust 编写 DRM/KMS 合成壳（aginx-term）+ evdev 触控驱动 OLED 屏；上层微应用由自研纯 Rust 渲染引擎 diting（谛听）渲染 HTML/CSS/JS，支持一句话让白泽现场自造小程序（/home/ui/ 千人千面）。\n",
         "   - 微信与通信真相：绝非破解/劫持微信 App！内置「建木」全渠道通信中枢，直接走微信官方 iLink 协议（以及企微/飞书/钉钉/agent:// 五大渠道）扫码接入，纯出站长连接，默认白泽代聊、随时一键切本人直聊。\n",
         "   - AI 与终端：直接原生运行 Claude Code / Codex / Grok 等 ARM64 musl 终端工具，自带纯 Rust 离线中文输入法、离线语音识别、裸机相机栈、公众号助手与抖音助手。\n",
-        "   - 为什么不做安卓生态 / 早期界面观感：定位是「一台设备一只白泽」的 Agent 原生个人设备，不跟传统安卓拼刷剧打游戏；早期实拍视频还是纯 CPU 光栅化工程初版，近期已经把输入法、字号排版、音频驱动和小程序交互打磨迭代了好几轮。\n",
-        "2. diting（谛听浏览器）：单二进制纯 Rust 打造的 AI Agent 信息引擎/无头浏览器（零 Chromium、自带 JS/CSS/Taffy 布局与 CPU 渲染、支持 CDP/MCP/21 引擎搜索/点击互动，本地跑不消耗额外 token）。\n",
+        "   - 为什么不做安卓生态 / 早期界面观感：定位是「一台设备一只白泽」的 Agent 原生个人设备，不跟传统安卓拼刷剧打游戏；早期实拍视频还是纯 CPU 光栅化工程初版，近期已把输入法、字号排版、音频驱动和小程序交互打磨迭代了好几轮。\n",
+        "2. diting（谛听浏览器）：单二进制纯 Rust 打造的 AI Agent 信息引擎/无头浏览器（零 Chromium、自带 JS/CSS/Taffy 布局与渲染、支持 CDP/MCP/21 引擎搜索/点击互动，本地跑不消耗额外 token）。\n",
         "   - 开源状态：已全部开源，GitHub 搜 yinnho/diting。\n",
         "【红线】严禁说“还没开源/准备开源/界面一笔一笔画的没框架/劫持微信”；不确定细节时坦诚说明。"
     )
@@ -261,12 +257,14 @@ pub struct CreatorState {
     pub signature: String,
     #[serde(default)]
     pub last_synced_at: u64,
+    #[serde(default)]
+    pub diting_session_id: String,
     #[serde(default = "default_reply_persona")]
     pub reply_persona: String,
     #[serde(default = "default_brand_kb")]
     pub brand_kb: String,
     #[serde(default)]
-    pub video_titles: std::collections::BTreeMap<String, String>,
+    pub video_titles: BTreeMap<String, String>,
     #[serde(default = "default_publish_mode")]
     pub default_publish_mode: String,
 }
@@ -285,9 +283,10 @@ impl Default for CreatorState {
             total_favorited: 0,
             signature: String::new(),
             last_synced_at: 0,
+            diting_session_id: String::new(),
             reply_persona: default_reply_persona(),
             brand_kb: default_brand_kb(),
-            video_titles: std::collections::BTreeMap::new(),
+            video_titles: BTreeMap::new(),
             default_publish_mode: default_publish_mode(),
         }
     }
@@ -301,7 +300,6 @@ impl Default for CreatorState {
 pub fn effective_brand_kb(home: &Path, st: &CreatorState) -> String {
     let mut sections: Vec<String> = Vec::new();
 
-    // 1. Canonical knowledge files `/home/knowledge/brand-*.md`
     let kdir = home.join("knowledge");
     if let Ok(rd) = fs::read_dir(&kdir) {
         let mut files: Vec<PathBuf> = rd
@@ -317,7 +315,6 @@ pub fn effective_brand_kb(home: &Path, st: &CreatorState) -> String {
         files.sort();
         for f in files.into_iter().take(4) {
             if let Ok(raw) = fs::read_to_string(&f) {
-                // Strip YAML frontmatter if present
                 let body = if let Some(rest) = raw.strip_prefix("---") {
                     rest.find("\n---")
                         .map(|i| rest[i + 4..].trim())
@@ -332,7 +329,6 @@ pub fn effective_brand_kb(home: &Path, st: &CreatorState) -> String {
         }
     }
 
-    // 2. Research outputs under `/home/research/brand/` (`brief.md` / `notes.jsonl`)
     let rdir = home.join("research").join("brand");
     for fname in ["brief.md", "latest.md"] {
         let p = rdir.join(fname);
@@ -360,7 +356,6 @@ pub fn effective_brand_kb(home: &Path, st: &CreatorState) -> String {
         }
     }
 
-    // 3. Optional manual addendum in creator.json (only if non-empty and not redundant)
     let custom = st.brand_kb.trim();
     if sections.is_empty() {
         return if custom.is_empty() {
@@ -532,8 +527,7 @@ pub fn validate_local_video_path(home: &Path, raw_path: &str) -> Result<(PathBuf
         bail!("请先选择一个本机 MP4 视频文件");
     }
     let p = PathBuf::from(clean);
-    let canon = fs::canonicalize(&p)
-        .with_context(|| format!("找不到视频文件：{clean}"))?;
+    let canon = fs::canonicalize(&p).with_context(|| format!("找不到视频文件：{clean}"))?;
     let ext = canon
         .extension()
         .and_then(|s| s.to_str())
@@ -561,7 +555,7 @@ pub fn validate_local_video_path(home: &Path, raw_path: &str) -> Result<(PathBuf
     }
     if meta.len() > MAX_UPLOAD_BYTES {
         bail!(
-            "视频文件超过上限（{:.1} MB > 148 MB）",
+            "视频文件超过上限（{:.1} MB > 128 MB）",
             meta.len() as f64 / (1024.0 * 1024.0)
         );
     }
@@ -626,7 +620,6 @@ pub fn list_local_videos(home: &Path) -> Vec<LocalVideoEntry> {
     collect_videos_in(&files.join("douyin").join("videos"), "抖音素材", 1, &mut out);
     collect_videos_in(&files, "文件库", 1, &mut out);
     collect_videos_in(&home.join("chat"), "聊天视频", 2, &mut out);
-    // Deduplicate by path
     let mut seen = std::collections::HashSet::new();
     out.retain(|v| seen.insert(v.path.clone()));
     out.sort_by_key(|v| std::cmp::Reverse(v.modified_at));
@@ -634,42 +627,232 @@ pub fn list_local_videos(home: &Path) -> Vec<LocalVideoEntry> {
     out
 }
 
-/* ========================== LIVE CREATOR OPERATIONS ========================== */
+/* ========================== LOCAL DITING SESSION HELPERS ========================== */
+
+fn probe_diting_login(sid: &str) -> Result<Value> {
+    let script = r#"(async function() {
+      const url = location.href;
+      const txt = (document.body && document.body.innerText) ? document.body.innerText : "";
+      const has2faChoice = txt.includes("身份验证") && txt.includes("接收短信验证码");
+      const has2faSms = txt.includes("接收短信验证码") && (txt.includes("短信已发送至") || !!document.querySelector("input.input-lrnhMm"));
+      const isScanned = txt.includes("需在手机上进行确认") || txt.includes("扫描成功") || txt.includes("请在手机上确认");
+      const isExpired = txt.includes("二维码失效") || txt.includes("二维码已过期");
+      const phoneMatch = txt.match(/1\d{2}\*+\d{2}/);
+      const phoneMask = phoneMatch ? phoneMatch[0] : "";
+      let user = null;
+      if (!has2faChoice && !has2faSms && url.includes("creator.douyin.com")) {
+        try {
+          const r = await fetch("/web/api/media/user/info/?device_platform=web", {credentials: "include"});
+          if (r.ok) {
+            const j = await r.json();
+            const u = j.user || (j.data && (j.data.user || j.data.user_info)) || j.user_info;
+            if ((j.status_code === 0 || j.status_code === undefined) && u && (u.nickname || u.unique_id || u.short_id || u.uid)) {
+              user = {
+                nickname: u.nickname || "",
+                douyin_id: u.unique_id || u.short_id || String(u.uid || ""),
+                avatar: (u.avatar_thumb && u.avatar_thumb.url_list && u.avatar_thumb.url_list[0])
+                        || (u.avatar_larger && u.avatar_larger.url_list && u.avatar_larger.url_list[0])
+                        || u.avatar || "",
+                follower_count: Number(u.follower_count || u.mplatform_followers_count || 0),
+                following_count: Number(u.following_count || 0),
+                aweme_count: Number(u.aweme_count || 0),
+                total_favorited: Number(u.total_favorited || 0),
+                signature: u.signature || ""
+              };
+            }
+          }
+        } catch (e) {}
+      }
+      const loggedIn = user !== null;
+      const state = loggedIn ? "logged_in" : (has2faSms ? "verify_sms" : (has2faChoice ? "verify_2fa" : (isScanned ? "scanned" : (isExpired ? "expired" : "waiting"))));
+      return JSON.stringify({
+        ok: true,
+        logged_in: loggedIn,
+        state: state,
+        account: user || {},
+        phone_mask: phoneMask,
+        url: url
+      });
+    })()"#;
+    diting_eval_json(sid, script, 15_000)
+}
+
+fn require_logged_in_session(home: &Path) -> Result<String> {
+    let sid = ensure_diting_session(home, false, "https://creator.douyin.com/creator-micro/home")?;
+    let probe = probe_diting_login(&sid)?;
+    if probe.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
+        let mut st = load_creator_state(home);
+        apply_account_json(&mut st, &probe);
+        let _ = save_creator_state(home, &st);
+        return Ok(sid);
+    }
+    bail!("本机谛听尚未登录抖音创作者中心，请先在「绑定号」扫码绑定")
+}
+
+fn extract_snapshot_login_ref(snapshot: &str) -> Option<String> {
+    for target in ["登录后使用便捷的互动管理", "登录后使用高效的内容管理", "登录并使用", "登录"] {
+        for line in snapshot.lines() {
+            if line.contains(target)
+                && let Some(pos) = line.find("[ref=")
+            {
+                let rest = &line[pos + 5..];
+                if let Some(end) = rest.find(']') {
+                    return Some(rest[..end].to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/* ========================== LIVE CREATOR OPERATIONS (LOCAL DITING) ========================== */
 
 pub fn creator_status(home: &Path) -> Result<CreatorState> {
-    let v = bridge_get("/status", "查询抖音创作者登录状态")?;
+    let sid = ensure_diting_session(home, false, "https://creator.douyin.com/creator-micro/home")?;
+    let v = probe_diting_login(&sid)?;
     let mut st = load_creator_state(home);
+    st.diting_session_id = sid;
     apply_account_json(&mut st, &v);
     save_creator_state(home, &st)?;
     Ok(st)
 }
 
 pub fn creator_qr(home: &Path, force_refresh: bool) -> Result<Value> {
-    let v = bridge_post(
-        "/login/qr",
-        &json!({ "force_refresh": force_refresh }),
-        "获取抖音创作者登录二维码",
+    let sid = ensure_diting_session(
+        home,
+        force_refresh,
+        "https://creator.douyin.com/creator-micro/home",
     )?;
-    if v.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
-        let mut st = load_creator_state(home);
-        apply_account_json(&mut st, &v);
-        let _ = save_creator_state(home, &st);
+    if !force_refresh {
+        let probe = probe_diting_login(&sid)?;
+        if probe.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
+            let mut st = load_creator_state(home);
+            st.diting_session_id = sid;
+            apply_account_json(&mut st, &probe);
+            let _ = save_creator_state(home, &st);
+            return Ok(probe);
+        }
     }
-    Ok(v)
+
+    // Open login modal via diting snapshot + native /click if not visible yet
+    let has_modal = diting_eval_str(
+        &sid,
+        "(document.body && (document.body.innerText||'').includes('扫码登录')) ? '1' : '0'",
+        5000,
+    )
+    .unwrap_or_default();
+    if has_modal.trim() != "1" {
+        let snap = diting_get_text(
+            &format!("/session/{sid}/snapshot?format=text"),
+            "读取创作者页元素快照",
+        )?;
+        if let Some(r) = extract_snapshot_login_ref(&snap) {
+            let _ = diting_post(
+                &format!("/session/{sid}/click"),
+                &json!({ "ref": r }),
+                "点击打开创作者登录弹窗",
+            );
+        }
+    }
+
+    // If expired QR is shown, click refresh inside modal
+    let _ = diting_eval_str(
+        &sid,
+        r#"(function(){
+          const el = Array.from(document.querySelectorAll("*")).find(
+            e => e.children.length <= 2 && (e.innerText || "").includes("点击刷新")
+          );
+          if (el) el.click();
+          return "ok";
+        })()"#,
+        4000,
+    );
+
+    // Wait up to 14s for Douyin login SDK to render the 512x512 data:image/png QR image
+    let _ = diting_post(
+        &format!("/session/{sid}/wait"),
+        &json!({
+            "predicate": "(() => { const img = document.querySelector('img[aria-label=\"二维码\"]') || Array.from(document.querySelectorAll('img')).find(i => (i.getAttribute('aria-label')||'').includes('二维码')); return !!(img && (img.src||'').startsWith('data:image/png;base64,') && img.src.length > 500); })()",
+            "timeout_ms": 14000
+        }),
+        "等待创作者二维码渲染",
+    );
+
+    // Check if login already completed automatically
+    let probe = probe_diting_login(&sid)?;
+    if probe.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
+        let mut st = load_creator_state(home);
+        st.diting_session_id = sid;
+        apply_account_json(&mut st, &probe);
+        let _ = save_creator_state(home, &st);
+        return Ok(probe);
+    }
+
+    let data_url = diting_eval_str(
+        &sid,
+        r#"(function(){
+          const img = document.querySelector('img[aria-label="二维码"]') ||
+            Array.from(document.querySelectorAll('img')).find(i => (i.getAttribute('aria-label')||'').includes('二维码'));
+          return img ? (img.src || "") : "";
+        })()"#,
+        5000,
+    )?;
+    let b64 = data_url
+        .split_once(',')
+        .map(|(_, b)| b.trim())
+        .unwrap_or("");
+    if b64.len() < 300 {
+        bail!("本机谛听暂未加载出抖音登录二维码（请确认本机谛听已升级至 0.22.0+ 且网络通畅）");
+    }
+
+    Ok(json!({
+        "ok": true,
+        "logged_in": false,
+        "state": "waiting",
+        "qr_png_base64": b64,
+        "expires_in_secs": 180,
+        "tip": "请打开主手机「抖音 App」→ 左上角扫一扫确认登录（本机谛听直连，同网段 IP 防风控）",
+    }))
 }
 
 pub fn creator_poll(home: &Path) -> Result<Value> {
-    let v = bridge_get("/login/poll", "轮询扫码登录状态")?;
+    let sid = ensure_diting_session(home, false, "https://creator.douyin.com/creator-micro/home")?;
+    let v = probe_diting_login(&sid)?;
     if v.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
         let mut st = load_creator_state(home);
+        st.diting_session_id = sid;
         apply_account_json(&mut st, &v);
         save_creator_state(home, &st)?;
     }
     Ok(v)
 }
 
-pub fn creator_2fa_sms(_home: &Path) -> Result<Value> {
-    bridge_post("/login/2fa/sms", &json!({}), "触发抖音二次验证短信")
+pub fn creator_2fa_sms(home: &Path) -> Result<Value> {
+    let sid = ensure_diting_session(home, false, "https://creator.douyin.com/creator-micro/home")?;
+    let res = diting_eval_json(
+        &sid,
+        r#"(function(){
+          function findText(root, target) {
+            for (const el of root.querySelectorAll("*")) {
+              if (el.children.length <= 2 && (el.innerText || "").trim() === target) return el;
+              if (el.shadowRoot) { const h = findText(el.shadowRoot, target); if (h) return h; }
+            }
+            return null;
+          }
+          const smsOpt = findText(document, "接收短信验证码");
+          const resend = findText(document, "重新发送") || findText(document, "获取验证码");
+          const hasInput = !!document.querySelector("input.input-lrnhMm");
+          if (hasInput && resend) { resend.click(); return JSON.stringify({clicked: "重新发送"}); }
+          if (smsOpt && !hasInput) { smsOpt.click(); return JSON.stringify({clicked: "接收短信验证码"}); }
+          return JSON.stringify({clicked: hasInput ? "already_sent" : ""});
+        })()"#,
+        8000,
+    )?;
+    if res.get("clicked").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+        bail!("当前未检测到抖音身份验证弹窗，请先扫码登录");
+    }
+    thread::sleep(Duration::from_millis(2200));
+    probe_diting_login(&sid)
 }
 
 pub fn creator_2fa_verify(home: &Path, code: &str) -> Result<Value> {
@@ -677,22 +860,60 @@ pub fn creator_2fa_verify(home: &Path, code: &str) -> Result<Value> {
     if clean.len() < 4 || clean.len() > 8 || !clean.bytes().all(|b| b.is_ascii_digit()) {
         bail!("请输入 4–8 位数字短信验证码");
     }
-    let v = bridge_post(
-        "/login/2fa/verify",
-        &json!({ "code": clean }),
-        "提交抖音二次验证短信码",
+    let sid = ensure_diting_session(home, false, "https://creator.douyin.com/creator-micro/home")?;
+    let code_js = serde_json::to_string(clean)?;
+    let fill = diting_eval_json(
+        &sid,
+        &format!(
+            r#"(function(){{
+              const inp = document.querySelector("input.input-lrnhMm") ||
+                          Array.from(document.querySelectorAll("input[placeholder*='验证码']")).pop();
+              if (!inp) return JSON.stringify({{ok: false, err: "未找到二次验证短信输入框"}});
+              inp.focus();
+              const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+              setter.call(inp, {code_js});
+              inp.dispatchEvent(new Event("input", {{bubbles: true}}));
+              inp.dispatchEvent(new Event("change", {{bubbles: true}}));
+              const btn = document.querySelector("[class*=uc_verification_component_btn][class*=primary]") ||
+                          document.querySelector("[class*=uc_verification_component_btn]") ||
+                          Array.from(document.querySelectorAll("div, button")).find(e => e.children.length === 0 && (e.innerText || "").trim() === "验证");
+              if (btn) btn.click();
+              return JSON.stringify({{ok: true, clicked: !!btn}});
+            }})()"#
+        ),
+        8000,
     )?;
-    if v.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
-        let mut st = load_creator_state(home);
-        apply_account_json(&mut st, &v);
-        save_creator_state(home, &st)?;
+    if fill.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        let msg = fill.get("err").and_then(|x| x.as_str()).unwrap_or("填码失败");
+        bail!("{msg}");
     }
-    Ok(v)
+    for _ in 0..8 {
+        thread::sleep(Duration::from_secs(1));
+        if let Ok(v) = probe_diting_login(&sid)
+            && v.get("logged_in").and_then(|x| x.as_bool()) == Some(true)
+        {
+            let mut st = load_creator_state(home);
+            st.diting_session_id = sid;
+            apply_account_json(&mut st, &v);
+            save_creator_state(home, &st)?;
+            return Ok(v);
+        }
+    }
+    probe_diting_login(&sid)
 }
 
 pub fn creator_logout(home: &Path) -> Result<CreatorState> {
-    let _ = bridge_post("/logout", &json!({}), "退出抖音创作者登录")?;
     let prev = load_creator_state(home);
+    if !prev.diting_session_id.trim().is_empty() {
+        let _ = diting_post(
+            &format!("/session/{}/close", prev.diting_session_id.trim()),
+            &json!({}),
+            "关闭创作者会话",
+        );
+    }
+    let del_url = format!("{}/accounts/{DITING_ACCOUNT_NAME}", diting_base_url());
+    let _ = http_request("DELETE", &del_url, &[], &[], false);
+
     let st = CreatorState {
         reply_persona: prev.reply_persona,
         brand_kb: prev.brand_kb,
@@ -727,15 +948,50 @@ pub fn creator_set_brand_kb(home: &Path, kb: &str) -> Result<CreatorState> {
 
 pub fn creator_videos(home: &Path, count: usize) -> Result<Value> {
     let lim = count.clamp(1, 50);
-    let v = bridge_get(&format!("/videos?count={lim}"), "拉取我的抖音作品列表")?;
+    let sid = require_logged_in_session(home)?;
+    let _ = diting_navigate(&sid, "https://creator.douyin.com/creator-micro/content/manage");
+    thread::sleep(Duration::from_millis(1800));
+
+    let script = format!(
+        r#"(async function(){{
+          const urls = [
+            "/janus/douyin/creator/pc/work_list?status=0&count={lim}&max_cursor=0&scene=star_atlas&device_platform=android&aid=1128",
+            "/web/api/media/aweme/post/?status=0&count={lim}&max_cursor=0&aid=2906"
+          ];
+          for (const u of urls) {{
+            try {{
+              const r = await fetch(u, {{credentials: "include"}});
+              if (!r.ok) continue;
+              const j = await r.json();
+              const arr = j.aweme_list || j.item_info_list || (j.data && (j.data.aweme_list || j.data.item_list)) || [];
+              if (arr.length) {{
+                const items = arr.slice(0, {lim}).map(it => {{
+                  const st = it.statistics || {{}};
+                  const vobj = it.video || {{}};
+                  const cov = (vobj.cover && vobj.cover.url_list && vobj.cover.url_list[0])
+                    || (vobj.origin_cover && vobj.origin_cover.url_list && vobj.origin_cover.url_list[0]) || "";
+                  return {{
+                    item_id: String(it.aweme_id || it.item_id || ""),
+                    title: String(it.desc || it.item_title || "").trim(),
+                    cover_url: cov,
+                    create_time: Number(it.create_time || 0),
+                    play_count: Number(st.play_count || 0),
+                    digg_count: Number(st.digg_count || 0),
+                    comment_count: Number(st.comment_count || 0),
+                    share_count: Number(st.share_count || 0),
+                    duration_ms: Number(vobj.duration || it.duration || 0)
+                  }};
+                }}).filter(x => x.item_id);
+                return JSON.stringify({{ok: true, count: items.length, items}});
+              }}
+            }} catch (e) {{}}
+          }}
+          return JSON.stringify({{ok: true, count: 0, items: []}});
+        }})()"#
+    );
+    let v = diting_eval_json(&sid, &script, 15_000)?;
     let mut st = load_creator_state(home);
     let mut dirty = false;
-    if let Some(acc) = v.get("account").and_then(|x| x.as_object())
-        && !acc.is_empty()
-    {
-        apply_account_json(&mut st, &json!({"logged_in": true, "state": "logged_in", "account": acc}));
-        dirty = true;
-    }
     if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
         for it in items {
             let vid = it.get("item_id").and_then(|x| x.as_str()).unwrap_or("").trim();
@@ -748,7 +1004,6 @@ pub fn creator_videos(home: &Path, count: usize) -> Result<Value> {
     }
     if dirty {
         let _ = save_creator_state(home, &st);
-        // Backfill missing video_title on existing local comments
         let mut queue = load_comment_queue(home);
         let mut qdirty = false;
         for c in &mut queue {
@@ -766,23 +1021,107 @@ pub fn creator_videos(home: &Path, count: usize) -> Result<Value> {
     Ok(v)
 }
 
-/// Pull fresh comments from `creator.douyin.com` via bridge and merge into `/home/dy/comment_queue.json`,
-/// preserving existing drafts, sent replies, and ignored items.
+/// Pull fresh comments directly from Pixel 5's own local `diting` session on `creator.douyin.com`
+/// and merge into `/home/dy/comment_queue.json`, preserving drafts, sent replies, and ignored items.
 pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> {
     let lim = count.clamp(1, 60);
-    let path = if item_id.trim().is_empty() {
-        format!("/comments?count={lim}")
-    } else {
-        format!("/comments?item_id={}&count={lim}", item_id.trim())
-    };
-    let v = bridge_get(&path, "同步抖音作品新评论")?;
+    let sid = require_logged_in_session(home)?;
+    let mut st = load_creator_state(home);
+
+    // Ensure we know at least the latest video item_id so comment API query targets it directly
+    let mut target_item = item_id.trim().to_string();
+    if target_item.is_empty() {
+        if st.video_titles.is_empty() {
+            let _ = creator_videos(home, 10);
+            st = load_creator_state(home);
+        }
+        if let Some((latest_id, _)) = st.video_titles.iter().next_back() {
+            target_item = latest_id.clone();
+        }
+    }
+
+    let cur_url = diting_eval_str(&sid, "location.href", 4000).unwrap_or_default();
+    if !cur_url.contains("/creator-micro/interactive/comment") {
+        let _ = diting_navigate(&sid, "https://creator.douyin.com/creator-micro/interactive/comment");
+        thread::sleep(Duration::from_millis(2500));
+    }
+
+    let item_js = serde_json::to_string(&target_item)?;
+    let script = format!(
+        r#"(async function(){{
+          const awemeId = {item_js};
+          const out = [];
+          const seen = new Set();
+          if (awemeId) {{
+            const eps = [
+              "/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/select/?aweme_id=" + encodeURIComponent(awemeId) + "&cursor=0&count={lim}&keyword=&sort_options=0&comment_select_options=0&channel_id=618&app_id=2906&aid=2906&device_platform=webapp",
+              "/aweme/v1/creator/comment/list/?item_id=" + encodeURIComponent(awemeId) + "&cursor=0&count={lim}&aid=2906"
+            ];
+            for (const u of eps) {{
+              try {{
+                const r = await fetch(u, {{credentials: "include"}});
+                if (!r.ok) continue;
+                const j = await r.json();
+                const arr = j.comment_info_list || j.comments || (j.data && (j.data.comment_info_list || j.data.comments || j.data.list)) || [];
+                for (const c of arr) {{
+                  const cid = String(c.comment_id || c.cid || c.id || "");
+                  const txt = String(c.text || c.content || "").trim();
+                  if (!cid || !txt || seen.has(cid)) continue;
+                  seen.add(cid);
+                  const ui = c.user_info || c.user || {{}};
+                  out.push({{
+                    comment_id: cid,
+                    item_id: String(c.item_id || c.aweme_id || awemeId),
+                    video_title: String((c.item_info && (c.item_info.title || c.item_info.desc)) || c.video_title || "").trim(),
+                    user_name: String(ui.screen_name || ui.nickname || c.user_name || "抖音用户").trim(),
+                    text: txt,
+                    create_time: Number(c.create_time || 0),
+                    digg_count: Number(c.digg_count || 0),
+                    reply_count: Number(c.reply_count || c.reply_comment_total || 0),
+                    replied_by_author: Boolean(c.is_author_digged || c.has_replied || c.author_replied || false)
+                  }});
+                }}
+                if (out.length) break;
+              }} catch (e) {{}}
+            }}
+          }}
+          // Fallback: parse rendered comment cards on interactive/comment page
+          if (!out.length) {{
+            const cards = Array.from(document.querySelectorAll("[class*=comment-item-]"));
+            let idx = 0;
+            for (const c of cards.slice(0, {lim})) {{
+              const lines = (c.innerText || "").split("\n").map(s => s.trim()).filter(Boolean);
+              if (lines.length >= 3) {{
+                const uname = lines[0];
+                const body = lines.slice(2).filter(l => !["回复","删除","举报","置顶"].includes(l) && !/^\d+$/.test(l) && !l.startsWith("查看")).join(" ").trim();
+                if (body) {{
+                  idx++;
+                  out.push({{
+                    comment_id: "dom_" + awemeId + "_" + idx + "_" + body.slice(0,8),
+                    item_id: awemeId,
+                    video_title: "",
+                    user_name: uname,
+                    text: body,
+                    create_time: Math.floor(Date.now()/1000) - idx,
+                    digg_count: 0,
+                    reply_count: 0,
+                    replied_by_author: false
+                  }});
+                }}
+              }}
+            }}
+          }}
+          return JSON.stringify({{ok: true, count: out.length, comments: out}});
+        }})()"#
+    );
+
+    let v = diting_eval_json(&sid, &script, 18_000)?;
     let incoming = v
         .get("comments")
         .and_then(|x| x.as_array())
         .cloned()
         .unwrap_or_default();
 
-    let st = load_creator_state(home);
     let mut queue = load_comment_queue(home);
     let mut new_count = 0usize;
     let ts = now_secs();
@@ -927,7 +1266,8 @@ pub fn draft_comment_reply(
     Ok(out)
 }
 
-/// Human-approved execution ONLY (never exposed to `aginx-agent`!): sends the approved reply.
+/// Human-approved execution ONLY (never exposed to `aginx-agent`!): drives Douyin's own inline
+/// `回复` → editor → `发送` flow directly inside Pixel 5's local `diting` session.
 pub fn approve_and_send_comment(
     home: &Path,
     comment_id: &str,
@@ -950,20 +1290,82 @@ pub fn approve_and_send_comment(
     if reply_text.chars().count() > 300 {
         bail!("回复正文不能超过 300 字");
     }
-    let item_id = queue[idx].item_id.clone();
-    let user_name = queue[idx].user_name.clone();
-    let comment_text = queue[idx].text.clone();
-    let _resp = bridge_post(
-        "/comments/reply",
-        &json!({
-            "item_id": item_id,
-            "comment_id": cid,
-            "text": reply_text,
-            "user_name": user_name,
-            "comment_text": comment_text,
-        }),
-        "发送抖音评论回复",
+
+    let sid = require_logged_in_session(home)?;
+    let cur_url = diting_eval_str(&sid, "location.href", 4000).unwrap_or_default();
+    if !cur_url.contains("/creator-micro/interactive/comment") {
+        let _ = diting_navigate(&sid, "https://creator.douyin.com/creator-micro/interactive/comment");
+        thread::sleep(Duration::from_millis(2800));
+    }
+
+    let payload_js = serde_json::to_string(&json!({
+        "user_name": queue[idx].user_name,
+        "comment_text": queue[idx].text,
+        "reply_text": reply_text,
+    }))?;
+
+    let step_res = diting_eval_json(
+        &sid,
+        &format!(
+            r#"(async function(){{
+              const p = {payload_js};
+              const snippet = p.comment_text.replace(/\[[^\]]+\]/g, "").trim().slice(0, 18);
+              const fullClean = p.comment_text.trim().slice(0, 24);
+              let best = null;
+              for (let i = 0; i < 4; i++) {{
+                const cards = Array.from(document.querySelectorAll("[class*=comment-item-]"));
+                best = cards.find(c => {{
+                  const t = c.innerText || "";
+                  return (!p.user_name || t.includes(p.user_name)) && ((snippet && t.includes(snippet)) || (fullClean && t.includes(fullClean)));
+                }}) || (snippet ? cards.find(c => (c.innerText || "").includes(snippet)) : null);
+                if (best) break;
+                window.scrollBy(0, 650);
+                await new Promise(r => setTimeout(r, 700));
+              }}
+              if (!best) return JSON.stringify({{ok: false, err: "未在创作者评论页定位到目标评论"}});
+              best.scrollIntoView({{block: "center"}});
+              const rbtn = Array.from(best.querySelectorAll("button")).find(b => (b.innerText || "").trim() === "回复");
+              if (!rbtn) return JSON.stringify({{ok: false, err: "未找到该评论的「回复」按钮"}});
+              rbtn.click();
+              await new Promise(r => setTimeout(r, 700));
+
+              const eds = Array.from(document.querySelectorAll("[class*=editable-input-], [contenteditable='true']"))
+                .map(el => ({{el, rc: el.getBoundingClientRect()}}))
+                .filter(x => x.rc.width > 100 && x.rc.y > 410);
+              if (!eds.length) return JSON.stringify({{ok: false, err: "点击回复后未找到内联输入框"}});
+              const ed = eds[eds.length - 1].el;
+              ed.focus();
+              document.execCommand("selectAll", false, null);
+              const inserted = document.execCommand("insertText", false, p.reply_text);
+              if (!inserted || !(ed.innerText || "").includes(p.reply_text.slice(0, 8))) {{
+                ed.textContent = p.reply_text;
+                ed.dispatchEvent(new InputEvent("input", {{bubbles: true, data: p.reply_text, inputType: "insertText"}}));
+              }}
+              await new Promise(r => setTimeout(r, 500));
+
+              const sbtns = Array.from(document.querySelectorAll("button"))
+                .filter(b => (b.innerText || "").trim() === "发送")
+                .map(b => ({{b, rc: b.getBoundingClientRect()}}))
+                .filter(x => x.rc.y > 430 && x.rc.width > 20);
+              if (!sbtns.length) return JSON.stringify({{ok: false, err: "未找到内联「发送」按钮"}});
+              const sb = sbtns[sbtns.length - 1].b;
+              if (sb.disabled) return JSON.stringify({{ok: false, err: "「发送」按钮仍为禁用态（输入框未触发变更）"}});
+              sb.click();
+              await new Promise(r => setTimeout(r, 2500));
+              const vis = (document.body.innerText || "").includes(p.reply_text.slice(0, 14));
+              return JSON.stringify({{ok: true, visible: vis}});
+            }})()"#
+        ),
+        25_000,
     )?;
+
+    if step_res.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        let err = step_res
+            .get("err")
+            .and_then(|x| x.as_str())
+            .unwrap_or("发送评论回复失败");
+        bail!("{err}");
+    }
 
     let ts = now_secs();
     queue[idx].status = "sent".to_string();
@@ -1091,8 +1493,8 @@ pub fn update_publish_task(
     Ok(out)
 }
 
-/// Human-approved execution ONLY (never exposed to `aginx-agent`!): streams MP4 to bridge
-/// and saves to Douyin Creator Drafts (`mode=draft`) or publishes (`mode=publish`).
+/// Human-approved execution ONLY (never exposed to `aginx-agent`!): uploads MP4 via Pixel 5's
+/// local `diting` `/session/{id}/files` and saves to Douyin Drafts (`mode=draft`) or publishes.
 pub fn submit_publish_task(
     home: &Path,
     id: &str,
@@ -1107,40 +1509,157 @@ pub fn submit_publish_task(
         bail!("该视频已经提交过，请勿重复投稿");
     }
     let (canon, size_bytes) = validate_local_video_path(home, &queue[idx].video_path)?;
+    if size_bytes > 45 * 1024 * 1024 {
+        bail!(
+            "单文件直传上限 45 MB（当前 {:.1} MB；如需发更大视频请先压缩或提高 DITING_MAX_BODY_BYTES）",
+            size_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
     let final_mode = match mode_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(m) if m.eq_ignore_ascii_case("publish") => "publish".to_string(),
         Some(_) => "draft".to_string(),
         None => queue[idx].mode.clone(),
     };
 
-    let meta = json!({
-        "title": queue[idx].title,
-        "description": queue[idx].description,
-        "hashtags": queue[idx].hashtags,
-        "mode": final_mode,
-    });
-    let meta_b64 = base64_encode(serde_json::to_string(&meta)?.as_bytes());
+    let res: Result<String> = (|| {
+        let sid = require_logged_in_session(home)?;
+        diting_navigate(&sid, "https://creator.douyin.com/creator-micro/content/upload")?;
+        thread::sleep(Duration::from_secs(3));
 
-    let t = resolve_bridge_target()?;
-    let url = format!("{}/publish/upload", t.base_url);
-    let mut hdrs = bridge_headers(&t);
-    hdrs.push(("X-Dy-Meta", meta_b64.as_str()));
+        let file_bytes = fs::read(&canon)?;
+        let file_name = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video.mp4");
+        let _ = diting_post(
+            &format!("/session/{sid}/files"),
+            &json!({
+                "selector": "input[type=file]",
+                "files": [{
+                    "name": file_name,
+                    "content_base64": base64_encode(&file_bytes),
+                    "mime_type": "video/mp4"
+                }]
+            }),
+            "通过本机谛听上传视频文件",
+        )?;
 
-    match http_post_file_stream(&url, &hdrs, &canon, MAX_UPLOAD_BYTES) {
-        Ok(resp) => {
-            let parsed = parse_bridge_json(resp.status, &resp.text(), "提交抖音视频投稿")?;
-            let clicked = parsed
-                .get("clicked_button")
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
+        // Poll up to 90s in short steps (keeps every HTTP call well under IO_TIMEOUT=45s)
+        let wait_deadline = now_secs() + 90;
+        let mut ready = false;
+        while now_secs() < wait_deadline {
+            if let Ok(state_str) = diting_eval_str(
+                &sid,
+                r#"(() => {
+                  const t = document.body ? (document.body.innerText || "") : "";
+                  const hasForm = location.href.includes("/post/video")
+                    || !!document.querySelector("input[placeholder*='标题']")
+                    || t.includes("暂存离开")
+                    || t.includes("存草稿");
+                  const busy = t.includes("上传中") && !t.includes("重新上传") && !t.includes("上传成功");
+                  return (hasForm && !busy) ? "ready" : "wait";
+                })()"#,
+                8_000,
+            ) && state_str.trim() == "ready"
+            {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+        if !ready {
+            bail!("等待视频上传表单就绪超时（90 秒），请检查网络或视频大小后重试");
+        }
+
+        let mut full_desc = queue[idx].description.clone();
+        if !queue[idx].hashtags.is_empty() {
+            let tag_str: String = queue[idx]
+                .hashtags
+                .iter()
+                .filter(|t| !full_desc.contains(&format!("#{t}")))
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !tag_str.is_empty() {
+                if full_desc.is_empty() {
+                    full_desc = tag_str;
+                } else {
+                    full_desc.push('\n');
+                    full_desc.push_str(&tag_str);
+                }
+            }
+        }
+
+        let fill_js = serde_json::to_string(&json!({
+            "title": queue[idx].title,
+            "desc": full_desc,
+            "mode": final_mode,
+        }))?;
+        let clk = diting_eval_json(
+            &sid,
+            &format!(
+                r#"(async function(){{
+                  const p = {fill_js};
+                  const titleInp = document.querySelector("input[placeholder*='标题']") || document.querySelector("input[placeholder*='作品标题']");
+                  if (titleInp && p.title) {{
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+                    setter.call(titleInp, p.title);
+                    titleInp.dispatchEvent(new Event("input", {{bubbles: true}}));
+                    titleInp.dispatchEvent(new Event("change", {{bubbles: true}}));
+                  }}
+                  const ed = document.querySelector(".zone-container") || document.querySelector("[contenteditable='true']") || document.querySelector("textarea");
+                  if (ed && p.desc) {{
+                    ed.focus();
+                    if (ed.tagName === "TEXTAREA") {{
+                      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+                      setter.call(ed, p.desc);
+                      ed.dispatchEvent(new Event("input", {{bubbles: true}}));
+                    }} else {{
+                      document.execCommand("selectAll", false, null);
+                      document.execCommand("insertText", false, p.desc);
+                    }}
+                  }}
+                  await new Promise(r => setTimeout(r, 1200));
+                  const targets = p.mode === "publish" ? ["发布"] : ["暂存离开", "存草稿", "保存草稿"];
+                  const btns = Array.from(document.querySelectorAll("button"));
+                  let clicked = "";
+                  for (const lbl of targets) {{
+                    const b = btns.find(x => (x.innerText || "").trim() === lbl && !x.disabled);
+                    if (b) {{ b.click(); clicked = lbl; break; }}
+                  }}
+                  if (!clicked) return JSON.stringify({{ok: false, err: "未找到投稿/存草稿按钮"}});
+                  await new Promise(r => setTimeout(r, 2500));
+                  if (p.mode !== "publish") {{
+                    const okBtn = Array.from(document.querySelectorAll("button")).find(b => ["确定","确认","保存并离开"].includes((b.innerText||"").trim()));
+                    if (okBtn) okBtn.click();
+                    await new Promise(r => setTimeout(r, 1500));
+                  }}
+                  return JSON.stringify({{ok: true, clicked}});
+                }})()"#
+            ),
+            30_000,
+        )?;
+        if clk.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+            let err = clk.get("err").and_then(|x| x.as_str()).unwrap_or("提交投稿失败");
+            bail!("{err}");
+        }
+        Ok(clk
+            .get("clicked")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string())
+    })();
+
+    match res {
+        Ok(clicked) => {
             queue[idx].file_size_bytes = size_bytes;
             queue[idx].mode = final_mode.clone();
             queue[idx].status = "submitted".to_string();
             queue[idx].submitted_at = now_secs();
             queue[idx].result_note = if final_mode == "publish" {
-                format!("已提交发布（{}）", if clicked.is_empty() { "发布" } else { clicked })
+                format!("已提交发布（{}）", if clicked.is_empty() { "发布" } else { &clicked })
             } else {
-                format!("已存入抖音草稿箱（{}）", if clicked.is_empty() { "存草稿" } else { clicked })
+                format!("已存入抖音草稿箱（{}）", if clicked.is_empty() { "存草稿" } else { &clicked })
             };
             let out = queue[idx].clone();
             save_publish_queue(home, &queue)?;
@@ -1198,7 +1717,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("baize-dy-creator-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        // 1. Seed a comment & verify draft -> ignore flow
         let c = CommentItem {
             comment_id: "c_1001".into(),
             item_id: "7620758508463607074".into(),
@@ -1225,7 +1743,6 @@ mod tests {
         let ig = ignore_comment(&dir, "c_1001").unwrap();
         assert_eq!(ig.status, "ignored");
 
-        // 2. Publish path jail: reject /etc/passwd & non-video files, accept /home/files/douyin/videos/demo.mp4
         assert!(prepare_publish_task(&dir, "/etc/passwd", "bad", "", &[], "draft").is_err());
         let vdir = baize_common::jianmu::files_dir(&dir).join("douyin").join("videos");
         fs::create_dir_all(&vdir).unwrap();
@@ -1238,7 +1755,7 @@ mod tests {
             "白泽手机系统实拍",
             "纯 Rust 自研手机外壳演示",
             &["AI手机".into(), "Rust".into()],
-            "", // defaults to draft!
+            "",
         )
         .unwrap();
         assert_eq!(task.mode, "draft");
@@ -1253,10 +1770,12 @@ mod tests {
         cancel_publish_task(&dir, &task.id).unwrap();
         assert!(load_publish_queue(&dir).is_empty());
 
-        // 3. Base64 round-trip sanity
         assert_eq!(base64_encode(b"{\"mode\":\"draft\"}"), "eyJtb2RlIjoiZHJhZnQifQ==");
+        assert_eq!(
+            extract_snapshot_login_ref("- button \"登录后使用便捷的互动管理\" [ref=e12]"),
+            Some("e12".into())
+        );
 
-        // 4. Dynamic brand KB reads /home/knowledge/brand-*.md + /home/research/brand/notes.jsonl
         fs::create_dir_all(dir.join("knowledge")).unwrap();
         fs::write(
             dir.join("knowledge/brand-test.md"),

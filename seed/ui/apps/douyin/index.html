@@ -829,7 +829,7 @@
           '<div class="row-between">' +
             '<div>' +
               '<div style="font-size:40px;font-weight:800">' + esc(acc.nickname || "已绑定个人抖音号") + '</div>' +
-              '<div style="font-size:27px;color:#9ca3af;margin-top:4px">抖音号：' + esc(acc.douyin_id || "创作者中心在线") + ' · 86quan 固定 IP 托管</div>' +
+              '<div style="font-size:27px;color:#9ca3af;margin-top:4px">抖音号：' + esc(acc.douyin_id || "创作者中心在线") + ' · 本机谛听直连</div>' +
             '</div>' +
             '<span class="pill green">已在线</span>' +
           '</div>' +
@@ -850,9 +850,9 @@
         '<div class="card">' +
           '<div class="row-between">' +
             '<div class="card-title" style="margin-bottom:0">绑定我的个人抖音号</div>' +
-            '<span class="pill blue">方案 A · 创作者中心</span>' +
+            '<span class="pill blue">本机谛听直连</span>' +
           '</div>' +
-          '<div class="sub-txt" style="margin-top:8px">经本机配对的 86quan 鉴权中继运行独立 Chrome 会话：不交密码、固定国内 IP 防风控、支持看评论回复与存草稿/发视频。</div>' +
+          '<div class="sub-txt" style="margin-top:8px">直接由 Pixel 5 本机「谛听浏览器」直连抖音创作者中心：零云端、同 Wi-Fi IP 防风控、不交密码、数据不出手机。</div>' +
           '<div class="btn-primary' + (creatorBusy ? ' busy' : '') + '" id="btnGetQr">' +
             (creatorBusy ? '正在加载抖音登录二维码…' : (qrBase64 ? '刷新登录二维码' : '生成抖音扫码登录二维码')) +
           '</div>' +
@@ -1374,7 +1374,7 @@
       logoutArmed = false; creatorBusy = true; renderMain();
       window.baize.dyCreatorLogout().then(function () {
         creatorBusy = false; myVideos = []; qrBase64 = ""; stopQrPoll();
-        creatorMsg = "已安全退出并清除 86quan 创作者中心会话";
+        creatorMsg = "已安全退出并清除本机谛听创作者会话";
         refreshOverview(false);
       }).catch(function (err) { creatorBusy = false; creatorErr = String(err); renderMain(); });
       return;
@@ -1603,7 +1603,7 @@
         return;
       }
       publishArmedId = "";
-      publishBusyId = pidS; publishErr = ""; publishBanner = "正在把 MP4 流式上传至 86quan 创作者中心，请稍候…"; renderMain();
+      publishBusyId = pidS; publishErr = ""; publishBanner = "正在通过本机谛听上传 MP4 至抖音创作者中心，请稍候…"; renderMain();
       window.baize.dyPublishSubmit(pidS, modeS).then(function (out) {
         publishBusyId = "";
         publishBanner = (out && out.result_note) ? ("🎉 " + out.result_note) : "🎉 视频已提交完成！";
