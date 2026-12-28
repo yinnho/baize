@@ -6,10 +6,10 @@ use serde_json::json;
 
 use aginx_dy::api::search_videos;
 use aginx_dy::creator::{
-    approve_and_send_comment, cancel_publish_task, creator_logout, creator_overview_json,
-    creator_poll, creator_qr, creator_set_persona, creator_status, creator_videos,
-    draft_comment_reply, ignore_comment, load_comment_queue, prepare_publish_task,
-    submit_publish_task, sync_comments, update_publish_task,
+    approve_and_send_comment, cancel_publish_task, creator_2fa_sms, creator_2fa_verify,
+    creator_logout, creator_overview_json, creator_poll, creator_qr, creator_set_persona,
+    creator_status, creator_videos, draft_comment_reply, ignore_comment, load_comment_queue,
+    prepare_publish_task, submit_publish_task, sync_comments, update_publish_task,
 };
 use aginx_dy::store::{list_cards, load_card, load_radar};
 use aginx_dy::{
@@ -107,6 +107,12 @@ enum Cmd {
     },
     /// 轮询创作者中心扫码登录结果
     CreatorPoll,
+    /// 触发新设备二次验证短信发送
+    Creator2faSms,
+    /// 提交新设备二次验证短信码完成登录
+    Creator2faVerify {
+        code: String,
+    },
     /// 退出创作者中心绑定并清除网桥会话
     CreatorLogout,
     /// 设置白泽拟回复评论的口吻人设
@@ -230,6 +236,8 @@ fn run() -> Result<serde_json::Value> {
         Cmd::CreatorStatus => Ok(serde_json::to_value(creator_status(&home)?)?),
         Cmd::CreatorQr { force } => creator_qr(&home, force),
         Cmd::CreatorPoll => creator_poll(&home),
+        Cmd::Creator2faSms => creator_2fa_sms(&home),
+        Cmd::Creator2faVerify { code } => creator_2fa_verify(&home, &code),
         Cmd::CreatorLogout => Ok(serde_json::to_value(creator_logout(&home)?)?),
         Cmd::CreatorPersona { persona } => Ok(serde_json::to_value(creator_set_persona(&home, &persona)?)?),
         Cmd::CreatorVideos { count } => creator_videos(&home, count),

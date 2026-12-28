@@ -295,6 +295,9 @@
   var qrBase64 = "";
   var qrStateText = "";
   var qrPollTimer = null;
+  var twoFaState = ""; // "" | "verify_2fa" | "verify_sms"
+  var twoFaPhone = "";
+  var twoFaBusy = false;
   var logoutArmed = false;
   var myVideos = [];
   var myVideosBusy = false;
@@ -474,10 +477,24 @@
           stopQrPoll();
           qrBase64 = "";
           qrStateText = "";
+          twoFaState = "";
+          twoFaPhone = "";
           creatorMsg = "🎉 抖音号绑定成功！已接管创作者中心，可以开始看评论和发视频了。";
           creatorErr = "";
           toast("抖音号绑定成功");
           refreshOverview(false);
+          return;
+        }
+        if (res.state === "verify_2fa" || res.state === "verify_sms") {
+          stopQrPoll();
+          qrBase64 = "";
+          twoFaState = res.state;
+          twoFaPhone = res.phone_mask || "";
+          qrStateText = res.state === "verify_sms"
+            ? ("短信验证码已发送至 " + (twoFaPhone || "绑定手机") + "，请在下方输入完成验证")
+            : "抖音检测到首次新设备登录，需要短信二次验证（通过一次后长期有效）";
+          toast("需要一次短信验证完成绑定");
+          renderMain();
           return;
         }
         if (res.state === "scanned") {
@@ -497,6 +514,8 @@
     creatorBusy = true;
     creatorErr = "";
     creatorMsg = "";
+    twoFaState = "";
+    twoFaPhone = "";
     qrStateText = "正在向抖音创作者中心请求登录二维码…";
     renderMain();
     window.baize.dyCreatorQr(!!force).then(function (res) {
@@ -826,13 +845,25 @@
           '<div class="btn-primary' + (creatorBusy ? ' busy' : '') + '" id="btnGetQr">' +
             (creatorBusy ? '正在加载抖音登录二维码…' : (qrBase64 ? '刷新登录二维码' : '生成抖音扫码登录二维码')) +
           '</div>' +
-          (qrBase64
-            ? '<div class="qr-wrap">' +
-                '<img class="qr-img" src="data:image/png;base64,' + qrBase64 + '" alt="抖音登录二维码" />' +
-                '<div style="font-size:30px;font-weight:700;color:#161823;margin-top:20px;text-align:center">' + esc(qrStateText || "请用主手机「抖音 App」扫一扫") + '</div>' +
-                '<div class="sub-txt" style="margin-top:8px;text-align:center">扫码后在主手机点「确认登录」，这里每 2.5 秒自动完成绑定</div>' +
+          (twoFaState
+            ? '<div class="qr-wrap" style="align-items:stretch;border-color:#fe2c55;background:#fff5f7">' +
+                '<div style="font-size:34px;font-weight:800;color:#161823">新设备身份验证' + (twoFaPhone ? (' · ' + esc(twoFaPhone)) : '') + '</div>' +
+                '<div class="sub-txt" style="margin-top:8px">' + esc(qrStateText || "首次在 86quan 登录需完成一次短信验证") + '</div>' +
+                '<div class="btn-dark' + (twoFaBusy ? ' busy' : '') + '" id="btnSend2faSms" style="margin-top:16px;height:84px;font-size:31px">' +
+                  (twoFaBusy ? '发送中…' : (twoFaState === "verify_sms" ? '重新发送短信验证码' : '发送短信验证码到绑定手机')) +
+                '</div>' +
+                '<div class="inp-row" style="margin-top:16px">' +
+                  '<div class="inp-wrap"><input id="inp2faCode" class="inp" type="text" placeholder="输入 6 位短信验证码" /></div>' +
+                  '<div class="btn-sm" style="background:#fe2c55" id="btnSubmit2faCode">' + (twoFaBusy ? '验证中…' : '确认验证') + '</div>' +
+                '</div>' +
               '</div>'
-            : (qrStateText ? '<div class="banner info" style="margin-top:16px;margin-bottom:0">' + esc(qrStateText) + '</div>' : '')) +
+            : (qrBase64
+                ? '<div class="qr-wrap">' +
+                    '<img class="qr-img" src="data:image/png;base64,' + qrBase64 + '" alt="抖音登录二维码" />' +
+                    '<div style="font-size:30px;font-weight:700;color:#161823;margin-top:20px;text-align:center">' + esc(qrStateText || "请用主手机「抖音 App」扫一扫") + '</div>' +
+                    '<div class="sub-txt" style="margin-top:8px;text-align:center">扫码后在主手机点「确认登录」，这里每 2.5 秒自动完成绑定</div>' +
+                  '</div>'
+                : (qrStateText ? '<div class="banner info" style="margin-top:16px;margin-bottom:0">' + esc(qrStateText) + '</div>' : ''))) +
         '</div>'
       );
     }
@@ -1273,6 +1304,40 @@
     // ---- ACCOUNT TAB ----
     if (e.target.closest("#btnGetQr")) {
       requestCreatorQr(!!qrBase64);
+      return;
+    }
+    if (e.target.closest("#btnSend2faSms") && window.baize && window.baize.dyCreator2faSms) {
+      if (twoFaBusy) return;
+      twoFaBusy = true; creatorErr = ""; renderMain();
+      window.baize.dyCreator2faSms().then(function (res) {
+        twoFaBusy = false;
+        twoFaState = (res && res.state) || "verify_sms";
+        if (res && res.phone_mask) twoFaPhone = res.phone_mask;
+        qrStateText = "短信验证码已发至 " + (twoFaPhone || "绑定手机") + "，收到后立即输入并点「确认验证」";
+        toast("短信验证码已发送");
+        renderMain();
+      }).catch(function (err) { twoFaBusy = false; creatorErr = String(err); renderMain(); });
+      return;
+    }
+    if (e.target.closest("#btnSubmit2faCode") && window.baize && window.baize.dyCreator2faVerify) {
+      if (twoFaBusy) return;
+      var codeEl = document.getElementById("inp2faCode");
+      var codeVal = codeEl ? codeEl.value.trim() : "";
+      if (!codeVal) { toast("请先输入 6 位短信验证码"); return; }
+      twoFaBusy = true; creatorErr = ""; renderMain();
+      window.baize.dyCreator2faVerify(codeVal).then(function (res) {
+        twoFaBusy = false;
+        if (res && res.logged_in) {
+          twoFaState = ""; twoFaPhone = ""; qrBase64 = ""; qrStateText = "";
+          if (codeEl) codeEl.value = "";
+          creatorMsg = "🎉 二次验证通过！抖音号已绑定上线。";
+          toast("抖音号绑定成功");
+          refreshOverview(false);
+        } else {
+          creatorErr = "验证码校验未完成（当前状态：" + ((res && res.state) || "unknown") + "），如果超时请点上方重新扫码";
+          renderMain();
+        }
+      }).catch(function (err) { twoFaBusy = false; creatorErr = String(err); renderMain(); });
       return;
     }
     if (e.target.closest("#btnCheckCreatorStatus") && window.baize) {

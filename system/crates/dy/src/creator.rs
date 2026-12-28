@@ -562,6 +562,28 @@ pub fn creator_poll(home: &Path) -> Result<Value> {
     Ok(v)
 }
 
+pub fn creator_2fa_sms(_home: &Path) -> Result<Value> {
+    bridge_post("/login/2fa/sms", &json!({}), "触发抖音二次验证短信")
+}
+
+pub fn creator_2fa_verify(home: &Path, code: &str) -> Result<Value> {
+    let clean = code.trim();
+    if clean.len() < 4 || clean.len() > 8 || !clean.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("请输入 4–8 位数字短信验证码");
+    }
+    let v = bridge_post(
+        "/login/2fa/verify",
+        &json!({ "code": clean }),
+        "提交抖音二次验证短信码",
+    )?;
+    if v.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
+        let mut st = load_creator_state(home);
+        apply_account_json(&mut st, &v);
+        save_creator_state(home, &st)?;
+    }
+    Ok(v)
+}
+
 pub fn creator_logout(home: &Path) -> Result<CreatorState> {
     let _ = bridge_post("/logout", &json!({}), "退出抖音创作者登录")?;
     let prev = load_creator_state(home);

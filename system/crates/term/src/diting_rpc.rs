@@ -1199,6 +1199,15 @@ impl DitingHost {
             "dy_creator_poll" => {
                 self.spawn_async_reply(&call, move || crate::dy_host::dy_creator_poll(&home));
             }
+            "dy_creator_2fa_sms" => {
+                self.spawn_async_reply(&call, move || crate::dy_host::dy_creator_2fa_sms(&home));
+            }
+            "dy_creator_2fa_verify" => {
+                let code = pstr("code", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::dy_host::dy_creator_2fa_verify(&home, &code)
+                });
+            }
             "dy_creator_logout" => {
                 self.spawn_async_reply(&call, move || crate::dy_host::dy_creator_logout(&home));
             }

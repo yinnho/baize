@@ -8,9 +8,10 @@ use std::path::Path;
 
 use aginx_dy::api::search_videos;
 use aginx_dy::creator::{
-    approve_and_send_comment, cancel_publish_task, creator_logout, creator_poll, creator_qr,
-    creator_set_persona, creator_status, creator_videos, draft_comment_reply, ignore_comment,
-    prepare_publish_task, submit_publish_task, sync_comments, update_publish_task,
+    approve_and_send_comment, cancel_publish_task, creator_2fa_sms, creator_2fa_verify,
+    creator_logout, creator_poll, creator_qr, creator_set_persona, creator_status,
+    creator_videos, draft_comment_reply, ignore_comment, prepare_publish_task,
+    submit_publish_task, sync_comments, update_publish_task,
 };
 use aginx_dy::{
     download_library_card, get_trending, overview_json, parse_and_save, radar_add, radar_remove,
@@ -105,6 +106,14 @@ pub fn dy_creator_qr(home: &Path, force: bool) -> Result<Value, String> {
 
 pub fn dy_creator_poll(home: &Path) -> Result<Value, String> {
     creator_poll(home).map_err(|e| e.to_string())
+}
+
+pub fn dy_creator_2fa_sms(home: &Path) -> Result<Value, String> {
+    creator_2fa_sms(home).map_err(|e| e.to_string())
+}
+
+pub fn dy_creator_2fa_verify(home: &Path, code: &str) -> Result<Value, String> {
+    creator_2fa_verify(home, code).map_err(|e| e.to_string())
 }
 
 pub fn dy_creator_logout(home: &Path) -> Result<Value, String> {

@@ -394,10 +394,16 @@ class CreatorBrowser:
             """(async function() {
               const url = location.href;
               const txt = (document.body && document.body.innerText) ? document.body.innerText : "";
-              const hasLoginModal = (txt.includes("扫码登录") && txt.includes("验证码登录")) ||
-                                    (txt.includes("我是创作者") && txt.includes("我是MCN机构"));
-              const isScanned = txt.includes("扫描成功") || txt.includes("请在手机上确认");
+              const has2faChoice = txt.includes("身份验证") && txt.includes("接收短信验证码");
+              const has2faSms = txt.includes("接收短信验证码") && (txt.includes("短信已发送至") || !!document.querySelector("input.input-lrnhMm"));
+              const hasLoginModal = !has2faChoice && !has2faSms && (
+                (txt.includes("扫码登录") && txt.includes("验证码登录")) ||
+                (txt.includes("我是创作者") && txt.includes("我是MCN机构"))
+              );
+              const isScanned = txt.includes("需在手机上进行确认") || txt.includes("扫描成功") || txt.includes("请在手机上确认");
               const isExpired = txt.includes("二维码失效") || txt.includes("二维码已过期");
+              const phoneMatch = txt.match(/1\d{2}\*+\d{2}/);
+              const phoneMask = phoneMatch ? phoneMatch[0] : "";
               let user = null;
               if (!hasLoginModal && url.includes("creator.douyin.com")) {
                 const endpoints = [
@@ -429,14 +435,14 @@ class CreatorBrowser:
                   } catch (e) {}
                 }
               }
-              const looksLoggedIn = !hasLoginModal && (
+              const looksLoggedIn = !hasLoginModal && !has2faChoice && !has2faSms && (
                 user !== null ||
                 url.includes("/creator-micro/content/") ||
                 url.includes("/creator-micro/interactive/") ||
                 (url.includes("/creator-micro/home") && (txt.includes("发布作品") || txt.includes("作品管理") || txt.includes("互动管理")))
               );
               return JSON.stringify({
-                url, hasLoginModal, isScanned, isExpired, looksLoggedIn, user,
+                url, hasLoginModal, has2faChoice, has2faSms, phoneMask, isScanned, isExpired, looksLoggedIn, user,
                 textHead: txt.slice(0, 320)
               });
             })()""",
@@ -449,6 +455,10 @@ class CreatorBrowser:
             if d.get("user"):
                 self.cached_account = d["user"]
             return True, "logged_in", acc, d.get("url", "")
+        if d.get("has2faSms"):
+            return False, "verify_sms", {"phone_mask": d.get("phoneMask", "")}, d.get("url", "")
+        if d.get("has2faChoice"):
+            return False, "verify_2fa", {"phone_mask": d.get("phoneMask", "")}, d.get("url", "")
         if d.get("isScanned"):
             return False, "scanned", {}, d.get("url", "")
         if d.get("isExpired"):
@@ -621,8 +631,106 @@ class CreatorBrowser:
                 "logged_in": logged_in,
                 "state": state,
                 "account": acc,
+                "phone_mask": acc.get("phone_mask", "") if not logged_in else "",
                 "url": url,
                 "checked_at": int(time.time()),
+            }
+
+    def trigger_2fa_sms(self):
+        with self.lock:
+            cdp = self._ensure_cdp()
+            res_raw = cdp.eval_js(
+                """(function(){
+                  function findText(root, target) {
+                    for (const el of root.querySelectorAll("*")) {
+                      if (el.children.length <= 2 && (el.innerText || "").trim() === target) return el;
+                      if (el.shadowRoot) { const h = findText(el.shadowRoot, target); if (h) return h; }
+                    }
+                    return null;
+                  }
+                  const smsOpt = findText(document, "接收短信验证码");
+                  const resend = findText(document, "重新发送") || findText(document, "获取验证码");
+                  const hasInput = !!document.querySelector("input.input-lrnhMm");
+                  if (hasInput && resend) {
+                    resend.click();
+                    return JSON.stringify({clicked: "重新发送"});
+                  }
+                  if (smsOpt && !hasInput) {
+                    smsOpt.click();
+                    return JSON.stringify({clicked: "接收短信验证码"});
+                  }
+                  return JSON.stringify({clicked: hasInput ? "already_sent" : ""});
+                })()"""
+            )
+            clk = json.loads(res_raw or "{}")
+            if not clk.get("clicked"):
+                raise RuntimeError("当前未检测到抖音身份验证弹窗，请先扫码登录")
+            time.sleep(2.5)
+            logged_in, state, acc, url = self._probe_login_state(cdp)
+            return {
+                "ok": True,
+                "logged_in": logged_in,
+                "state": state,
+                "clicked": clk.get("clicked"),
+                "phone_mask": acc.get("phone_mask", "") if not logged_in else "",
+                "url": url,
+            }
+
+    def submit_2fa_code(self, code: str):
+        clean = re.sub(r"\D+", "", str(code or ""))
+        if len(clean) < 4 or len(clean) > 8:
+            raise ValueError("请输入 4–8 位数字短信验证码")
+        with self.lock:
+            cdp = self._ensure_cdp()
+            code_js = json.dumps(clean)
+            fill_raw = cdp.eval_js(
+                f"""(function(){{
+                  const inp = document.querySelector("input.input-lrnhMm") ||
+                              Array.from(document.querySelectorAll("input[placeholder*='验证码']")).pop();
+                  if (!inp) return JSON.stringify({{ok: false, err: "未找到二次验证短信输入框"}});
+                  inp.focus();
+                  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+                  setter.call(inp, {code_js});
+                  inp.dispatchEvent(new Event("input", {{bubbles: true}}));
+                  inp.dispatchEvent(new Event("change", {{bubbles: true}}));
+                  return JSON.stringify({{ok: true, valLen: inp.value.length}});
+                }})()"""
+            )
+            f = json.loads(fill_raw or "{}")
+            if not f.get("ok"):
+                raise RuntimeError(f.get("err") or "填写短信验证码失败")
+            time.sleep(0.5)
+            cdp.eval_js(
+                """(function(){
+                  const btn = document.querySelector("[class*=uc_verification_component_btn][class*=primary]") ||
+                              document.querySelector("[class*=uc_verification_component_btn]") ||
+                              Array.from(document.querySelectorAll("div, button")).find(e => e.children.length === 0 && (e.innerText || "").trim() === "验证");
+                  if (btn) btn.click();
+                })()"""
+            )
+            # Wait up to 8s for redirect/session completion
+            for _ in range(8):
+                time.sleep(1.0)
+                try:
+                    logged_in, state, acc, url = self._probe_login_state(cdp)
+                    if logged_in:
+                        return {
+                            "ok": True,
+                            "logged_in": True,
+                            "state": "logged_in",
+                            "account": acc,
+                            "url": url,
+                        }
+                except Exception:
+                    continue
+            logged_in, state, acc, url = self._probe_login_state(cdp)
+            return {
+                "ok": True,
+                "logged_in": logged_in,
+                "state": state,
+                "account": acc if logged_in else {},
+                "phone_mask": acc.get("phone_mask", "") if not logged_in else "",
+                "url": url,
             }
 
     def logout(self):
@@ -1140,6 +1248,11 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 force = bool(body.get("force_refresh", False))
                 self._send_json(200, BROWSER.start_qr_login(force_refresh=force))
+            elif path == "/login/2fa/sms":
+                self._send_json(200, BROWSER.trigger_2fa_sms())
+            elif path == "/login/2fa/verify":
+                body = self._read_json_body()
+                self._send_json(200, BROWSER.submit_2fa_code(str(body.get("code") or "")))
             elif path == "/logout":
                 self._send_json(200, BROWSER.logout())
             elif path == "/comments/reply":

@@ -174,6 +174,8 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     dyCreatorStatus: function(){ return h.call("dy_creator_status", {}); },
     dyCreatorQr: function(force){ return h.call("dy_creator_qr", { force: !!force }); },
     dyCreatorPoll: function(){ return h.call("dy_creator_poll", {}); },
+    dyCreator2faSms: function(){ return h.call("dy_creator_2fa_sms", {}); },
+    dyCreator2faVerify: function(code){ return h.call("dy_creator_2fa_verify", { code: String(code || "") }); },
     dyCreatorLogout: function(){ return h.call("dy_creator_logout", {}); },
     dyCreatorPersona: function(persona){ return h.call("dy_creator_persona", { persona: String(persona || "") }); },
     dyCreatorVideos: function(count){ return h.call("dy_creator_videos", { count: Number(count || 20) }); },
