@@ -67,6 +67,7 @@ pub struct MailProvider {
     pub smtp_host: &'static str,
     pub smtp_port: u16,
     pub smtp_starttls: bool,
+    pub default_proxy: &'static str,
     pub auth_kind: AuthKind,
     pub code_hint: &'static str,
     pub setup_steps: &'static [&'static str],
@@ -84,6 +85,7 @@ pub const PROVIDERS: &[MailProvider] = &[
         smtp_host: "smtp.qq.com",
         smtp_port: 465,
         smtp_starttls: false,
+        default_proxy: "",
         auth_kind: AuthKind::AuthCode,
         code_hint: "16 位 QQ 邮箱专用授权码（非 QQ 登录密码）",
         setup_steps: &[
@@ -104,6 +106,7 @@ pub const PROVIDERS: &[MailProvider] = &[
         smtp_host: "smtp.exmail.qq.com",
         smtp_port: 465,
         smtp_starttls: false,
+        default_proxy: "",
         auth_kind: AuthKind::AuthCode,
         code_hint: "腾讯企业邮客户端专用密码",
         setup_steps: &[
@@ -123,6 +126,7 @@ pub const PROVIDERS: &[MailProvider] = &[
         smtp_host: "smtp.163.com",
         smtp_port: 465,
         smtp_starttls: false,
+        default_proxy: "",
         auth_kind: AuthKind::AuthCode,
         code_hint: "163 邮箱 IMAP/SMTP 授权密码",
         setup_steps: &[
@@ -142,6 +146,7 @@ pub const PROVIDERS: &[MailProvider] = &[
         smtp_host: "smtp.126.com",
         smtp_port: 465,
         smtp_starttls: false,
+        default_proxy: "",
         auth_kind: AuthKind::AuthCode,
         code_hint: "126 邮箱 IMAP/SMTP 授权密码",
         setup_steps: &[
@@ -161,6 +166,7 @@ pub const PROVIDERS: &[MailProvider] = &[
         smtp_host: "smtp.gmail.com",
         smtp_port: 465,
         smtp_starttls: false,
+        default_proxy: "socks5h://127.0.0.1:8800",
         auth_kind: AuthKind::AuthCode,
         code_hint: "Google 16 位应用专用密码（需先开启两步验证）",
         setup_steps: &[
@@ -180,6 +186,7 @@ pub const PROVIDERS: &[MailProvider] = &[
         smtp_host: "smtp.office365.com",
         smtp_port: 587,
         smtp_starttls: true,
+        default_proxy: "socks5h://127.0.0.1:8800",
         auth_kind: AuthKind::AuthCode,
         code_hint: "Microsoft 应用密码（或企业邮 IMAP 授权码）",
         setup_steps: &[
@@ -198,6 +205,7 @@ pub const PROVIDERS: &[MailProvider] = &[
         smtp_host: "",
         smtp_port: 465,
         smtp_starttls: false,
+        default_proxy: "",
         auth_kind: AuthKind::AuthCode,
         code_hint: "邮箱授权码或专用密码",
         setup_steps: &["填写服务商提供的 IMAP (SSL 993) 与 SMTP (465/587) 地址及授权码"],

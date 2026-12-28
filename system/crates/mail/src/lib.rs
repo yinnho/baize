@@ -33,6 +33,7 @@ pub struct AuthRequest {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_starttls: bool,
+    pub proxy: String,
     pub send_policy: SendPolicy,
     pub skip_verify: bool,
 }
@@ -112,6 +113,11 @@ pub fn authorize_account(home: &Path, req: AuthRequest) -> Result<VerifyReport> 
     } else {
         req.smtp_starttls
     };
+    let proxy = if req.proxy.trim().is_empty() {
+        preset.default_proxy.to_string()
+    } else {
+        tls::validate_proxy_url(&req.proxy)?
+    };
     if imap_host.is_empty() || smtp_host.is_empty() {
         bail!("自定义邮箱请填写完整的 IMAP 与 SMTP 服务器地址");
     }
@@ -119,8 +125,8 @@ pub fn authorize_account(home: &Path, req: AuthRequest) -> Result<VerifyReport> 
     let inbox_count = if req.skip_verify {
         0
     } else {
-        let cnt = verify_imap(&imap_host, imap_port, &email, &code)?;
-        verify_smtp(&smtp_host, smtp_port, smtp_starttls, &email, &code)?;
+        let cnt = verify_imap(&imap_host, imap_port, &proxy, &email, &code)?;
+        verify_smtp(&smtp_host, smtp_port, smtp_starttls, &proxy, &email, &code)?;
         cnt
     };
 
@@ -140,6 +146,7 @@ pub fn authorize_account(home: &Path, req: AuthRequest) -> Result<VerifyReport> 
         smtp_host,
         smtp_port,
         smtp_starttls,
+        proxy,
         auth_kind: AuthKind::AuthCode,
         send_policy: req.send_policy,
         created_at: now,
@@ -157,11 +164,12 @@ pub fn authorize_account(home: &Path, req: AuthRequest) -> Result<VerifyReport> 
 pub fn verify_existing_account(home: &Path, id_or_email: &str) -> Result<VerifyReport> {
     let mut acc = load_account(home, id_or_email)?;
     let secret = load_secret(home, &acc.id)?;
-    let cnt = verify_imap(&acc.imap_host, acc.imap_port, &acc.email, &secret)?;
+    let cnt = verify_imap(&acc.imap_host, acc.imap_port, &acc.proxy, &acc.email, &secret)?;
     verify_smtp(
         &acc.smtp_host,
         acc.smtp_port,
         acc.smtp_starttls,
+        &acc.proxy,
         &acc.email,
         &secret,
     )?;
@@ -183,8 +191,15 @@ pub fn list_inbox(
 ) -> Result<(MailAccount, usize, Vec<MailHeader>)> {
     let acc = load_account(home, account)?;
     let secret = load_secret(home, &acc.id)?;
-    let (total, headers) =
-        fetch_inbox_headers(&acc.imap_host, acc.imap_port, &acc.email, &secret, folder, limit)?;
+    let (total, headers) = fetch_inbox_headers(
+        &acc.imap_host,
+        acc.imap_port,
+        &acc.proxy,
+        &acc.email,
+        &secret,
+        folder,
+        limit,
+    )?;
     Ok((acc, total, headers))
 }
 
@@ -200,6 +215,7 @@ pub fn search_inbox(
     let headers = search_inbox_headers(
         &acc.imap_host,
         acc.imap_port,
+        &acc.proxy,
         &acc.email,
         &secret,
         folder,
@@ -218,7 +234,15 @@ pub fn read_email(
 ) -> Result<MailReadView> {
     let acc = load_account(home, account)?;
     let secret = load_secret(home, &acc.id)?;
-    let parsed = read_imap_message(&acc.imap_host, acc.imap_port, &acc.email, &secret, folder, uid)?;
+    let parsed = read_imap_message(
+        &acc.imap_host,
+        acc.imap_port,
+        &acc.proxy,
+        &acc.email,
+        &secret,
+        folder,
+        uid,
+    )?;
     let mut attach_meta = Vec::with_capacity(parsed.attachments.len());
     for att in parsed.attachments {
         let saved_path = if save_attachments {
@@ -321,6 +345,7 @@ pub fn send_email_full(
         &acc.smtp_host,
         acc.smtp_port,
         acc.smtp_starttls,
+        &acc.proxy,
         &acc.email,
         &secret,
         to,
@@ -351,6 +376,7 @@ pub fn approve_draft(home: &Path, draft_id: &str) -> Result<MailDraft> {
         &acc.smtp_host,
         acc.smtp_port,
         acc.smtp_starttls,
+        &acc.proxy,
         &acc.email,
         &secret,
         &draft.to,
@@ -415,6 +441,7 @@ mod tests {
                 smtp_host: String::new(),
                 smtp_port: 0,
                 smtp_starttls: false,
+                proxy: String::new(),
                 send_policy: SendPolicy::Confirm,
                 skip_verify: true,
             },
@@ -422,7 +449,32 @@ mod tests {
         .unwrap();
         assert_eq!(rep.account.imap_host, "imap.qq.com");
         assert_eq!(rep.account.smtp_host, "smtp.qq.com");
+        assert_eq!(rep.account.proxy, "");
         assert_eq!(rep.account.send_policy, SendPolicy::Confirm);
+
+        // Gmail defaults to per-account local SOCKS5h proxy while QQ stays direct
+        let g_rep = authorize_account(
+            &dir,
+            AuthRequest {
+                provider: "gmail".into(),
+                email: "alice@gmail.com".into(),
+                auth_code: "abcd1234efgh5678".into(),
+                label: "".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_starttls: false,
+                proxy: String::new(),
+                send_policy: SendPolicy::Confirm,
+                skip_verify: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(g_rep.account.proxy, "socks5h://127.0.0.1:8800");
+        let g_direct = store::update_proxy(&dir, "alice@gmail.com", "direct").unwrap();
+        assert_eq!(g_direct.proxy, "");
+        assert!(store::update_proxy(&dir, "alice@gmail.com", "bogus://bad").is_err());
 
         // Positive: agent send under Confirm queues PendingConfirmation instead of sending
         let out = send_email(&dir, "10001@qq.com", "bob@qq.com", "", "你好", "测试正文", true).unwrap();

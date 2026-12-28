@@ -38,6 +38,9 @@ pub struct MailAccount {
     pub smtp_port: u16,
     #[serde(default)]
     pub smtp_starttls: bool,
+    /// Per-account proxy URL (e.g. `socks5h://127.0.0.1:8800` for Gmail; empty = direct).
+    #[serde(default)]
+    pub proxy: String,
     #[serde(default)]
     pub auth_kind: AuthKind,
     #[serde(default)]
@@ -253,6 +256,14 @@ pub fn update_send_policy(home: &Path, id_or_email: &str, policy: SendPolicy) ->
     Ok(acc)
 }
 
+pub fn update_proxy(home: &Path, id_or_email: &str, raw_proxy: &str) -> Result<MailAccount> {
+    let normalized = crate::tls::validate_proxy_url(raw_proxy)?;
+    let mut acc = load_account(home, id_or_email)?;
+    acc.proxy = normalized;
+    save_account(home, &acc, None)?;
+    Ok(acc)
+}
+
 pub fn create_draft(
     home: &Path,
     acc: &MailAccount,
@@ -367,6 +378,7 @@ mod tests {
             smtp_host: "smtp.qq.com".into(),
             smtp_port: 465,
             smtp_starttls: false,
+            proxy: String::new(),
             auth_kind: AuthKind::AuthCode,
             send_policy: SendPolicy::Confirm,
             created_at: 100,

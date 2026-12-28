@@ -820,6 +820,11 @@
               '<div class="btn-sec" style="height:82px;font-size:32px;' + (a.send_policy === "auto" ? "background:#fff7e6;color:#c77700;font-weight:600" : "") + '" data-set-pol="auto" data-acc="' + esc(a.id) + '">全权限</div>' +
               '<div class="btn-sec" style="height:82px;font-size:32px;' + (a.send_policy === "read_only" ? "background:#e5e7eb;color:#111827;font-weight:600" : "") + '" data-set-pol="read_only" data-acc="' + esc(a.id) + '">仅只读</div>' +
             '</div>' +
+            '<div class="field-lbl"><span>网络通道</span><span class="pill" style="background:' + (a.proxy ? "#eaf4ff;color:#007aff" : "#eefaf3;color:#079a4b") + '">' + esc(a.proxy ? "本机代理 8800" : "直连") + '</span></div>' +
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">' +
+              '<div class="btn-sec" style="height:82px;font-size:32px;' + (!a.proxy ? "background:#eefaf3;color:#079a4b;font-weight:600" : "") + '" data-set-proxy="direct" data-acc="' + esc(a.id) + '">直连（国内推荐）</div>' +
+              '<div class="btn-sec" style="height:82px;font-size:32px;' + (a.proxy ? "background:#eaf4ff;color:#007aff;font-weight:600" : "") + '" data-set-proxy="socks5h://127.0.0.1:8800" data-acc="' + esc(a.id) + '">本机代理 8800</div>' +
+            '</div>' +
             '<div class="btn-grid">' +
               '<div class="btn-sec" data-verify-acc="' + esc(a.id) + '">测通 IMAP/SMTP</div>' +
               '<div class="btn-red" data-rm-acc="' + esc(a.id) + '">' + (removeArmedId === a.id ? "再点确认吊销" : "移除授权") + '</div>' +
@@ -1044,6 +1049,15 @@
         toast("已切换权限为「" + polLabel(pol) + "」");
         refreshOverview(false);
       }).catch(function (err) { toast("修改失败：" + err); });
+      return;
+    }
+    var prxEl = e.target && e.target.closest ? e.target.closest("[data-set-proxy]") : null;
+    if (prxEl) {
+      var pAcc = prxEl.getAttribute("data-acc"), pVal = prxEl.getAttribute("data-set-proxy");
+      window.baize.mailSetProxy(pAcc, pVal).then(function () {
+        toast(pVal === "direct" ? "已切为直连（不走代理）" : "已绑定本机代理 127.0.0.1:8800");
+        refreshOverview(false);
+      }).catch(function (err) { toast("设置代理失败：" + err); });
       return;
     }
     var verEl = e.target && e.target.closest ? e.target.closest("[data-verify-acc]") : null;

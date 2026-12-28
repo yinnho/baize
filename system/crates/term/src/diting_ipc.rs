@@ -135,6 +135,7 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     mailAuth: function(opts){ return h.call("mail_auth", opts || {}); },
     mailVerify: function(account){ return h.call("mail_verify", { account: String(account || "") }); },
     mailSetPolicy: function(account, policy){ return h.call("mail_set_policy", { account: String(account || ""), policy: String(policy || "confirm") }); },
+    mailSetProxy: function(account, proxy){ return h.call("mail_set_proxy", { account: String(account || ""), proxy: String(proxy || "") }); },
     mailRemove: function(account){ return h.call("mail_remove", { account: String(account || "") }); },
     mailInbox: function(account, folder, limit){ return h.call("mail_inbox", { account: String(account || ""), folder: String(folder || "INBOX"), limit: Number(limit || 25) }); },
     mailSearch: function(account, query, limit){ return h.call("mail_search", { account: String(account || ""), query: String(query || ""), limit: Number(limit || 25) }); },

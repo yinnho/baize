@@ -862,6 +862,12 @@ impl DitingHost {
                 let res = crate::mail_host::mail_set_policy(&home, &acc, &pol);
                 self.reply_result(&call, res);
             }
+            "mail_set_proxy" => {
+                let acc = pstr("account", "");
+                let proxy = pstr("proxy", "");
+                let res = crate::mail_host::mail_set_proxy(&home, &acc, &proxy);
+                self.reply_result(&call, res);
+            }
             "mail_remove" => {
                 let acc = pstr("account", "");
                 let res = crate::mail_host::mail_remove(&home, &acc);

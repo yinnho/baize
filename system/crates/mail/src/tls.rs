@@ -13,7 +13,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PROXY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IO_TIMEOUT: Duration = Duration::from_secs(25);
-const DEFAULT_AGINX_SOCKS5: &str = "socks5h://127.0.0.1:8800";
+pub const DEFAULT_AGINX_SOCKS5: &str = "socks5h://127.0.0.1:8800";
 
 fn tls_client_config() -> Arc<ClientConfig> {
     static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -114,6 +114,22 @@ fn parse_proxy_url(raw: &str) -> Option<ProxySpec> {
     } else {
         Some(ProxySpec::HttpConnect(h.to_string(), port))
     }
+}
+
+/// Validate and normalize a per-account proxy string (`""` / `"direct"` / `"none"` → `""`).
+pub fn validate_proxy_url(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("direct") {
+        return Ok(String::new());
+    }
+    let has_valid_scheme = s.starts_with("socks5h://")
+        || s.starts_with("socks5://")
+        || s.starts_with("http://")
+        || s.starts_with("https://");
+    if !has_valid_scheme || parse_proxy_url(s).is_none() {
+        bail!("无效代理地址：{s}（格式须为 socks5h://host:port、http://host:port 或 direct）");
+    }
+    Ok(s.to_string())
 }
 
 fn configured_proxy() -> Option<ProxySpec> {
@@ -262,29 +278,43 @@ fn connect_via_proxy(spec: &ProxySpec, host: &str, port: u16) -> Result<TcpStrea
 }
 
 pub fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    let explicit_mail_proxy = std::env::var("BAIZE_MAIL_PROXY")
+    connect_tcp_with_proxy(host, port, "")
+}
+
+/// Connect TCP to `(host, port)` honoring explicit per-account proxy binding:
+/// - `account_proxy` non-empty (e.g. `socks5h://127.0.0.1:8800` for Gmail): strictly via that proxy.
+/// - `account_proxy` empty (e.g. QQ Mail): strictly direct TCP (no proxy).
+pub fn connect_tcp_with_proxy(host: &str, port: u16, account_proxy: &str) -> Result<TcpStream> {
+    let explicit_env = std::env::var("BAIZE_MAIL_PROXY")
         .ok()
         .and_then(|v| parse_proxy_url(&v));
-    if let Some(spec) = explicit_mail_proxy {
+    if let Some(spec) = explicit_env {
         return connect_via_proxy(&spec, host, port);
     }
 
-    let proxy = configured_proxy();
-    if is_overseas_mail_host(host) {
-        if let Some(ref spec) = proxy
-            && let Ok(sock) = connect_via_proxy(spec, host, port)
-        {
-            return Ok(sock);
-        }
+    let trimmed = account_proxy.trim();
+    if !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("none")
+        && !trimmed.eq_ignore_ascii_case("direct")
+    {
+        let spec = parse_proxy_url(trimmed)
+            .ok_or_else(|| anyhow!("账号代理配置无效：{trimmed}"))?;
+        return connect_via_proxy(&spec, host, port);
+    }
+
+    // Explicit direct mode when account_proxy is empty: never proxy domestic hosts.
+    if is_domestic_mail_host(host) {
         return connect_direct(host, port);
     }
 
+    // For legacy accounts without `proxy` field set yet: keep direct first; if overseas host
+    // fails direct and local `aginx-proxy` is listening, do not break backwards compatibility.
     match connect_direct(host, port) {
         Ok(sock) => Ok(sock),
         Err(direct_err) => {
-            if !is_domestic_mail_host(host)
-                && let Some(ref spec) = proxy
-                && let Ok(sock) = connect_via_proxy(spec, host, port)
+            if is_overseas_mail_host(host)
+                && let Some(spec) = configured_proxy()
+                && let Ok(sock) = connect_via_proxy(&spec, host, port)
             {
                 return Ok(sock);
             }
@@ -302,7 +332,15 @@ pub fn upgrade_tls(sock: TcpStream, host: &str) -> Result<StreamOwned<ClientConn
 }
 
 pub fn connect_tls(host: &str, port: u16) -> Result<StreamOwned<ClientConnection, TcpStream>> {
-    let sock = connect_tcp(host, port)?;
+    connect_tls_with_proxy(host, port, "")
+}
+
+pub fn connect_tls_with_proxy(
+    host: &str,
+    port: u16,
+    account_proxy: &str,
+) -> Result<StreamOwned<ClientConnection, TcpStream>> {
+    let sock = connect_tcp_with_proxy(host, port, account_proxy)?;
     upgrade_tls(sock, host)
 }
 
@@ -345,6 +383,13 @@ mod tests {
             Some(ProxySpec::HttpConnect("127.0.0.1".into(), 8118))
         );
         assert_eq!(parse_proxy_url("direct"), None);
+        assert_eq!(validate_proxy_url("direct").unwrap(), "");
+        assert_eq!(
+            validate_proxy_url("socks5h://127.0.0.1:8800").unwrap(),
+            "socks5h://127.0.0.1:8800"
+        );
+        assert!(validate_proxy_url("ftp://127.0.0.1:8800").is_err());
+        assert!(validate_proxy_url("not-a-proxy").is_err());
 
         // Positive SOCKS5h handshake
         let mut s = MockStream {

@@ -7,7 +7,9 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use aginx_mail::providers::SendPolicy;
-use aginx_mail::store::{list_accounts, list_drafts, remove_account, update_send_policy};
+use aginx_mail::store::{
+    list_accounts, list_drafts, remove_account, update_proxy, update_send_policy,
+};
 use aginx_mail::{
     approve_draft, authorize_account, list_inbox, overview_json, read_email, reject_draft,
     search_inbox, send_email_full, verify_existing_account, AuthRequest,
@@ -46,6 +48,9 @@ enum Cmd {
         smtp_port: u16,
         #[arg(long, default_value_t = false)]
         smtp_starttls: bool,
+        /// 账号级代理（如 socks5h://127.0.0.1:8800 或 direct；留空按服务商预设）
+        #[arg(long, default_value = "")]
+        proxy: String,
         /// 从 stdin 读取 16 位授权码（避免泄露到进程命令行）
         #[arg(long, default_value_t = false)]
         code_stdin: bool,
@@ -61,6 +66,11 @@ enum Cmd {
     Policy {
         account: String,
         policy: String,
+    },
+    /// 绑定或取消账号专属代理（socks5h://127.0.0.1:8800 | http://... | direct）
+    Proxy {
+        account: String,
+        proxy: String,
     },
     /// 吊销并移除本机邮箱授权与凭证
     Remove {
@@ -146,6 +156,7 @@ fn run() -> Result<serde_json::Value> {
             smtp_host,
             smtp_port,
             smtp_starttls,
+            proxy,
             code_stdin,
             skip_verify,
         } => {
@@ -174,6 +185,7 @@ fn run() -> Result<serde_json::Value> {
                     smtp_host,
                     smtp_port,
                     smtp_starttls,
+                    proxy,
                     send_policy,
                     skip_verify,
                 },
@@ -185,6 +197,9 @@ fn run() -> Result<serde_json::Value> {
             let p = SendPolicy::parse(&policy)
                 .ok_or_else(|| anyhow::anyhow!("未知权限档位：{policy}"))?;
             Ok(serde_json::to_value(update_send_policy(&home, &account, p)?)?)
+        }
+        Cmd::Proxy { account, proxy } => {
+            Ok(serde_json::to_value(update_proxy(&home, &account, &proxy)?)?)
         }
         Cmd::Remove { account } => Ok(serde_json::to_value(remove_account(&home, &account)?)?),
         Cmd::Inbox {

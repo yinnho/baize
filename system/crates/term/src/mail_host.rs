@@ -7,7 +7,7 @@ use std::path::Path;
 
 use aginx_mail::providers::SendPolicy;
 use aginx_mail::store::{
-    list_drafts, parse_mail_auth_qr, remove_account, update_send_policy, MailAccount,
+    list_drafts, parse_mail_auth_qr, remove_account, update_proxy, update_send_policy, MailAccount,
 };
 use aginx_mail::{
     approve_draft, authorize_account, list_inbox, overview_json, read_email, reject_draft,
@@ -58,6 +58,7 @@ pub fn mail_auth(home: &Path, params: &Value) -> Result<Value, String> {
             .get("smtp_starttls")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        proxy: pstr("proxy"),
         send_policy,
         skip_verify: params
             .get("skip_verify")
@@ -84,6 +85,7 @@ pub fn mail_auth_from_qr(home: &Path, qr_payload: &str) -> Result<MailAccount, S
             smtp_host: String::new(),
             smtp_port: 0,
             smtp_starttls: false,
+            proxy: String::new(),
             send_policy: SendPolicy::Confirm,
             skip_verify: false,
         },
@@ -100,6 +102,11 @@ pub fn mail_verify(home: &Path, account: &str) -> Result<Value, String> {
 pub fn mail_set_policy(home: &Path, account: &str, policy: &str) -> Result<Value, String> {
     let p = SendPolicy::parse(policy).ok_or_else(|| format!("无效权限档位：{policy}"))?;
     let acc = update_send_policy(home, account, p).map_err(|e| e.to_string())?;
+    serde_json::to_value(acc).map_err(|e| e.to_string())
+}
+
+pub fn mail_set_proxy(home: &Path, account: &str, proxy: &str) -> Result<Value, String> {
+    let acc = update_proxy(home, account, proxy).map_err(|e| e.to_string())?;
     serde_json::to_value(acc).map_err(|e| e.to_string())
 }
 

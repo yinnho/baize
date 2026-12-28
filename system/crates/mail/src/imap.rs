@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 
 use crate::mime::{decode_rfc2047, parse_raw_mail, split_headers_body, ParsedMail};
-use crate::tls::connect_tls;
+use crate::tls::connect_tls_with_proxy;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MailHeader {
@@ -223,8 +223,15 @@ fn extract_uid(fetch_line: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-pub fn verify_imap(host: &str, port: u16, email: &str, auth_code: &str) -> Result<usize> {
-    let stream = connect_tls(host, port).with_context(|| format!("连接 IMAP {host}:{port} 失败"))?;
+pub fn verify_imap(
+    host: &str,
+    port: u16,
+    proxy: &str,
+    email: &str,
+    auth_code: &str,
+) -> Result<usize> {
+    let stream = connect_tls_with_proxy(host, port, proxy)
+        .with_context(|| format!("连接 IMAP {host}:{port} 失败"))?;
     let mut client = ImapClient::new(stream)?;
     client.login(email, auth_code)?;
     client.select_folder("INBOX")?;
@@ -236,12 +243,14 @@ pub fn verify_imap(host: &str, port: u16, email: &str, auth_code: &str) -> Resul
 pub fn fetch_inbox_headers(
     host: &str,
     port: u16,
+    proxy: &str,
     email: &str,
     auth_code: &str,
     folder: &str,
     limit: usize,
 ) -> Result<(usize, Vec<MailHeader>)> {
-    let stream = connect_tls(host, port).with_context(|| format!("连接 IMAP {host}:{port} 失败"))?;
+    let stream = connect_tls_with_proxy(host, port, proxy)
+        .with_context(|| format!("连接 IMAP {host}:{port} 失败"))?;
     let mut client = ImapClient::new(stream)?;
     client.login(email, auth_code)?;
     client.select_folder(folder)?;
@@ -260,9 +269,11 @@ pub fn fetch_inbox_headers(
 
 /// UTF-8 safe inbox search over the most recent `scan_limit` messages (works identically on
 /// QQ Mail, 163, Gmail, and servers without RFC 6855 UTF-8 SEARCH support).
+#[allow(clippy::too_many_arguments)]
 pub fn search_inbox_headers(
     host: &str,
     port: u16,
+    proxy: &str,
     email: &str,
     auth_code: &str,
     folder: &str,
@@ -270,7 +281,7 @@ pub fn search_inbox_headers(
     limit: usize,
 ) -> Result<Vec<MailHeader>> {
     let q = query.trim().to_ascii_lowercase();
-    let (_, recent) = fetch_inbox_headers(host, port, email, auth_code, folder, 80)?;
+    let (_, recent) = fetch_inbox_headers(host, port, proxy, email, auth_code, folder, 80)?;
     if q.is_empty() {
         return Ok(recent.into_iter().take(limit.clamp(1, 50)).collect());
     }
@@ -289,12 +300,14 @@ pub fn search_inbox_headers(
 pub fn read_imap_message(
     host: &str,
     port: u16,
+    proxy: &str,
     email: &str,
     auth_code: &str,
     folder: &str,
     uid: u32,
 ) -> Result<ParsedMail> {
-    let stream = connect_tls(host, port).with_context(|| format!("连接 IMAP {host}:{port} 失败"))?;
+    let stream = connect_tls_with_proxy(host, port, proxy)
+        .with_context(|| format!("连接 IMAP {host}:{port} 失败"))?;
     let mut client = ImapClient::new(stream)?;
     client.login(email, auth_code)?;
     client.select_folder(folder)?;

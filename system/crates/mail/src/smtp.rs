@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 
 use crate::mime::{build_rfc5322_message_full, OutboundAttachment};
-use crate::tls::{connect_tcp, connect_tls, upgrade_tls};
+use crate::tls::{connect_tcp_with_proxy, connect_tls_with_proxy, upgrade_tls};
 
 struct SmtpSession<S: Read + Write> {
     reader: BufReader<S>,
@@ -144,6 +144,7 @@ fn with_smtp<F, R>(
     host: &str,
     port: u16,
     starttls: bool,
+    proxy: &str,
     email: &str,
     auth_code: &str,
     f: F,
@@ -152,14 +153,16 @@ where
     F: FnOnce(&mut SmtpSession<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>) -> Result<R>,
 {
     let tls_stream = if starttls {
-        let tcp = connect_tcp(host, port).with_context(|| format!("连接 SMTP {host}:{port} 失败"))?;
+        let tcp = connect_tcp_with_proxy(host, port, proxy)
+            .with_context(|| format!("连接 SMTP {host}:{port} 失败"))?;
         let mut plain = SmtpSession::new(tcp)?;
         plain.ehlo()?;
         plain.cmd("STARTTLS", &[220])?;
         let raw_tcp = plain.reader.into_inner();
         upgrade_tls(raw_tcp, host)?
     } else {
-        connect_tls(host, port).with_context(|| format!("连接 SMTP {host}:{port} 失败"))?
+        connect_tls_with_proxy(host, port, proxy)
+            .with_context(|| format!("连接 SMTP {host}:{port} 失败"))?
     };
 
     let mut session = if starttls {
@@ -180,10 +183,11 @@ pub fn verify_smtp(
     host: &str,
     port: u16,
     starttls: bool,
+    proxy: &str,
     email: &str,
     auth_code: &str,
 ) -> Result<()> {
-    with_smtp(host, port, starttls, email, auth_code, |_| Ok(()))
+    with_smtp(host, port, starttls, proxy, email, auth_code, |_| Ok(()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,6 +195,7 @@ pub fn send_smtp(
     host: &str,
     port: u16,
     starttls: bool,
+    proxy: &str,
     from_email: &str,
     auth_code: &str,
     to: &str,
@@ -202,6 +207,7 @@ pub fn send_smtp(
         host,
         port,
         starttls,
+        proxy,
         from_email,
         auth_code,
         to,
@@ -218,6 +224,7 @@ pub fn send_smtp_with_options(
     host: &str,
     port: u16,
     starttls: bool,
+    proxy: &str,
     from_email: &str,
     auth_code: &str,
     to: &str,
@@ -241,7 +248,7 @@ pub fn send_smtp_with_options(
         in_reply_to,
         attachments,
     );
-    with_smtp(host, port, starttls, from_email, auth_code, |s| {
+    with_smtp(host, port, starttls, proxy, from_email, auth_code, |s| {
         s.send_message(from_email, &to_list, &cc_list, &raw)
     })
 }
