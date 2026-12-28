@@ -253,13 +253,14 @@ impl DitingHost {
                     let sock = phone_shell
                         .map(|ps| ps.socket_path.clone())
                         .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
+                    let conv_key = format!("phone-app:{}", call.session);
                     self.spawn_async_reply(&call, move || {
                         send_agent_prompt(
                             &sock,
-                            "baize",
-                            "phone-app",
+                            "system",
+                            &conv_key,
                             &prompt,
-                            Duration::from_secs(120),
+                            Duration::from_secs(180),
                             |_| {},
                         )
                         .map(|reply| json!({ "reply": reply.reply }))
