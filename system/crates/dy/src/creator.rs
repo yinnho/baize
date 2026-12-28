@@ -155,18 +155,40 @@ fn diting_navigate(sid: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
+fn prune_orphan_creator_sessions(keep_sid: &str) {
+    let Ok(raw) = diting_get_text("/sessions", "列举本机谛听会话") else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(arr) = v.get("sessions").and_then(|x| x.as_array()) else {
+        return;
+    };
+    for s in arr {
+        let sid = s.get("session_id").and_then(|x| x.as_str()).unwrap_or("");
+        let url = s.get("url").and_then(|x| x.as_str()).unwrap_or("");
+        if !sid.is_empty() && sid != keep_sid && url.contains("creator.douyin.com") {
+            let _ = diting_post(&format!("/session/{sid}/close"), &json!({}), "清理孤儿创作者会话");
+        }
+    }
+}
+
 fn ensure_diting_session(home: &Path, force_new: bool, initial_url: &str) -> Result<String> {
     let mut st = load_creator_state(home);
-    if !force_new && !st.diting_session_id.trim().is_empty() {
-        let sid = st.diting_session_id.trim().to_string();
-        if let Ok(cur_url) = diting_eval_str(&sid, "location.href", 4000)
+    let old_sid = st.diting_session_id.trim().to_string();
+    if !force_new && !old_sid.is_empty() {
+        if let Ok(cur_url) = diting_eval_str(&old_sid, "location.href", 4000)
             && cur_url.contains("creator.douyin.com")
         {
-            return Ok(sid);
+            prune_orphan_creator_sessions(&old_sid);
+            return Ok(old_sid);
         }
-        // Session dead or left origin — close silently if still present
-        let _ = diting_post(&format!("/session/{sid}/close"), &json!({}), "关闭旧会话");
     }
+    if !old_sid.is_empty() {
+        let _ = diting_post(&format!("/session/{old_sid}/close"), &json!({}), "关闭旧会话");
+    }
+    prune_orphan_creator_sessions("");
 
     let created = diting_post(
         "/session/create",
@@ -1266,6 +1288,99 @@ pub fn draft_comment_reply(
     Ok(out)
 }
 
+fn reload_comment_page(sid: &str) {
+    let _ = diting_navigate(sid, "https://creator.douyin.com/creator-micro/interactive/comment");
+    let _ = diting_post(
+        &format!("/session/{sid}/wait"),
+        &json!({
+            "predicate": "document.querySelectorAll('[class*=comment-item-]').length > 0",
+            "timeout_ms": 9000
+        }),
+        "等待创作者评论列表加载",
+    );
+    thread::sleep(Duration::from_millis(800));
+}
+
+fn try_send_comment_in_dom(sid: &str, payload_js: &str) -> Result<Value> {
+    diting_eval_json(
+        sid,
+        &format!(
+            r#"(async function(){{
+              const p = {payload_js};
+              const snippet = p.comment_text.replace(/\[[^\]]+\]/g, "").trim().slice(0, 18);
+              const fullClean = p.comment_text.trim().slice(0, 24);
+              window.scrollTo(0, 0);
+              await new Promise(r => setTimeout(r, 250));
+              let best = null;
+              for (let i = 0; i < 6; i++) {{
+                const cards = Array.from(document.querySelectorAll("[class*=comment-item-]"));
+                best = cards.find(c => {{
+                  const t = c.innerText || "";
+                  return (!p.user_name || t.includes(p.user_name)) && ((snippet && t.includes(snippet)) || (fullClean && t.includes(fullClean)));
+                }}) || (snippet ? cards.find(c => (c.innerText || "").includes(snippet)) : null);
+                if (best) break;
+                window.scrollBy(0, 600);
+                await new Promise(r => setTimeout(r, 650));
+              }}
+              if (!best) return JSON.stringify({{ok: false, not_found: true, err: "未在创作者评论页定位到目标评论"}});
+              best.scrollIntoView({{block: "center"}});
+              await new Promise(r => setTimeout(r, 250));
+              const rbtn = Array.from(best.querySelectorAll("button")).find(b => (b.innerText || "").trim() === "回复");
+              if (!rbtn) return JSON.stringify({{ok: false, err: "未找到该评论的「回复」按钮"}});
+              rbtn.click();
+              await new Promise(r => setTimeout(r, 700));
+
+              const bestRc = best.getBoundingClientRect();
+              const findEditor = (root) => Array.from(root.querySelectorAll("[class*=editable-input-], [contenteditable='true']"))
+                .map(el => ({{el, rc: el.getBoundingClientRect()}}))
+                .filter(x => x.rc.width > 100 && x.rc.height > 12);
+              let eds = findEditor(best);
+              if (!eds.length) {{
+                eds = findEditor(document)
+                  .filter(x => x.rc.y > 180)
+                  .sort((a, b) => Math.abs(a.rc.top - bestRc.bottom) - Math.abs(b.rc.top - bestRc.bottom));
+              }}
+              if (!eds.length) return JSON.stringify({{ok: false, err: "点击回复后未找到内联输入框"}});
+              const ed = eds[0].el;
+              const edRc = ed.getBoundingClientRect();
+              ed.focus();
+              document.execCommand("selectAll", false, null);
+              const inserted = document.execCommand("insertText", false, p.reply_text);
+              if (!inserted || !(ed.innerText || "").includes(p.reply_text.slice(0, 8))) {{
+                ed.textContent = p.reply_text;
+                ed.dispatchEvent(new InputEvent("input", {{bubbles: true, data: p.reply_text, inputType: "insertText"}}));
+              }}
+              await new Promise(r => setTimeout(r, 500));
+
+              const findSend = (root) => Array.from(root.querySelectorAll("button"))
+                .filter(b => (b.innerText || "").trim() === "发送")
+                .map(b => ({{b, rc: b.getBoundingClientRect()}}))
+                .filter(x => x.rc.width > 20 && x.rc.height > 12);
+              let sbtns = findSend(best);
+              if (!sbtns.length) {{
+                sbtns = findSend(document)
+                  .filter(x => Math.abs(x.rc.top - edRc.top) < 280)
+                  .sort((a, b) => Math.abs(a.rc.top - edRc.top) - Math.abs(b.rc.top - edRc.top));
+              }}
+              if (!sbtns.length) return JSON.stringify({{ok: false, err: "未找到内联「发送」按钮"}});
+              const sb = sbtns[0].b;
+              if (sb.disabled) return JSON.stringify({{ok: false, err: "「发送」按钮仍为禁用态（输入框未触发变更）"}});
+              sb.click();
+              await new Promise(r => setTimeout(r, 2600));
+              const vis = (document.body.innerText || "").includes(p.reply_text.slice(0, 12));
+              const toastEl = Array.from(document.querySelectorAll("[class*=semi-toast], [class*=toast], [role='alert']"))
+                .map(e => (e.innerText || "").trim())
+                .find(t => t && /频繁|失败|限制|敏感|异常|错误|重试|禁言|审核/.test(t));
+              if (!vis && toastEl) {{
+                return JSON.stringify({{ok: false, err: "抖音提示：" + toastEl.slice(0, 80)}});
+              }}
+              return JSON.stringify({{ok: true, visible: vis}});
+            }})()"#
+        ),
+        25_000,
+    )
+}
+
 /// Human-approved execution ONLY (never exposed to `aginx-agent`!): drives Douyin's own inline
 /// `回复` → editor → `发送` flow directly inside Pixel 5's local `diting` session.
 pub fn approve_and_send_comment(
@@ -1293,9 +1408,10 @@ pub fn approve_and_send_comment(
 
     let sid = require_logged_in_session(home)?;
     let cur_url = diting_eval_str(&sid, "location.href", 4000).unwrap_or_default();
+    let mut freshly_loaded = false;
     if !cur_url.contains("/creator-micro/interactive/comment") {
-        let _ = diting_navigate(&sid, "https://creator.douyin.com/creator-micro/interactive/comment");
-        thread::sleep(Duration::from_millis(2800));
+        reload_comment_page(&sid);
+        freshly_loaded = true;
     }
 
     let payload_js = serde_json::to_string(&json!({
@@ -1304,60 +1420,12 @@ pub fn approve_and_send_comment(
         "reply_text": reply_text,
     }))?;
 
-    let step_res = diting_eval_json(
-        &sid,
-        &format!(
-            r#"(async function(){{
-              const p = {payload_js};
-              const snippet = p.comment_text.replace(/\[[^\]]+\]/g, "").trim().slice(0, 18);
-              const fullClean = p.comment_text.trim().slice(0, 24);
-              let best = null;
-              for (let i = 0; i < 4; i++) {{
-                const cards = Array.from(document.querySelectorAll("[class*=comment-item-]"));
-                best = cards.find(c => {{
-                  const t = c.innerText || "";
-                  return (!p.user_name || t.includes(p.user_name)) && ((snippet && t.includes(snippet)) || (fullClean && t.includes(fullClean)));
-                }}) || (snippet ? cards.find(c => (c.innerText || "").includes(snippet)) : null);
-                if (best) break;
-                window.scrollBy(0, 650);
-                await new Promise(r => setTimeout(r, 700));
-              }}
-              if (!best) return JSON.stringify({{ok: false, err: "未在创作者评论页定位到目标评论"}});
-              best.scrollIntoView({{block: "center"}});
-              const rbtn = Array.from(best.querySelectorAll("button")).find(b => (b.innerText || "").trim() === "回复");
-              if (!rbtn) return JSON.stringify({{ok: false, err: "未找到该评论的「回复」按钮"}});
-              rbtn.click();
-              await new Promise(r => setTimeout(r, 700));
-
-              const eds = Array.from(document.querySelectorAll("[class*=editable-input-], [contenteditable='true']"))
-                .map(el => ({{el, rc: el.getBoundingClientRect()}}))
-                .filter(x => x.rc.width > 100 && x.rc.y > 410);
-              if (!eds.length) return JSON.stringify({{ok: false, err: "点击回复后未找到内联输入框"}});
-              const ed = eds[eds.length - 1].el;
-              ed.focus();
-              document.execCommand("selectAll", false, null);
-              const inserted = document.execCommand("insertText", false, p.reply_text);
-              if (!inserted || !(ed.innerText || "").includes(p.reply_text.slice(0, 8))) {{
-                ed.textContent = p.reply_text;
-                ed.dispatchEvent(new InputEvent("input", {{bubbles: true, data: p.reply_text, inputType: "insertText"}}));
-              }}
-              await new Promise(r => setTimeout(r, 500));
-
-              const sbtns = Array.from(document.querySelectorAll("button"))
-                .filter(b => (b.innerText || "").trim() === "发送")
-                .map(b => ({{b, rc: b.getBoundingClientRect()}}))
-                .filter(x => x.rc.y > 430 && x.rc.width > 20);
-              if (!sbtns.length) return JSON.stringify({{ok: false, err: "未找到内联「发送」按钮"}});
-              const sb = sbtns[sbtns.length - 1].b;
-              if (sb.disabled) return JSON.stringify({{ok: false, err: "「发送」按钮仍为禁用态（输入框未触发变更）"}});
-              sb.click();
-              await new Promise(r => setTimeout(r, 2500));
-              const vis = (document.body.innerText || "").includes(p.reply_text.slice(0, 14));
-              return JSON.stringify({{ok: true, visible: vis}});
-            }})()"#
-        ),
-        25_000,
-    )?;
+    let mut step_res = try_send_comment_in_dom(&sid, &payload_js)?;
+    if step_res.get("not_found").and_then(|x| x.as_bool()) == Some(true) && !freshly_loaded {
+        // Stale DOM (e.g. brand-new comment pulled via JSON API after page first loaded) — reload & retry once!
+        reload_comment_page(&sid);
+        step_res = try_send_comment_in_dom(&sid, &payload_js)?;
+    }
 
     if step_res.get("ok").and_then(|x| x.as_bool()) != Some(true) {
         let err = step_res

@@ -95,48 +95,54 @@ pub fn dy_radar_scan(home: &Path, topic: &str) -> Result<Value, String> {
     serde_json::to_value(rep).map_err(|e| e.to_string())
 }
 
+fn log_dy_err(op: &str, err: impl std::fmt::Display) -> String {
+    let msg = err.to_string();
+    eprintln!("aginx-term: dy_host {op} failed: {msg}");
+    msg
+}
+
 pub fn dy_creator_status(home: &Path) -> Result<Value, String> {
-    let st = creator_status(home).map_err(|e| e.to_string())?;
-    serde_json::to_value(st).map_err(|e| e.to_string())
+    let st = creator_status(home).map_err(|e| log_dy_err("creator_status", e))?;
+    serde_json::to_value(st).map_err(|e| log_dy_err("creator_status_ser", e))
 }
 
 pub fn dy_creator_qr(home: &Path, force: bool) -> Result<Value, String> {
-    creator_qr(home, force).map_err(|e| e.to_string())
+    creator_qr(home, force).map_err(|e| log_dy_err("creator_qr", e))
 }
 
 pub fn dy_creator_poll(home: &Path) -> Result<Value, String> {
-    creator_poll(home).map_err(|e| e.to_string())
+    creator_poll(home).map_err(|e| log_dy_err("creator_poll", e))
 }
 
 pub fn dy_creator_2fa_sms(home: &Path) -> Result<Value, String> {
-    creator_2fa_sms(home).map_err(|e| e.to_string())
+    creator_2fa_sms(home).map_err(|e| log_dy_err("creator_2fa_sms", e))
 }
 
 pub fn dy_creator_2fa_verify(home: &Path, code: &str) -> Result<Value, String> {
-    creator_2fa_verify(home, code).map_err(|e| e.to_string())
+    creator_2fa_verify(home, code).map_err(|e| log_dy_err("creator_2fa_verify", e))
 }
 
 pub fn dy_creator_logout(home: &Path) -> Result<Value, String> {
-    let st = creator_logout(home).map_err(|e| e.to_string())?;
-    serde_json::to_value(st).map_err(|e| e.to_string())
+    let st = creator_logout(home).map_err(|e| log_dy_err("creator_logout", e))?;
+    serde_json::to_value(st).map_err(|e| log_dy_err("creator_logout_ser", e))
 }
 
 pub fn dy_creator_persona(home: &Path, persona: &str) -> Result<Value, String> {
-    let st = creator_set_persona(home, persona).map_err(|e| e.to_string())?;
-    serde_json::to_value(st).map_err(|e| e.to_string())
+    let st = creator_set_persona(home, persona).map_err(|e| log_dy_err("creator_persona", e))?;
+    serde_json::to_value(st).map_err(|e| log_dy_err("creator_persona_ser", e))
 }
 
 pub fn dy_creator_brand_kb(home: &Path, kb: &str) -> Result<Value, String> {
-    let st = creator_set_brand_kb(home, kb).map_err(|e| e.to_string())?;
-    serde_json::to_value(st).map_err(|e| e.to_string())
+    let st = creator_set_brand_kb(home, kb).map_err(|e| log_dy_err("creator_brand_kb", e))?;
+    serde_json::to_value(st).map_err(|e| log_dy_err("creator_brand_kb_ser", e))
 }
 
 pub fn dy_creator_videos(home: &Path, count: usize) -> Result<Value, String> {
-    creator_videos(home, count).map_err(|e| e.to_string())
+    creator_videos(home, count).map_err(|e| log_dy_err("creator_videos", e))
 }
 
 pub fn dy_comments_sync(home: &Path, item_id: &str, count: usize) -> Result<Value, String> {
-    sync_comments(home, item_id, count).map_err(|e| e.to_string())
+    sync_comments(home, item_id, count).map_err(|e| log_dy_err("comments_sync", e))
 }
 
 pub fn dy_comment_draft(
@@ -145,8 +151,9 @@ pub fn dy_comment_draft(
     reply: &str,
     category: &str,
 ) -> Result<Value, String> {
-    let item = draft_comment_reply(home, comment_id, reply, category).map_err(|e| e.to_string())?;
-    serde_json::to_value(item).map_err(|e| e.to_string())
+    let item = draft_comment_reply(home, comment_id, reply, category)
+        .map_err(|e| log_dy_err("comment_draft", e))?;
+    serde_json::to_value(item).map_err(|e| log_dy_err("comment_draft_ser", e))
 }
 
 pub fn dy_comment_send(
@@ -159,13 +166,15 @@ pub fn dy_comment_send(
     } else {
         Some(reply.trim())
     };
-    let item = approve_and_send_comment(home, comment_id, ov).map_err(|e| e.to_string())?;
-    serde_json::to_value(item).map_err(|e| e.to_string())
+    let item = approve_and_send_comment(home, comment_id, ov)
+        .map_err(|e| log_dy_err("comment_send", e))?;
+    eprintln!("aginx-term: dy_host comment_send ok cid={comment_id}");
+    serde_json::to_value(item).map_err(|e| log_dy_err("comment_send_ser", e))
 }
 
 pub fn dy_comment_ignore(home: &Path, comment_id: &str) -> Result<Value, String> {
-    let item = ignore_comment(home, comment_id).map_err(|e| e.to_string())?;
-    serde_json::to_value(item).map_err(|e| e.to_string())
+    let item = ignore_comment(home, comment_id).map_err(|e| log_dy_err("comment_ignore", e))?;
+    serde_json::to_value(item).map_err(|e| log_dy_err("comment_ignore_ser", e))
 }
 
 pub fn dy_publish_prepare(
@@ -177,8 +186,8 @@ pub fn dy_publish_prepare(
     mode: &str,
 ) -> Result<Value, String> {
     let task = prepare_publish_task(home, video_path, title, description, hashtags, mode)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_value(task).map_err(|e| e.to_string())
+        .map_err(|e| log_dy_err("publish_prepare", e))?;
+    serde_json::to_value(task).map_err(|e| log_dy_err("publish_prepare_ser", e))
 }
 
 pub fn dy_publish_update(
@@ -190,8 +199,8 @@ pub fn dy_publish_update(
     mode: Option<&str>,
 ) -> Result<Value, String> {
     let task = update_publish_task(home, id, title, description, hashtags, mode)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_value(task).map_err(|e| e.to_string())
+        .map_err(|e| log_dy_err("publish_update", e))?;
+    serde_json::to_value(task).map_err(|e| log_dy_err("publish_update_ser", e))
 }
 
 pub fn dy_publish_submit(home: &Path, id: &str, mode: &str) -> Result<Value, String> {
@@ -200,8 +209,9 @@ pub fn dy_publish_submit(home: &Path, id: &str, mode: &str) -> Result<Value, Str
     } else {
         Some(mode.trim())
     };
-    let task = submit_publish_task(home, id, ov).map_err(|e| e.to_string())?;
-    serde_json::to_value(task).map_err(|e| e.to_string())
+    let task = submit_publish_task(home, id, ov).map_err(|e| log_dy_err("publish_submit", e))?;
+    eprintln!("aginx-term: dy_host publish_submit ok id={id} mode={}", task.mode);
+    serde_json::to_value(task).map_err(|e| log_dy_err("publish_submit_ser", e))
 }
 
 pub fn dy_publish_cancel(home: &Path, id: &str) -> Result<Value, String> {
