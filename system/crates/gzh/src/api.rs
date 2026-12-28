@@ -222,9 +222,17 @@ pub fn format_wechat_err(api: &str, code: i64, msg: &str) -> String {
         }
         40013 => format!("公众号 AppID 无效 (40013)：请核对 mp.weixin.qq.com 基本配置中的 AppID ({msg})"),
         40125 => format!("公众号 AppSecret 无效 (40125)：请核对或重置 AppSecret ({msg})"),
-        48001 => format!(
-            "接口未授权 (48001)：未认证公众号不支持通过 API 直接发表（freepublish）；草稿已安全保存在微信后台草稿箱，请到 mp.weixin.qq.com 手动点「发表」。({msg})"
-        ),
+        48001 => {
+            if api.contains("freepublish") {
+                format!(
+                    "接口未授权 (48001)：未认证公众号不支持通过 API 直接发表（freepublish）；草稿已安全保存在微信后台草稿箱，请到 mp.weixin.qq.com 手动点「发表」。({msg})"
+                )
+            } else {
+                format!(
+                    "接口 {api} 未授权 (48001)：微信后台未向该公众号开放草稿箱/素材库 API 权限（常见原因：未完成微信认证或年审已过期，请登录 mp.weixin.qq.com「设置与开发→接口权限」查看）。({msg})"
+                )
+            }
+        }
         40001 => format!("access_token 已失效 (40001)：{msg}"),
         40007 => format!("素材 media_id 无效 (40007)：请确认封面或图片素材属于当前公众号 ({msg})"),
         45009 => format!("公众号今日 API 调用已达上限 (45009)：{msg}"),

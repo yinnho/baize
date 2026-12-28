@@ -51,6 +51,8 @@ pub struct VerifyReport {
     pub token_ok: bool,
     pub expires_in: u64,
     pub draft_count: usize,
+    pub draft_api_ok: bool,
+    pub draft_api_error: String,
 }
 
 #[derive(Debug, Clone)]
@@ -145,17 +147,22 @@ pub fn authorize_account(home: &Path, req: AuthRequest) -> Result<VerifyReport> 
         verified_at: if req.skip_verify { 0 } else { now },
     };
 
-    let (expires_in, draft_count) = if req.skip_verify {
-        (0, 0)
+    let (expires_in, draft_count, draft_api_ok, draft_api_error) = if req.skip_verify {
+        (0, 0, true, String::new())
     } else {
         let (_, exp) = fetch_stable_token(home, &acc, Some(&secret), true)?;
         save_account(home, &acc, Some(&secret))?;
-        let (cnt, _) = draft_batchget(home, &acc, 1).unwrap_or((0, Vec::new()));
+        let (cnt, api_ok, api_err) = match draft_batchget(home, &acc, 1) {
+            Ok((c, _)) => (c, true, String::new()),
+            Err(e) => (0, false, e.to_string()),
+        };
         return Ok(VerifyReport {
             account: acc,
             token_ok: true,
             expires_in: exp,
             draft_count: cnt,
+            draft_api_ok: api_ok,
+            draft_api_error: api_err,
         });
     };
 
@@ -165,13 +172,18 @@ pub fn authorize_account(home: &Path, req: AuthRequest) -> Result<VerifyReport> 
         token_ok: !req.skip_verify,
         expires_in,
         draft_count,
+        draft_api_ok,
+        draft_api_error,
     })
 }
 
 pub fn verify_account(home: &Path, selector: &str) -> Result<VerifyReport> {
     let mut acc = load_account(home, selector)?;
     let (_, exp) = fetch_stable_token(home, &acc, None, true)?;
-    let (cnt, _) = draft_batchget(home, &acc, 1).unwrap_or((0, Vec::new()));
+    let (cnt, api_ok, api_err) = match draft_batchget(home, &acc, 1) {
+        Ok((c, _)) => (c, true, String::new()),
+        Err(e) => (0, false, e.to_string()),
+    };
     acc.verified_at = baize_common::jianmu::now_unix_secs();
     save_account(home, &acc, None)?;
     Ok(VerifyReport {
@@ -179,6 +191,8 @@ pub fn verify_account(home: &Path, selector: &str) -> Result<VerifyReport> {
         token_ok: true,
         expires_in: exp,
         draft_count: cnt,
+        draft_api_ok: api_ok,
+        draft_api_error: api_err,
     })
 }
 

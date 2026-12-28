@@ -898,6 +898,11 @@
     var sw = e.target.closest("[data-switch-oa]");
     if (sw) {
       activeAccountId = sw.getAttribute("data-switch-oa");
+      draftItems = [];
+      draftTotal = 0;
+      publishedItems = [];
+      publishedTotal = 0;
+      listErr = "";
       loadActiveList();
       return;
     }
@@ -1024,7 +1029,11 @@
       }).then(function (rep) {
         bindBusy = false;
         if (rep && rep.account) activeAccountId = rep.account.id;
-        toast("公众号绑定成功（草稿箱 " + ((rep && rep.draft_count) || 0) + " 篇）");
+        if (rep && rep.draft_api_ok === false) {
+          toast("Token 已通，但微信未开放该号草稿箱权限（48001）");
+        } else {
+          toast("公众号绑定成功（草稿箱 " + ((rep && rep.draft_count) || 0) + " 篇）");
+        }
         setView("main");
         refreshOverview(true);
       }).catch(function (err) {
@@ -1057,6 +1066,11 @@
     var useEl = e.target.closest("[data-use-oa]");
     if (useEl) {
       activeAccountId = useEl.getAttribute("data-use-oa");
+      draftItems = [];
+      draftTotal = 0;
+      publishedItems = [];
+      publishedTotal = 0;
+      listErr = "";
       setView("main");
       loadActiveList();
       return;
@@ -1084,7 +1098,11 @@
       var vid = verEl.getAttribute("data-verify-oa");
       verEl.textContent = "校验中…";
       window.baize.gzhVerify(vid).then(function (rep) {
-        toast("校验通过（草稿箱 " + ((rep && rep.draft_count) || 0) + " 篇）");
+        if (rep && rep.draft_api_ok === false) {
+          toast("Token 已通，但微信未开放草稿箱权限（48001）");
+        } else {
+          toast("校验通过（草稿箱 " + ((rep && rep.draft_count) || 0) + " 篇）");
+        }
         refreshOverview(false);
       }).catch(function (err) {
         toast("校验失败：" + err);
