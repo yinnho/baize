@@ -8,9 +8,9 @@ use aginx_dy::api::search_videos;
 use aginx_dy::creator::{
     approve_and_send_comment, cancel_publish_task, creator_2fa_sms, creator_2fa_verify,
     creator_logout, creator_overview_json, creator_poll, creator_qr, creator_set_brand_kb,
-    creator_set_persona, creator_status, creator_videos, draft_comment_reply, ignore_comment,
-    load_comment_queue, load_creator_state, prepare_publish_task, submit_publish_task,
-    sync_comments, update_publish_task,
+    creator_set_persona, creator_status, creator_videos, draft_comment_reply, effective_brand_kb,
+    ignore_comment, load_comment_queue, load_creator_state, prepare_publish_task,
+    submit_publish_task, sync_comments, update_publish_task,
 };
 use aginx_dy::store::{list_cards, load_card, load_radar};
 use aginx_dy::{
@@ -268,7 +268,8 @@ fn run() -> Result<serde_json::Value> {
                     "douyin_id": creator.douyin_id,
                     "signature": creator.signature,
                     "reply_persona": creator.reply_persona,
-                    "brand_kb": creator.brand_kb,
+                    "brand_kb": effective_brand_kb(&home, &creator),
+                    "kb_source": "/home/knowledge/brand-*.md + /home/research/brand/",
                 },
                 "comments": items,
             }))

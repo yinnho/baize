@@ -293,6 +293,90 @@ impl Default for CreatorState {
     }
 }
 
+/// Dynamically assemble the living brand/product knowledge base from:
+/// 1. `/home/knowledge/brand-*.md` (canonical verified facts, updated by heartbeat/research)
+/// 2. `/home/research/brand/` (`notes.jsonl` written by `aginx-agent research` and any `.md` briefs)
+/// 3. Optional manual addendum in `/home/dy/creator.json` (`brand_kb`)
+/// Falls back to `default_brand_kb()` only if none of the above exist yet.
+pub fn effective_brand_kb(home: &Path, st: &CreatorState) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    // 1. Canonical knowledge files `/home/knowledge/brand-*.md`
+    let kdir = home.join("knowledge");
+    if let Ok(rd) = fs::read_dir(&kdir) {
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| n.starts_with("brand-") && n.ends_with(".md"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        for f in files.into_iter().take(4) {
+            if let Ok(raw) = fs::read_to_string(&f) {
+                // Strip YAML frontmatter if present
+                let body = if let Some(rest) = raw.strip_prefix("---") {
+                    rest.find("\n---")
+                        .map(|i| rest[i + 4..].trim())
+                        .unwrap_or(raw.trim())
+                } else {
+                    raw.trim()
+                };
+                if !body.is_empty() {
+                    sections.push(body.to_string());
+                }
+            }
+        }
+    }
+
+    // 2. Research outputs under `/home/research/brand/` (`brief.md` / `notes.jsonl`)
+    let rdir = home.join("research").join("brand");
+    for fname in ["brief.md", "latest.md"] {
+        let p = rdir.join(fname);
+        if let Ok(raw) = fs::read_to_string(&p)
+            && !raw.trim().is_empty()
+        {
+            sections.push(format!("【Research 最新进展】\n{}", raw.trim()));
+        }
+    }
+    let notes_path = rdir.join("notes.jsonl");
+    if let Ok(raw) = fs::read_to_string(&notes_path) {
+        let mut notes: Vec<String> = Vec::new();
+        for line in raw.lines().rev().take(5) {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                let q = v.get("question").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let s = v.get("summary").and_then(|x| x.as_str()).unwrap_or("").trim();
+                if !s.is_empty() {
+                    let clip: String = s.chars().take(360).collect();
+                    notes.push(format!("- {q}：{clip}"));
+                }
+            }
+        }
+        if !notes.is_empty() {
+            sections.push(format!("【Research 笔记】\n{}", notes.join("\n")));
+        }
+    }
+
+    // 3. Optional manual addendum in creator.json (only if non-empty and not redundant)
+    let custom = st.brand_kb.trim();
+    if sections.is_empty() {
+        return if custom.is_empty() {
+            default_brand_kb()
+        } else {
+            custom.to_string()
+        };
+    }
+    if !custom.is_empty() && custom != default_brand_kb().trim() {
+        sections.push(format!("【主理人补充口径】\n{custom}"));
+    }
+
+    let joined = sections.join("\n\n");
+    joined.chars().take(3600).collect()
+}
+
 pub fn load_creator_state(home: &Path) -> CreatorState {
     fs::read_to_string(creator_state_path(home))
         .ok()
@@ -802,7 +886,8 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
             "douyin_id": st.douyin_id,
             "signature": st.signature,
             "reply_persona": st.reply_persona,
-            "brand_kb": st.brand_kb,
+            "brand_kb": effective_brand_kb(home, &st),
+            "kb_source": "/home/knowledge/brand-*.md + /home/research/brand/",
         },
         "comments": sorted,
     }))
@@ -866,12 +951,16 @@ pub fn approve_and_send_comment(
         bail!("回复正文不能超过 300 字");
     }
     let item_id = queue[idx].item_id.clone();
+    let user_name = queue[idx].user_name.clone();
+    let comment_text = queue[idx].text.clone();
     let _resp = bridge_post(
         "/comments/reply",
         &json!({
             "item_id": item_id,
             "comment_id": cid,
             "text": reply_text,
+            "user_name": user_name,
+            "comment_text": comment_text,
         }),
         "发送抖音评论回复",
     )?;
@@ -1078,7 +1167,8 @@ pub fn cancel_publish_task(home: &Path, id: &str) -> Result<()> {
 }
 
 pub fn creator_overview_json(home: &Path) -> Value {
-    let state = load_creator_state(home);
+    let mut state = load_creator_state(home);
+    state.brand_kb = effective_brand_kb(home, &state);
     let comments = load_comment_queue(home);
     let pending_comments = comments
         .iter()
@@ -1165,6 +1255,24 @@ mod tests {
 
         // 3. Base64 round-trip sanity
         assert_eq!(base64_encode(b"{\"mode\":\"draft\"}"), "eyJtb2RlIjoiZHJhZnQifQ==");
+
+        // 4. Dynamic brand KB reads /home/knowledge/brand-*.md + /home/research/brand/notes.jsonl
+        fs::create_dir_all(dir.join("knowledge")).unwrap();
+        fs::write(
+            dir.join("knowledge/brand-test.md"),
+            "---\nname: brand-test\ntype: fact\n---\n# 测试真源\nbaize 已全量开源。",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("research/brand")).unwrap();
+        fs::write(
+            dir.join("research/brand/notes.jsonl"),
+            "{\"id\":\"r1\",\"ts\":\"2026-12-28T00:00:00Z\",\"topic\":\"brand\",\"question\":\"diting 0.22.0 新特性\",\"summary\":\"Metal GPU 硬件加速局部重绘提速一倍（10ms）。\",\"citations\":[],\"model\":\"fast\"}\n",
+        )
+        .unwrap();
+        let st = load_creator_state(&dir);
+        let kb = effective_brand_kb(&dir, &st);
+        assert!(kb.contains("baize 已全量开源"));
+        assert!(kb.contains("Metal GPU 硬件加速"));
 
         let _ = fs::remove_dir_all(&dir);
     }

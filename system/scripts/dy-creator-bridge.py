@@ -986,7 +986,7 @@ class CreatorBrowser:
                 "account": self.cached_account,
             }
 
-    def reply_comment(self, item_id: str, comment_id: str, text: str):
+    def reply_comment(self, item_id: str, comment_id: str, text: str, user_name: str = "", comment_text: str = ""):
         text = (text or "").strip()
         if not comment_id or not text:
             raise ValueError("缺少 comment_id 或回复内容")
@@ -995,55 +995,161 @@ class CreatorBrowser:
         with self.lock:
             cdp = self._ensure_cdp()
             self._require_logged_in(cdp)
-            cur_url = cdp.eval_js("location.href") or ""
-            if "/creator-micro/interactive/comment" not in cur_url:
-                self._navigate(cdp, "https://creator.douyin.com/creator-micro/interactive/comment", 4.0)
+            cdp.events.clear()
+            cdp.send("Network.enable")
+            self._navigate(cdp, "https://creator.douyin.com/creator-micro/interactive/comment", 4.5)
+            cdp.drain_events(1.5)
 
-            # Call same-origin authenticated creator reply API inside logged-in page context
-            payload_js = json.dumps({"item_id": item_id, "comment_id": comment_id, "text": text})
-            res_raw = cdp.eval_js(
-                f"""(async function(){{
-                  const p = {payload_js};
-                  const form = new URLSearchParams();
-                  if (p.item_id) form.set("item_id", p.item_id);
-                  form.set("comment_id", p.comment_id);
-                  form.set("text", p.text);
-                  const candidates = [
-                    {{url: "/aweme/v1/creator/comment/reply/", mode: "form"}},
-                    {{url: "/web/api/media/comment/reply/", mode: "form"}},
-                    {{url: "/aweme/v1/creator/comment/reply/", mode: "json"}}
-                  ];
-                  const errs = [];
-                  for (const c of candidates) {{
-                    try {{
-                      const opts = {{
-                        method: "POST",
-                        credentials: "include",
-                        headers: c.mode === "json"
-                          ? {{"Content-Type": "application/json; charset=utf-8"}}
-                          : {{"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}},
-                        body: c.mode === "json" ? JSON.stringify(p) : form.toString()
-                      }};
-                      const r = await fetch(c.url, opts);
-                      const txt = await r.text();
-                      let j = null;
-                      try {{ j = JSON.parse(txt); }} catch (e) {{}}
-                      if (r.ok && j && (j.status_code === 0 || j.err_no === 0 || j.code === 0)) {{
-                        return JSON.stringify({{ok: true, endpoint: c.url, response: j}});
+            # Locate the target comment card in the live creator page by user_name + comment_text snippet
+            # (scroll down if needed to load older comments in the list).
+            match_payload = json.dumps({
+                "user_name": (user_name or "").strip(),
+                "comment_text": (comment_text or "").strip(),
+            })
+            open_raw = None
+            for attempt in range(5):
+                open_raw = cdp.eval_js(
+                    f"""(function(){{
+                      const target = {match_payload};
+                      const snippet = target.comment_text.replace(/\\[[^\\]]+\\]/g, "").trim().slice(0, 18);
+                      const fullClean = target.comment_text.trim().slice(0, 24);
+                      const cards = Array.from(document.querySelectorAll("[class*=comment-item-]"));
+                      let best = null;
+                      for (const c of cards) {{
+                        const t = (c.innerText || "");
+                        const hasUser = !target.user_name || t.includes(target.user_name);
+                        const hasText = (snippet && t.includes(snippet)) || (fullClean && t.includes(fullClean));
+                        if (hasUser && hasText) {{ best = c; break; }}
                       }}
-                      errs.push(c.url + " HTTP " + r.status + " " + txt.slice(0, 140));
-                    }} catch (e) {{
-                      errs.push(c.url + " " + String(e));
-                    }}
-                  }}
-                  return JSON.stringify({{ok: false, errors: errs}});
-                }})()""",
-                await_promise=True,
-                timeout=20.0,
+                      if (!best && snippet) {{
+                        best = cards.find(c => (c.innerText || "").includes(snippet)) || null;
+                      }}
+                      if (!best) {{
+                        window.scrollBy(0, 700);
+                        return JSON.stringify({{found: false, cards: cards.length}});
+                      }}
+                      best.scrollIntoView({{block: "center"}});
+                      const btn = Array.from(best.querySelectorAll("button")).find(b => (b.innerText || "").trim() === "回复");
+                      if (!btn) return JSON.stringify({{found: true, clicked: false}});
+                      btn.click();
+                      return JSON.stringify({{found: true, clicked: true, cardText: (best.innerText || "").slice(0, 80)}});
+                    }})()"""
+                )
+                st = json.loads(open_raw or "{}")
+                if st.get("found"):
+                    break
+                time.sleep(1.2)
+
+            st = json.loads(open_raw or "{}")
+            if not st.get("found") or not st.get("clicked"):
+                try:
+                    cdp.send("Network.disable")
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"未在创作者评论页定位到目标评论（user={user_name!r}，已加载 {st.get('cards', 0)} 条，可能对应另一作品或已删除）"
+                )
+
+            time.sleep(0.8)
+            # Find the newly opened inline reply editor (the [class*=editable-input-] below the top composer!)
+            inp_raw = cdp.eval_js(
+                """(function(){
+                  const eds = Array.from(document.querySelectorAll("[class*=editable-input-], [contenteditable='true']"))
+                    .map(e => ({el: e, rc: e.getBoundingClientRect()}))
+                    .filter(x => x.rc.width > 120 && x.rc.y > 410);
+                  if (!eds.length) return JSON.stringify({ok: false});
+                  const ed = eds[eds.length - 1];
+                  ed.el.scrollIntoView({block: "center"});
+                  ed.el.focus();
+                  const rc = ed.el.getBoundingClientRect();
+                  return JSON.stringify({ok: true, x: Math.round(rc.x + 24), y: Math.round(rc.y + rc.height / 2)});
+                })()"""
             )
-            res = json.loads(res_raw or "{}")
-            if not res.get("ok"):
-                raise RuntimeError("创作者后台回复接口返回失败：" + "; ".join(res.get("errors", []))[:320])
+            inp = json.loads(inp_raw or "{}")
+            if not inp.get("ok"):
+                try:
+                    cdp.send("Network.disable")
+                except Exception:
+                    pass
+                raise RuntimeError("点击「回复」后未找到内联回复输入框")
+
+            # Click into inline editor & insert text via native CDP Input.insertText (triggers React state!)
+            for ev in ("mouseMoved", "mousePressed", "mouseReleased"):
+                cdp.send("Input.dispatchMouseEvent", {
+                    "type": ev, "x": inp["x"], "y": inp["y"], "button": "left", "clickCount": 1
+                })
+            time.sleep(0.25)
+            cdp.send("Input.insertText", {"text": text})
+            time.sleep(0.6)
+
+            cdp.events.clear()
+            # Click the inline "发送" button (the button at y > 430, NOT the top composer button!)
+            send_raw = cdp.eval_js(
+                """(function(){
+                  const btns = Array.from(document.querySelectorAll("button"))
+                    .filter(b => (b.innerText || "").trim() === "发送")
+                    .map(b => ({b, rc: b.getBoundingClientRect()}))
+                    .filter(x => x.rc.y > 430 && x.rc.width > 20);
+                  if (!btns.length) return JSON.stringify({clicked: false, reason: "no inline send button"});
+                  const target = btns[btns.length - 1];
+                  if (target.b.disabled) return JSON.stringify({clicked: false, reason: "send button still disabled"});
+                  target.b.click();
+                  return JSON.stringify({clicked: true, y: Math.round(target.rc.y)});
+                })()"""
+            )
+            sr = json.loads(send_raw or "{}")
+            if not sr.get("clicked"):
+                try:
+                    cdp.send("Network.disable")
+                except Exception:
+                    pass
+                raise RuntimeError(f"点击「发送」按钮失败：{sr.get('reason')}")
+
+            # Wait up to 5s and inspect captured reply API response for verification
+            cdp.drain_events(3.5)
+            api_ok = False
+            api_err = ""
+            for ev in list(cdp.events):
+                if ev.get("method") != "Network.responseReceived":
+                    continue
+                resp = ev.get("params", {}).get("response", {})
+                u = resp.get("url", "")
+                if "comment" in u.lower() and any(k in u.lower() for k in ("publish", "reply", "create", "write")):
+                    rid = ev.get("params", {}).get("requestId")
+                    try:
+                        rb = cdp.send("Network.getResponseBody", {"requestId": rid}, timeout=5.0)
+                        body = rb.get("body", "")
+                        if rb.get("base64Encoded"):
+                            body = base64.b64decode(body).decode("utf-8", "replace")
+                        j = json.loads(body)
+                        sc = j.get("status_code")
+                        if sc is None:
+                            sc = j.get("err_no")
+                        if resp.get("status") == 200 and sc == 0:
+                            api_ok = True
+                            break
+                        else:
+                            api_err = f"{u.split('?')[0]} status_code={sc} msg={j.get('status_msg') or j.get('message') or body[:120]}"
+                    except Exception:
+                        continue
+
+            # Also check if reply text now appears on the page (fallback proof if response URL differed)
+            if not api_ok and not api_err:
+                snippet_js = json.dumps(text[:16])
+                vis = cdp.eval_js(f"(document.body.innerText || '').includes({snippet_js})")
+                if vis:
+                    api_ok = True
+
+            try:
+                cdp.send("Network.disable")
+            except Exception:
+                pass
+
+            if api_err:
+                raise RuntimeError(f"抖音回复接口拒绝：{api_err}")
+            if not api_ok:
+                raise RuntimeError("已点击发送但未收到抖音评论提交确认回执，请在创作者后台核对是否已发出")
+
             return {
                 "ok": True,
                 "item_id": item_id,
@@ -1203,13 +1309,16 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, obj: dict):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _read_json_body(self) -> dict:
         cl = int(self.headers.get("Content-Length") or "0")
@@ -1266,6 +1375,8 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                     str(body.get("item_id") or ""),
                     str(body.get("comment_id") or ""),
                     str(body.get("text") or ""),
+                    str(body.get("user_name") or ""),
+                    str(body.get("comment_text") or ""),
                 )
                 self._send_json(200, res)
             elif path == "/publish/upload":
