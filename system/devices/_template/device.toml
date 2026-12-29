@@ -1,0 +1,89 @@
+# _template device profile — D14: 机型是数据，不是代码 (Devices are Data, Not Code).
+#
+# Copy this directory to `system/devices/<codename>/` to port a new phone or board.
+# Every field below must be filled from REAL hardware probes on the target device
+# (see `PORTING.md` at the repo root). Never guess device paths or panel bounds.
+#
+# Sections [audio], [camera], [input.ptt], [quirks], [affinity], and [adb] are
+# OPTIONAL for Tier 1 bring-up — omit or leave them commented out until that
+# hardware subsystem is actually working on your device.
+
+# Wall-clock display timezone in POSIX TZ format (kernel clock stays UTC).
+# Examples: "CST-8" (China), "UTC0", "EST5EDT", "JST-9".
+tz = "CST-8"
+
+[device]
+# Must EXACTLY match the directory name `system/devices/<codename>/`.
+name = "_template"
+model = "Template Mainline Phone"
+soc = "generic-arm64"
+kernel = "6.12-mainline"
+# Registered boot styles:
+#   "pmos-ride"    — Recommended! Ride an existing postmarketOS / Linux Mainline kernel
+#   "armbian-ride" — Ride an existing Armbian SBC / TV-box boot chain (headless box)
+#   "raw-boot"     — Custom mainline boot.img reading userdata ext4 directly
+#   "vendor-boot"  — Repack stock Android vendor_boot + vendor .ko modules (advanced)
+boot_style = "pmos-ride"
+
+[panel]
+# Panel pixel dimensions (probe via `/sys/class/drm/card0-*/modes`).
+# Set all four to 0 for headless server/box devices (auto-selects Terminal Shell).
+width = 1080
+height = 2400
+# Native touchscreen ABS_MT_POSITION_X/Y max values (probe via `evtest` or `getevent -p`).
+touch_max_x = 1080
+touch_max_y = 2400
+
+[input.term]
+# Tier 1 required for phones: touchscreen and power-button evdev nodes.
+# Probe via `cat /proc/bus/input/devices`.
+touch_device = "/dev/input/event0"
+power_device = "/dev/input/event1"
+
+[paths]
+# Battery sysfs directory containing `capacity` and `status` (leave "" for DC-only boxes).
+power_supply = "/sys/class/power_supply/battery"
+# Primary Wi-Fi interface name (e.g. "wlan0").
+wlan = "wlan0"
+# Primary DRM KMS card node.
+drm_card = "/dev/dri/card0"
+
+# ============================================================================
+# Tier 2 (Optional) — Uncomment once Audio / Volume keys are verified live
+# ============================================================================
+# [input.ptt]
+# device = "/dev/input/event1"           # Volume-down + power node
+# volume_up_device = "/dev/input/event1" # Volume-up node
+# key_volume_down = 114
+# key_volume_up = 115
+# key_power = 116
+#
+# [audio]
+# capture_pcm = "/dev/snd/pcmC0D1c"
+# playback_pcm = "/dev/snd/pcmC0D0p"
+# rate = 48000
+# channels = 1
+# playback_channels = 2
+# volume_min = 20
+#
+# [affinity]
+# cam_cores = [6, 7]
+# ui_cores = [0, 1, 2, 3, 4, 5]
+# big_cores = [6, 7]
+
+# ============================================================================
+# Tier 3 (Optional) — Uncomment once Camera CLI (`aginx-cam-shot`) works live
+# ============================================================================
+# [camera]
+# rear_sensor = "v4l2-rear"
+# dark_gain = 16
+# dark_dgain = 2
+#
+# [quirks]
+# playback_dup_mono = false
+# eye_stream_args = []
+# qr_scan_args = []
+#
+# [adb]
+# serial = ""
+# fastboot_serial = ""

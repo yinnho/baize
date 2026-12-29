@@ -36,14 +36,17 @@ TRAMP="${ASSETS}/trampoline"
 #   armbian-ride = 服务器盒形（2026-10-07，#66 W1）：目录骑乘卖家
 #     Armbian 启动链——raw-boot 的世界裁剪全继承，唯 qcom 固件世界
 #     不存在（无 modem、eth 内建）；rootfs 不进分区表，住卖家盘目录。
+#   pmos-ride    = 主线内核手机形（postmarketOS / Linux Mainline 骑乘）：
+#     借 postmarketOS 现成主线内核、模块与固件树，仅叠白泽用户态与
+#     device.toml / bringup，无需拆解原厂 vendor_boot。
 # 读 device.toml 的既有字符串字段，schema 零变动（hwd deny_unknown_fields
 # 一代差铁律：加新键=在役老二进制硬退）。
 BOOT_STYLE="$(sed -n 's/^boot_style *= *"\([^"]*\)".*/\1/p' "${DEVDIR}/device.toml" | sed -n '1p')"
 [ -n "${BOOT_STYLE}" ] \
   || { echo "FATAL: ${DEVDIR}/device.toml 缺 boot_style" >&2; exit 1; }
 case "${BOOT_STYLE}" in
-  vendor-boot|raw-boot|armbian-ride) ;;
-  *) echo "FATAL: ${DEVDIR}/device.toml boot_style='${BOOT_STYLE}' 未登记（vendor-boot|raw-boot|armbian-ride）" >&2; exit 1 ;;
+  vendor-boot|raw-boot|armbian-ride|pmos-ride) ;;
+  *) echo "FATAL: ${DEVDIR}/device.toml boot_style='${BOOT_STYLE}' 未登记（vendor-boot|raw-boot|armbian-ride|pmos-ride）" >&2; exit 1 ;;
 esac
 # 冻结 trampoline 对只服务于 M22 换根更新流；device.toml 有 [update] 节
 # 才烤（enchilada 无此节：升级=重刷 userdata，aginxos-init 无对价）。
@@ -544,10 +547,11 @@ cp -R "${ROOT}/home/." "${TREE}/home/"
 # check.sh PLATFORM-ROOT gate reads these anchors.
 mkdir -p "${TREE}/etc/aginx"
 install -m 644 "${DEVDIR}/device.toml" "${TREE}/etc/aginx/device.toml"
-# armbian-ride（#66 W1）：切入脚本落树根 /init——目录骑乘后它就是卖家
-# 盘的 /aginxos/init，armbianEnv.txt 的 init= 指它。
-if [ "${BOOT_STYLE}" = "armbian-ride" ]; then
-  install -m 755 "${DEVDIR}/boot/ride-init" "${TREE}/init"
+# armbian-ride / pmos-ride：切入脚本落树根 /init（有则安装）。
+if [ "${BOOT_STYLE}" = "armbian-ride" ] || [ "${BOOT_STYLE}" = "pmos-ride" ]; then
+  if [ -f "${DEVDIR}/boot/ride-init" ]; then
+    install -m 755 "${DEVDIR}/boot/ride-init" "${TREE}/init"
+  fi
   # wifi 固件腿（#453）：BCM43430 brcmfmac 件——模块走上面的通用
   # modules.txt 路（.local/…/modules/），固件树在此门（缺件宁死不烤，
   # 同 raw-boot 纪律；内核 request_firmware 在 init ns 根下解析，

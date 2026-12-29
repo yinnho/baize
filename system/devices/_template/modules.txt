@@ -1,0 +1,3 @@
+# Ordered list of kernel modules (.ko basenames without `.ko`) loaded during bring-up.
+# For `pmos-ride` / mainline kernels where drivers are built-in or loaded by udev/mdev,
+# this file may stay empty.

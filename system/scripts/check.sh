@@ -129,18 +129,21 @@ grep -q 'install -m 644 "${DEVDIR}/device.toml" "${TREE}/etc/aginx/device.toml"'
 grep -q 'DEVICE_TOML_PATH.*/etc/aginx/device.toml' "${HWD}" \
   || { echo "PLATFORM-ROOT: hwd must read /etc/aginx/device.toml" >&2; exit 1; }
 
-# Every devices/<codename>/ must carry device.toml (file-is-contract).
+# Every devices/<codename>/ must carry a schema-valid device.toml (file-is-contract).
 dev_n=0
 for d in "${ROOT}"/devices/*/device.toml; do
   test -f "${d}" || continue
   dev_n=$((dev_n + 1))
   code="$(basename "$(dirname "${d}")")"
-  # [device] name should match directory (soft check via grep name)
   grep -q '^\[device\]' "${d}" \
     || { echo "PLATFORM-ROOT: ${code}/device.toml missing [device]" >&2; exit 1; }
 done
 test "${dev_n}" -ge 1 \
   || { echo "PLATFORM-ROOT: no devices/*/device.toml" >&2; exit 1; }
+
+echo "==> baize-hwcheck --all-devices (strict D14 device.toml schema + contract)"
+cargo run -q -p hwd --bin baize-hwcheck -- --all-devices "${ROOT}/devices" \
+  || { echo "PLATFORM-ROOT: baize-hwcheck device profile validation failed" >&2; exit 1; }
 
 # Personality must not live under platform recipe /etc/aginx.
 if [ -e "${ROOT}/rootfs/etc/aginx/AGENTS.md" ] || [ -e "${ROOT}/rootfs/etc/aginx/MEMORY.md" ] \

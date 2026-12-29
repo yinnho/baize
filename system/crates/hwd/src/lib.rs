@@ -18,12 +18,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Where the baked image carries the profile (build-rootfs.sh injects it).
 pub const DEVICE_TOML_PATH: &str = "/etc/aginx/device.toml";
 /// Dev-host override: point at a real `devices/<codename>/device.toml`.
 pub const DEVICE_TOML_ENV: &str = "AGINX_DEVICE_TOML";
+
+/// Registered `device.boot_style` values accepted by the platform bake and
+/// porting gates (D14).
+pub const KNOWN_BOOT_STYLES: &[&str] = &[
+    "vendor-boot",
+    "raw-boot",
+    "armbian-ride",
+    "pmos-ride",
+];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,11 +40,21 @@ pub struct Device {
     pub device: DeviceSection,
     pub panel: Panel,
     pub input: Input,
+    /// Optional capability (Tier 2). Omitted = no audio hardware configured.
+    #[serde(default)]
     pub audio: Audio,
+    /// Optional per-device tuning flags/argv tails.
+    #[serde(default)]
     pub quirks: Quirks,
+    /// Optional CPU core affinity lists.
+    #[serde(default)]
     pub affinity: Affinity,
+    /// Optional capability (Tier 3). Omitted = no camera hardware configured.
+    #[serde(default)]
     pub camera: Camera,
     pub paths: Paths,
+    /// Optional USB gadget / ADB metadata.
+    #[serde(default)]
     pub adb: Adb,
     /// Wall-clock display timezone, a POSIX TZ string (e.g. "CST-8"). The
     /// kernel clock is UTC (ntpd truth); the two `date` spawns that format
@@ -79,13 +98,15 @@ pub struct Panel {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
+    /// Optional push-to-talk / volume-key bindings (Tier 2 voice).
+    #[serde(default)]
     pub ptt: InputPtt,
     pub term: InputTerm,
 }
 
 /// voice/ptt.rs — volume-down + power (push-to-talk) and volume-up (eye).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct InputPtt {
     pub device: String,
     pub volume_up_device: String,
@@ -95,8 +116,8 @@ pub struct InputPtt {
 }
 
 /// term/main.rs — touch + power event nodes.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct InputTerm {
     pub touch_device: String,
     pub power_device: String,
@@ -105,8 +126,8 @@ pub struct InputTerm {
 /// voice/audio.rs — bare-ioctl PCM pair. `channels = 1` is the capture
 /// mono law (M42a); `playback_dup_mono` in `[quirks]` decides whether
 /// speak() must copy L=R.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Audio {
     pub capture_pcm: String,
     pub playback_pcm: String,
@@ -116,8 +137,8 @@ pub struct Audio {
     pub volume_min: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Quirks {
     /// QUIN_TDM needs L=R copied into both channels; a codec with a real
     /// stereo path (WCD9340) sets this false.
@@ -128,8 +149,8 @@ pub struct Quirks {
     pub qr_scan_args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Affinity {
     pub cam_cores: Vec<u32>,
     pub ui_cores: Vec<u32>,
@@ -138,16 +159,16 @@ pub struct Affinity {
 
 /// Sensor timing/registers/calibration live in `devices/<codename>/cam/`
 /// C sources; only the numbers other crates need are here.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Camera {
     pub rear_sensor: String,
     pub dark_gain: u32,
     pub dark_dgain: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Paths {
     pub power_supply: String,
     /// [v1] registered.
@@ -181,8 +202,8 @@ pub struct Slots {
     pub luns: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Adb {
     pub serial: String,
     pub fastboot_serial: Option<String>,
@@ -232,12 +253,38 @@ pub fn load_or_exit() -> &'static Device {
 }
 
 /// Runtime interaction shell chosen automatically from hardware capabilities (D14/D18).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ShellMode {
     /// Display-equipped handheld (Phone Shell: self-built DRM + voice + `/home/ui/`).
     Phone,
     /// Headless box/server (Terminal Shell: CLI/TUI + remote channels).
     Terminal,
+}
+
+/// Hardware bring-up certification tier for open device porting (see `PORTING.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum DeviceTier {
+    /// Tier 0: Boots Linux kernel + rootfs + ADB/SSH reachable.
+    Tier0,
+    /// Tier 1: Minimal usable baize device (Phone: DRM + touch + keys + net + battery;
+    /// Box: headless network + SSH/relay).
+    Tier1,
+    /// Tier 2: Tier 1 + ALSA audio + GPU acceleration (Vulkan/Turnip or render node).
+    Tier2,
+    /// Tier 3: Tier 2 + camera backend (`aginx-cam-shot` / V4L2) and/or cellular modem.
+    Tier3,
+}
+
+impl DeviceTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeviceTier::Tier0 => "tier0",
+            DeviceTier::Tier1 => "tier1",
+            DeviceTier::Tier2 => "tier2",
+            DeviceTier::Tier3 => "tier3",
+        }
+    }
 }
 
 impl ShellMode {
@@ -259,7 +306,7 @@ impl ShellMode {
 
 /// Hardware capability profile derived purely from `/etc/aginx/device.toml`.
 /// Zero machine-name checks — drives shell selection and default service startup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Capabilities {
     pub has_display: bool,
     pub has_touch: bool,
@@ -274,7 +321,8 @@ impl Device {
     pub fn capabilities(&self) -> Capabilities {
         let has_display = self.panel.width > 0 && self.panel.height > 0;
         let has_touch = !self.input.term.touch_device.trim().is_empty();
-        let has_audio = !self.audio.capture_pcm.trim().is_empty();
+        let has_audio = !self.audio.capture_pcm.trim().is_empty()
+            || !self.audio.playback_pcm.trim().is_empty();
         let has_camera = !self.camera.rear_sensor.trim().is_empty();
         let has_battery = !self.paths.power_supply.trim().is_empty();
         let shell_mode = if has_display {
@@ -290,6 +338,99 @@ impl Device {
             has_battery,
             shell_mode,
         }
+    }
+
+    /// Declared target tier implied by this `device.toml` profile alone
+    /// (static contract; live runtime certification is performed by `baize-hwcheck`).
+    pub fn declared_tier(&self) -> DeviceTier {
+        let caps = self.capabilities();
+        if caps.shell_mode == ShellMode::Terminal {
+            return DeviceTier::Tier1;
+        }
+        if !(caps.has_display && caps.has_touch) {
+            return DeviceTier::Tier0;
+        }
+        if caps.has_audio && caps.has_camera {
+            DeviceTier::Tier3
+        } else if caps.has_audio {
+            DeviceTier::Tier2
+        } else {
+            DeviceTier::Tier1
+        }
+    }
+
+    /// Validate schema-level invariants that TOML deserialization alone does not
+    /// enforce (used by `baize-hwcheck --host-only` and CI PR gates).
+    /// Returns a list of human-readable contract violations (empty = valid).
+    pub fn validate(&self, expected_dir_name: Option<&str>) -> Vec<String> {
+        let mut errs = Vec::new();
+        let name = self.device.name.trim();
+        if name.is_empty() {
+            errs.push("[device].name must not be empty".into());
+        } else if !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            errs.push(format!(
+                "[device].name '{name}' must use lowercase ASCII [a-z0-9_-]"
+            ));
+        }
+        if let Some(dir) = expected_dir_name {
+            if dir != name {
+                errs.push(format!(
+                    "[device].name '{name}' must match directory name '{dir}'"
+                ));
+            }
+        }
+        if self.device.model.trim().is_empty() {
+            errs.push("[device].model must not be empty".into());
+        }
+        if self.device.soc.trim().is_empty() {
+            errs.push("[device].soc must not be empty".into());
+        }
+        if self.device.kernel.trim().is_empty() {
+            errs.push("[device].kernel must not be empty".into());
+        }
+        if !KNOWN_BOOT_STYLES.contains(&self.device.boot_style.as_str()) {
+            errs.push(format!(
+                "[device].boot_style '{}' is not registered (expected one of: {})",
+                self.device.boot_style,
+                KNOWN_BOOT_STYLES.join(", ")
+            ));
+        }
+        if self.tz.trim().is_empty() {
+            errs.push("tz must not be empty (POSIX TZ string, e.g. \"CST-8\" or \"UTC0\")".into());
+        }
+        if (self.panel.width == 0) != (self.panel.height == 0) {
+            errs.push(format!(
+                "[panel] width ({}) and height ({}) must either both be >0 or both be 0",
+                self.panel.width, self.panel.height
+            ));
+        }
+        let has_touch = !self.input.term.touch_device.trim().is_empty();
+        if has_touch
+            && (self.panel.width == 0
+                || self.panel.height == 0
+                || self.panel.touch_max_x == 0
+                || self.panel.touch_max_y == 0)
+        {
+            errs.push(
+                "[input.term].touch_device is set, so [panel] width/height/touch_max_x/touch_max_y must all be >0"
+                    .into(),
+            );
+        }
+        let has_cap = !self.audio.capture_pcm.trim().is_empty();
+        let has_play = !self.audio.playback_pcm.trim().is_empty();
+        if (has_cap || has_play) && self.audio.rate == 0 {
+            errs.push("[audio].rate must be >0 when capture_pcm or playback_pcm is set".into());
+        }
+        if has_cap && self.audio.channels == 0 {
+            errs.push("[audio].channels must be >0 when capture_pcm is set".into());
+        }
+        if has_play && self.audio.playback_channels == 0 {
+            errs.push("[audio].playback_channels must be >0 when playback_pcm is set".into());
+        }
+        errs
     }
 }
 
@@ -448,5 +589,106 @@ mod tests {
         d.panel.width = 0;
         assert!(!d.capabilities().has_display);
         assert_eq!(d.capabilities().shell_mode, ShellMode::Terminal);
+    }
+
+    /// Tier 1 minimal phone profile: optional Tier 2/3 sections ([audio], [camera],
+    /// [quirks], [affinity], [adb], [input.ptt]) may be omitted cleanly without
+    /// breaking D14 law 2 (required sections remain strictly mandatory).
+    #[test]
+    fn tier1_minimal_phone_profile_parses_and_validates() {
+        let toml_str = r#"
+tz = "CST-8"
+
+[device]
+name = "sample-phone"
+model = "Sample Phone"
+soc = "qcom-generic"
+kernel = "6.12.0-mainline"
+boot_style = "pmos-ride"
+
+[panel]
+width = 720
+height = 1600
+touch_max_x = 720
+touch_max_y = 1600
+
+[input.term]
+touch_device = "/dev/input/by-path/touch"
+power_device = "/dev/input/by-path/pwrkey"
+
+[paths]
+power_supply = "/sys/class/power_supply/battery"
+wlan = "wlan0"
+drm_card = "/dev/dri/card0"
+"#;
+        let d: Device = toml::from_str(toml_str).expect("Tier 1 minimal profile must parse");
+        assert!(d.validate(Some("sample-phone")).is_empty());
+        let caps = d.capabilities();
+        assert!(caps.has_display);
+        assert!(caps.has_touch);
+        assert!(!caps.has_audio);
+        assert!(!caps.has_camera);
+        assert!(caps.has_battery);
+        assert_eq!(caps.shell_mode, ShellMode::Phone);
+        assert_eq!(d.declared_tier(), DeviceTier::Tier1);
+    }
+
+    /// Negative tests for Device::validate() invariants.
+    #[test]
+    fn validate_rejects_bad_boot_style_dir_mismatch_and_broken_geometry() {
+        let mut d = redfin(); // D14-exempt: schema-truth fixture
+        assert!(d.validate(Some("redfin")).is_empty()); // D14-exempt
+
+        // Wrong directory name
+        let errs = d.validate(Some("other-phone"));
+        assert!(
+            errs.iter().any(|e| e.contains("must match directory name")),
+            "expected dir mismatch error, got: {errs:?}"
+        );
+
+        // Unregistered boot_style
+        d.device.boot_style = "magic-boot".into();
+        let errs = d.validate(Some("redfin")); // D14-exempt
+        assert!(
+            errs.iter().any(|e| e.contains("boot_style")),
+            "expected boot_style error, got: {errs:?}"
+        );
+        d.device.boot_style = "pmos-ride".into();
+
+        // Half-zero panel
+        d.panel.width = 0;
+        let errs = d.validate(Some("redfin")); // D14-exempt
+        assert!(
+            errs.iter().any(|e| e.contains("must either both be >0")),
+            "expected half-zero panel error, got: {errs:?}"
+        );
+    }
+
+    /// All committed device profiles (including `_template`) must parse and pass validate().
+    #[test]
+    fn all_committed_device_profiles_pass_validation() {
+        let devices_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices");
+        let mut count = 0;
+        for entry in std::fs::read_dir(&devices_dir).expect("read devices/") {
+            let entry = entry.expect("dir entry");
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let toml_path = p.join("device.toml");
+            if !toml_path.is_file() {
+                continue;
+            }
+            let dir_name = p.file_name().unwrap().to_str().unwrap();
+            let d = from_path(&toml_path)
+                .unwrap_or_else(|e| panic!("devices/{dir_name}/device.toml failed to parse: {e}"));
+            let errs = d.validate(Some(dir_name));
+            assert!(
+                errs.is_empty(),
+                "devices/{dir_name}/device.toml failed validation: {errs:?}"
+            );
+            count += 1;
+        }
+        assert!(count >= 4, "expected at least 4 committed device profiles, got {count}");
     }
 }

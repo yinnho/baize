@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "device profile reader — the single legal source of machine facts (D14)"
+description = "device profile reader & hardware bring-up certifier (D14)"
+
+[[bin]]
+name = "baize-hwcheck"
+path = "src/bin/baize_hwcheck.rs"
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 toml = "0.8"

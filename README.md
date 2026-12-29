@@ -46,7 +46,8 @@
 
 | 路径 | 是什么 |
 |---|---|
-| [`system/`](system/README.md) | 纯 Rust 1.101（Edition 2024）整机源码：`crates/agent`（原生 Agent 内核）、`crates/term`（DRM 手机壳/键盘/拼音/建木宿主/录屏）、`crates/channels`（微信/企微/飞书/钉钉全渠道）、`crates/voice`（唤醒/ASR/TTS）、`crates/common`、`crates/img`、`crates/hwd`、`crates/pkg`、`crates/update` 等，以及 `devices/`、`rootfs/`、`pkgs/` |
+| [`system/`](system/README.md) | 纯 Rust 1.101（Edition 2024）整机源码：`crates/agent`（原生 Agent 内核）、`crates/term`（DRM 手机壳/键盘/拼音/建木宿主/录屏）、`crates/channels`（微信/企微/飞书/钉钉全渠道）、`crates/voice`（唤醒/ASR/TTS）、`crates/common`、`crates/img`、`crates/hwd`（含 `baize-hwcheck` 硬件验收工具）、`crates/pkg`、`crates/update` 等，以及 `devices/`、`rootfs/`、`pkgs/` |
+| [`PORTING.md`](PORTING.md) | **开放手机与硬件移植指南**：D14 零硬编码驱动契约、Tier 0–3 分级验收、`pmos-ride` / `vendor-boot` 接入与 `baize-hwcheck` 收据规范 |
 | `bin/baize*` | 人格核与夜巡命令：`baize <day\|night\|harvest\|gate\|adopt\|k>`（纯 `sh` + `jq`） |
 | `seed/` | 新机出生底模（基础人格件与通用正典，不含任何个人隐私或密钥） |
 | [`manual/`](manual/README.md) | 主人使用手册与从零安装指南（[`manual/01-install.md`](manual/01-install.md)） |
@@ -60,15 +61,19 @@
 # 1. 人格核与知识库自检
 ./check.sh
 
-# 2. 机身架构门禁检查
+# 2. 机身架构门禁检查（含全部 devices/*/device.toml 校验）
 system/scripts/check.sh lint
 
-# 3. Rust 工作区单测（需 Rust 1.101+）
-cd system && cargo test -p baize-common -p channels -p aginx-term -p aginx-agent
+# 3. 校验所有机型配置并查看声明档位
+cd system && cargo run -p hwd --bin baize-hwcheck -- --all-devices devices
+
+# 4. Rust 工作区单测（需 Rust 1.101+）
+cd system && cargo test -p hwd -p baize-common -p channels -p aginx-term -p aginx-agent
 ```
 
-## 硬件与形态
+## 硬件与开放驱动适配
 
-- **已真机在役**：Google Pixel 5 (`redfin`)、Panther X2 (`panther-x2`) 等 ARM64 设备（`aarch64-unknown-linux-musl` 静态编译）。
+- **已真机在役**：Google Pixel 5 (`redfin` · Tier 3)、Panther X2 (`panther-x2` · Box Tier 1) 等 ARM64 设备（`aarch64-unknown-linux-musl` 静态编译）。
+- **欢迎移植新手机 / 开发板**：`baize` 遵循「机型是数据，不是代码（D14）」，支持 **postmarketOS 主线内核骑乘（`pmos-ride`）** 与原厂内核路线。只需新增 `system/devices/<codename>/` 并附真机 `baize-hwcheck --markdown` 收据即可提交 PR，详见 [**`PORTING.md`**](PORTING.md) 与 [`system/devices/_template/`](system/devices/_template/)。
 - **整机实机演示视频**：[Watch the live Pixel 5 demo on X](https://x.com/aginxbrowser/status/2137011723030630491)
 - **开源协议**：[Apache-2.0](LICENSE)
