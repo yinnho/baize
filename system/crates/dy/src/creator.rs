@@ -828,15 +828,15 @@ pub fn creator_qr(home: &Path, force_refresh: bool) -> Result<Value> {
         force_refresh,
         "https://creator.douyin.com/creator-micro/home",
     )?;
-    if !force_refresh {
-        let probe = probe_diting_login(&sid)?;
-        if probe.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
-            let mut st = load_creator_state(home);
-            st.diting_session_id = sid;
-            apply_account_json(&mut st, &probe);
-            let _ = save_creator_state(home, &st);
-            return Ok(probe);
-        }
+    // Always probe first — even with force_refresh=true, if the named persistent account
+    // is already logged in on creator.douyin.com, there is no login modal / QR to capture.
+    let probe = probe_diting_login(&sid)?;
+    if probe.get("logged_in").and_then(|x| x.as_bool()) == Some(true) {
+        let mut st = load_creator_state(home);
+        st.diting_session_id = sid;
+        apply_account_json(&mut st, &probe);
+        let _ = save_creator_state(home, &st);
+        return Ok(probe);
     }
 
     // Open login modal via diting snapshot + native /click if not visible yet
