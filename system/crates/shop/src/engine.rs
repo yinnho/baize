@@ -1321,6 +1321,7 @@ pub fn sync_orders(home: &Path, platform_filter: &str) -> Result<Value> {
             Platform::Jd => r#"(() => {
                 if (location.href.includes('passport.jd.com')) return JSON.stringify({ login_required: true, items: [] });
                 const out = [];
+                const seen = new Set();
                 for (const tb of document.querySelectorAll('tbody[id^="tb-"]')) {
                     if (out.length >= 15) break;
                     const orderId = (tb.id || '').replace(/^tb-/, '');
@@ -1329,7 +1330,40 @@ pub fn sync_orders(home: &Path, platform_filter: &str) -> Result<Value> {
                     const total = (tb.querySelector('.amount span')?.innerText || '').replace(/\s+/g, ' ').trim();
                     const dt = (tb.querySelector('.dealtime')?.innerText || '').trim();
                     if (!orderId && !title) continue;
+                    if (orderId) seen.add(orderId);
                     out.push({ order_id: orderId, title: title.slice(0, 90), status, total_price: total, created_at: dt, logistics: '' });
+                }
+                if (out.length === 0) {
+                    const statusList = ['待付款','正在出库','等待出库','商品出库','付款成功','配送中','派送中','待收货','已签收','已完成','已取消','退款中','等待收货'];
+                    for (const card of document.querySelectorAll('[class*="orderCard-"]')) {
+                        if (out.length >= 15) break;
+                        const txt = (card.innerText || '').replace(/\s+/g, ' ').trim();
+                        const om = txt.match(/(?:子单号|订单号)[：:\s]*(\d{10,24})/);
+                        const orderId = om ? om[1] : '';
+                        if (!orderId || seen.has(orderId)) continue;
+                        seen.add(orderId);
+                        const dtM = txt.match(/(20\d{2}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?)/);
+                        const pm = txt.match(/[¥￥]\s*(\d+(?:\.\d{1,2})?)/);
+                        const status = statusList.find(s => txt.includes(s)) || '进行中';
+                        const logM = txt.match(/(?:温馨提示[：:]\s*)?(您的订单预计[^\s]{4,40}送达|预计\d+月\d+日[^\s]{2,24}送达)/);
+                        let title = '';
+                        const afterSt = status && txt.includes(status) ? txt.split(status).slice(1).join(status).trim() : txt;
+                        const beforeQty = afterSt.split(/共\s*\d+\s*件/)[0].trim();
+                        if (beforeQty.length >= 4) {
+                            title = beforeQty;
+                        } else {
+                            const a = card.querySelector('a[href*="item.jd.com"]');
+                            title = (a && (a.innerText || a.title) || '').replace(/\s+/g, ' ').trim() || ('京东订单 ' + orderId);
+                        }
+                        out.push({
+                            order_id: orderId,
+                            title: title.slice(0, 90),
+                            status,
+                            total_price: pm ? ('¥' + pm[1]) : '',
+                            created_at: dtM ? dtM[1] : '',
+                            logistics: logM ? logM[1].slice(0, 60) : ''
+                        });
+                    }
                 }
                 return JSON.stringify({ login_required: false, items: out });
             })()"#,
@@ -1485,7 +1519,7 @@ pub fn prepare_purchase_draft(
 }
 
 /// Owner-confirmed execution: adds item to cart and (unless `cart_only`) submits settlement
-/// on JD to pull the official cashier Pay QR code for owner scan-to-pay.
+/// on JD strictly with WeChat Pay (`微信支付`) selected to pull the official WeChat scan-to-pay QR.
 pub fn execute_purchase_draft(home: &Path, draft_id: &str, cart_only: bool) -> Result<PurchaseDraft> {
     let st = load_state(home);
     let idx = st
@@ -1498,69 +1532,166 @@ pub fn execute_purchase_draft(home: &Path, draft_id: &str, cart_only: bool) -> R
         bail!("该待购单已取消");
     }
 
-    // 1. Add item to cart first
-    let cart_res = add_to_cart(home, draft.platform, &draft.sku_id, draft.qty)?;
-    if cart_only || draft.platform == Platform::Taobao {
-        let ok = cart_res.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
-        let msg = cart_res
-            .get("message")
-            .and_then(|s| s.as_str())
-            .unwrap_or("加购未成功")
-            .to_string();
-        if !ok {
+    // 1. Add item to cart first (avoid double-adding if a JD draft is already in cart_added state)
+    let mut added_in_this_call = false;
+    if cart_only || draft.platform == Platform::Taobao || draft.status != "cart_added" {
+        let cart_res = add_to_cart(home, draft.platform, &draft.sku_id, draft.qty)?;
+        added_in_this_call = true;
+        if cart_only || draft.platform == Platform::Taobao {
+            let ok = cart_res.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+            let msg = cart_res
+                .get("message")
+                .and_then(|s| s.as_str())
+                .unwrap_or("加购未成功")
+                .to_string();
+            if !ok {
+                let mut st2 = load_state(home);
+                if let Some(d) = st2.drafts.iter_mut().find(|d| d.id == draft_id) {
+                    d.checkout_note = msg.clone();
+                    d.updated_at = now_secs();
+                    let _ = save_state(home, &mut st2);
+                }
+                bail!("{msg}");
+            }
             let mut st2 = load_state(home);
             if let Some(d) = st2.drafts.iter_mut().find(|d| d.id == draft_id) {
-                d.checkout_note = msg.clone();
+                d.status = "cart_added".to_string();
+                d.checkout_note = if draft.platform == Platform::Taobao && !cart_only {
+                    "已加入淘宝/天猫购物车；阿里风控要求在淘宝 App 内核对规格并付款".to_string()
+                } else {
+                    msg
+                };
                 d.updated_at = now_secs();
-                let _ = save_state(home, &mut st2);
+                let cloned = d.clone();
+                save_state(home, &mut st2)?;
+                return Ok(cloned);
             }
-            bail!("{msg}");
+            bail!("待购单状态更新失败");
         }
-        let mut st2 = load_state(home);
-        if let Some(d) = st2.drafts.iter_mut().find(|d| d.id == draft_id) {
-            d.status = "cart_added".to_string();
-            d.checkout_note = if draft.platform == Platform::Taobao && !cart_only {
-                "已加入淘宝/天猫购物车；阿里风控要求在淘宝 App 内核对规格并付款".to_string()
-            } else {
-                msg
-            };
-            d.updated_at = now_secs();
-            let cloned = d.clone();
-            save_state(home, &mut st2)?;
-            return Ok(cloned);
-        }
-        bail!("待购单状态更新失败");
     }
 
-    // 2. JD checkout settlement -> submit order -> capture cashier payment QR
-    let sid = ensure_active_session(
-        home,
-        Platform::Jd,
-        "https://trade.jd.com/shopping/order/getOrderInfo.action",
-    )?;
-    let settle = diting::eval_json(
-        &sid,
-        r#"(() => {
-            if (location.href.includes('passport.jd.com')) {
-                return JSON.stringify({ error: '京东登录已失效，请重新扫码登录' });
-            }
-            const pay = (document.querySelector('#sumPayPriceId, .price-num')?.innerText || '').trim();
-            const addr = (document.querySelector('#sendAddr, .fc-consignee-info')?.innerText || '').replace(/\s+/g, ' ').trim();
-            const btn = document.querySelector('#order-submit, button.checkout-submit');
-            if (!btn) {
-                return JSON.stringify({ error: '未进入京东结算提交页（请确认默认收货地址及购物车勾选状态）', url: location.href, pay, addr });
-            }
-            btn.click();
-            return JSON.stringify({ submitted: true, pay, addr });
-        })()"#,
-        15_000,
-    )?;
+    // 2. JD checkout settlement -> force-select WeChat Pay -> verify -> submit -> capture WeChat QR
+    const JD_SETTLE_URL: &str = "https://trade.jd.com/shopping/order/getOrderInfo.action";
+    let mut sid = ensure_active_session(home, Platform::Jd, JD_SETTLE_URL)?;
 
-    if let Some(err) = settle.get("error").and_then(|s| s.as_str()) {
+    // Step 2a: install lightweight payment response observer + select WeChat Pay (never pay via bound card)
+    let prep_script = r#"(() => {
+        if (location.href.includes('passport.jd.com')) {
+            return JSON.stringify({ error: '京东登录已失效，请重新扫码登录' });
+        }
+        const bodyTxt = (document.body && document.body.innerText) || '';
+        if (bodyTxt.includes('您的购物车没有勾选的商品') || bodyTxt.includes('当前没有勾选的商品')) {
+            return JSON.stringify({ empty_cart: true });
+        }
+        const modernBtn = document.querySelector('.payment-action-submit button');
+        const legacyBtn = document.querySelector('#order-submit, button.checkout-submit');
+        if (!modernBtn && !legacyBtn) {
+            return JSON.stringify({
+                error: '未进入京东结算提交页（请确认默认收货地址及购物车勾选状态）',
+                url: location.href
+            });
+        }
+        // Reset per-attempt observer state and hook fetch/XHR idempotently to catch platQRCodePay codeUrl + orderId
+        window.__baizeWxPay = { codeUrl: '', orderId: '', error: '' };
+        const captureJson = (txt) => {
+            if (!txt || typeof txt !== 'string' || txt.length > 500000) return;
+            try {
+                const j = JSON.parse(txt);
+                const pi = j && j.payInfo;
+                if (pi && pi.codeUrl && typeof pi.codeUrl === 'string') {
+                    window.__baizeWxPay.codeUrl = pi.codeUrl;
+                }
+                if (j && typeof j.weixinImageUrl === 'string' && j.weixinImageUrl) {
+                    window.__baizeWxPay.weixinImageUrl = j.weixinImageUrl;
+                }
+                const oid = (j && (j.orderIdStr || j.orderId || (j.order && (j.order.orderIdStr || j.order.orderId)) || (j.data && (j.data.orderIdStr || j.data.orderId))));
+                if (oid && /^\d{8,}$/.test(String(oid))) {
+                    window.__baizeWxPay.orderId = String(oid);
+                }
+                if (j && (j.errorReason || (j.errorCode && j.messageInfo))) {
+                    window.__baizeWxPay.error = String(j.errorReason || j.messageInfo);
+                }
+            } catch (_) {}
+        };
+        if (!window.__baizeWxHooked) {
+            window.__baizeWxHooked = true;
+            const origFetch = window.fetch;
+            if (typeof origFetch === 'function') {
+                window.fetch = function(...args) {
+                    const p = origFetch.apply(this, args);
+                    p.then(resp => {
+                        try {
+                            const u = String((args[0] && args[0].url) || args[0] || '');
+                            if (/platQRCodePay|submitOrder|pcashier|pctrade|cashier/i.test(u)) {
+                                resp.clone().text().then(captureJson).catch(() => {});
+                            }
+                        } catch (_) {}
+                    }).catch(() => {});
+                    return p;
+                };
+            }
+            const origOpen = XMLHttpRequest.prototype.open;
+            const origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(m, u, ...rest) {
+                this.__baizeUrl = String(u || '');
+                return origOpen.call(this, m, u, ...rest);
+            };
+            XMLHttpRequest.prototype.send = function(...args) {
+                this.addEventListener('load', function() {
+                    try {
+                        if (/platQRCodePay|submitOrder|pcashier|pctrade|cashier/i.test(this.__baizeUrl || '')) {
+                            captureJson(this.responseText);
+                        }
+                    } catch (_) {}
+                });
+                return origSend.apply(this, args);
+            };
+        }
+        if (modernBtn) {
+            const findWxRow = () => Array.from(document.querySelectorAll('[class*="modePaymentLi"], [class*="notNewJdpay"]'))
+                .find(el => (el.innerText || '').includes('微信支付'));
+            let wxRow = findWxRow();
+            if (!wxRow) {
+                const more = document.querySelector('[class*="paymentGroup_toggle"]');
+                if (more) {
+                    more.click();
+                    return JSON.stringify({ mode: 'modern', expanded_more: true });
+                }
+                return JSON.stringify({ error: '结算页未找到「微信支付」选项，为防误用银行卡已中止提交' });
+            }
+            const cb = wxRow.querySelector('input[type="checkbox"], input[type="radio"]');
+            if (cb) {
+                if (!cb.checked && cb.getAttribute('aria-checked') !== 'true') cb.click();
+            } else {
+                wxRow.click();
+            }
+            return JSON.stringify({ mode: 'modern', selected_clicked: true });
+        }
+        return JSON.stringify({ mode: 'legacy' });
+    })()"#;
+
+    let mut prep = diting::eval_json(&sid, prep_script, 15_000)?;
+    if prep.get("empty_cart").and_then(|b| b.as_bool()) == Some(true) && !added_in_this_call {
+        // Draft was previously cart_added, but cart is now empty (e.g., cleared/bought); add once and reload.
+        let _ = add_to_cart(home, Platform::Jd, &draft.sku_id, draft.qty)?;
+        sid = ensure_active_session(home, Platform::Jd, JD_SETTLE_URL)?;
+        prep = diting::eval_json(&sid, prep_script, 15_000)?;
+    }
+    if prep.get("expanded_more").and_then(|b| b.as_bool()) == Some(true) {
+        thread::sleep(Duration::from_millis(450));
+        prep = diting::eval_json(&sid, prep_script, 15_000)?;
+    }
+
+    let prep_err = if prep.get("empty_cart").and_then(|b| b.as_bool()) == Some(true) {
+        Some("您的京东购物车没有勾选该商品，无法进入结算".to_string())
+    } else {
+        prep.get("error").and_then(|s| s.as_str()).map(str::to_string)
+    };
+    if let Some(err) = prep_err {
         let mut st2 = load_state(home);
         if let Some(d) = st2.drafts.iter_mut().find(|d| d.id == draft_id) {
             d.status = "cart_added".to_string();
-            d.checkout_note = format!("已加购，但未能自动提交结算：{err}");
+            d.checkout_note = format!("未能自动提交结算：{err}");
             d.updated_at = now_secs();
             let cloned = d.clone();
             save_state(home, &mut st2)?;
@@ -1569,53 +1700,264 @@ pub fn execute_purchase_draft(home: &Path, draft_id: &str, cart_only: bool) -> R
         bail!("{err}");
     }
 
-    // Wait for cashier page to render payment QR
-    thread::sleep(Duration::from_millis(2500));
-    let cashier = diting::eval_json(
+    let checkout_mode = prep
+        .get("mode")
+        .and_then(|s| s.as_str())
+        .unwrap_or("modern");
+
+    // Step 2b: wait for React payment state commit, strictly verify WeChat Pay is the SOLE selected method, then submit
+    if checkout_mode == "modern" {
+        thread::sleep(Duration::from_millis(450));
+    }
+    let settle = diting::eval_json(
         &sid,
         r#"(() => {
-            const url = location.href;
-            const om = url.match(/orderId=(\d+)/) || (document.body?.innerText || '').match(/订单号[：:]?\s*(\d{8,})/);
-            const qrSel = document.querySelector('#qrCode img, .qrcode-img img, img[src*="qr"], canvas') ? '#qrCode img, .qrcode-img img, img[src*="qr"], canvas' : '';
-            return JSON.stringify({
-                url,
-                order_id: om ? om[1] : '',
-                has_qr: !!qrSel
-            });
-        })()"#,
-        10_000,
-    )
-    .unwrap_or_else(|_| json!({}));
+            if (location.href.includes('passport.jd.com')) {
+                return JSON.stringify({ error: '京东登录已失效，请重新扫码登录' });
+            }
+            const rawPrice = (document.querySelector('.priceInfo .price, .payment-summary-item__price, #sumPayPriceId, .price-num')?.innerText || '').trim();
+            const pay = rawPrice ? (rawPrice.startsWith('¥') || rawPrice.startsWith('￥') ? rawPrice : ('¥' + rawPrice)) : '';
+            const addr = (document.querySelector('[class*="consignee-item"][class*="active"], #sendAddr, .fc-consignee-info')?.innerText || '')
+                .replace(/\s+/g, ' ')
+                .replace(/^默认\s*/, '')
+                .trim();
 
-    let order_id = cashier
-        .get("order_id")
+            const modernBtn = document.querySelector('.payment-action-submit button');
+            if (modernBtn) {
+                // Safety guard: MUST strictly verify WeChat Pay is selected before clicking "立即支付"
+                const sel = Array.from(document.querySelectorAll('.selected-payment'))
+                    .map(el => (el.closest('[class*="modePaymentLi"], [class*="jdPayment"], [class*="notNewJdpay"]')?.innerText || '').replace(/\s+/g, ' ').trim())
+                    .filter(Boolean);
+                if (sel.length !== 1 || !sel[0].includes('微信支付')) {
+                    return JSON.stringify({
+                        error: '未能将京东付款方式切换为微信支付（当前：' + (sel.join('、') || '未选中') + '）；为防误用绑定银行卡快捷支付，已中止提交',
+                        sel, pay, addr
+                    });
+                }
+                modernBtn.click();
+                return JSON.stringify({ submitted: true, mode: 'modern', pay, addr, payment: '微信支付' });
+            }
+            const legacyBtn = document.querySelector('#order-submit, button.checkout-submit');
+            if (!legacyBtn) {
+                return JSON.stringify({ error: '未进入京东结算提交页（请确认默认收货地址及购物车勾选状态）', url: location.href, pay, addr });
+            }
+            legacyBtn.click();
+            return JSON.stringify({ submitted: true, mode: 'legacy', pay, addr, payment: '收银台' });
+        })()"#,
+        15_000,
+    )?;
+
+    if let Some(err) = settle.get("error").and_then(|s| s.as_str()) {
+        let mut st2 = load_state(home);
+        if let Some(d) = st2.drafts.iter_mut().find(|d| d.id == draft_id) {
+            d.status = "cart_added".to_string();
+            d.checkout_note = format!("已中止结算：{err}");
+            d.updated_at = now_secs();
+            let cloned = d.clone();
+            save_state(home, &mut st2)?;
+            return Ok(cloned);
+        }
+        bail!("{err}");
+    }
+
+    // 3. Poll for WeChat Pay QR code (inline pc_settlement modal, payment-core modal, or legacy cashier)
+    let mut order_id: Option<String> = None;
+    let mut code_url: Option<String> = None;
+    let mut inline_qr_data_url: Option<String> = None;
+    let mut qr_selector: Option<String> = None;
+    let mut submit_modal_err: Option<String> = None;
+
+    for attempt in 0..14 {
+        thread::sleep(Duration::from_millis(if attempt == 0 { 1200 } else { 700 }));
+        let cashier = diting::eval_json(
+            &sid,
+            r#"(() => {
+                const url = location.href;
+                const body = (document.body && document.body.innerText) || '';
+                const hook = window.__baizeWxPay || {};
+
+                // Legacy cashier fallback: click "微信支付" tab if landed on cashier.jd.com without QR yet
+                if (/cashier\.jd\.com/i.test(url) && !window.__baizeCashierWxClicked) {
+                    const wxTab = Array.from(document.querySelectorAll('a, button, li, div, span'))
+                        .find(el => (el.innerText || '').trim() === '微信支付' && el.getBoundingClientRect().width > 20);
+                    if (wxTab) {
+                        window.__baizeCashierWxClicked = true;
+                        wxTab.click();
+                    }
+                }
+
+                // Detect blocking modal error on getOrderInfo.action
+                let modalErr = hook.error || '';
+                if (!modalErr) {
+                    const errPhrases = ['您的购物车没有勾选的商品', '当前没有勾选的商品', '库存不足', '无货', '无法配送', '提交订单失败', '商品已下架', '系统繁忙'];
+                    for (const p of errPhrases) {
+                        if (body.includes(p)) { modalErr = p; break; }
+                    }
+                }
+
+                const om = (hook.orderId && String(hook.orderId))
+                    || (url.match(/orderId=(\d{8,})/) || [])[1]
+                    || (body.match(/(?:订单号|子单号)[：:\s]*(\d{8,})/) || [])[1]
+                    || '';
+
+                // Inspect WeChat Pay QR candidates in priority order
+                const candidates = [
+                    'img[alt="付款码"]',
+                    'img.wechat-pay__qr-image',
+                    'img[alt="微信支付二维码"]',
+                    '#qrCode img',
+                    '.qrcode-img img',
+                    'img[src*="qr"]',
+                    'canvas'
+                ];
+                let qrSel = '';
+                let qrDataUrl = '';
+                for (const sel of candidates) {
+                    const el = document.querySelector(sel);
+                    if (!el) continue;
+                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+                    if (el.tagName === 'IMG') {
+                        const src = el.getAttribute('src') || el.src || '';
+                        if (src.startsWith('data:image/') && src.length > 200) {
+                            qrSel = sel;
+                            qrDataUrl = src;
+                            break;
+                        }
+                        if (src && (r.width >= 80 && r.height >= 80 || sel === 'img[alt="付款码"]' || sel === 'img.wechat-pay__qr-image' || sel === '#qrCode img')) {
+                            qrSel = sel;
+                            break;
+                        }
+                    } else if (el.tagName === 'CANVAS' && (el.width >= 100 && el.height >= 100 || r.width >= 100 && r.height >= 100)) {
+                        qrSel = sel;
+                        try {
+                            const d = el.toDataURL('image/png');
+                            if (d && d.startsWith('data:image/') && d.length > 200) qrDataUrl = d;
+                        } catch (_) {}
+                        break;
+                    }
+                }
+
+                return JSON.stringify({
+                    url,
+                    order_id: om,
+                    code_url: hook.codeUrl || '',
+                    qr_sel: qrSel,
+                    qr_data_url: qrDataUrl,
+                    modal_err: modalErr
+                });
+            })()"#,
+            10_000,
+        )
+        .unwrap_or_else(|_| json!({}));
+
+        if order_id.is_none() {
+            order_id = cashier
+                .get("order_id")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if code_url.is_none() {
+            code_url = cashier
+                .get("code_url")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if inline_qr_data_url.is_none() {
+            inline_qr_data_url = cashier
+                .get("qr_data_url")
+                .and_then(|s| s.as_str())
+                .filter(|s| s.starts_with("data:image/") && s.len() > 200)
+                .map(str::to_string);
+        }
+        if qr_selector.is_none() {
+            qr_selector = cashier
+                .get("qr_sel")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(me) = cashier
+            .get("modal_err")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            submit_modal_err = Some(me.to_string());
+        }
+
+        if code_url.is_some() || inline_qr_data_url.is_some() || qr_selector.is_some() {
+            break;
+        }
+        if submit_modal_err.is_some() && order_id.is_none() && attempt >= 1 {
+            break;
+        }
+    }
+
+    // If JD explicitly rejected order submission with no order created and no QR, do not mark awaiting_pay
+    if code_url.is_none()
+        && inline_qr_data_url.is_none()
+        && qr_selector.is_none()
+        && order_id.is_none()
+        && let Some(err) = submit_modal_err
+    {
+        let mut st2 = load_state(home);
+        if let Some(d) = st2.drafts.iter_mut().find(|d| d.id == draft_id) {
+            d.status = "cart_added".to_string();
+            d.checkout_note = format!("京东结算提示：{err}");
+            d.updated_at = now_secs();
+            let cloned = d.clone();
+            save_state(home, &mut st2)?;
+            return Ok(cloned);
+        }
+        bail!("京东结算提示：{err}");
+    }
+
+    // 3-layer crisp WeChat Pay QR build: pure-Rust encode(weixin://...) -> inline data URL -> element screenshot
+    let pay_qr = code_url
+        .as_deref()
+        .and_then(|u| crate::qr::encode_qr_png_data_url(u).ok())
+        .or(inline_qr_data_url)
+        .or_else(|| {
+            let sel = qr_selector
+                .as_deref()
+                .unwrap_or("img[alt=\"付款码\"], img.wechat-pay__qr-image, #qrCode img, .qrcode-img img, img[src*=\"qr\"], canvas");
+            diting::screenshot_selector_data_url(&sid, sel).ok()
+        });
+
+    let short_addr: String = settle
+        .get("addr")
         .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let pay_qr = diting::screenshot_selector_data_url(
-        &sid,
-        "#qrCode img, .qrcode-img img, img[src*=\"qr\"], canvas",
-    )
-    .ok();
+        .unwrap_or("")
+        .chars()
+        .take(32)
+        .collect();
 
     let mut st2 = load_state(home);
     if let Some(d) = st2.drafts.iter_mut().find(|d| d.id == draft_id) {
         d.status = "awaiting_pay".to_string();
         d.order_id = order_id.clone();
         d.pay_qr_data_url = pay_qr.clone();
-        if let Some(pay_total) = settle.get("pay").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(pay_total) = settle
+            .get("pay")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+        {
             d.estimated_total = pay_total.to_string();
         }
-        d.checkout_note = if pay_qr.is_some() {
-            format!(
-                "已提交京东订单{}，请扫码完成付款",
-                order_id
-                    .as_deref()
-                    .map(|o| format!("（#{o}）"))
-                    .unwrap_or_default()
-            )
+        let oid_tag = order_id
+            .as_deref()
+            .map(|o| format!("（#{o}）"))
+            .unwrap_or_default();
+        let addr_tag = if short_addr.is_empty() {
+            String::new()
         } else {
-            "已提交京东订单，请打开京东 App「待付款」完成支付".to_string()
+            format!(" · 送至 {short_addr}")
+        };
+        d.checkout_note = if pay_qr.is_some() {
+            format!("已选微信支付并提交京东订单{oid_tag}{addr_tag}，请用微信扫一扫付款")
+        } else {
+            format!("已提交京东订单{oid_tag}{addr_tag}，暂未捕获微信二维码，请打开京东 App「待付款」用微信付款")
         };
         d.updated_at = now_secs();
         let cloned = d.clone();
@@ -1775,7 +2117,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let srv = thread::spawn(move || {
-            for _ in 0..16 {
+            let mut settle_call_idx = 0usize;
+            for _ in 0..28 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -1820,7 +2163,13 @@ mod tests {
                 } else if path == "/session/s_shop_1/screenshot" {
                     json!({ "image_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB" })
                 } else if path == "/session/s_shop_1/eval" {
-                    if body_s.contains("location.href") && !body_s.contains("J_goodsList") && !body_s.contains("order-submit") && !body_s.contains("商品已成功加入购物车") && !body_s.contains("orderId=") {
+                    if body_s.contains("location.href")
+                        && !body_s.contains("J_goodsList")
+                        && !body_s.contains("order-submit")
+                        && !body_s.contains("商品已成功加入购物车")
+                        && !body_s.contains("platQRCodePay")
+                        && !body_s.contains("__baizeCashierWxClicked")
+                    {
                         json!({ "result": "https://home.jd.com/" })
                     } else if body_s.contains("unick") {
                         json!({ "result": "{\"name\":\"白泽主人\"}" })
@@ -1828,10 +2177,20 @@ mod tests {
                         json!({ "result": "{\"login_required\":false,\"items\":[{\"sku_id\":\"100012043978\",\"title\":\"心相印抽纸\",\"price\":\"39.90\",\"shop_name\":\"心相印京东自营\",\"comments\":\"100万+\",\"self_operated\":true,\"image_url\":\"\",\"url\":\"https://item.jd.com/100012043978.html\"}]}" })
                     } else if body_s.contains("商品已成功加入购物车") {
                         json!({ "result": "{\"ok\":true,\"login_required\":false}" })
-                    } else if body_s.contains("order-submit") {
-                        json!({ "result": "{\"submitted\":true,\"pay\":\"¥39.90\",\"addr\":\"广州\"}" })
-                    } else if body_s.contains("orderId=") {
-                        json!({ "result": "{\"url\":\"https://cashier.jd.com/?orderId=29900112233\",\"order_id\":\"29900112233\",\"has_qr\":true}" })
+                    } else if body_s.contains("__baizeWxHooked") {
+                        // Step 2a: prep + click WeChat Pay option
+                        json!({ "result": "{\"mode\":\"modern\",\"selected_clicked\":true}" })
+                    } else if body_s.contains("selected-payment") {
+                        // Step 2b: first run succeeds (WeChat Pay selected); second run simulates negative card-still-selected abort
+                        settle_call_idx += 1;
+                        if settle_call_idx == 1 {
+                            json!({ "result": "{\"submitted\":true,\"mode\":\"modern\",\"pay\":\"¥39.90\",\"addr\":\"江苏南京市建邺区河西金茂府\",\"payment\":\"微信支付\"}" })
+                        } else {
+                            json!({ "result": "{\"error\":\"未能将京东付款方式切换为微信支付（当前：中国民生银行信用卡(0560)）；为防误用绑定银行卡快捷支付，已中止提交\"}" })
+                        }
+                    } else if body_s.contains("__baizeCashierWxClicked") {
+                        // Step 3: WeChat Pay QR poll returns weixin:// code_url + order_id
+                        json!({ "result": "{\"url\":\"https://trade.jd.com/shopping/order/getOrderInfo.action\",\"order_id\":\"29900112233\",\"code_url\":\"weixin://wxpay/bizpayurl?pr=TEST_WX_QR_12345\",\"qr_sel\":\"\",\"qr_data_url\":\"\",\"modal_err\":\"\"}" })
                     } else {
                         json!({ "result": "{}" })
                     }
@@ -1845,7 +2204,7 @@ mod tests {
                     payload
                 );
                 let _ = stream.write_all(http.as_bytes());
-                if path == "/session/s_shop_1/screenshot" {
+                if settle_call_idx >= 2 {
                     break;
                 }
             }
@@ -1863,6 +2222,7 @@ mod tests {
         assert_eq!(res["count"], 1);
         assert_eq!(res["items"][0]["sku_id"], "100012043978");
 
+        // Positive: 2026 JD unified checkout selects WeChat Pay -> pure-Rust QR PNG generated from weixin:// URL
         let draft = prepare_purchase_draft(
             &dir,
             Platform::Jd,
@@ -1882,6 +2242,25 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .starts_with("data:image/png;base64,"));
+        assert!(paid_wait.checkout_note.contains("微信支付"));
+        assert!(paid_wait.checkout_note.contains("南京"));
+
+        // Negative safety check: if WeChat Pay is NOT exclusively selected (e.g. bank card active), MUST abort without submitting
+        let draft2 = prepare_purchase_draft(
+            &dir,
+            Platform::Jd,
+            "100012043978",
+            "心相印抽纸",
+            "",
+            1,
+            "39.90",
+            "防误扣测试",
+        )
+        .unwrap();
+        let aborted = execute_purchase_draft(&dir, &draft2.id, false).unwrap();
+        assert_eq!(aborted.status, "cart_added");
+        assert!(aborted.pay_qr_data_url.is_none());
+        assert!(aborted.checkout_note.contains("为防误用绑定银行卡快捷支付"));
 
         unsafe { std::env::remove_var("DITING_URL") };
         let _ = srv.join();

@@ -299,13 +299,18 @@ body{display:flex;flex-direction:column;font-size:32px;line-height:1.45;}
       if (d.reason) html += '<div class="meta">说明：' + esc(d.reason) + '</div>';
       if (d.checkout_note) html += '<div class="meta" style="color:#93c5fd;">' + esc(d.checkout_note) + '</div>';
       if (d.pay_qr_data_url){
-        html += '<div class="qr-wrap"><img src="' + esc(d.pay_qr_data_url) + '" alt="支付二维码"><div class="qr-tip">请用微信 / 京东 App 扫一扫完成支付' + (d.order_id ? ('（订单号 ' + esc(d.order_id) + '）') : '') + '</div></div>';
+        html += '<div class="qr-wrap"><img src="' + esc(d.pay_qr_data_url) + '" alt="微信支付二维码"><div class="qr-tip">请用微信扫一扫完成支付' + (d.order_id ? ('（订单号 ' + esc(d.order_id) + '）') : '') + '</div></div>';
       }
       if (d.status === "pending_confirm"){
         html += '<div class="actions">';
-        html += '<button class="btn sm" data-exec="' + esc(d.id) + '">' + (d.platform === "jd" ? "确认下单出支付码" : "确认加入购物车") + '</button>';
+        html += '<button class="btn sm" data-exec="' + esc(d.id) + '">' + (d.platform === "jd" ? "微信扫码下单" : "确认加入购物车") + '</button>';
         if (d.platform === "jd") html += '<button class="btn sm blue" data-cartonly="' + esc(d.id) + '">仅加购物车</button>';
         html += '<button class="btn sm danger" data-cancel="' + esc(d.id) + '">取消</button>';
+        html += '</div>';
+      } else if (d.status === "cart_added" && d.platform === "jd"){
+        html += '<div class="actions">';
+        html += '<button class="btn sm" data-exec="' + esc(d.id) + '">微信扫码下单</button>';
+        html += '<button class="btn sm sec" data-cancel="' + esc(d.id) + '">关闭此单</button>';
         html += '</div>';
       } else if (d.status !== "cancelled" && d.status !== "paid"){
         html += '<div class="actions"><button class="btn sm sec" data-cancel="' + esc(d.id) + '">关闭此单</button></div>';
