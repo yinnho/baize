@@ -75,7 +75,7 @@ cd system && cargo test -p hwd -p baize-common -p channels -p aginx-term -p agin
 ## 硬件与开放驱动适配
 
 - **已真机在役**：Google Pixel 5 (`redfin` · **Tier 3 满配**)、Panther X2 (`panther-x2` · **Box Tier 1**)。
-- **postmarketOS 主线推荐适配（1–2 天跑通 `pmos-ride`）**：一加 6 (`enchilada`)、一加 6T (`fajita`)、小米 POCO F1 (`beryllium`)、Google Pixel 3a / 3a XL (`sargo` / `bonito`)、红米 Note 10 Pro (`sweet`)、POCO X3 NFC (`surya`)、红米 K20 (`davinci`)、Fairphone 4/5、Librem 5 / PinePhone Pro 等——**无需编译 Rust 平台、零改动 `system/crates/`**。
+- **Nura（原 postmarketOS）主线推荐适配（1–2 天跑通 `pmos-ride`）**：核心六项全绿的一加 6T (`fajita`)、SHIFT6mq、Librem 5、红米 Note 4X (`mido`)、小米 A1 (`tissot`)，以及热门高配一加 6 (`enchilada`)、红米 K20 / 小米 9T (`davinci`)、POCO X3 NFC (`surya`)、红米 Note 10 Pro (`sweet`)、Pixel 3a/3a XL (`sargo`/`bonito`)、POCO F1 (`beryllium`)、Fairphone 4 等（完整 21 款实时表见 [`PORTING.md`](PORTING.md)）——**无需编译 Rust 平台、零改动 `system/crates/`**。
 - **快速入口**：
   - 📋 [**支持机型清单与 4 步移植指南 (`PORTING.md`)**](PORTING.md)
   - 🤖 [**没写过驱动？用 AI 一步步把旧手机刷成白泽 (`PORT-WITH-AI.md`)**](PORT-WITH-AI.md)

@@ -10,7 +10,7 @@
 
 ## 准备工作
 
-1. 一台可解锁 Bootloader 的 ARM64 旧手机（优先挑 [`PORTING.md`](PORTING.md#b-postmarketos-community-黄金适配清单首选-pmos-ride12-天跑通) 里列出的机型，如一加 6 / 6T、小米 POCO F1、Pixel 3a / 3a XL、红米 Note 10 Pro、POCO X3 NFC 等）。
+1. 一台可解锁 Bootloader 的 ARM64 旧手机（优先挑 [`PORTING.md`](PORTING.md#b-nura原-postmarketoscommunity-arm64-智能手机实查清单首选-pmos-ride12-天跑通) 里核心全绿的机型，如一加 6T、一加 6、红米 K20 / 小米 9T、POCO X3 NFC、Pixel 3a / 3a XL、红米 Note 4X 等）。
 2. 一根能传数据的 USB 线（不是纯充电线）。
 3. 在 GitHub 上把 [`yinnho/baize`](https://github.com/yinnho/baize) 点 **Fork** 并 `git clone` 到本地，在仓库目录里打开你的 AI 编程助手。
 
@@ -25,7 +25,7 @@
 请帮我按 postmarketOS 主线标准查清楚以下 5 件事，用最通俗的语言回答「推荐 / 可以尝试 / 不建议」及原因：
 1. 它的 Bootloader 能否解锁？需要官方申请还是直接 fastboot 解锁？
 2. 它是 ARM64 (aarch64) 吗？芯片（SoC）是什么？
-3. postmarketOS Wiki (wiki.postmarketos.org/wiki/Devices) 是否收录了它？属于 Community 还是 Testing？是否用主线内核（mainline）？
+3. Nura / postmarketOS Wiki (wiki.nura.eco/wiki/Devices) 是否收录了它？属于 Community 还是 Testing？是否用主线内核（mainline）？
 4. 屏幕 (Screen)、触控 (Touch)、Wi-Fi、电池 (Battery)、音频 (Audio)、3D 加速 (GPU) 哪些已经能用？
 5. 它在 postmarketOS 里的设备代号是什么？
 ```

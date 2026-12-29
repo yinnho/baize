@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        提交前请先查看 [`PORTING.md`](https://github.com/yinnho/baize/blob/master/PORTING.md) 里的支持机型清单与 [postmarketOS Devices Wiki](https://wiki.postmarketos.org/wiki/Devices)。
+        提交前请先查看 [`PORTING.md`](https://github.com/yinnho/baize/blob/master/PORTING.md) 里的支持机型清单与 [Nura (postmarketOS) Devices Wiki](https://wiki.nura.eco/wiki/Devices)。
         想自己动手用 AI 助手带刷？看 [`PORT-WITH-AI.md`](https://github.com/yinnho/baize/blob/master/PORT-WITH-AI.md)。
 
   - type: input
@@ -29,9 +29,9 @@ body:
   - type: input
     id: pmos_link
     attributes:
-      label: postmarketOS / Armbian 维基链接
-      description: 请贴上该机型在 wiki.postmarketos.org 或 Armbian 的页面（若走 vendor-boot 请说明）
-      placeholder: "https://wiki.postmarketos.org/wiki/Xiaomi_POCO_F1_(xiaomi-beryllium)"
+      label: Nura (postmarketOS) / Armbian 维基链接
+      description: 请贴上该机型在 wiki.nura.eco 或 Armbian 的页面（若走 vendor-boot 请说明）
+      placeholder: "https://wiki.nura.eco/wiki/OnePlus_6T_(oneplus-fajita)"
     validations:
       required: false
 

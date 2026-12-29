@@ -17,24 +17,49 @@
 | **Google Pixel 5** | [`redfin`](system/devices/redfin/) | 骁龙 765G (SM7250) | `vendor-boot` | **Tier 3 满配** | 真机长期在役（DRM + 触控 + 语音 + Turnip GPU + 裸机相机 + 蜂窝） |
 | **Panther X2 盒子** | [`panther-x2`](system/devices/panther-x2/) | RK3566 | `armbian-ride` | **Box Tier 1** | 无屏服务器盒长期在役（`panel=0×0` 自动切 Terminal Shell） |
 
-### B. postmarketOS `Community` 黄金适配清单（首选 `pmos-ride`，1–2 天跑通）
+### B. Nura（原 postmarketOS）`Community` ARM64 智能手机实查清单（首选 `pmos-ride`，1–2 天跑通）
 
-> **为什么看 postmarketOS `Community` 栏？** postmarketOS 官方已将最高级 `Main` 栏清空为 0 台，当前成熟的主力主线手机全部在 **`Community`** 分类。只要该机是 **ARM64** 且 [postmarketOS Devices Wiki](https://wiki.postmarketos.org/wiki/Devices) 中 `Screen`、`Touch`、`Wi-Fi`、`Battery` 为绿，即可直接用 `pmos-ride` 跑通白泽 **Tier 1（90% 完整手机体验）**；`3D` 与 `Audio` 为绿即直接解锁 **Tier 2（语音 + `diting-gpu` 加速）**。
+> **数据真源**：以下状态直接对齐 [Nura Devices Wiki（原 postmarketOS）](https://wiki.nura.eco/wiki/Devices) 的 **`Community → Smartphones (aarch64)`** 实时列表（注：官方 `Main` 栏目前为 0 台，成熟主力机全在 `Community`；`Y`=完整可用、`P`=部分可用、`N`=暂不可用）。
+> - `Touch` + `Screen` + `Wi-Fi` + `Battery` 可用 → 直接解锁白泽 **Tier 1**（90% 完整手机体验）；
+> - 再叠加 `3D` + `Audio` → 解锁 **Tier 2**（语音 + `diting-gpu` 加速）。
 
-| 推荐度 | 机型 | postmarketOS 代号 | SoC | 主线驱动现状（可达白泽档位） | 选机说明 |
-|---|---|---|---|---|---|
-| ⭐⭐⭐ 首选 | **一加 6 (OnePlus 6)** | `oneplus-enchilada` | 骁龙 845 (SDM845) | 显示 / 触控 / Wi-Fi / 电池 / 音频 / Adreno 630 3D / 移动数据成熟（**可达 Tier 2+**） | 仓内已有 [`enchilada`](system/devices/enchilada/) 雏形，二手便宜、BL 极易解锁 |
-| ⭐⭐⭐ 首选 | **一加 6T (OnePlus 6T)** | `oneplus-fajita` | 骁龙 845 (SDM845) | 同 SDM845 主线生态（显示 / 触控 / Wi-Fi / 音频 / 3D / 数据成熟，**可达 Tier 2+**） | 同类 Rust 手机系统已实证零内核补丁跑通 |
-| ⭐⭐⭐ 首选 | **小米 POCO F1** | `xiaomi-beryllium` | 骁龙 845 (SDM845) | 显示 / 触控 / Wi-Fi / 音频 / 3D / 相机 / 通话高度成熟（**可达 Tier 2–3**） | 极客刷机神机，主线社区极活跃 |
-| ⭐⭐⭐ 首选 | **Google Pixel 3a / 3a XL** | `google-sargo` / `google-bonito` | 骁龙 670 (SDM670) | 显示 / 触控 / Wi-Fi / 音频 / 3D 成熟，相机推进中（**可达 Tier 2–3**） | OLED 屏、BL 一键解锁、二手易买 |
-| ⭐⭐ 推荐 | **红米 Note 10 Pro** | `xiaomi-sweet` | 骁龙 732G (SM7150) | 显示 / 触控 / Wi-Fi / 3D 成熟，音频持续完善（**可达 Tier 1–2**） | 机型较新、续航好、二手存量大 |
-| ⭐⭐ 推荐 | **POCO X3 NFC** | `xiaomi-surya` | 骁龙 732G (SM7150) | 同 SM7150 通用主线（**可达 Tier 1–2**） | 性价比高、电池大 |
-| ⭐⭐ 推荐 | **红米 K20 / 小米 9T** | `xiaomi-davinci` | 骁龙 730 (SM7150) | 同 SM7150 通用主线（**可达 Tier 1–2**） | 无挖孔全面屏 |
-| ⭐⭐ 推荐 | **Fairphone 4 / Fairphone 5** | `fairphone-fp4` / `fairphone-fp5` | SD750G / QCM6490 | postmarketOS 官方参考旗舰（**可达 Tier 2+**） | 模块化、官方开源友好 |
-| ⭐ 开源原生 | **Librem 5 / PinePhone Pro** | `purism-librem5` / `pine64-pinephonepro` | i.MX8MQ / RK3399S | 原生主线 Linux，无 Android BL 限制（**可达 Tier 2–3**） | 开箱即主线 Linux |
-| ⭐ 其他高通/板卡 | **一加 7/8/8T、SHIFT6mq、Pixel 6/6a、树莓派/RK3588 等** | 见 postmarketOS / Armbian Wiki | SM8150 / SM8250 / RK / BCM | 按 Wiki 绿勾上 `pmos-ride` 或 `armbian-ride`（**Tier 1–2**） | 欢迎直接 [提交机型认领 Issue](https://github.com/yinnho/baize/issues/new?template=device_request.yml) |
+#### ① 核心六项全绿（Touch / Screen / Wi-Fi / Battery / 3D / Audio 全 `Y`，最省心直冲 Tier 2+）
 
-> **明确避坑**：严苛锁 Bootloader 的机型（华为/荣耀、美版三星、无解锁资格的新款小米/联发科）请直接绕开；先查 [postmarketOS Devices Wiki](https://wiki.postmarketos.org/wiki/Devices) 确认属于 `Community`（主线内核）再动手。
+| 机型 | Nura / pmOS 代号 | 年份 | 触控 | 屏幕 | Wi-Fi | 电池 | 3D | 音频 | 相机 | 移动数据 | 通话 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **一加 6T (OnePlus 6T)** | `oneplus-fajita` | 2018 | Y | Y | Y | Y | Y | Y | P | Y | P | **强烈首选**：SDM845 性能强、二手好买、同类 Rust 系统已证零内核补丁 |
+| **SHIFT SHIFT6mq** | `shift-axolotl` | 2020 | Y | Y | Y | Y | Y | Y | P | Y | Y | SDM845 全能标杆 |
+| **Purism Librem 5** | `purism-librem5` | 2020 | Y | Y | Y | Y | Y | Y | **Y** | Y | Y | 全表唯一相机为 `Y` 的原生 Linux 手机 |
+| **PINE64 PinePhone** | `pine64-pinephone` | 2020 | Y | Y | Y | Y | Y | Y | P | Y | Y | 原生开源 Linux 手机 |
+| **红米 Note 4 / 4X** | `xiaomi-mido` | 2017 | Y | Y | Y | Y | Y | Y | P | P | Y | 百元级超低成本练手神机 |
+| **小米 A1 (Mi A1)** | `xiaomi-tissot` | 2017 | Y | Y | Y | Y | Y | Y | N | P | P | 原生 Android One，BL 极易解锁 |
+| **Moto G5 Plus** | `motorola-potter` | 2017 | Y | Y | Y | Y | Y | Y | N | P | Y | 六项全 `Y` |
+
+#### ② 主力热门高配机（二手存量大 / 屏幕续航更好，适合 Tier 1 → Tier 2）
+
+| 机型 | Nura / pmOS 代号 | 年份 | 触控 | 屏幕 | Wi-Fi | 电池 | 3D | 音频 | 相机 | 移动数据 | 通话 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **一加 6 (OnePlus 6)** | `oneplus-enchilada` | 2018 | Y | Y | P | Y | Y | Y | P | P | P | 仓内已有 [`enchilada`](system/devices/enchilada/) 雏形，SDM845 |
+| **小米 9T / 红米 K20** | `xiaomi-davinci` | 2019 | Y | Y | Y | P | Y | P | P | Y | Y | SM7150 全面屏，Wi-Fi/3D/数据/通话全 `Y` |
+| **小米 POCO X3 NFC** | `xiaomi-surya` | 2020 | Y | Y | Y | P | Y | P | N | Y | Y | SM7150 大电池，二手便宜 |
+| **小米 CC9 Pro / Mi Note 10** | `xiaomi-tucana` | 2019 | Y | Y | Y | P | Y | P | N | Y | Y | SM7150 OLED 屏 |
+| **小米 Note 10 Lite** | `xiaomi-toco` | 2020 | Y | Y | Y | P | Y | P | N | Y | Y | SM7150，同系主线 |
+| **红米 Note 10 Pro** | `xiaomi-sweet` | 2021 | Y | Y | Y | P | Y | **N** | N | Y | Y | 较新机型，当前音频暂 `N`，适合先跑 **Tier 1** |
+| **Google Pixel 3a** | `google-sargo` | 2019 | Y | Y | P | P | Y | P | P | Y | P | OLED 屏，BL 一键解锁 |
+| **Google Pixel 3a XL** | `google-bonito` | 2019 | Y | Y | P | P | Y | P | P | Y | P | 同 Pixel 3a 主线 |
+| **小米 POCO F1** | `xiaomi-beryllium` | 2018 | Y | P | P | P | Y | Y | P | P | P | SDM845 极客经典机（需注意屏幕面板批次） |
+| **Fairphone 4** | `fairphone-fp4` | 2021 | Y | Y | P | P | Y | P | P | Y | P | 模块化、官方开源友好 |
+| **PINE64 PinePhone Pro** | `pine64-pinephonepro` | 2021 | Y | Y | Y | P | Y | Y | P | Y | P | RK3399S 原生 Linux 手机 |
+
+#### ③ 百元入门备用机（旧小米练手）
+
+| 机型 | Nura / pmOS 代号 | 年份 | 触控 | 屏幕 | Wi-Fi | 电池 | 3D | 音频 | 相机 | 移动数据 | 通话 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| **红米 4 高配版** | `xiaomi-markw` | 2016 | Y | Y | Y | Y | Y | P | P | Y | Y |
+| **红米 5 Plus** | `xiaomi-vince` | 2017 | Y | Y | Y | Y | Y | P | P | P | P |
+| **红米 7** | `xiaomi-onclite` | 2019 | Y | Y | Y | N | Y | P | N | P | P |
+
+> **未列入说明与避坑**：Nura `Community` 中另有 `samsung-starqltechn`（Wi-Fi=`N`）与 2014 年款 `samsung-coreprimevelte`（电池/3D/音频=`N`）暂不推荐用于白泽。严苛锁 Bootloader 的机型（华为/荣耀、美版三星、无解锁资格的新款小米/联发科）请直接绕开；刷机前务必到 [wiki.nura.eco/wiki/Devices](https://wiki.nura.eco/wiki/Devices) 复核最新状态。有其他机型想上，欢迎直接 [提交机型认领 Issue](https://github.com/yinnho/baize/issues/new?template=device_request.yml)。
 
 ---
 
