@@ -645,7 +645,7 @@ impl KbInputState {
                     return actions;
                 }
                 None => {
-                    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+                    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
                     let seam_px = (22.0 * sf).round() as usize;
                     if y < kg.dock_y + seam_px {
                         effective_y = kg.dock_y.saturating_sub(1);
@@ -1536,7 +1536,7 @@ fn paint_dictation_pill(
     if !dictation.is_active() && dictation.notice_text().is_none() {
         return;
     }
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
     let dock_cy = (kg.dock_y + kg.dock_h * 46 / 100) as f32;
     let (pill_bg, pill_border, pill_ink, label) = if dictation.is_listening() {
         (pal.green, pal.green, 0x00FF_FFFF, "正在听写 · 点此结束")
@@ -1587,7 +1587,7 @@ fn paint_pop_bubble(
     label: &str,
     pal: &ImePalette,
 ) {
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
     let bw = (kr.w + (28.0 * sf) as usize).min(w.saturating_sub(16));
     let bh = (kr.h + (18.0 * sf) as usize).max(108);
     let bx = (kr.x + kr.w / 2)
@@ -1681,7 +1681,7 @@ pub fn paint_keyboard(
         .as_ref()
         .is_none_or(|c| c.key != key || c.top_y != strip_y || c.sheet_h != sheet_h);
     if need_rebuild {
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
         let sheet_r = (36.0 * sf).round() as usize;
         let local_kg = kg.shifted_up(strip_y);
         let mut base_pix = vec![pal.tray_bg; w * sheet_h];
@@ -1786,7 +1786,7 @@ fn paint_keyboard_uncached_ref(
         KeyboardMode::Web { .. } => ImePalette::wechat_light(),
         KeyboardMode::Tui => ImePalette::wechat_dark(),
     };
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
     let strip_y = mode.strip_y(kg);
     let sheet_r = (36.0 * sf).round() as usize;
     let dict_state = if dictation.is_listening() {

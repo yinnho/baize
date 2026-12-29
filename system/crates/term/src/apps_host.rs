@@ -448,29 +448,7 @@ pub fn delete_app_jailed(home_dir: &Path, id: &str) -> Result<Vec<Value>, String
 
     std::fs::remove_dir_all(&target_canon)
         .map_err(|e| format!("删除应用失败: {e}"))?;
-    prune_action_entry(&home_dir.join("ui/actions.toml"), id);
     Ok(discover_apps(home_dir))
-}
-
-fn prune_action_entry(actions_path: &Path, app_id: &str) {
-    let Ok(raw) = std::fs::read_to_string(actions_path) else {
-        return;
-    };
-    let Ok(mut doc) = toml::from_str::<toml::Value>(&raw) else {
-        return;
-    };
-    let mut changed = false;
-    if let Some(arr) = doc.get_mut("action").and_then(|v| v.as_array_mut()) {
-        let before = arr.len();
-        arr.retain(|item| item.get("app").and_then(|v| v.as_str()) != Some(app_id));
-        if arr.len() != before {
-            changed = true;
-        }
-    }
-    if changed
-        && let Ok(out) = toml::to_string_pretty(&doc) {
-            let _ = std::fs::write(actions_path, out);
-        }
 }
 
 /// Returns true when a scanned QR payload represents a shareable `baize` mini-app.

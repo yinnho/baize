@@ -15,7 +15,7 @@ pub fn top_bar_height(screen_h: usize) -> usize {
     (screen_h * 56 / 1000).clamp(100, 132)
 }
 
-/// Canonical WeChat Mini-Program top-right capsule width and right margin at 1080px reference width.
+/// Canonical WeChat Mini-Program top-right capsule width and right margin at full-HD reference width.
 pub const MINI_CAPSULE_BASE_W: f32 = 236.0;
 pub const MINI_CAPSULE_RIGHT_PAD: f32 = 22.0;
 

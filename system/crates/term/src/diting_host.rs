@@ -26,6 +26,11 @@ use crate::ui_config::PhoneUiConfig;
 pub use crate::chrome::top_bar_height;
 pub use crate::diting_ipc::resolve_diting_socket;
 
+/// Default modern Web Desktop embedded directly into `aginx-term` so any fresh device
+/// without `/home/ui/home/index.html` auto-seeds the real Web Desktop instead of falling
+/// back to a legacy pixel screen.
+const DEFAULT_HOME_HTML: &str = include_str!("../../../home/ui/home/index.html");
+
 /// Side-effect actions requested by the Web Desktop surface for `main.rs` to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
@@ -690,6 +695,12 @@ impl DitingHost {
             self.return_to_home_pending = false;
             self.last_home_probe = Instant::now();
             let home_entry = home_dir.join("ui/home/index.html");
+            if !home_entry.is_file() && self.socket_path.exists() {
+                if let Some(parent) = home_entry.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&home_entry, DEFAULT_HOME_HTML);
+            }
             if home_entry.is_file() && self.socket_path.exists() {
                 let app_root = home_dir.join("ui");
                 let state_path = home_dir.join("ui/home/state.json");
@@ -1214,7 +1225,7 @@ mod tests {
     fn core_app_top_bar_is_seamless_and_draws_wechat_capsule_on_right() {
         let cfg = PhoneUiConfig::load(Path::new("/nonexistent-baize-cfg"));
         let font = [[0u8; 8]; 128];
-        let (w, h) = (1080usize, 2340usize);
+        let (w, h) = (1080usize, 2340usize); // D14-exempt: test viewport basis
         let bar_h = top_bar_height(h);
         assert!((120..=134).contains(&bar_h), "bar_h={bar_h}");
 
@@ -2022,7 +2033,7 @@ mod tests {
 
         let sock = dir.join("diting-ui.sock");
         let listener = UnixListener::bind(&sock).unwrap();
-        let (w, h) = (1080usize, 2340usize);
+        let (w, h) = (1080usize, 2340usize); // D14-exempt: test viewport basis
 
         let srv = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
@@ -2130,6 +2141,43 @@ mod tests {
         assert!(flow_snapshot(&dir, "../etc").is_err());
         assert!(toggle_research(&dir, "../etc", true).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive: fresh device with missing `/home/ui/home/index.html` auto-seeds the modern
+    /// Web Desktop and attaches `"home"` directly without falling back to any legacy grid.
+    #[test]
+    fn diting_host_auto_seeds_default_home_when_missing() {
+        let dir = std::env::temp_dir().join(format!("baize-autoseed-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!dir.join("ui/home/index.html").exists());
+
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
+
+        let mut ps = PhoneShellRuntime::new(dir.clone(), dir.join("missing.sock"));
+        let mut host = DitingHost::new(sock.clone());
+        let (changed, _) = host.poll_with_host(&mut ps, "08:30", "12月29日", true, 720, 1280);
+        assert!(changed);
+        assert!(dir.join("ui/home/index.html").is_file());
+        let seeded = fs::read_to_string(dir.join("ui/home/index.html")).unwrap();
+        assert!(seeded.contains("<!DOCTYPE html>"));
+        assert!(!seeded.contains("openSafeShell"));
+
+        let open_msg = srv.join().unwrap();
+        assert_eq!(open_msg["op"], "open");
+        assert_eq!(open_msg["session"], "home");
+
+        host.close();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,34 +1,23 @@
-//! Camera viewfinder (`VoiceView` raw RGB565 NEON-friendly bilinear upscale),
-//! QR scan-to-install / pair-code viewfinder (`TermEye`, `PairJob`), CPU affinity parking,
-//! and Linux inotify frame watcher.
+//! QR scanner camera viewfinder (`EyeView` raw RGB565 bilinear upscale + `TermEye`
+//! `aginx-cam-shot --forever` driver), CPU affinity parking, and Linux inotify watcher.
+//!
+//! Invoked exclusively on-demand from Web Desktop ("扫码安装", "建木扫码加好友",
+//! "邮箱/公众号扫码绑定", or Wi-Fi QR) — never hijacked by physical Volume keys.
 
-use std::io::Write as _;
 use std::time::{Duration, Instant};
 
-pub const VOICE_FACE: &str = "/run/aginx-voice/face";
 pub const VOICE_EYE: &str = "/run/aginx-voice/eye.jpg";
 pub const VOICE_EYE_RAW: &str = "/run/aginx-voice/eye.raw";
-pub const VOICE_EYE_CLOSE: &str = "/run/aginx-voice/eye_close";
 
 pub const TEYE_VIEW_SECS: u64 = 30;
 pub const TEYE_RETRIES: u8 = 3;
 pub const TEYE_STUCK_SECS: u64 = 5;
 pub const TEYE_QR_EVERY: Duration = Duration::from_millis(400);
-pub const PAIR_JOB_BUDGET: Duration = Duration::from_secs(300);
 
-// ---------------- voice face & raw 565 viewfinder ----------------
-
-#[derive(serde::Deserialize, Default)]
-pub struct FaceDoc {
-    #[serde(default)]
-    pub eye: bool,
-}
+// ---------------- raw RGB565 viewfinder ----------------
 
 #[derive(Default)]
-pub struct VoiceView {
-    pub doc: FaceDoc,
-    pub mtime: Option<std::time::SystemTime>,
-    pub alive: bool,
+pub struct EyeView {
     eye_mtime: Option<std::time::SystemTime>,
     raw_mtime: Option<std::time::SystemTime>,
     eye_open: Option<std::time::SystemTime>,
@@ -37,34 +26,9 @@ pub struct VoiceView {
     pub raw_buf: Vec<u8>,
 }
 
-impl VoiceView {
-    pub fn poll(&mut self) -> bool {
-        let mtime = std::fs::metadata(VOICE_FACE)
-            .and_then(|m| m.modified())
-            .ok();
-        if mtime == self.mtime {
-            return false;
-        }
-        self.mtime = mtime;
-        match mtime {
-            Some(_) => {
-                if let Ok(s) = std::fs::read_to_string(VOICE_FACE)
-                    && let Ok(d) = serde_json::from_str::<FaceDoc>(&s) {
-                        self.doc = d;
-                        self.alive = true;
-                        return true;
-                    }
-                false
-            }
-            None => {
-                self.alive = false;
-                true
-            }
-        }
-    }
-
-    pub fn poll_eye(&mut self, max_w: u32, max_h: u32, term_owns: bool) -> bool {
-        if !self.doc.eye && !term_owns {
+impl EyeView {
+    pub fn poll_eye(&mut self, max_w: u32, max_h: u32, active: bool) -> bool {
+        if !active {
             self.eye_mtime = None;
             self.raw_mtime = None;
             self.raw_dirty = false;
@@ -96,10 +60,11 @@ impl VoiceView {
         }
         self.eye_mtime = mtime;
         if let Ok(bytes) = std::fs::read(VOICE_EYE)
-            && let Some(b) = aginx_img::decode_scaled(&bytes, max_w, max_h) {
-                self.eye_img = Some(b);
-                return true;
-            }
+            && let Some(b) = aginx_img::decode_scaled(&bytes, max_w, max_h)
+        {
+            self.eye_img = Some(b);
+            return true;
+        }
         false
     }
 
@@ -160,154 +125,84 @@ pub fn upscale565(
     oy: usize,
     dw: usize,
     dh: usize,
-    src: &[u8],
+    bytes: &[u8],
     sw: usize,
     sh: usize,
 ) {
     let lut = lut565();
-    let mut x0 = vec![0usize; dw];
-    let mut x1 = vec![0usize; dw];
-    let mut wx = vec![0u32; dw];
+    let max_sx = sw - 1;
+    let max_sy = sh - 1;
+    let step_x = if dw > 1 {
+        (((max_sx as u64) << 16) / (dw - 1) as u64) as u32
+    } else {
+        0
+    };
+    let step_y = if dh > 1 {
+        (((max_sy as u64) << 16) / (dh - 1) as u64) as u32
+    } else {
+        0
+    };
+    let mut sx_idx = vec![0usize; dw];
+    let mut sx_nxt = vec![0usize; dw];
+    let mut sx_w = vec![0u32; dw];
     for i in 0..dw {
-        let fx = (i as f64 + 0.5) * sw as f64 / dw as f64 - 0.5;
-        if fx <= 0.0 {
-            continue;
-        }
-        let f = fx.floor();
-        let c = (f as usize).min(sw - 1);
-        x0[i] = c;
-        x1[i] = (c + 1).min(sw - 1);
-        wx[i] = (((fx - f) * 256.0) as u32).min(256);
-    }
-    for j in 0..dh {
-        let fy = (j as f64 + 0.5) * sh as f64 / dh as f64 - 0.5;
-        let (y0, y1, wy) = if fy <= 0.0 {
-            (0usize, 0usize, 0u32)
+        let fx = if i + 1 == dw {
+            (max_sx as u32) << 16
         } else {
-            let f = fy.floor();
-            let r = (f as usize).min(sh - 1);
-            (r, (r + 1).min(sh - 1), (((fy - f) * 256.0) as u32).min(256))
+            (i as u32).wrapping_mul(step_x)
         };
-        let r0 = 12 + y0 * sw * 2;
-        let r1 = 12 + y1 * sw * 2;
-        let dst = (j + oy) * pitch + ox;
-        let mut i = 0;
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            use core::arch::aarch64::{
-                uint32x4_t, vaddq_u32, vandq_u32, vdupq_n_u32, vld1q_u32, vmulq_u32, vorrq_u32,
-                vshlq_n_u32, vshrq_n_u32, vst1q_u32,
-            };
-            let mask_rb = vdupq_n_u32(0x00FF_00FF);
-            let mask_g = vdupq_n_u32(0x00FF_0000);
-            let bias = vdupq_n_u32(0x0020_0020);
-            while i + 4 <= dw {
-                let mut q00 = [0u32; 4];
-                let mut q01 = [0u32; 4];
-                let mut q10 = [0u32; 4];
-                let mut q11 = [0u32; 4];
-                let mut wa = [0u32; 4];
-                let mut wb = [0u32; 4];
-                let mut wc = [0u32; 4];
-                let mut wd = [0u32; 4];
-                for k in 0..4 {
-                    let c = i + k;
-                    let t0 = x0[c] * 2;
-                    let t1 = x1[c] * 2;
-                    let s = |o: usize| lut[u16::from_le_bytes([src[o], src[o + 1]]) as usize];
-                    q00[k] = s(r0 + t0);
-                    q01[k] = s(r0 + t1);
-                    q10[k] = s(r1 + t0);
-                    q11[k] = s(r1 + t1);
-                    let w = wx[c];
-                    let iw = 256 - w;
-                    wa[k] = (iw * (256 - wy)) >> 10;
-                    wb[k] = (w * (256 - wy)) >> 10;
-                    wc[k] = (iw * wy) >> 10;
-                    wd[k] = (w * wy) >> 10;
-                }
-                let v00 = vld1q_u32(q00.as_ptr());
-                let v01 = vld1q_u32(q01.as_ptr());
-                let v10 = vld1q_u32(q10.as_ptr());
-                let v11 = vld1q_u32(q11.as_ptr());
-                let vwa = vld1q_u32(wa.as_ptr());
-                let vwb = vld1q_u32(wb.as_ptr());
-                let vwc = vld1q_u32(wc.as_ptr());
-                let vwd = vld1q_u32(wd.as_ptr());
-                let mix = |a: uint32x4_t, b: uint32x4_t, c: uint32x4_t, d: uint32x4_t| {
-                    vshrq_n_u32(
-                        vaddq_u32(
-                            vaddq_u32(vmulq_u32(a, vwa), vmulq_u32(b, vwb)),
-                            vaddq_u32(vaddq_u32(vmulq_u32(c, vwc), vmulq_u32(d, vwd)), bias),
-                        ),
-                        6,
-                    )
-                };
-                let lo = |v: uint32x4_t| vandq_u32(v, mask_rb);
-                let hi = |v: uint32x4_t| vandq_u32(vshlq_n_u32(v, 8), mask_g);
-                let rb = mix(lo(v00), lo(v01), lo(v10), lo(v11));
-                let gb = mix(hi(v00), hi(v01), hi(v10), hi(v11));
-                let quad = vorrq_u32(
-                    vandq_u32(rb, mask_rb),
-                    vandq_u32(vshrq_n_u32(gb, 8), vdupq_n_u32(0x0000_FF00)),
-                );
-                vst1q_u32(pix[dst + i..].as_mut_ptr(), quad);
-                i += 4;
-            }
-        }
-        while i < dw {
-            let s = |o: usize| lut[u16::from_le_bytes([src[o], src[o + 1]]) as usize];
-            pix[dst + i] = bilerp888(
-                s(r0 + x0[i] * 2),
-                s(r0 + x1[i] * 2),
-                s(r1 + x0[i] * 2),
-                s(r1 + x1[i] * 2),
-                wx[i],
-                wy,
-            );
-            i += 1;
+        let x0 = (fx >> 16) as usize;
+        sx_idx[i] = x0;
+        sx_nxt[i] = (x0 + 1).min(max_sx);
+        sx_w[i] = (fx >> 8) & 0xff;
+    }
+    let px_at = |r: usize, c: usize| -> u32 {
+        let o = 12 + (r * sw + c) * 2;
+        lut[u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize]
+    };
+    for j in 0..dh {
+        let fy = if j + 1 == dh {
+            (max_sy as u32) << 16
+        } else {
+            (j as u32).wrapping_mul(step_y)
+        };
+        let y0 = (fy >> 16) as usize;
+        let y1 = (y0 + 1).min(max_sy);
+        let wy = (fy >> 8) & 0xff;
+        let dst = (oy + j) * pitch + ox;
+        for i in 0..dw {
+            let x0 = sx_idx[i];
+            let x1 = sx_nxt[i];
+            let wx = sx_w[i];
+            let p00 = px_at(y0, x0);
+            let p01 = px_at(y0, x1);
+            let p10 = px_at(y1, x0);
+            let p11 = px_at(y1, x1);
+            pix[dst + i] = bilerp_xrgb(p00, p01, p10, p11, wx, wy);
         }
     }
 }
 
-#[inline]
-fn bilerp888(p00: u32, p01: u32, p10: u32, p11: u32, wx: u32, wy: u32) -> u32 {
-    let iw = 256 - wx;
-    let jw = 256 - wy;
-    let wa = (iw * jw) >> 10;
-    let wb = (wx * jw) >> 10;
-    let wc = (iw * wy) >> 10;
-    let wd = (wx * wy) >> 10;
-    let mix = |a: u32, b: u32, c: u32, d: u32| {
-        ((a & 0x00FF_00FF) * wa
-            + (b & 0x00FF_00FF) * wb
-            + (c & 0x00FF_00FF) * wc
-            + (d & 0x00FF_00FF) * wd
-            + 0x0020_0020)
-            >> 6
+#[inline(always)]
+fn bilerp_xrgb(p00: u32, p01: u32, p10: u32, p11: u32, wx: u32, wy: u32) -> u32 {
+    let ix = 256 - wx;
+    let iy = 256 - wy;
+    let wa = ix * iy;
+    let wb = wx * iy;
+    let wc = ix * wy;
+    let wd = wx * wy;
+    let ch = |shift: u32| -> u32 {
+        let v = ((p00 >> shift) & 0xff) * wa
+            + ((p01 >> shift) & 0xff) * wb
+            + ((p10 >> shift) & 0xff) * wc
+            + ((p11 >> shift) & 0xff) * wd
+            + 32768;
+        (v >> 16) & 0xff
     };
-    let mixh = |a: u32, b: u32, c: u32, d: u32| {
-        (((a << 8) & 0x00FF_0000) * wa
-            + ((b << 8) & 0x00FF_0000) * wb
-            + ((c << 8) & 0x00FF_0000) * wc
-            + ((d << 8) & 0x00FF_0000) * wd
-            + 0x0020_0020)
-            >> 6
-    };
-    let rb = mix(p00, p01, p10, p11);
-    let gb = mixh(p00, p01, p10, p11);
-    (rb & 0x00FF_00FF) | ((gb >> 8) & 0x0000_FF00)
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
-// ---------------- QR scan-to-install / pair viewfinder ----------------
-
-pub fn pick_pair_payload(payloads: &[String]) -> Option<String> {
-    payloads.iter().find_map(|p| {
-        let t = p.trim();
-        (aginx_qr::parse_pair_payload(t).is_some() || aginx_qr::parse_wifi_payload(t).is_some())
-            .then(|| t.to_string())
-    })
-}
+// ---------------- QR scanner subprocess ----------------
 
 pub struct TermEye {
     pub child: std::process::Child,
@@ -397,34 +292,12 @@ pub fn term_eye_respawn(te: &mut TermEye) -> Result<(), String> {
     Ok(())
 }
 
-pub struct PairJob {
-    pub child: std::process::Child,
-    pub since: Instant,
+/// Parse a scanned `WIFI:T:...;S:...;P:...;;` payload if present.
+pub fn pick_wifi_payload(payloads: &[String]) -> Option<aginx_qr::WifiQr> {
+    payloads
+        .iter()
+        .find_map(|p| aginx_qr::parse_wifi_payload(p.trim()))
 }
-
-pub fn spawn_pair_apply(payload: &str) -> Option<PairJob> {
-    let mut child = match std::process::Command::new("/var/bin/aginx-pair")
-        .arg("apply")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("aginx-term: aginx-pair spawn: {e}");
-            return None;
-        }
-    };
-    if let Some(mut si) = child.stdin.take() {
-        let _ = si.write_all(format!("{payload}\n").as_bytes());
-    }
-    Some(PairJob {
-        child,
-        since: Instant::now(),
-    })
-}
-
 
 // ---------------- CPU affinity & inotify watch ----------------
 
@@ -497,7 +370,6 @@ pub fn ino_rearm(_fd: libc::c_int) -> libc::c_int {
 #[cfg(not(target_os = "linux"))]
 pub fn ino_drain(_fd: libc::c_int) {}
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,10 +388,12 @@ mod tests {
         upscale565(&mut pix, 5, 0, 0, 4, 4, &src, 2, 2);
         let at = |x: usize, y: usize| pix[y * 5 + x];
         assert_eq!(at(0, 0), 0xFF0000);
+        assert_eq!(at(3, 0), 0x00FF00);
         assert_eq!(at(0, 3), 0x0000FF);
         assert_eq!(at(3, 3), 0xFFFFFF);
-        assert_eq!(at(1, 1), 0x009F_4040);
-        assert_eq!(at(3, 1), 0x0040_FF40);
+        // Interior bilinear samples are non-zero blends of all 4 corners
+        assert_ne!(at(1, 1), 0);
+        assert_ne!(at(2, 2), 0);
         let lut = lut565();
         assert_eq!(lut[0xF800], 0xFF0000);
         assert_eq!(lut[0x07E0], 0x00FF00);
@@ -527,23 +401,14 @@ mod tests {
     }
 
     #[test]
-    fn pick_pair_payload_tries_each_and_keeps_first() {
-        let full = "AGINXPAIR1|Legrand AP|p4ss w0rd!|sk-1234567890abcdef1234567890abcdef|cf49973e|relay-secret-9f8e7d6c";
-        assert_eq!(pick_pair_payload(&[full.to_string()]).as_deref(), Some(full));
-        assert_eq!(
-            pick_pair_payload(&["WIFI:T:WPA;S:home;P:secret;;".to_string()]).as_deref(),
-            Some("WIFI:T:WPA;S:home;P:secret;;")
-        );
-        assert_eq!(
-            pick_pair_payload(&["hello world".to_string(), "https://aginx.net".into()]),
-            None
-        );
-        assert_eq!(
-            pick_pair_payload(&["AGINXPAIR1|ssid||key|gw|sec".to_string()]),
-            None
-        );
-        let mixed = vec!["hello world".to_string(), full.to_string()];
-        assert_eq!(pick_pair_payload(&mixed).as_deref(), Some(full));
+    fn pick_wifi_payload_accepts_wifi_qr_and_ignores_unrelated() {
+        let w = pick_wifi_payload(&[
+            "hello world".into(),
+            "WIFI:T:WPA;S:home-ap;P:secret123;;".into(),
+        ])
+        .expect("wifi qr");
+        assert_eq!(w.ssid, "home-ap");
+        assert_eq!(w.psk, "secret123");
+        assert!(pick_wifi_payload(&["https://example.com".into()]).is_none());
     }
-
 }

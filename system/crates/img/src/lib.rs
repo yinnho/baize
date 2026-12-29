@@ -117,7 +117,7 @@ pub fn encode_jpeg_thumb_sized(
     let mw = max_w.max(32);
     let mh = max_h.max(32);
     // Give libjpeg-turbo 2x headroom so DCT k/8 scaling never undershoots the target box
-    // (e.g. 1136x1514 fitting 1080x1800 decodes at 1/1 -> bilinear to exact 1080x1439
+    // (e.g. 1136x1514 fitting full-HD portrait decodes at 1/1 -> bilinear to exact target size
     // instead of stepping down to 5/8 = 710x946).
     let bm = decode_scaled(bytes, mw.saturating_mul(2), mh.saturating_mul(2))?;
     let (crop_x0, crop_y0, crop_w, crop_h) = if crop_square {

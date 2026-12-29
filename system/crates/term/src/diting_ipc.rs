@@ -84,7 +84,6 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     toggleDictation: function(){ return h.call("toggle_dictation", {}); },
     dismissIme: function(){ return h.call("dismiss_ime", {}); },
     scanInstall: function(){ return h.call("scan_install", {}); },
-    openSafeShell: function(){ return h.call("open_safe_shell", {}); },
     storage: {
       get: function(k){ return h.call("storage_get", { key: String(k || "") }).then(function(r){ return r ? r.value : null; }); },
       set: function(k, v){ return h.call("storage_set", { key: String(k || ""), value: v }); }

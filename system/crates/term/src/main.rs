@@ -2,16 +2,17 @@
 //!
 //! Three explicit modes (zero legacy Gen-2 `Home`/`Cam`/`Photos`/`Settings`/`Install` bloat):
 //! - `Mode::Desktop`: Fullscreen `diting` Web Desktop (`/home/ui/home/index.html` + sandboxed
-//!   mini-apps + Unified System Keyboard on `<input>` focus) with `phone_ui` Safe Shell fallback.
+//!   mini-apps + Unified System Keyboard on `<input>` focus) with minimal 2-button recovery.
 //! - `Mode::TuiApp(TuiSession)`: Native ARM64-musl CLI/TUI apps (`Claude Code`, `Grok`, `Codex`,
 //!   `终端`) with punch-hole-safe top bar (`< 返回` | title | `收起键盘`/`弹出键盘`), Unified
 //!   System Keyboard + Pinyin IME, and auto-SOCKS5 proxy (`127.0.0.1:8800`).
-//! - `Mode::Eye`: Fullscreen camera viewfinder for `aginx-voice` eye mode and Web Desktop
-//!   `"扫码安装"` (`BAIZEAPP1:` / `baize://install` / `AGINXPAIR1` / `WIFI:`).
+//! - `Mode::Eye`: On-demand fullscreen QR scanner (`BAIZEAPP1:` / `baize://install` / `agent://` /
+//!   mail/gzh auth / `WIFI:`).
+//! - `Mode::VideoPlayer`: Hardware-paced MP4/H.264/AAC player.
 //!
 //! Host visual verification:
-//! - `aginx-term --ppm <out>` (renders terminal + IME + Phone Shell faces without DRM)
-//! - `aginx-term --ppm-phone <out>` / `--ppm-phone-preset <zen|chat|cyber> <out>`
+//! - `aginx-term --ppm <out>` (renders terminal + IME without DRM)
+//! - `aginx-term --bench-video <mp4> [frames]` (benchmarks H.264 decode + NEON YUV scaler)
 
 mod apps_host;
 mod camera_host;
@@ -33,7 +34,6 @@ mod jianmu_channels;
 mod jianmu_host;
 mod jianmu_send;
 mod kb;
-mod launch;
 mod dy_host;
 mod gzh_host;
 mod mail_host;
@@ -45,19 +45,17 @@ mod pinyin;
 mod pty;
 mod recorder;
 mod research_host;
-mod safe_shell;
 mod term;
 mod ui_config;
 
 use drm::Drm;
 use eye::{
-    ino_drain, ino_init, ino_rearm, pick_pair_payload, set_eye_affinity, spawn_pair_apply,
-    term_eye_respawn, term_eye_spawn, term_eye_stop, PairJob, TermEye, TermEyeExit, VoiceView,
-    PAIR_JOB_BUDGET, TEYE_QR_EVERY, TEYE_RETRIES, TEYE_STUCK_SECS, TEYE_VIEW_SECS, VOICE_EYE,
-    VOICE_EYE_CLOSE,
+    ino_drain, ino_init, ino_rearm, pick_wifi_payload, set_eye_affinity, term_eye_respawn,
+    term_eye_spawn, term_eye_stop, EyeView, TermEye, TermEyeExit, TEYE_QR_EVERY, TEYE_RETRIES,
+    TEYE_STUCK_SECS, TEYE_VIEW_SECS, VOICE_EYE,
 };
 use gfx::{draw_centered, fill_rect};
-use ppm_tool::{host_ppm, host_ppm_phone, ppm_dump};
+use ppm_tool::{host_ppm, ppm_dump};
 use tui_render::{term_cell_geom, Render};
 use ime_ui::{DictationController, KbInputState, KbTouchAction, KeyboardMode};
 use input::InputEvent;
@@ -83,7 +81,7 @@ const IDLE_BLANK: Duration = Duration::from_secs(60);
 
 const VOICE_HOLD: &str = "/run/aginx-voice/hold";
 const BOOT_STATE_PATH: &str = "/run/boot.state";
-const SLIDE_CANCEL_PX: isize = 24;
+const BIN_AGINX_REBOOT: &str = "/usr/bin/aginx-reboot";
 
 // ---------------- clock & status helpers ----------------
 
@@ -164,7 +162,7 @@ fn power_off(d: &mut Drm, font: &[[u8; 8]; 128], canvas: &mut [u32], blanked: bo
     } else {
         d.present();
     }
-    let _ = std::process::Command::new(launch::BIN_AGINX_REBOOT)
+    let _ = std::process::Command::new(BIN_AGINX_REBOOT)
         .arg("poweroff")
         .spawn();
     std::process::exit(0);
@@ -288,8 +286,8 @@ fn apply_tui_kb_resize(
     );
 }
 
-/// Dismiss an active `Mode::Eye` viewfinder cleanly (term-owned QR scanner returns to
-/// originating app/Desktop; voice-owned camera signals `aginx-voice` via `VOICE_EYE_CLOSE`).
+/// Dismiss an active on-demand `Mode::Eye` QR viewfinder cleanly and return to the
+/// originating mini-app or Web Desktop.
 #[allow(clippy::too_many_arguments)]
 fn dismiss_eye_mode(
     term_eye: &mut Option<TermEye>,
@@ -309,23 +307,20 @@ fn dismiss_eye_mode(
 ) {
     if term_eye.is_some() {
         term_eye_stop(term_eye);
-        if *eye_for_app_install {
-            *eye_for_app_install = false;
-            if let Some((aid, atitle)) = eye_scan_return.take() {
-                let _ = diting.open_app(&aid, &atitle, &phone_shell.home_dir, w, h, &phone_shell.cfg);
-            } else {
-                diting.resume_home();
-            }
-        }
-        *mode = mode_before_eye.take().map(|m| *m).unwrap_or(Mode::Desktop);
-        fill_rect(canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
-        *kb_dirty = true;
-        term.mark_all();
-        *redraw = true;
-    } else {
-        let _ = std::fs::create_dir_all("/run/aginx-voice");
-        let _ = std::fs::write(VOICE_EYE_CLOSE, "");
     }
+    if *eye_for_app_install {
+        *eye_for_app_install = false;
+        if let Some((aid, atitle)) = eye_scan_return.take() {
+            let _ = diting.open_app(&aid, &atitle, &phone_shell.home_dir, w, h, &phone_shell.cfg);
+        } else {
+            diting.resume_home();
+        }
+    }
+    *mode = mode_before_eye.take().map(|m| *m).unwrap_or(Mode::Desktop);
+    fill_rect(canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
+    *kb_dirty = true;
+    term.mark_all();
+    *redraw = true;
 }
 
 // ---------------- main ----------------
@@ -334,25 +329,6 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--ppm" {
         host_ppm(args.get(2).map(String::as_str).unwrap_or("/tmp/aginx-term.ppm"));
-        return;
-    }
-    if args.len() > 1 && (args[1] == "--ppm-phone" || args[1] == "--ppm-phone-reply") {
-        let mode_arg = if args[1] == "--ppm-phone-reply" { "reply" } else { "idle" };
-        host_ppm_phone(
-            args.get(2)
-                .map(String::as_str)
-                .unwrap_or("/tmp/baize-phone-shell.ppm"),
-            mode_arg,
-        );
-        return;
-    }
-    if args.len() > 2 && args[1] == "--ppm-phone-preset" {
-        host_ppm_phone(
-            args.get(3)
-                .map(String::as_str)
-                .unwrap_or("/tmp/baize-phone-preset.ppm"),
-            args[2].as_str(),
-        );
         return;
     }
     if args.len() > 2 && args[1] == "--bench-video" {
@@ -399,7 +375,6 @@ fn main() {
     let mut ime = pinyin::Ime::with_home(&phone_shell.home_dir);
     let mut dictation = DictationController::new();
     let kg = Kb::geom(w, h);
-    let lg = launch::Geom::new(w, h);
 
     let mut scale = 5usize;
     let tui_bar_h = tui_toolbar_height(h);
@@ -421,15 +396,8 @@ fn main() {
     let mut term = Term::new(term_cols, rows_for(kb_visible, scale));
     let mut parser = vte::Parser::new();
 
-    let mut voice = VoiceView::default();
-    let mut mode = {
-        voice.poll();
-        if voice.alive && voice.doc.eye {
-            Mode::Eye
-        } else {
-            Mode::Desktop
-        }
-    };
+    let mut eye_view = EyeView::default();
+    let mut mode = Mode::Desktop;
     let tz = hwd::load_or_exit().tz.clone();
     let mut clock = read_clock(&tz);
     let mut clock_at = Instant::now();
@@ -439,24 +407,19 @@ fn main() {
     let mut kb_state = KbInputState::new();
     let mut web_ime_was_active = false;
 
-    let mut eye_on_prev = voice.alive && voice.doc.eye;
     let mut eye_for_app_install = false;
     let mut eye_scan_return: Option<(String, String)> = None;
     let mut term_eye: Option<TermEye> = None;
-    let mut pair_job: Option<PairJob> = None;
     let mut mode_before_eye: Option<Box<Mode>> = None;
     let mut eye_parked = false;
 
     let mut talk_holding = false;
-    let mut voice_bar_hold = false;
     let mut eye_dismiss_swallow = false;
-    let mut slide_dx: isize = 0;
-    let mut slide_dy: isize = 0;
 
     if let Ok(prog) = std::env::var("AGINX_TERM_START") {
         let prog_str = prog.trim().to_string();
         if !prog_str.is_empty() {
-            scale = launch::scale_for(&prog_str);
+            scale = if prog_str.contains("sh") { 4 } else { 3 };
             term_cols = cols_for(scale);
             let nr = rows_for(kb_visible, scale);
             term = Term::new(term_cols, nr);
@@ -487,11 +450,10 @@ fn main() {
         let buf = &mut canvas[..];
         match &mode {
             Mode::Desktop => {
-                // Deep ocean-midnight boot backdrop matching Home wallpaper so the legacy
-                // Safe Shell never flashes before `diting` attaches its first frame (~50ms later).
+                // Deep ocean-midnight boot backdrop matching Home wallpaper until `diting` attaches.
                 fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x000A_2138);
             }
-            Mode::Eye => r.eye(buf, &voice, &lg),
+            Mode::Eye => r.eye(buf, &eye_view),
             Mode::VideoPlayer(_) => {
                 fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x0000_0000);
             }
@@ -526,8 +488,6 @@ fn main() {
 
     let mut last_blink = Instant::now();
     let mut blink_on = false;
-    let mut last_breath = Instant::now();
-    let mut breath_tick: u8 = 16;
     let mut kb_dirty = true;
     let mut held: Option<(InputEvent, Instant)> = None;
     let mut down_y = 0usize;
@@ -605,7 +565,7 @@ fn main() {
         } else {
             None
         };
-        let ino_idx = if ino_wd >= 0 && matches!(mode, Mode::Eye) {
+        let ino_idx = if ino_wd >= 0 && matches!(mode, Mode::Eye | Mode::Desktop) {
             let idx = nfds;
             fds[nfds].fd = ino_fd;
             nfds += 1;
@@ -648,7 +608,7 @@ fn main() {
         } else if matches!(mode, Mode::Eye) {
             if ino_wd >= 0 {
                 200
-            } else if voice.doc.eye || term_eye.is_some() {
+            } else if term_eye.is_some() {
                 12
             } else {
                 30
@@ -656,8 +616,8 @@ fn main() {
         } else if talk_holding {
             125
         } else if matches!(mode, Mode::Desktop) {
-            // `diting` surfaces wake poll() instantly via `wake_fd`; only Safe Shell needs 125ms breath ticks.
-            if diting.is_active() { 500 } else { 125 }
+            // Both `diting` (`wake_fd`) and `aginx-voice` (`ino_fd`) wake poll() instantaneously.
+            500
         } else {
             400
         };
@@ -683,10 +643,7 @@ fn main() {
                         Touch::Down { slot, x, y } => {
                             if slot == 0 {
                                 down_y = y;
-                                slide_dx = 0;
-                                slide_dy = 0;
                                 tui_scroll_accum = 0;
-                                voice_bar_hold = false;
                                 eye_dismiss_swallow = false;
                             }
                             match &mut mode {
@@ -742,37 +699,47 @@ fn main() {
                                             diting.handle_touch("down", x, y, h);
                                             redraw = true;
                                         }
-                                    } else if slot == 0 {
-                                        if phone_shell.handle_reply_overlay_tap(x, y) {
-                                            redraw = true;
-                                        } else if let Some((idx, act)) = phone_shell.hit_action(x, y) {
-                                            if !act.app.is_empty() {
-                                                if let Err(e) = diting.open_app(
-                                                    &act.app,
-                                                    &act.label,
-                                                    &phone_shell.home_dir,
-                                                    w,
-                                                    h,
-                                                    &phone_shell.cfg,
-                                                ) {
-                                                    eprintln!("aginx-term: diting open_app failed: {e}");
-                                                    phone_shell.show_notice(
-                                                        "微应用合成器未就绪 (/run/diting-ui.sock)",
-                                                    );
-                                                }
-                                            } else {
-                                                phone_shell.trigger_action(Some(idx), &act);
+                                    } else if slot == 0 && diting.is_fallback_shell() {
+                                        match phone_shell.hit_recovery(x, y) {
+                                            Some(phone_ui::RecoveryAction::ReloadDesktop) => {
+                                                diting.resume_home();
+                                                redraw = true;
                                             }
-                                            redraw = true;
-                                        } else if let Some(wact) = phone_shell.hit_widget_action(x, y) {
-                                            phone_shell.trigger_action(None, &wact);
-                                            redraw = true;
-                                        } else if phone_shell.hit_voice_bar(x, y) {
-                                            talk_holding = true;
-                                            voice_bar_hold = true;
-                                            talk_hold_set();
-                                            phone_shell.on_voice_hold_start();
-                                            redraw = true;
+                                            Some(phone_ui::RecoveryAction::OpenTerminal) => {
+                                                scale = 4;
+                                                kb_visible = true;
+                                                kb.set_pinyin(false);
+                                                term_cols = cols_for(scale);
+                                                let nr = rows_for(true, scale);
+                                                term = Term::new(term_cols, nr);
+                                                parser = vte::Parser::new();
+                                                ime.clear();
+                                                dictation.cancel();
+                                                if let Ok(child) =
+                                                    spawn_shell(term_cols as u16, nr as u16, &["/bin/sh"])
+                                                {
+                                                    mode = Mode::TuiApp(TuiSession {
+                                                        child,
+                                                        title: "终端".into(),
+                                                        return_to_home: true,
+                                                        toolbar_touch: false,
+                                                    });
+                                                    fill_rect(
+                                                        &mut canvas,
+                                                        pitch,
+                                                        w,
+                                                        h,
+                                                        0,
+                                                        0,
+                                                        w as i32,
+                                                        h as i32,
+                                                        BG,
+                                                    );
+                                                    kb_dirty = true;
+                                                    redraw = true;
+                                                }
+                                            }
+                                            None => {}
                                         }
                                     }
                                 }
@@ -969,12 +936,6 @@ fn main() {
                                                 diting.handle_touch("up", x, y, h);
                                                 redraw = true;
                                             }
-                                        } else if slot == 0 && talk_holding {
-                                            talk_holding = false;
-                                            voice_bar_hold = false;
-                                            talk_hold_clear();
-                                            phone_shell.on_voice_released();
-                                            redraw = true;
                                         }
                                     }
                                     Mode::TuiApp(sess) => {
@@ -1158,12 +1119,6 @@ fn main() {
                                                 diting.handle_touch("up", lx, ly, h);
                                                 redraw = true;
                                             }
-                                        } else if slot == 0 && talk_holding {
-                                            talk_holding = false;
-                                            voice_bar_hold = false;
-                                            talk_hold_clear();
-                                            phone_shell.on_voice_released();
-                                            redraw = true;
                                         }
                                     }
                                     Mode::TuiApp(sess) => {
@@ -1229,33 +1184,18 @@ fn main() {
                             }
                             match &mut mode {
                                 Mode::Desktop => {
-                                    if diting.is_active() {
-                                        if !diting_kb_touch && !kb_state.is_tracking_slot(0) {
-                                            let nx = (diting_last_xy.0 as isize + dx)
-                                                .clamp(0, w.saturating_sub(1) as isize)
-                                                as usize;
-                                            let ny = (diting_last_xy.1 as isize + dy)
-                                                .clamp(0, h.saturating_sub(1) as isize)
-                                                as usize;
-                                            diting_last_xy = (nx, ny);
-                                            diting.handle_touch("move", nx, ny, h);
-                                        }
-                                    } else if talk_holding {
-                                        slide_dx = slide_dx.saturating_add(dx);
-                                        slide_dy = slide_dy.saturating_add(dy);
-                                        let cancel_px = if voice_bar_hold {
-                                            220
-                                        } else {
-                                            SLIDE_CANCEL_PX
-                                        };
-                                        if slide_dx.abs() > cancel_px
-                                            || slide_dy.abs() > cancel_px
-                                        {
-                                            talk_holding = false;
-                                            voice_bar_hold = false;
-                                            talk_hold_clear();
-                                            redraw = true;
-                                        }
+                                    if diting.is_active()
+                                        && !diting_kb_touch
+                                        && !kb_state.is_tracking_slot(0)
+                                    {
+                                        let nx = (diting_last_xy.0 as isize + dx)
+                                            .clamp(0, w.saturating_sub(1) as isize)
+                                            as usize;
+                                        let ny = (diting_last_xy.1 as isize + dy)
+                                            .clamp(0, h.saturating_sub(1) as isize)
+                                            as usize;
+                                        diting_last_xy = (nx, ny);
+                                        diting.handle_touch("move", nx, ny, h);
                                     }
                                 }
                                 Mode::TuiApp(sess) => {
@@ -1415,9 +1355,8 @@ fn main() {
             redraw = true;
         }
 
-        // 5. Voice face & eye flag transitions
-        let face = voice.poll();
-        if face {
+        // 5. On-demand QR camera viewfinder frame polling
+        if matches!(mode, Mode::Eye) && eye_view.poll_eye(w as u32, h as u32, term_eye.is_some()) {
             last_input = Instant::now();
             if blanked {
                 blanked = false;
@@ -1425,51 +1364,8 @@ fn main() {
             }
             redraw = true;
         }
-        if voice.alive && term_eye.is_some() && !eye_for_app_install {
-            term_eye_stop(&mut term_eye);
-            if matches!(mode, Mode::Eye) {
-                mode = mode_before_eye
-                    .take()
-                    .map(|m| *m)
-                    .unwrap_or(Mode::Desktop);
-                fill_rect(&mut canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
-                kb_dirty = true;
-                term.mark_all();
-            }
-            redraw = true;
-        }
-        let eye_on = voice.alive && voice.doc.eye;
-        if eye_on != eye_on_prev {
-            eye_on_prev = eye_on;
-            if eye_on {
-                mode_before_eye = Some(Box::new(std::mem::replace(&mut mode, Mode::Eye)));
-            } else {
-                mode = mode_before_eye
-                    .take()
-                    .map(|m| *m)
-                    .unwrap_or(Mode::Desktop);
-                // Mode::Eye draws viewfinder frames and the bottom badge directly onto `canvas`,
-                // clobbering the TUI top toolbar and bottom rows. Force a complete repaint.
-                fill_rect(&mut canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
-                kb_dirty = true;
-                term.mark_all();
-            }
-            redraw = true;
-        }
-        if matches!(mode, Mode::Eye) {
-            let (_, _, eye_w, eye_h) = lg.eye_box();
-            let eye = voice.poll_eye(eye_w as u32, eye_h as u32, term_eye.is_some());
-            if face || eye {
-                last_input = Instant::now();
-                if blanked {
-                    blanked = false;
-                    d.dpms(true);
-                }
-                redraw = true;
-            }
-        }
 
-        // 6. TermEye QR scanner lifecycle (Web Desktop "扫码安装" & pair code)
+        // 6. TermEye QR scanner lifecycle (Web Desktop "扫码安装" / 建木 / 邮箱 / 公众号 / Wi-Fi)
         let mut te_exit: Option<TermEyeExit> = None;
         if let Some(te) = term_eye.as_mut() {
             if te.since.elapsed() >= Duration::from_secs(TEYE_VIEW_SECS) {
@@ -1665,11 +1561,33 @@ fn main() {
                                 );
                             }
                         });
-                    } else if let Some(pair_payload) = pick_pair_payload(&payloads) {
-                        diting.show_toast("正在配网…");
-                        pair_job = spawn_pair_apply(&pair_payload);
+                    } else if let Some(wifi) = pick_wifi_payload(&payloads) {
+                        diting.show_toast(format!("正在连接 Wi-Fi「{}」…", wifi.ssid));
+                        let home_clone = phone_shell.home_dir.clone();
+                        std::thread::spawn(move || {
+                            let mut cmd = std::process::Command::new("/usr/bin/aginx-net-join");
+                            cmd.arg(&wifi.ssid);
+                            if !wifi.psk.is_empty() {
+                                cmd.arg(&wifi.psk);
+                            }
+                            let ok = cmd
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false);
+                            let toast = if ok {
+                                format!("已连接 Wi-Fi「{}」", wifi.ssid)
+                            } else {
+                                format!("连接 Wi-Fi「{}」失败", wifi.ssid)
+                            };
+                            let _ = std::fs::write(
+                                home_clone.join("ui/.open_app"),
+                                serde_json::json!({ "toast": toast }).to_string(),
+                            );
+                        });
                     } else {
-                        diting.show_toast("未识别为白泽好友、微应用或配网二维码");
+                        diting.show_toast("未识别为白泽好友、微应用或 Wi-Fi 二维码");
                     }
                 }
                 TermEyeExit::GiveUp(msg) => {
@@ -1692,49 +1610,21 @@ fn main() {
             }
             redraw = true;
         }
-        if let Some(mut job) = pair_job.take() {
-            match job.child.try_wait() {
-                Ok(Some(st)) => {
-                    if st.success() {
-                        diting.show_toast("配网完成");
-                    } else {
-                        diting.show_toast("配网失败，请重试");
-                    }
-                    redraw = true;
-                }
-                Ok(None) if job.since.elapsed() >= PAIR_JOB_BUDGET => {
-                    let _ = job.child.kill();
-                    let _ = job.child.wait();
-                    diting.show_toast("配网超时");
-                    redraw = true;
-                }
-                Ok(None) => pair_job = Some(job),
-                Err(_) => {}
-            }
-        }
 
-        // 7. CPU affinity parking while eye streams
-        let eye_streaming = voice.doc.eye || term_eye.is_some();
+        // 7. CPU affinity parking while on-demand QR camera streams
+        let eye_streaming = term_eye.is_some();
         if eye_streaming != eye_parked {
             eye_parked = eye_streaming;
             set_eye_affinity(eye_parked);
         }
 
-        // 8. Cursor blink, breath, clock, Phone Shell & diting poll
+        // 8. Cursor blink, clock, Phone Shell & diting poll
         if last_blink.elapsed() > Duration::from_millis(500) {
             blink_on = !blink_on;
             last_blink = Instant::now();
             if matches!(mode, Mode::TuiApp(_)) && term.view_offset == 0 {
                 term.mark_row(term.cursor_y);
             }
-        }
-        if matches!(mode, Mode::Desktop)
-            && !diting.is_active()
-            && last_breath.elapsed() >= Duration::from_millis(125)
-        {
-            last_breath = Instant::now();
-            breath_tick = (breath_tick + 1) % 32;
-            redraw = true;
         }
         if matches!(mode, Mode::Desktop) && clock_at.elapsed() >= Duration::from_secs(15) {
             let next = read_clock(&tz);
@@ -1755,6 +1645,15 @@ fn main() {
             }
             redraw = true;
         }
+        if let Some(vol) = phone_shell.take_vol_hud() {
+            last_input = Instant::now();
+            if blanked {
+                blanked = false;
+                d.dpms(true);
+            }
+            diting.show_toast(format!("音量 {vol}%"));
+            redraw = true;
+        }
         if matches!(mode, Mode::Desktop) {
             let (d_changed, host_actions) = diting.poll_with_host(
                 &mut phone_shell,
@@ -1772,12 +1671,10 @@ fn main() {
                     diting_host::HostAction::VoiceHold(active) => {
                         if active {
                             talk_holding = true;
-                            voice_bar_hold = true;
                             talk_hold_set();
                             phone_shell.on_voice_hold_start();
                         } else if talk_holding {
                             talk_holding = false;
-                            voice_bar_hold = false;
                             talk_hold_clear();
                             phone_shell.on_voice_released();
                         }
@@ -1888,7 +1785,7 @@ fn main() {
                         if term_eye.is_none() {
                             diting.close();
                             let r = Render { font: &font, w, h, pitch };
-                            r.eye(&mut canvas[..], &voice, &lg);
+                            r.eye(&mut canvas[..], &eye_view);
                             d.back_buf().copy_from_slice(&canvas);
                             d.present();
                             match term_eye_spawn() {
@@ -1896,6 +1793,7 @@ fn main() {
                                     term_eye = Some(te);
                                     eye_for_app_install = true;
                                     eye_scan_return = return_app;
+                                    mode_before_eye = Some(Box::new(Mode::Desktop));
                                     mode = Mode::Eye;
                                     redraw = true;
                                 }
@@ -1986,11 +1884,6 @@ fn main() {
             let mut direct = false;
             match &mut mode {
                 Mode::Desktop => {
-                    let level = if breath_tick <= 16 {
-                        breath_tick
-                    } else {
-                        32 - breath_tick
-                    };
                     if diting.is_active() {
                         let ime_on = diting.ime_active();
                         let kb_mode = KeyboardMode::Web {
@@ -2035,18 +1928,7 @@ fn main() {
                             );
                         }
                     } else if diting.is_fallback_shell() {
-                        phone_shell.render(
-                            buf,
-                            pitch,
-                            w,
-                            h,
-                            &font,
-                            &clock.time,
-                            boot_state_has_internet(),
-                            level,
-                            breath_tick,
-                            talk_holding,
-                        );
+                        phone_shell.render_recovery(buf, pitch, w, h, &font, &clock.time);
                     } else {
                         fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x000A_2138);
                     }
@@ -2056,15 +1938,11 @@ fn main() {
                     vid.render(d.back_buf(), pitch, w, h, &font);
                 }
                 Mode::Eye => {
-                    direct = voice.blit_eye_raw(d.back_buf(), pitch, w, h);
+                    direct = eye_view.blit_eye_raw(d.back_buf(), pitch, w, h);
                     if !direct {
-                        r.eye(buf, &voice, &lg);
+                        r.eye(buf, &eye_view);
                     }
-                    let label = if term_eye.is_some() {
-                        "对准二维码 · 轻触退出"
-                    } else {
-                        "镜头开着 · 轻触关闭"
-                    };
+                    let label = "对准二维码 · 轻触退出";
                     if direct {
                         r.eye_badge(d.back_buf(), &phone_shell.cfg, label);
                     } else {

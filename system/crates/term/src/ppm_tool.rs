@@ -1,5 +1,4 @@
-//! Offline PPM framebuffer dump & host visual-verification harnesses
-//! (`aginx-term --ppm` / `--ppm-phone` / `--ppm-phone-preset`).
+//! Offline PPM framebuffer dump & host visual-verification harness (`aginx-term --ppm`).
 
 use std::io::Write as _;
 
@@ -13,8 +12,6 @@ use crate::pinyin;
 use crate::pty::tui_toolbar_height;
 use crate::term::Term;
 use crate::tui_render::{term_cell_geom, Render};
-
-// ---------------- host PPM dumps & power off ----------------
 
 pub fn ppm_dump(path: &str, pix: &[u32], w: usize, h: usize, pitch: usize) -> std::io::Result<()> {
     let mut f = std::fs::File::create(path)?;
@@ -32,7 +29,6 @@ pub fn ppm_dump(path: &str, pix: &[u32], w: usize, h: usize, pitch: usize) -> st
     }
     Ok(())
 }
-
 
 fn host_panel() -> (usize, usize) {
     if std::env::var_os(hwd::DEVICE_TOML_ENV).is_none()
@@ -171,172 +167,5 @@ pub fn host_ppm(out: &str) {
         } else {
             println!("wrote {ime_path}");
         }
-    }
-}
-
-pub fn host_ppm_phone(out: &str, mode_arg: &str) {
-    let font = font::font_init();
-    let (w, h) = host_panel();
-    let pitch = w;
-    let mut pix = vec![0u32; pitch * h];
-    let home = phone_ui::resolve_home_dir();
-    let mut cfg = phone_ui::PhoneUiConfig::load(&home);
-    let reply_demo = mode_arg == "reply";
-    if cfg.widgets.is_empty() {
-        cfg.widgets = vec![
-            phone_ui::WidgetCard {
-                id: "morning".into(),
-                title: "今日晨报 · 摘要".into(),
-                content: "机身全绿 · Wi-Fi 稳态运行 · 记忆库在线".into(),
-                badge: "LIVE".into(),
-                action_prompt: "给我一份极简晨报摘要".into(),
-            },
-            phone_ui::WidgetCard {
-                id: "research".into(),
-                title: "白泽后台探索".into(),
-                content: "原生内核在线 · 支持随时语音或一句话热改本机界面".into(),
-                badge: "OPUS".into(),
-                action_prompt: "简短汇报一下当前白泽状态".into(),
-            },
-        ];
-    }
-    match mode_arg {
-        "zen" => {
-            cfg.theme.accent = "#f59e0b".into();
-            cfg.theme.accent2 = "#ea580c".into();
-            cfg.layout = toml::from_str(
-                r#"
-style = "zen"
-[[block]]
-type = "status_bar"
-variant = "minimal"
-[[block]]
-type = "spacer"
-flex = 1
-[[block]]
-type = "clock_hero"
-size = "lg"
-subtext = "专注当下"
-[[block]]
-type = "quote"
-title = "今日一念"
-text = "一台设备生一只白泽，各长各的记忆与面孔。"
-[[block]]
-type = "spacer"
-flex = 1
-[[block]]
-type = "beast_orb"
-size = "compact"
-[[block]]
-type = "voice_bar"
-variant = "orb"
-"#,
-            )
-            .unwrap();
-        }
-        "chat" => {
-            cfg.theme.accent = "#38bdf8".into();
-            cfg.theme.accent2 = "#818cf8".into();
-            cfg.layout = toml::from_str(
-                r#"
-style = "aurora"
-[[block]]
-type = "status_bar"
-variant = "pill"
-[[block]]
-type = "beast_orb"
-size = "compact"
-[[block]]
-type = "chat_feed"
-title = "白泽 · 常驻对话"
-flex = 1
-[[block]]
-type = "action_grid"
-cols = 3
-size = "compact"
-[[block]]
-type = "voice_bar"
-variant = "bar"
-"#,
-            )
-            .unwrap();
-        }
-        "cyber" => {
-            cfg.theme.accent = "#00f5d4".into();
-            cfg.theme.accent2 = "#3b82f6".into();
-            cfg.layout = toml::from_str(
-                r#"
-style = "cyber"
-[[block]]
-type = "status_bar"
-variant = "minimal"
-[[block]]
-type = "metric_row"
-cols = 3
-items = [
-  { source = "battery", label = "PWR", bar = true },
-  { source = "memory",  label = "MEM", bar = true },
-  { source = "uptime",  label = "UP",  bar = false },
-]
-[[block]]
-type = "chat_feed"
-title = "AGENT STREAM"
-flex = 1
-[[block]]
-type = "action_grid"
-cols = 2
-size = "compact"
-[[block]]
-type = "voice_bar"
-variant = "compact"
-"#,
-            )
-            .unwrap();
-        }
-        _ => {}
-    }
-    let tel = phone_ui::DeviceTelemetry {
-        battery_pct: Some(78),
-        charging: true,
-        knowledge_count: 132,
-        today_turns: 8,
-        model_tag: "OPUS".into(),
-        uptime_label: "在线 2h18m".into(),
-    };
-    let chat_sample = vec![
-        phone_ui::ChatMessage { is_user: true, text: "今天系统都稳吗？".into() },
-        phone_ui::ChatMessage { is_user: false, text: "Wi-Fi 稳态在线，原生内核与微应用正常。".into() },
-    ];
-    let reply_sample = "**晨报摘要**\n\n- **机身**：全绿，Wi-Fi 稳态 0 断链。\n- **原生内核**：就绪。";
-    phone_ui::render_phone_shell(
-        &mut pix,
-        pitch,
-        w,
-        h,
-        &font,
-        &cfg,
-        &phone_ui::FrameMeta {
-            time: "10:35",
-            net: true,
-            net_warn: None,
-            breath: 12,
-            phase: if reply_demo { 10 } else { 5 },
-            holding: false,
-            thinking: reply_demo,
-            active_action: if reply_demo { Some(0) } else { None },
-            prompt_echo: if reply_demo { Some("给我一份极简晨报摘要") } else { None },
-            live_line: if reply_demo { Some("已完成") } else { None },
-            reply_body: if reply_demo { Some(reply_sample) } else { None },
-            tool_status: if reply_demo { Some("[knowledge_list] done") } else { None },
-            chat_history: &chat_sample,
-            telemetry: &tel,
-            approval: None,
-            voice_status: None,
-        },
-    );
-    if let Err(e) = ppm_dump(out, &pix, w, h, pitch) {
-        eprintln!("ppm-phone: {e}");
-    } else {
-        println!("wrote {out}");
     }
 }

@@ -6,9 +6,9 @@
 # depends（扫码配网 spawn /var/bin/aginx-{qr,pair}，自动带装）。
 name = "aginx-term"
 version = "0.1.0"
-summary = "终端面板：DRM 光标面/键盘/扫码配网/清单面（face /var/bin/aginx-term）"
+summary = "Phone Shell：diting Web 桌面宿主 / 中文输入法 / 视频播放器 / 扫码安装（face /var/bin/aginx-term）"
 group = "ui"
-depends = "aginx-qr,aginx-pair"
+depends = "aginx-qr"
 url = "https://pkgs.aginx.net/aginx-term/v0.1.0/aginx-term-v0.1.0-4pc.tar"
 
 exec = "bin/aginx-term"

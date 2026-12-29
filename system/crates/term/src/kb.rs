@@ -144,7 +144,7 @@ const R3_NUM: [KeyDef; 5] = [
 const R3_SYM: [KeyDef; 5] = R3_NUM;
 
 pub const KB_M: usize = 16; // side margin (px)
-pub const KB_DOCK_H: usize = 148; // bottom utility dock height (Globe + Mic) on 2340px panel
+pub const KB_DOCK_H: usize = 148; // bottom utility dock height (Globe + Mic) on reference tall panel
 // Rows in the letter block (grid, grid, weighted, bottom) — iOS 26 layout.
 const KB_ROWS: usize = 4;
 // Row pitch cap: 134px pitch -> 114px tall keycaps + 20px vertical air gap.

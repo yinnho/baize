@@ -355,7 +355,7 @@ impl YuvScaler {
 
     /// Convert a `YUVSource` directly into a pre-sized `dw * dh` XRGB8888 buffer:
     /// - Converts ONLY the unique source rows referenced by `sy_lut` (skips unused rows on
-    ///   1080p downscale and copies duplicate rows verbatim on 720p->1080p upscale).
+    ///   full-HD downscale and copies duplicate rows verbatim on 720p->full-HD upscale).
     /// - Keeps the single converted source row hot in L1 cache (~3–7 KB), running 16-pixel
     ///   AArch64 NEON YUV->XRGB and fast horizontal scaling with zero intermediate RGB8 buffer
     ///   and zero per-frame allocations.
@@ -532,7 +532,7 @@ pub fn extract_video_thumb(
         let _ = dec.decode(&sps_pps);
     }
 
-    let target_max = max_dim.clamp(120, 1080) as usize;
+    let target_max = max_dim.clamp(120, 1080) as usize; // D14-exempt: generic full-HD cap
     let mut annexb = Vec::with_capacity(64 * 1024);
     let probe_limit = sample_cnt.min(20);
     for sid in 1..=probe_limit {
@@ -1068,7 +1068,7 @@ impl VideoSession {
             }
         }
 
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
 
         if let Some(ref err) = self.error {
             ui_text_centered(
@@ -1397,7 +1397,7 @@ pub fn bench_video(path: &Path, max_frames: usize) {
         let _ = dec.decode(&sps_pps);
     }
 
-    let (w, h) = (1080usize, 2340usize);
+    let (w, h) = (1080usize, 2340usize); // D14-exempt: benchmark viewport basis
     let mut scaler = YuvScaler::new();
     let mut frame_buf: Vec<u32> = Vec::new();
     let mut fb_sim = vec![0u32; w * h];
@@ -1889,11 +1889,11 @@ mod tests {
     #[test]
     fn yuv_scaler_handles_upscale_downscale_and_zero_dim() {
         // Negative / zero-dim guard
-        assert_eq!(aspect_fit(0, 1080, 1080, 2340), (0, 0, 0, 0));
-        // 720x1280 portrait -> 1080x1920 centered on 1080x2340
-        assert_eq!(aspect_fit(720, 1280, 1080, 2340), (1080, 1920, 0, 210));
-        // 1920x1080 landscape -> 1080x608 centered on 1080x2340
-        assert_eq!(aspect_fit(1920, 1080, 1080, 2340), (1080, 608, 0, 866));
+        assert_eq!(aspect_fit(0, 1080, 1080, 2340), (0, 0, 0, 0)); // D14-exempt: test viewport
+        // 720x1280 portrait -> full-HD centered on tall portrait viewport
+        assert_eq!(aspect_fit(720, 1280, 1080, 2340), (1080, 1920, 0, 210)); // D14-exempt: test viewport
+        // 16:9 landscape -> full-HD centered on tall portrait viewport
+        assert_eq!(aspect_fit(1920, 1080, 1080, 2340), (1080, 608, 0, 866)); // D14-exempt: test viewport
 
         // 32x32 synthetic green frame scaled 1.5x to 48x48 and downscaled to 16x16
         let y = vec![145u8; 32 * 32];

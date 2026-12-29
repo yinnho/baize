@@ -605,7 +605,7 @@ OPT_ADD="${TMPDIR:-/tmp}/agpkg-opt-add.$$"
 # Layer A — server / agent node
 OPT_LAYER_A="aginx aginx-gateway aginx-secretd aginx-asr aginx-tts aginx-voice aginx-update aginx-gateway-local aginx-channels aginxresearch morning-report"
 # Layer B — frozen human-face (available; not default narrative)
-OPT_LAYER_B="aginx-term aginx-ocr aginx-qr aginx-pair"
+OPT_LAYER_B="aginx-term aginx-ocr aginx-qr"
 for p in ${OPT_LAYER_A} ${OPT_LAYER_B}; do
   # baize local-pkgs overlay wins over pkgs/ (baize-owned recipe snapshot; not a next bridge)
   if [ -f "local-pkgs/${p}/pkg.toml" ]; then R="local-pkgs/${p}"

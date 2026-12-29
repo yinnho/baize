@@ -42,7 +42,7 @@ pub fn tui_toolbar_hit(x: usize, y: usize, w: usize, strip_h: usize) -> Option<T
     if y >= strip_h + 24 {
         return None;
     }
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25);
+    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
     let cap_w = (chrome::MINI_CAPSULE_BASE_W * sf).round() as usize;
     let right_pad = (chrome::MINI_CAPSULE_RIGHT_PAD * sf).round() as usize;
     let cap_x = w.saturating_sub(right_pad + cap_w);

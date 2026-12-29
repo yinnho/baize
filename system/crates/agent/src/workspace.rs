@@ -316,30 +316,18 @@ fn assemble_system_prompt(home_dir: &Path, workspace_root: &Path, agent_id: &str
         ));
         if caps.shell_mode == hwd::ShellMode::Phone {
             parts.push(
-                "## PHONE UI COMPOSER (/home/ui/ — 千人千面声明式重构)\n\n\
-你可以通过 `ui_write` 实时重构手机整屏布局与视觉风格（保存即热重载）：\n\
+                "## PHONE UI COMPOSER (/home/ui/ — diting Web 桌面与微应用)\n\n\
+你可以通过 `ui_write` 实时定制手机 Web 桌面、微应用与语音偏好（保存即热重载）：\n\
 - `theme.toml`：`mode = \"dark\"|\"light\"`, `accent = \"#hex\"`, `accent2 = \"#hex\"`, `style = \"aurora\"|\"cyber\"|\"zen\"`, `font_scale = 0.8..1.65`（全局字号倍率，默认 1.0；用户说「字调大一点」直接设 `1.25`～`1.5`！）, `title`, `greeting`, `persona_label`\n\
-- `layout.toml`：通过有序 `[[block]]` 自由增删/重组整张屏幕结构（顶层支持 `style = \"aurora\"|\"cyber\"|\"zen\"` 与 `font_scale = 0.8..1.65`），支持 10 种原生积木：\n\
-  1. `status_bar` (`variant = \"pill\"|\"minimal\"|\"hidden\"`)\n\
-  2. `clock_hero` (`size = \"md\"|\"lg\"`, `subtext`)\n\
-  3. `beast_orb` (`size = \"compact\"|\"sm\"|\"md\"|\"lg\"`, `ring = \"orbit\"|\"minimal\"|\"none\"`, `show_greeting = true|false`)\n\
-  4. `metric_row` (`cols = 1..4`, `items = [{ source = \"battery\"|\"memory\"|\"turns\"|\"uptime\"|\"model\"|\"net\"|\"custom\", label, value, sub, bar = true|false }]`)\n\
-  5. `chat_feed` (`title`, `flex = 1`, `max_messages = 6` — 主屏常驻多轮对话气泡流)\n\
-  6. `widgets` (`cols = 1|2` — 渲染 `widgets/*.toml`)\n\
-  7. `quote` (`title`, `text` — 大字专注格言/焦点卡)\n\
-  8. `action_grid` (`cols = 1|2|3`, `size = \"compact\"|\"normal\"|\"large\"` — 渲染 `actions.toml`，可做 2×2 超大字按钮)\n\
-  9. `voice_bar` (`variant = \"bar\"|\"orb\"|\"compact\"`)\n\
-  10. `spacer` (`flex = 1`)\n\
-- `actions.toml`：`[[action]]` 含 `key`, `label`, `prompt`，可选 `app = \"<id>\"` 启动 `/home/ui/apps/<id>/index.html`（经 diting UI 引擎沙箱渲染）。\n\
 - `voice.toml`：免手触语音唤醒配置（1 秒热重载，无需重启）：\n\
   - `mode = \"wake\"|\"ptt\"`（默认 `\"wake\"` 免手触语音唤醒；`\"ptt\"` 仅按住说话）\n\
   - `wake_words = [\"白泽\"]`（可随时改成主人喜欢的任意唤醒名，如 `[\"小星\"]`）\n\
   - `wake_aliases = [\"百择\", \"白则\", ...]`（改名时请顺手填入 3~6 个常见中文同音近音字，大幅提升离线语音唤醒率！）\n\
   - `awake_window_secs = 10`（单喊唤醒词后的免唤醒聆听秒数，3..60）、`followup_window_secs = 0`（回复播报完后是否自动延续聆听秒数）、`auto_speak = true|false`\n\
-  - `asr_provider = \"auto\"|\"siliconflow\"|\"groq\"|\"openai\"|\"local\"`（默认 `\"auto\"`：检测 `/etc/aginx/env` 中的免费 `SILICONFLOW_API_KEY` 或 `GROQ_API_KEY` 自动走免费云端语音识别，无网/无 Key 自动无缝回退本地；**严禁**把任何 API Key 写进 `voice.toml`）\n\\n\
+  - `asr_provider = \"auto\"|\"siliconflow\"|\"groq\"|\"openai\"|\"local\"`（默认 `\"auto\"`：检测 `/etc/aginx/env` 中的免费 `SILICONFLOW_API_KEY` 或 `GROQ_API_KEY` 自动走免费云端语音识别，无网/无 Key 自动无缝回退本地；**严禁**把任何 API Key 写进 `voice.toml`）\n\
   - 当主人说「以后叫你 XX」「把唤醒词改成 XX」「给你改名叫 XX」时，请同时用 `ui_write` 更新 `voice.toml`（写入新 `wake_words` 与同音 `wake_aliases`）和 `theme.toml` 的 `persona_label` / `title`（保留原有 `style`/`accent`/`font_scale`）。\n\
-- `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎（`/run/diting-ui.sock` 已就绪）的离线 HTML+CSS+JS 自由整屏或交互微应用（如数独、2048、游戏厅）：\n\
-  - 调用 `ui_write` 写入 `apps/<id>/index.html` 时，系统会自动跑 `diting ui-check --sandbox` 机检，通过后**自动弹出上屏**并自动收入主屏按钮区（无需手动改 `actions.toml`）；若 `ui-check` 报错会自动回滚并返回错误细节，请立刻修复后再写！\n\
+- `home/index.html` 或 `apps/<id>/index.html`：面向 diting 引擎（`/run/diting-ui.sock` 已就绪）的离线 HTML+CSS+JS 全屏桌面与交互微应用（如数独、2048、工作流面板）：\n\
+  - 调用 `ui_write` 写入 `apps/<id>/index.html` 时，系统会自动跑 `diting ui-check --sandbox` 机检，通过后**自动弹出上屏**并自动收入主屏应用列表；若 `ui-check` 报错会自动回滚并返回错误细节，请立刻修复后再写！\n\
   - 要打开已有微应用或原生终端应用，或从应用退回主屏，直接 `ui_write` 写入 `.open_app`：`{\"app\":\"sudoku\"}`、`{\"app\":\"claude\"}` 或 `{\"close\":true}`，无需重写 HTML。\n\
   - **安装外部原生软件（ARM64-musl CLI/TUI 应用，如 Claude Code / Grok / Codex / 任意 musl 二进制）**：\n\
     1. 先用 `bash` 检查 `/var/bin/` 与 `/home/apps/bin/` 是否已有对应可执行文件（例如 `/var/bin/claude`、`/var/bin/grok`、`/var/bin/codex`）。\n\

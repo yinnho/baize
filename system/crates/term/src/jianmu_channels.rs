@@ -272,7 +272,7 @@ pub(crate) fn read_generic_channel_peers(home: &Path, channel_id: &str, profile:
 /// Intentionally does NOT watch per-chat `chat.json` or `profile.json` so `mark_read` / remark edits
 /// Resolve this device's canonical `agent://` relay URI from gateway/relay config, device profile, or hostname.
 pub fn resolve_my_agent_base_uri(home: &Path) -> String {
-    // 1. Authoritative aginx-gateway config (`[relay] id = "redfin"`)
+    // 1. Authoritative aginx-gateway config (`[relay] id = "<device>"`)
     for cfg in [
         home.join("aginx/config.toml"),
         PathBuf::from("/etc/aginx/config.toml"),
@@ -329,7 +329,7 @@ pub fn resolve_my_agent_base_uri(home: &Path) -> String {
                 }
             }
     }
-    // 3. Hardware device codename from `/etc/aginx/device.toml` (`[device] name = "redfin"`)
+    // 3. Hardware device codename from `/etc/aginx/device.toml` (`[device] name = "<codename>"`)
     if let Ok(dev) = hwd::from_path(&hwd::default_path()) {
         let name = dev.device.name.trim();
         if !name.is_empty() && !name.contains('/') {

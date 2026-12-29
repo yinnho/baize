@@ -814,10 +814,10 @@ mod tests {
 
         // Relay URI resolution prefers `[relay] id` from aginx/config.toml
         fs::create_dir_all(h.join("aginx")).unwrap();
-        fs::write(h.join("aginx/config.toml"), "[relay]\nid = \"redfin\"\n").unwrap();
+        fs::write(h.join("aginx/config.toml"), "[relay]\nid = \"phone1\"\n").unwrap();
         assert_eq!(
             resolve_my_agent_base_uri(&h),
-            "agent://redfin.relay.aginx.net/system"
+            "agent://phone1.relay.aginx.net/system"
         );
 
         // Adding a new channel directory WITH join_uri (e.g. telegram) automatically adds a 3rd channel & QR code,

@@ -1,0 +1,954 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>baize · 白泽桌面</title>
+<style>
+  :root {
+    --hm-ink: #ffffff;
+    --hm-ink-soft: rgba(255, 255, 255, 0.86);
+    --hm-ink-dim: rgba(255, 255, 255, 0.62);
+    --hm-glass: rgba(255, 255, 255, 0.11);
+    --hm-glass-strong: rgba(255, 255, 255, 0.16);
+    --hm-glass-border: rgba(255, 255, 255, 0.22);
+    --hm-red: #ff3b30;
+    --hm-green: #34d399;
+    --hm-sky: #38bdf8;
+    --hm-blue: #007aff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 52% 14%, rgba(86, 196, 245, 0.24), transparent 46%),
+      radial-gradient(circle at 84% 48%, rgba(56, 130, 246, 0.16), transparent 42%),
+      radial-gradient(circle at 18% 78%, rgba(16, 185, 129, 0.12), transparent 46%),
+      linear-gradient(180deg, #071627 0%, #0d2a47 28%, #133f64 58%, #0e3252 84%, #081d33 100%);
+    color: var(--hm-ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+
+  .shell {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+
+  /* === 1. Minimal Punch-Hole-Safe Status Bar === */
+  .topbar {
+    height: 104px;
+    padding: 36px 42px 0 128px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .tb-brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 27px;
+    font-weight: 600;
+    color: var(--hm-ink-soft);
+    letter-spacing: 0.4px;
+    white-space: nowrap;
+  }
+  .dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 999px;
+    background: var(--hm-green);
+    flex-shrink: 0;
+  }
+  .dot.off { background: var(--hm-red); }
+
+  .tb-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 12px;
+    color: #ffffff;
+  }
+  .bat-cap { display: flex; align-items: center; gap: 3px; }
+  .bat-body {
+    width: 54px;
+    height: 27px;
+    border-radius: 8px;
+    border: 2.2px solid rgba(255, 255, 255, 0.68);
+    padding: 3px;
+    display: flex;
+    align-items: center;
+  }
+  .bat-fill { height: 100%; border-radius: 3.5px; background: #ffffff; width: 75%; }
+  .bat-fill.charging { background: var(--hm-green); }
+  .bat-fill.low { background: var(--hm-red); }
+  .bat-tip { width: 4px; height: 11px; border-radius: 0 3px 3px 0; background: rgba(255, 255, 255, 0.68); }
+  .tb-bat-txt { font-size: 24px; font-weight: 600; color: var(--hm-ink-soft); }
+
+  /* === 2. Swipeable Stage === */
+  .stage {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .page { display: none; flex-direction: column; width: 100%; flex: 1; min-height: 0; }
+  .page.active { display: flex; }
+
+  /* === PAGE 0: Serene Empty Home (Clock + 2 Minimal Cards, ZERO App Icons) === */
+  .hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 96px 36px 26px;
+    gap: 14px;
+    flex-shrink: 0;
+  }
+  .hero-date {
+    font-size: 32px;
+    font-weight: 500;
+    color: rgba(226, 240, 255, 0.78);
+    letter-spacing: 1.4px;
+    text-align: center;
+  }
+  .hero-clock {
+    font-size: 214px;
+    font-weight: 700;
+    letter-spacing: -7px;
+    line-height: 0.96;
+    color: rgba(255, 255, 255, 0.96);
+    text-align: center;
+  }
+
+  .widgets {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 22px;
+    padding: 46px 40px 0;
+    flex-shrink: 0;
+  }
+  .w-card {
+    background: var(--hm-glass);
+    border: 1.5px solid var(--hm-glass-border);
+    border-radius: 40px;
+    padding: 28px 30px 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.22), 0 12px 26px rgba(0, 0, 0, 0.18);
+  }
+  .w-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 26px;
+    font-weight: 600;
+    color: rgba(226, 240, 255, 0.80);
+  }
+  .w-tag {
+    padding: 4px 14px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.20);
+    color: #bae6fd;
+    font-size: 21px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+  }
+  .w-tag.subtle {
+    background: rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.84);
+    font-weight: 500;
+  }
+  .w-val { font-size: 58px; font-weight: 700; color: #ffffff; line-height: 1.12; letter-spacing: -1px; }
+  .w-sub { font-size: 25px; color: rgba(226, 240, 255, 0.72); white-space: nowrap; overflow: hidden; }
+  .w-bar {
+    width: 100%;
+    height: 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
+    overflow: hidden;
+    margin-top: 8px;
+  }
+  .w-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #34d399 0%, #38bdf8 100%);
+  }
+
+  .home-spacer { flex: 1; min-height: 0; }
+
+  /* === PAGE 1+: Mini-Program Space (Flows + Web Apps + TUI Tools) === */
+  .apps-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 26px 40px 18px;
+    flex-shrink: 0;
+  }
+  .apps-title { font-size: 40px; font-weight: 700; color: rgba(255, 255, 255, 0.96); letter-spacing: -0.5px; }
+  .apps-head-btns { display: flex; align-items: center; gap: 14px; }
+  .head-pill {
+    height: 64px;
+    padding: 0 26px;
+    border-radius: 999px;
+    background: var(--hm-glass-strong);
+    border: 1.5px solid var(--hm-glass-border);
+    color: #ffffff;
+    font-size: 25px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+  }
+  .head-pill.done { background: #ffffff; color: #0f172a; border-color: #ffffff; }
+  .apps-grid-wrap { flex: 1; min-height: 0; padding: 18px 36px 0; overflow-y: auto; }
+
+  /* === 4-Column Tactile Mini-Program Grid === */
+  .ios-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 38px 20px;
+    align-content: start;
+    width: 100%;
+  }
+  .app-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    width: 100%;
+    position: relative;
+  }
+  .app-icon {
+    width: 168px;
+    height: 168px;
+    margin: 0 auto;
+    border-radius: 38px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1.5px solid rgba(255, 255, 255, 0.24);
+    box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.34), 0 10px 24px rgba(0, 0, 0, 0.26);
+    position: relative;
+  }
+  .app-tile.editing .app-icon { border: 3px solid #ffffff; }
+  .del-badge {
+    display: none;
+    position: absolute;
+    top: -14px;
+    left: -14px;
+    width: 54px;
+    height: 54px;
+    border-radius: 999px;
+    background: rgba(242, 242, 247, 0.96);
+    color: #1c1c1e;
+    font-size: 36px;
+    font-weight: 700;
+    align-items: center;
+    justify-content: center;
+  }
+  .app-tile.editing .del-badge { display: flex; }
+  .app-name {
+    width: 100%;
+    text-align: center;
+    font-size: 27px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.94);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .app-tile.scan-tile .app-icon {
+    background: linear-gradient(180deg, rgba(56, 189, 248, 0.30) 0%, rgba(37, 99, 235, 0.36) 100%);
+    border: 1.5px solid rgba(125, 211, 252, 0.42);
+  }
+
+  /* === 3. Compact Mini-Program Switcher Pill + Pager Dots === */
+  .mid-controls {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    padding: 8px 36px 24px;
+    flex-shrink: 0;
+  }
+  .shelf-pill {
+    height: 62px;
+    padding: 0 30px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.13);
+    border: 1.5px solid rgba(255, 255, 255, 0.22);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 8px 20px rgba(0, 0, 0, 0.18);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 25px;
+    font-weight: 600;
+  }
+  .pager { display: flex; align-items: center; justify-content: center; gap: 14px; height: 22px; }
+  .p-dot { width: 14px; height: 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.34); }
+  .p-dot.on { width: 40px; background: #ffffff; }
+
+  /* === 4. Persistent Liquid-Glass 4-App Dock === */
+  .ios-dock {
+    margin: 0 28px 34px;
+    height: 220px;
+    padding: 0 40px;
+    border-radius: 60px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1.5px solid rgba(255, 255, 255, 0.26);
+    box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.30), 0 18px 38px rgba(0, 0, 0, 0.28);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .dock-item {
+    width: 166px;
+    height: 166px;
+    border-radius: 38px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    border: 1.5px solid rgba(255, 255, 255, 0.28);
+    box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.38), 0 8px 20px rgba(0, 0, 0, 0.24);
+  }
+  .dock-badge {
+    display: none;
+    position: absolute;
+    top: -14px;
+    right: -14px;
+    min-width: 54px;
+    height: 54px;
+    padding: 0 13px;
+    border-radius: 999px;
+    background: var(--hm-red);
+    border: 3px solid rgba(255, 255, 255, 0.90);
+    color: #ffffff;
+    font-size: 29px;
+    font-weight: 700;
+    align-items: center;
+    justify-content: center;
+  }
+  .dock-badge.show { display: flex; }
+
+  /* === Delete Confirm Modal === */
+  .modal-bg {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 12, 24, 0.56);
+    align-items: center;
+    justify-content: center;
+    padding: 68px;
+    z-index: 60;
+  }
+  .modal-bg.open { display: flex; }
+  .modal-box {
+    width: 100%;
+    background: rgba(250, 250, 252, 0.98);
+    border-radius: 38px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .modal-body {
+    padding: 44px 38px 34px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    text-align: center;
+  }
+  .modal-title { font-size: 36px; font-weight: 700; color: #1c1c1e; }
+  .modal-desc { font-size: 27px; color: #636366; line-height: 1.5; }
+  .modal-btns { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid #d1d1d6; }
+  .m-btn {
+    height: 100px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 32px;
+    font-weight: 500;
+    color: var(--hm-blue);
+  }
+  .m-btn.danger { color: var(--hm-red); font-weight: 700; border-left: 1px solid #d1d1d6; }
+</style>
+</head>
+<body>
+<div class="shell" id="shell">
+  <!-- 1. Minimal Punch-Hole-Safe Status Bar -->
+  <div class="topbar">
+    <div class="tb-brand">
+      <span class="dot" id="tbDot"></span>
+      <span id="tbBrand">baize</span>
+    </div>
+    <div class="tb-right">
+      <svg width="32" height="24" viewBox="0 0 24 20" fill="none">
+        <path d="M2 7.5C7.5 2.5 16.5 2.5 22 7.5" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" id="wifiArc1"/>
+        <path d="M6 12C9.5 8.8 14.5 8.8 18 12" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" id="wifiArc2"/>
+        <circle cx="12" cy="16.5" r="2.2" fill="#ffffff" id="wifiDot"/>
+      </svg>
+      <div class="bat-cap">
+        <div class="bat-body"><div class="bat-fill" id="tbBatFill"></div></div>
+        <div class="bat-tip"></div>
+      </div>
+      <span class="tb-bat-txt" id="tbBat">--%</span>
+    </div>
+  </div>
+
+  <!-- 2. Swipeable Stage -->
+  <div class="stage" id="stage">
+    <!-- Page 0: Serene Empty Home (Clock + 2 Status Cards, ZERO App Icons) -->
+    <div class="page active" id="page0">
+      <div class="hero">
+        <div class="hero-date" id="heroDate">12月27日</div>
+        <div class="hero-clock" id="heroClock">--:--</div>
+      </div>
+
+      <div class="widgets">
+        <div class="w-card">
+          <div class="w-head">
+            <span>机身能量</span>
+            <span class="w-tag subtle" id="mBatSub">电池供电</span>
+          </div>
+          <div class="w-val" id="mBatVal">--%</div>
+          <div class="w-bar"><div class="w-fill" id="mBatFill" style="width:70%"></div></div>
+        </div>
+        <div class="w-card">
+          <div class="w-head">
+            <span>白泽记忆</span>
+            <span class="w-tag" id="mModel">OPUS</span>
+          </div>
+          <div class="w-val" id="mMemVal">--</div>
+          <div class="w-sub" id="mTurns">今日对话 0 轮</div>
+        </div>
+      </div>
+
+      <div class="home-spacer"></div>
+    </div>
+
+    <!-- Page 1+: Unified Mini-Program Space (Flows + Web Apps + TUI Tools) -->
+    <div class="page" id="pageApps">
+      <div class="apps-head">
+        <div class="apps-title" id="appsTitle">小程序</div>
+        <div class="apps-head-btns">
+          <div class="head-pill done" id="btnEditDone" style="display:none">完成</div>
+          <div class="head-pill" id="btnScan">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+              <path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16 M6 12 L18 12" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>扫码安装</span>
+          </div>
+        </div>
+      </div>
+      <div class="apps-grid-wrap">
+        <div class="ios-grid" id="appGrid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Compact Mini-Program Switcher Pill + Pager Dots -->
+  <div class="mid-controls">
+    <div class="shelf-pill" id="shelfPill">
+      <span id="shelfPillTxt">小程序 · 左滑查看</span>
+    </div>
+    <div class="pager" id="pager"></div>
+  </div>
+
+  <!-- 4. Persistent 4-App Liquid-Glass Dock -->
+  <div class="ios-dock" id="iosDock">
+    <div class="dock-item" data-dock-id="jianmu" data-dock-title="建木" style="background:linear-gradient(180deg,#4ee86c 0%,#15b83b 100%)">
+      <span class="dock-badge" id="jmUnreadBadge">0</span>
+      <svg width="98" height="98" viewBox="0 0 64 64" fill="none">
+        <path d="M12 28 C12 18 21 11 32 11 C43 11 52 18 52 28 C52 38 43 45 32 45 C29 45 26.2 44.4 23.6 43.4 L14.5 48 L17.6 39.8 C14.1 36.8 12 32.7 12 28 Z" fill="#ffffff"/>
+        <circle cx="24" cy="28" r="3.4" fill="#15b83b"/>
+        <circle cx="32" cy="28" r="3.4" fill="#15b83b"/>
+        <circle cx="40" cy="28" r="3.4" fill="#15b83b"/>
+      </svg>
+    </div>
+    <div class="dock-item" data-dock-id="camera" data-dock-title="相机" style="background:linear-gradient(180deg,#ececf2 0%,#b7b7c2 100%)">
+      <svg width="100" height="100" viewBox="0 0 64 64" fill="none">
+        <path d="M22 18 L25.5 13 L38.5 13 L42 18 L50 18 C53.3 18 56 20.7 56 24 L56 45 C56 48.3 53.3 51 50 51 L14 51 C10.7 51 8 48.3 8 45 L8 24 C8 20.7 10.7 18 14 18 Z" fill="#27272a"/>
+        <circle cx="32" cy="34.5" r="12.5" fill="#18181b" stroke="#9ca3af" stroke-width="2.6"/>
+        <circle cx="32" cy="34.5" r="7.2" fill="#0a2540"/>
+        <circle cx="29.5" cy="32" r="2.6" fill="#60a5fa"/>
+        <circle cx="47.5" cy="24.5" r="2.8" fill="#fbbf24"/>
+      </svg>
+    </div>
+    <div class="dock-item" data-dock-id="photos" data-dock-title="相册" style="background:linear-gradient(180deg,#ffffff 0%,#f2f4f8 100%)">
+      <svg width="108" height="108" viewBox="0 0 64 64" fill="none">
+        <rect x="27" y="7" width="10" height="21" rx="5" fill="#ff9500" opacity="0.92"/>
+        <rect x="27" y="36" width="10" height="21" rx="5" fill="#007aff" opacity="0.92"/>
+        <rect x="7" y="27" width="21" height="10" rx="5" fill="#ff2d55" opacity="0.92"/>
+        <rect x="36" y="27" width="21" height="10" rx="5" fill="#34c759" opacity="0.92"/>
+        <rect x="13" y="13" width="10" height="21" rx="5" transform="rotate(-45 18 23.5)" fill="#ff3b30" opacity="0.84"/>
+        <rect x="41" y="13" width="10" height="21" rx="5" transform="rotate(45 46 23.5)" fill="#ffcc00" opacity="0.88"/>
+        <rect x="13" y="30" width="10" height="21" rx="5" transform="rotate(45 18 40.5)" fill="#af52de" opacity="0.84"/>
+        <rect x="41" y="30" width="10" height="21" rx="5" transform="rotate(-45 46 40.5)" fill="#30b0c7" opacity="0.86"/>
+      </svg>
+    </div>
+    <div class="dock-item" data-dock-id="files" data-dock-title="文件" style="background:linear-gradient(180deg,#ffffff 0%,#f2f4f8 100%)">
+      <svg width="102" height="102" viewBox="0 0 64 64" fill="none">
+        <path d="M9 19 C9 15.7 11.7 13 15 13 L25.5 13 C27.4 13 29.2 13.9 30.3 15.4 L32.5 18.5 L49 18.5 C52.3 18.5 55 21.2 55 24.5 L55 46 C55 49.3 52.3 52 49 52 L15 52 C11.7 52 9 49.3 9 46 Z" fill="#007aff"/>
+        <rect x="9" y="22.5" width="46" height="29.5" rx="6" fill="#2ea2ff"/>
+        <rect x="9" y="22.5" width="46" height="6" rx="3" fill="#70c7ff"/>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<!-- Delete Confirm Modal -->
+<div class="modal-bg" id="delModal">
+  <div class="modal-box">
+    <div class="modal-body">
+      <div class="modal-title" id="delTitle">移除小程序？</div>
+      <div class="modal-desc" id="delDesc">将移除该小程序，随时可在建木让白泽重新生成或扫码安装。</div>
+    </div>
+    <div class="modal-btns">
+      <div class="m-btn" id="btnCancelDel">取消</div>
+      <div class="m-btn danger" id="btnConfirmDel">删除</div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var DOCK_IDS = { jianmu: 1, camera: 1, photos: 1, files: 1 };
+  var APPS_PER_PAGE = 16;
+  var curPage = 0;
+  var editMode = false;
+  var apps = [];
+  var pendingDelete = null;
+  var sysState = {
+    time: "12:00",
+    date: "12月27日",
+    battery_pct: 80,
+    charging: false,
+    net: true,
+    knowledge_count: 0,
+    today_turns: 0,
+    model_tag: "OPUS",
+    jianmu_unread: 0
+  };
+
+  var PALETTES = [
+    ["#3b82f6", "#1d4ed8", "#ffffff"],
+    ["#fb923c", "#ea580c", "#ffffff"],
+    ["#34d399", "#059669", "#ffffff"],
+    ["#a78bfa", "#6d28d9", "#ffffff"],
+    ["#38bdf8", "#0284c7", "#ffffff"],
+    ["#f472b6", "#db2777", "#ffffff"]
+  ];
+
+  function esc(s) {
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function hashIdx(str) {
+    var h = 0;
+    for (var i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+    return Math.abs(h) % PALETTES.length;
+  }
+  function paletteFor(app) {
+    var key = (app.icon || app.id || "").toLowerCase();
+    if (key.indexOf("mail") >= 0) return ["#38bdf8", "#007aff", "#ffffff"];
+    if (key.indexOf("gzh") >= 0 || key.indexOf("wechat") >= 0) return ["#34d399", "#07c160", "#ffffff"];
+    if (key.indexOf("douyin") >= 0 || key === "dy") return ["#262635", "#111118", "#ffffff"];
+    if (key.indexOf("morning") >= 0) return ["#f59e0b", "#d97706", "#ffffff"];
+    if (key.indexOf("duanju") >= 0) return ["#ec4899", "#7c3aed", "#ffffff"];
+    if (key.indexOf("taishigong") >= 0) return ["#dc2626", "#991b1b", "#ffffff"];
+    if (key.indexOf("shenhua") >= 0) return ["#4f46e5", "#0d9488", "#ffffff"];
+    if (key.indexOf("bencao") >= 0 || key.indexOf("qujiu") >= 0) return ["#10b981", "#047857", "#ffffff"];
+    if (key.indexOf("claude") >= 0) return ["#e88358", "#c25027", "#ffffff"];
+    if (key.indexOf("grok") >= 0) return ["#27272a", "#09090b", "#ffffff"];
+    if (key.indexOf("codex") >= 0) return ["#10b981", "#047857", "#ffffff"];
+    if (key.indexOf("term") >= 0 || key === "sh" || key === "bash") return ["#1e293b", "#0f172a", "#38bdf8"];
+    if (key.indexOf("sudoku") >= 0) return ["#ffffff", "#e2e8f0", "#0f172a"];
+    if (key.indexOf("rac") >= 0 || key.indexOf("car") >= 0) return ["#f43f5e", "#be123c", "#ffffff"];
+    if (key === "speedgame") return ["#6366f1", "#4338ca", "#ffffff"];
+    if (key === "speed") return ["#fb923c", "#ea580c", "#ffffff"];
+    return PALETTES[hashIdx(app.id || "app")];
+  }
+
+  function iconSvgFor(app, stroke, sz) {
+    var id = (app.icon || app.id || "").toLowerCase();
+    var title = app.title || "";
+    if (id.indexOf("mail") >= 0 || title.indexOf("邮箱") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="8" y="15" width="48" height="34" rx="7" fill="#ffffff"/>' +
+        '<path d="M11 19 L32 35 L53 19" stroke="#007aff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (id.indexOf("gzh") >= 0 || title.indexOf("公众号") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="11" y="11" width="42" height="42" rx="10" fill="#ffffff"/>' +
+        '<path d="M20 23 H44 M20 33 H38 M20 43 H31" stroke="#07c160" stroke-width="4.4" stroke-linecap="round"/>' +
+        '<circle cx="42" cy="42" r="5" fill="#07c160"/></svg>';
+    }
+    if (id.indexOf("douyin") >= 0 || title.indexOf("抖音") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M36 14 V39 C36 45 31 50 25 50 C19.5 50 15.5 46 15.5 40.5 C15.5 35.5 19.5 31.5 24.5 31.5 C26.3 31.5 28 32 29.2 32.8" stroke="#25f4ee" stroke-width="5.2" stroke-linecap="round" transform="translate(-2,-1.5)"/>' +
+        '<path d="M36 14 C37.5 20.5 42 25 48.5 25.5" stroke="#fe2c55" stroke-width="5.2" stroke-linecap="round" transform="translate(2,1.5)"/>' +
+        '<path d="M36 14 V39 C36 45 31 50 25 50 C19.5 50 15.5 46 15.5 40.5 C15.5 35.5 19.5 31.5 24.5 31.5 C26.3 31.5 28 32 29.2 32.8 M36 14 C37.5 20.5 42 25 48.5 25.5" stroke="#ffffff" stroke-width="4.6" stroke-linecap="round"/></svg>';
+    }
+    if (id.indexOf("morning") >= 0 || title.indexOf("晨报") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="27" r="10" fill="#fef3c7"/>' +
+        '<path d="M12 42 L52 42 M18 49 L46 49 M32 9 L32 13 M17 16 L20 19 M47 16 L44 19 M11 27 L15 27 M49 27 L53 27" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/></svg>';
+    }
+    if (id.indexOf("duanju") >= 0 || title.indexOf("短剧") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="10" y="15" width="44" height="34" rx="8" fill="rgba(255,255,255,0.18)" stroke="#ffffff" stroke-width="3.6"/>' +
+        '<polygon points="27,24 27,40 42,32" fill="#ffffff"/></svg>';
+    }
+    if (id.indexOf("taishigong") >= 0 || title.indexOf("太史公") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="13" y="12" width="38" height="40" rx="7" fill="rgba(255,255,255,0.16)" stroke="#ffffff" stroke-width="3.4"/>' +
+        '<path d="M23 12 V52 M32 12 V52 M41 12 V52" stroke="rgba(255,255,255,0.65)" stroke-width="2.6"/>' +
+        '<path d="M13 24 H51 M13 40 H51" stroke="#fde68a" stroke-width="3.6" stroke-linecap="round"/></svg>';
+    }
+    if (id.indexOf("shenhua") >= 0 || title.indexOf("神话") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="34" r="16" fill="rgba(255,255,255,0.16)" stroke="#ffffff" stroke-width="3.6"/>' +
+        '<path d="M22 20 L18 10 L27 16 M42 20 L46 10 L37 16" stroke="#fde68a" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<circle cx="26" cy="33" r="2.8" fill="#ffffff"/><circle cx="38" cy="33" r="2.8" fill="#ffffff"/>' +
+        '<path d="M27 42 Q32 46 37 42" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/></svg>';
+    }
+    if (id.indexOf("bencao") >= 0 || id.indexOf("qujiu") >= 0 || title.indexOf("本草") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M16 48 C16 26 30 14 50 14 C50 34 38 48 16 48 Z" fill="rgba(255,255,255,0.20)" stroke="#ffffff" stroke-width="3.6" stroke-linejoin="round"/>' +
+        '<path d="M16 48 C25 39 34 30 45 19 M26 38 L24 28 M34 30 L43 32" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/></svg>';
+    }
+    if (id.indexOf("claude") >= 0 || title.toLowerCase().indexOf("claude") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M32 10 L32 54 M10 32 L54 32 M16.5 16.5 L47.5 47.5 M47.5 16.5 L16.5 47.5" stroke="#ffffff" stroke-width="5.6" stroke-linecap="round"/>' +
+        '<circle cx="32" cy="32" r="7.5" fill="#fde68a"/></svg>';
+    }
+    if (id.indexOf("grok") >= 0 || title.toLowerCase().indexOf("grok") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="32" r="20" stroke="#ffffff" stroke-width="4.6"/>' +
+        '<path d="M15 49 L49 15" stroke="#38bdf8" stroke-width="5.6" stroke-linecap="round"/></svg>';
+    }
+    if (id.indexOf("codex") >= 0 || title.toLowerCase().indexOf("codex") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M23 20 L11 32 L23 44 M41 20 L53 32 L41 44 M35 16 L29 48" stroke="#ffffff" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (id.indexOf("term") >= 0 || id === "sh" || id === "bash" || title.indexOf("终端") >= 0 || app.kind === "tui") {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="8" y="12" width="48" height="40" rx="10" fill="rgba(255,255,255,0.12)" stroke="#ffffff" stroke-width="3.2"/>' +
+        '<path d="M19 26 L28 33 L19 40 M33 40 L45 40" stroke="#38bdf8" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (id.indexOf("sudoku") >= 0 || title.indexOf("数独") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="8" y="8" width="48" height="48" rx="10" stroke="#1e293b" stroke-width="3.4"/>' +
+        '<path d="M24 8 L24 56 M40 8 L40 56 M8 24 L56 24 M8 40 L56 40" stroke="#94a3b8" stroke-width="2.4"/>' +
+        '<circle cx="16" cy="16" r="4.2" fill="#007aff"/><circle cx="32" cy="32" r="4.5" fill="#ff9500"/><circle cx="48" cy="48" r="4.2" fill="#34c759"/></svg>';
+    }
+    if (id.indexOf("rac") >= 0 || id.indexOf("car") >= 0 || title.indexOf("飞车") >= 0 || title.indexOf("赛车") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="20" y="10" width="24" height="44" rx="10" fill="rgba(255,255,255,0.22)" stroke="#ffffff" stroke-width="3.4"/>' +
+        '<rect x="25" y="19" width="14" height="11" rx="3" fill="#ffffff"/><rect x="26" y="34" width="12" height="12" rx="3" fill="#fde047"/>' +
+        '<rect x="13" y="16" width="6" height="12" rx="2.5" fill="#ffffff"/><rect x="45" y="16" width="6" height="12" rx="2.5" fill="#ffffff"/>' +
+        '<rect x="13" y="36" width="6" height="12" rx="2.5" fill="#ffffff"/><rect x="45" y="36" width="6" height="12" rx="2.5" fill="#ffffff"/></svg>';
+    }
+    if (id === "speedgame" || title.indexOf("游戏厅") >= 0 || title.indexOf("速读") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="34" r="19" stroke="#ffffff" stroke-width="4.2"/>' +
+        '<path d="M26 11 L38 11 M32 11 L32 15 M32 34 L32 23 M32 34 L41 39" stroke="#ffffff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (id.indexOf("speed") >= 0 || title.indexOf("手速") >= 0 || title.indexOf("反应") >= 0 || title.indexOf("游戏") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<polygon points="36,8 15,35 30,35 27,56 49,27 34,27" fill="#ffffff" stroke="#ffffff" stroke-width="2.4" stroke-linejoin="round"/></svg>';
+    }
+    return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+      '<rect x="12" y="12" width="40" height="40" rx="12" fill="rgba(255,255,255,0.22)" stroke="' + stroke + '" stroke-width="3.4"/>' +
+      '<circle cx="32" cy="32" r="9" fill="' + stroke + '"/></svg>';
+  }
+
+  function miniPrograms() {
+    return apps.filter(function (a) { return !DOCK_IDS[(a.id || "").toLowerCase()]; });
+  }
+  function totalPages() {
+    var items = miniPrograms().length + 1;
+    return 1 + Math.max(1, Math.ceil(items / APPS_PER_PAGE));
+  }
+  function setPage(p) {
+    var maxP = totalPages() - 1;
+    curPage = Math.max(0, Math.min(maxP, p));
+    if (curPage === 0) editMode = false;
+    renderPages();
+  }
+
+  function buildAppTileHtml(app) {
+    var pal = paletteFor(app);
+    var isSys = !!app.system || app.kind === "flow";
+    var delTag = !isSys ? '<div class="del-badge">−</div>' : '';
+    return '<div class="app-tile' + ((editMode && !isSys) ? ' editing' : '') + '" data-app-id="' + esc(app.id) + '" data-app-title="' + esc(app.title || app.id) + '"' + (isSys ? ' data-system="1"' : '') + '>' +
+      '<div class="app-icon" style="background:linear-gradient(180deg,' + pal[0] + ' 0%,' + pal[1] + ' 100%)">' +
+        iconSvgFor(app, pal[2], 90) + delTag +
+      '</div>' +
+      '<div class="app-name">' + esc(app.title || app.id) + '</div>' +
+    '</div>';
+  }
+
+  function renderAppsGrid() {
+    var allMini = miniPrograms();
+    var appPageIdx = Math.max(0, curPage - 1);
+    var totalSlots = allMini.length + 1;
+    var appPageCount = Math.max(1, Math.ceil(totalSlots / APPS_PER_PAGE));
+    document.getElementById("appsTitle").textContent = appPageCount > 1
+      ? ("小程序 (" + (appPageIdx + 1) + "/" + appPageCount + ")")
+      : ("小程序 · " + allMini.length);
+    document.getElementById("btnEditDone").style.display = editMode ? "flex" : "none";
+
+    var start = appPageIdx * APPS_PER_PAGE;
+    var end = start + APPS_PER_PAGE;
+    var parts = [];
+    for (var i = start; i < Math.min(end, allMini.length); i++) {
+      parts.push(buildAppTileHtml(allMini[i]));
+    }
+    if (allMini.length >= start && allMini.length < end) {
+      parts.push(
+        '<div class="app-tile scan-tile" data-scan-install="1">' +
+          '<div class="app-icon">' +
+            '<svg width="76" height="76" viewBox="0 0 24 24" fill="none">' +
+              '<path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/>' +
+              '<path d="M6 12 L18 12" stroke="#7dd3fc" stroke-width="2.2" stroke-linecap="round"/>' +
+            '</svg>' +
+          '</div>' +
+          '<div class="app-name">扫码安装</div>' +
+        '</div>'
+      );
+    }
+    document.getElementById("appGrid").innerHTML = parts.join("");
+  }
+
+  function renderSys() {
+    document.getElementById("heroDate").textContent = sysState.date || "12月27日";
+    document.getElementById("heroClock").textContent = sysState.time || "--:--";
+    document.getElementById("tbDot").className = sysState.net ? "dot" : "dot off";
+
+    var bat = (typeof sysState.battery_pct === "number") ? sysState.battery_pct : null;
+    document.getElementById("tbBat").textContent = bat !== null ? (bat + "%") : "--%";
+    document.getElementById("mBatVal").textContent = bat !== null ? (bat + "%") : "--";
+    document.getElementById("mBatSub").textContent = sysState.charging ? "充电中" : "电池供电";
+    var pctStr = (bat !== null ? Math.max(8, Math.min(100, bat)) : 60) + "%";
+    document.getElementById("mBatFill").style.width = pctStr;
+    var tbFill = document.getElementById("tbBatFill");
+    tbFill.style.width = pctStr;
+    tbFill.className = "bat-fill" + (sysState.charging ? " charging" : (bat !== null && bat <= 20 ? " low" : ""));
+
+    var wifiCol = sysState.net ? "#ffffff" : "#ff453a";
+    document.getElementById("wifiArc1").setAttribute("stroke", wifiCol);
+    document.getElementById("wifiArc2").setAttribute("stroke", wifiCol);
+    document.getElementById("wifiDot").setAttribute("fill", wifiCol);
+
+    document.getElementById("mModel").textContent = sysState.model_tag || "OPUS";
+    document.getElementById("mMemVal").textContent = (sysState.knowledge_count || 0) + " 条";
+    document.getElementById("mTurns").textContent = "今日对话 " + (sysState.today_turns || 0) + " 轮";
+
+    var jmU = sysState.jianmu_unread || 0;
+    var jmB = document.getElementById("jmUnreadBadge");
+    if (jmB) {
+      if (jmU > 0) {
+        jmB.textContent = jmU > 99 ? "99+" : String(jmU);
+        jmB.className = "dock-badge show";
+      } else {
+        jmB.className = "dock-badge";
+      }
+    }
+  }
+
+  function renderPages() {
+    var tp = totalPages();
+    if (curPage >= tp) curPage = tp - 1;
+    document.getElementById("page0").className = curPage === 0 ? "page active" : "page";
+    document.getElementById("pageApps").className = curPage >= 1 ? "page active" : "page";
+    if (curPage >= 1) renderAppsGrid();
+
+    var cnt = miniPrograms().length;
+    document.getElementById("shelfPillTxt").textContent = curPage === 0
+      ? ("小程序 · " + cnt + " ›")
+      : "‹ 返回首屏";
+
+    var pager = document.getElementById("pager");
+    var pparts = [];
+    for (var i = 0; i < tp; i++) pparts.push('<div class="p-dot' + (i === curPage ? ' on' : '') + '" data-page="' + i + '"></div>');
+    pager.innerHTML = pparts.join("");
+  }
+
+  function openDeleteConfirm(app) {
+    pendingDelete = app;
+    document.getElementById("delTitle").textContent = "删除「" + (app.title || app.id) + "」？";
+    document.getElementById("delDesc").textContent = "将移除该小程序，随时可在建木让白泽重新生成或扫码安装。";
+    document.getElementById("delModal").className = "modal-bg open";
+  }
+  function closeDeleteConfirm() {
+    pendingDelete = null;
+    document.getElementById("delModal").className = "modal-bg";
+  }
+
+  var touchStartX = 0, touchStartY = 0, touchMoved = false;
+  var longPressTimer = null, longPressFired = false, activeTileEl = null;
+  function clearPressTimer() { if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; } }
+
+  function onPointerDown(x, y, target) {
+    touchStartX = x; touchStartY = y; touchMoved = false; longPressFired = false;
+    clearPressTimer();
+    var tile = target && target.closest ? target.closest(".app-tile") : null;
+    activeTileEl = tile;
+    if (tile && tile.getAttribute("data-app-id") && tile.getAttribute("data-system") !== "1") {
+      var appId = tile.getAttribute("data-app-id");
+      var appTitle = tile.getAttribute("data-app-title") || appId;
+      longPressTimer = setTimeout(function () {
+        longPressTimer = null;
+        if (!touchMoved) {
+          longPressFired = true;
+          editMode = true;
+          renderAppsGrid();
+          openDeleteConfirm({ id: appId, title: appTitle });
+        }
+      }, 550);
+    }
+  }
+  function onPointerMove(x, y) {
+    if (Math.abs(x - touchStartX) > 22 || Math.abs(y - touchStartY) > 22) {
+      touchMoved = true;
+      clearPressTimer();
+    }
+  }
+  function onPointerUp(x, y) {
+    clearPressTimer();
+    var dx = x - touchStartX, dy = y - touchStartY;
+    if (Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+      setPage(dx < 0 ? curPage + 1 : curPage - 1);
+      activeTileEl = null;
+      return;
+    }
+    if (!touchMoved && !longPressFired && activeTileEl) {
+      var tile = activeTileEl;
+      activeTileEl = null;
+      if (tile.getAttribute("data-scan-install") === "1") {
+        if (window.baize && window.baize.scanInstall) window.baize.scanInstall();
+        return;
+      }
+      var id = tile.getAttribute("data-app-id");
+      var title = tile.getAttribute("data-app-title") || id;
+      if (!id) return;
+      if (editMode && tile.getAttribute("data-system") !== "1") openDeleteConfirm({ id: id, title: title });
+      else if (window.baize && window.baize.openApp) window.baize.openApp(id, title);
+    }
+    activeTileEl = null;
+  }
+
+  var stage = document.getElementById("stage");
+  var seenTouch = false, seenPointer = false;
+  stage.addEventListener("touchstart", function (e) { seenTouch = true; var t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]); if (t) onPointerDown(t.clientX, t.clientY, e.target); });
+  stage.addEventListener("touchmove", function (e) { if (!seenTouch) return; var t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]); if (t) onPointerMove(t.clientX, t.clientY); });
+  stage.addEventListener("touchend", function (e) { if (!seenTouch) return; var t = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]); if (t) onPointerUp(t.clientX, t.clientY); });
+  stage.addEventListener("touchcancel", function () { clearPressTimer(); activeTileEl = null; touchMoved = true; });
+  stage.addEventListener("pointerdown", function (e) { if (seenTouch) return; seenPointer = true; onPointerDown(e.clientX, e.clientY, e.target); });
+  stage.addEventListener("pointermove", function (e) { if (seenTouch || !seenPointer) return; onPointerMove(e.clientX, e.clientY); });
+  stage.addEventListener("pointerup", function (e) { if (seenTouch || !seenPointer) return; onPointerUp(e.clientX, e.clientY); });
+  stage.addEventListener("mousedown", function (e) { if (seenTouch || seenPointer) return; onPointerDown(e.clientX, e.clientY, e.target); });
+  stage.addEventListener("mousemove", function (e) { if (seenTouch || seenPointer) return; onPointerMove(e.clientX, e.clientY); });
+  stage.addEventListener("mouseup", function (e) { if (seenTouch || seenPointer) return; onPointerUp(e.clientX, e.clientY); });
+
+  document.getElementById("shelfPill").addEventListener("click", function () {
+    setPage(curPage === 0 ? 1 : 0);
+  });
+  document.getElementById("iosDock").addEventListener("click", function (e) {
+    var item = e.target && e.target.closest ? e.target.closest(".dock-item") : null;
+    if (!item) return;
+    var id = item.getAttribute("data-dock-id");
+    var title = item.getAttribute("data-dock-title") || id;
+    if (id && window.baize && window.baize.openApp) window.baize.openApp(id, title);
+  });
+  document.getElementById("pager").addEventListener("click", function (e) {
+    var d = e.target && e.target.closest ? e.target.closest(".p-dot") : null;
+    if (d && d.getAttribute("data-page") !== null) setPage(parseInt(d.getAttribute("data-page"), 10) || 0);
+  });
+
+  document.getElementById("btnEditDone").addEventListener("click", function () { editMode = false; renderAppsGrid(); });
+  document.getElementById("btnScan").addEventListener("click", function () {
+    if (window.baize && window.baize.scanInstall) window.baize.scanInstall();
+  });
+  document.getElementById("btnCancelDel").addEventListener("click", closeDeleteConfirm);
+  document.getElementById("btnConfirmDel").addEventListener("click", function () {
+    var target = pendingDelete;
+    closeDeleteConfirm();
+    if (!target) return;
+    if (window.baize && window.baize.deleteApp) {
+      window.baize.deleteApp(target.id).then(function (res) {
+        apps = (res && Array.isArray(res.apps)) ? res.apps : apps.filter(function (a) { return a.id !== target.id; });
+        if (apps.length === 0) editMode = false;
+        renderPages();
+        if (window.baize.toast) window.baize.toast("已删除「" + (target.title || target.id) + "」");
+      });
+    } else {
+      apps = apps.filter(function (a) { return a.id !== target.id; });
+      renderPages();
+    }
+  });
+
+  function refreshFromHost() {
+    if (!window.baize) {
+      apps = [
+        { id: "morning-report", title: "晨报", icon: "morning-report", kind: "flow" },
+        { id: "duanju", title: "短剧研究", icon: "duanju", kind: "flow" },
+        { id: "taishigong", title: "太史公", icon: "taishigong", kind: "flow" },
+        { id: "shenhua", title: "白泽神话", icon: "shenhua", kind: "flow" },
+        { id: "bencao", title: "本草研究", icon: "bencao", kind: "flow" },
+        { id: "grok", title: "Grok", icon: "grok", kind: "tui" },
+        { id: "claude", title: "Claude Code", icon: "claude", kind: "tui" },
+        { id: "codex", title: "Codex", icon: "codex", kind: "tui" },
+        { id: "terminal", title: "终端", icon: "terminal", kind: "tui" }
+      ];
+      renderSys();
+      renderPages();
+      return;
+    }
+    window.baize.sys().then(function (s) {
+      if (s && typeof s === "object") {
+        for (var k in s) sysState[k] = s[k];
+        renderSys();
+      }
+    }).catch(function () {});
+    window.baize.listApps().then(function (r) {
+      if (r && Array.isArray(r.apps)) { apps = r.apps; renderPages(); }
+    }).catch(function () {});
+  }
+
+  if (window.baize && window.baize.onEvent) {
+    window.baize.onEvent(function (type, payload) {
+      if (type === "sys_update" && payload && typeof payload === "object") {
+        for (var k in payload) sysState[k] = payload[k];
+        renderSys();
+      } else if (type === "apps_changed" && payload && Array.isArray(payload.apps)) {
+        apps = payload.apps;
+        renderPages();
+      } else if (type === "swipe_page" && payload && typeof payload.delta === "number") {
+        clearPressTimer();
+        activeTileEl = null;
+        setPage(curPage + payload.delta);
+      } else if (type === "goto_page" && payload && typeof payload.page === "number") {
+        setPage(payload.page);
+      }
+    });
+  }
+
+  renderSys();
+  renderPages();
+  refreshFromHost();
+})();
+</script>
+</body>
+</html>

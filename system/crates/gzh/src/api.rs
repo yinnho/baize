@@ -880,7 +880,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("baize-relay-cfg-{}.toml", std::process::id()));
         fs::write(
             &tmp,
-            "[relay]\nid = \"redfin\"\ndevice_secret = \"test_secret_0123456789\"\n",
+            "[relay]\nid = \"phone1\"\ndevice_secret = \"test_secret_0123456789\"\n",
         )
         .unwrap();
         // Safety: test-only env var isolated to this unit test
@@ -892,7 +892,7 @@ mod tests {
         assert_eq!(r.full_path("/cgi-bin/stable_token"), "/wxapi/cgi-bin/stable_token");
         assert_eq!(r.transport_proxy, "");
         assert_eq!(r.headers.len(), 2);
-        assert_eq!(r.headers[0], ("X-Baize-Device-Id", "redfin".to_string()));
+        assert_eq!(r.headers[0], ("X-Baize-Device-Id", "phone1".to_string()));
         assert_eq!(
             r.headers[1],
             ("X-Baize-Device-Secret", "test_secret_0123456789".to_string())
@@ -904,7 +904,7 @@ mod tests {
         assert!(d.headers.is_empty());
 
         // Negative: missing relay secret fails cleanly
-        fs::write(&tmp, "[relay]\nid = \"redfin\"\n").unwrap();
+        fs::write(&tmp, "[relay]\nid = \"phone1\"\n").unwrap();
         assert!(resolve_wx_route("relay").is_err());
 
         unsafe { std::env::remove_var("BAIZE_RELAY_CONFIG") };

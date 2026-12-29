@@ -439,19 +439,19 @@ mod tests {
     #[test]
     fn agc_send_args_use_positional_uri_and_double_dash_guard() {
         // Positive: `agc` takes positional `<URL> -- <MESSAGE>` (never a bogus `send` subcommand)
-        let args = build_agc_send_args("agent://pantherx2.relay.aginx.net/system", "你好猎豹2");
+        let args = build_agc_send_args("agent://box2.relay.aginx.net/system", "你好猎豹2");
         assert_eq!(
             args,
             [
                 "--wait-secs",
                 "45",
-                "agent://pantherx2.relay.aginx.net/system",
+                "agent://box2.relay.aginx.net/system",
                 "--",
                 "你好猎豹2"
             ]
         );
         // Negative: message starting with `-` is safely isolated after `--` and never parsed as a flag
-        let dash_args = build_agc_send_args("agent://pantherx2.relay.aginx.net/system", "-test");
+        let dash_args = build_agc_send_args("agent://box2.relay.aginx.net/system", "-test");
         assert_eq!(dash_args[3], "--");
         assert_eq!(dash_args[4], "-test");
         assert_ne!(dash_args[0], "send");

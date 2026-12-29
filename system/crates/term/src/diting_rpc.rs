@@ -309,13 +309,6 @@ impl DitingHost {
                     false,
                 )
             }
-            "open_safe_shell" => {
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
-                self.home_html_dismissed = true;
-                self.return_to_home_pending = false;
-                self.close();
-                (true, None, true, false)
-            }
             "storage_get" => {
                 let key = call
                     .params

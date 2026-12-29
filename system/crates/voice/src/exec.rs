@@ -98,12 +98,12 @@ pub(crate) fn boot_net_arm() -> BootNet {
     if boot_state_has_internet() {
         let greet = status_text();
         face::set_line(Some(&greet));
-        face::write(false);
+        face::write();
         eprintln!("aginx-voice: boot net up before voice — greeted");
         return idle();
     }
     face::set_line(Some(BOOT_NET_WAITING));
-    face::write(false);
+    face::write();
     eprintln!("aginx-voice: boot net watching");
     BootNet {
         mine: Some(BOOT_NET_WAITING),
@@ -140,7 +140,7 @@ pub(crate) fn boot_net_tick(bn: &mut BootNet) {
         }
         let greet = status_text();
         face::set_line(Some(&greet));
-        face::write(false);
+        face::write();
         bn.mine = None;
         eprintln!("aginx-voice: boot net up — greeted");
     }
@@ -386,50 +386,6 @@ fn read_wifi_conf() -> Option<(String, String)> {
     }
     Some((ssid?, psk))
 }
-
-/// Act::PairApply（M42c 一眼自举的机器侧全流程）委外 `/var/bin/aginx-pair
-/// apply`（C3；刀F 起包面）：payload 一行进 stdin——argv 恒两词，psk/三键永不进
-/// /proc/*/cmdline。join+IP 轮询+落 wifi.conf、env 三键合并、快速校时、
-/// internet 探测、母体两单元 restart-ready、boot.state 网四行定点刷新全
-/// 在那一侧；汇总行（stdout 首行）回来作报告话。秘密只进 env 文件
-/// （0600），两侧日志都永不记值。预算 240s（join 90s + ntpd 20s + 两单元
-/// 各 10s ready，余量给首启冷路）。**不重启 aginx-voice**——重启=自杀，
-/// 本地语音离线路径不依赖 env，下次 boot 自然带上。
-const PAIR_APPLY_BUDGET_SECS: u32 = 240;
-
-pub(crate) fn pair_apply(bundle: &aginx_qr::PairBundle) -> Result<String, String> {
-    use std::io::Write as _;
-    let mut child = Command::new("/var/bin/aginx-pair")
-        .arg("apply")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("aginx-pair spawn: {e}"))?;
-    {
-        let mut si = child.stdin.take().ok_or("aginx-pair stdin")?;
-        si.write_all(format!("{}\n", bundle.payload()).as_bytes())
-            .map_err(|e| format!("aginx-pair stdin: {e}"))?;
-        // 块结束 drop 写端 —— apply 读到 EOF 收行
-    }
-    audio::wait_limited(&mut child, PAIR_APPLY_BUDGET_SECS)
-        .map_err(|e| format!("aginx-pair {e}"))?;
-    // 汇总行短（≤一屏行），pipe 缓冲装得下；子已退，读到 EOF 即回
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("aginx-pair read: {e}"))?;
-    let line = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if line.is_empty() {
-        return Err("aginx-pair 没给汇总行".into());
-    }
-    Ok(line)
-}
-
 
 /// net-join wlan0 ssid（PSK 走 AGINX_WIFI_PSK env，#467：argv 全局可读），
 /// 然后读 wlan0 的 IPv4。

@@ -992,13 +992,13 @@ mod tests {
         delete_peer(&h, &p.id).unwrap();
         assert!(list_peers(&h).is_empty());
 
-        let card = build_my_agent_card_uri("agent://redfin.relay.aginx.net/system", "小白泽");
+        let card = build_my_agent_card_uri("agent://phone1.relay.aginx.net/system", "小白泽");
         let (uri, name, mode) = parse_agent_peer_qr(&card).unwrap();
-        assert_eq!(uri, "agent://redfin.relay.aginx.net/system");
+        assert_eq!(uri, "agent://phone1.relay.aginx.net/system");
         assert_eq!(name, "小白泽");
         assert_eq!(mode, "agent_proxy");
         assert_eq!(
-            parse_agent_peer_qr("agent://redfin.relay.aginx.net/system?mode=direct").unwrap().2,
+            parse_agent_peer_qr("agent://phone1.relay.aginx.net/system?mode=direct").unwrap().2,
             "direct"
         );
         assert!(parse_agent_peer_qr("https://example.com").is_none());

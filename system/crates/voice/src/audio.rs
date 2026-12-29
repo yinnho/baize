@@ -61,6 +61,8 @@ fn vol_min() -> u8 {
     hwd::load_or_exit().audio.volume_min as u8
 }
 
+const VOL_MAX_SAFE: i32 = 72;
+
 fn clamp_vol(v: i32) -> u8 {
     v.clamp(vol_min() as i32, 100) as u8
 }
@@ -79,9 +81,35 @@ pub fn vol() -> u8 {
                 .and_then(|s| s.trim().parse::<i32>().ok())
         })
         .map(clamp_vol)
-        .unwrap_or(60);
+        .unwrap_or(56);
     VOL.store(v, Ordering::Relaxed);
     v
+}
+
+fn vol_step_at(path: &std::path::Path, cur: u8, delta: i32, min_v: u8, max_v: u8) -> u8 {
+    let next = (cur as i32 + delta).clamp(min_v as i32, max_v as i32) as u8;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, format!("{next}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+    next
+}
+
+/// Step persistent playback/TTS volume by `delta` (clamped safely within `[vol_min, 72]`
+/// to prevent speaker amp distortion) and persist to `/var/lib/aginx/voice/vol`.
+pub fn vol_step(delta: i32) -> u8 {
+    let next = vol_step_at(
+        std::path::Path::new(VOL_FILE),
+        vol(),
+        delta,
+        vol_min(),
+        VOL_MAX_SAFE as u8,
+    );
+    VOL.store(next, Ordering::Relaxed);
+    next
 }
 
 fn agent() -> ureq::Agent {
@@ -983,4 +1011,20 @@ mod tests {
         assert!(slot.is_none());
     }
 
+    #[test]
+    fn vol_step_clamps_bounds_and_persists() {
+        let dir = std::env::temp_dir().join(format!("baize-vol-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("vol");
+
+        assert_eq!(vol_step_at(&p, 56, 6, 20, 72), 62);
+        assert_eq!(std::fs::read_to_string(&p).unwrap().trim(), "62");
+        // Clamp ceiling
+        assert_eq!(vol_step_at(&p, 70, 6, 20, 72), 72);
+        // Clamp floor
+        assert_eq!(vol_step_at(&p, 22, -6, 20, 72), 20);
+        assert_eq!(std::fs::read_to_string(&p).unwrap().trim(), "20");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

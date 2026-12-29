@@ -3,10 +3,9 @@
 
 use crate::chrome;
 use crate::cjk;
-use crate::eye::VoiceView;
+use crate::eye::EyeView;
 use crate::gfx::{self, blend_rgb, draw_centered, fill_rect, glyph, Rect};
 use crate::kb;
-use crate::launch;
 use crate::ui_config::PhoneUiConfig;
 use crate::term::{self, Term};
 use crate::{BG, GREEN, ROW_GAP, WHITE};
@@ -382,12 +381,11 @@ pub struct Render<'a> {
 }
 
 impl<'a> Render<'a> {
-    pub fn eye(&self, pix: &mut [u32], v: &VoiceView, g: &launch::Geom) {
+    pub fn eye(&self, pix: &mut [u32], v: &EyeView) {
         fill_rect(pix, self.pitch, self.w, self.h, 0, 0, self.w as i32, self.h as i32, BG);
         if let Some(b) = &v.eye_img {
-            let (_, _, bw, bh) = g.eye_box();
-            if bh > 0 && b.w > 0 && b.h > 0 {
-                let (dw, dh) = (bw, bh);
+            let (dw, dh) = (self.w, self.h);
+            if dh > 0 && b.w > 0 && b.h > 0 {
                 let (sw, sh) = (b.w as usize, b.h as usize);
                 let mut sx = vec![0usize; dw];
                 for (i, s) in sx.iter_mut().enumerate() {

@@ -115,12 +115,12 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
         ),
         fn_schema(
             "ui_write",
-            "Write or update a customizable UI, voice, or desktop app file under /home/ui/ (theme.toml, layout.toml, actions.toml, voice.toml, voice-hotwords.txt, widgets/*.toml, home/index.html, apps/<id>/index.html, or apps/<id>/app.json for native ARM64-musl TUI apps) and trigger instant hot-reload.",
+            "Write or update a customizable Web Desktop, mini-app, theme, or voice file under /home/ui/ (home/index.html, apps/<id>/index.html, apps/<id>/app.json, theme.toml, voice.toml, voice-hotwords.txt, or .open_app) and trigger instant hot-reload.",
             json!({
                 "type": "object",
                 "properties": {
-                    "rel_path": { "type": "string", "description": "Relative path under /home/ui/, e.g. layout.toml, theme.toml, actions.toml, voice.toml, voice-hotwords.txt, widgets/brief.toml, home/index.html, apps/sudoku/index.html, or apps/claude/app.json" },
-                    "content": { "type": "string", "description": "Valid TOML (for .toml), JSON (for app.json/.open_app), plain text (for .txt), or self-contained HTML/CSS/JS (for .html/.css/.js)" }
+                    "rel_path": { "type": "string", "description": "Relative path under /home/ui/, e.g. home/index.html, apps/sudoku/index.html, apps/claude/app.json, theme.toml, voice.toml, voice-hotwords.txt, or .open_app" },
+                    "content": { "type": "string", "description": "Self-contained HTML/CSS/JS (for .html/.css/.js), JSON (for app.json/.open_app), TOML (for theme.toml/voice.toml), or plain text (for .txt)" }
                 },
                 "required": ["rel_path", "content"]
             }),

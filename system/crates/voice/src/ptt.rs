@@ -1,14 +1,7 @@
-//! 按键说话（PTT）：音量键 + 电源键，按住音量下=采集、松手=提交。电源键
-//! 不动（短按灭屏/长按关机是 M15 语义），音量下键此前一直被 aterm 忽略
-//! ——产品唤醒键就选它。evdev 是广播语义：aginx-voice 自己开 fd，与 aterm 读
-//! 同一节点互不抢。
-//! M42e 产品面补充：音量上键短按=VolUp（音量下键的短按在 daemon 侧按
-//! 按住时长判别成音量−，长按仍是 PTT）。
-//! 2026-09-04 收据：两键分家——PTT 键与音量上键**在不同节点**（位图逐位
-//! 解出键码，与 HARDWARE.md 2475/5538 收据互证）。只听单节点时音量上
-//! 永远收不到，Ptt 必须 poll 全部节点。
-//! D14：节点与键码不再是本文件的常量——唯一合法来源是
-//! device.toml 的 [input.ptt]（hwd 读）。
+//! Physical side-button reader (D14 `[input.ptt]` in `device.toml`):
+//! - **Volume+**: short press = Volume Up (`+6`, never opens camera/viewfinder).
+//! - **Volume-**: short press (`< 350ms`) = Volume Down (`-6`); long hold (`>= 350ms`) = PTT voice.
+//! - **Power**: owned by `aginx-term` (short press blank/wake, long hold poweroff).
 
 use std::fs::File;
 use std::io::Read;
@@ -19,16 +12,15 @@ pub const EV_KEY: u16 = 0x01;
 
 pub struct Ptt {
     fds: Vec<(&'static str, File)>,
-    /// 每个 fd 盯的键码（来自 [input.ptt]，与 fds 按位配对）：
-    /// [0]=PTT 节点盯音量下，[1]=音量上节点盯音量上。drain 按下标判角色。
+    /// Key code per fd: `[0]` = Volume- (`key_volume_down`), `[1]` = Volume+ (`key_volume_up`).
     keys: Vec<u16>,
     buf: [u8; 512],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PttEv {
-    Down,
-    Up,
+    VolDownPress,
+    VolDownRelease,
     VolUp,
 }
 
@@ -42,7 +34,6 @@ impl Ptt {
             (&*ipt.device, ipt.key_volume_down),
             (&*ipt.volume_up_device, ipt.key_volume_up),
         ] {
-            // O_NONBLOCK：主循环 poll 里读，没数据立刻返回
             if let Ok(f) = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
@@ -55,11 +46,14 @@ impl Ptt {
         if fds.is_empty() {
             None
         } else {
-            Some(Ptt { fds, keys, buf: [0; 512] })
+            Some(Ptt {
+                fds,
+                keys,
+                buf: [0; 512],
+            })
         }
     }
 
-    /// 已打开的节点名（启动日志用）。
     pub fn devs(&self) -> String {
         self.fds
             .iter()
@@ -68,8 +62,6 @@ impl Ptt {
             .join("+")
     }
 
-    /// poll 全部按键节点（timeout_ms 是主环的心跳），可读的排干成事件。
-    /// 返回后主环照常跑超时逻辑，与旧的单 fd poll 语义一致。
     pub fn wait(&mut self, timeout_ms: i32) -> Vec<PttEv> {
         let mut pfds: Vec<libc::pollfd> = self
             .fds
@@ -92,8 +84,6 @@ impl Ptt {
         out
     }
 
-    /// 非阻塞排干第 i 个 fd 的 pending 事件。
-    /// 64 位下 input_event = 16(timeval)+2+2+4 = 24 字节无填充。
     fn drain(&mut self, i: usize) -> Vec<PttEv> {
         let mut out = Vec::new();
         loop {
@@ -112,17 +102,17 @@ impl Ptt {
                         ]);
                         if ty == EV_KEY && code == self.keys[i] {
                             match (i, val) {
-                                (0, 1) => out.push(PttEv::Down),
-                                (0, 0) => out.push(PttEv::Up),
-                                // 只认松手沿：一次点按一个事件，repeat(2)忽略
-                                (1, 0) => out.push(PttEv::VolUp),
+                                (0, 1) => out.push(PttEv::VolDownPress),
+                                (0, 0) => out.push(PttEv::VolDownRelease),
+                                // Volume+ press: immediate crisp single-step volume up
+                                (1, 1) => out.push(PttEv::VolUp),
                                 _ => {}
                             }
                         }
                         off += 24;
                     }
                 }
-                Err(_) => break, // EAGAIN
+                Err(_) => break,
             }
         }
         out

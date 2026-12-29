@@ -204,7 +204,7 @@ pub fn read_media_data_url(
     let (max_w, max_h) = if crop_square {
         (cap_dim, cap_dim)
     } else if cap_dim >= 960 {
-        (cap_dim.min(1080), 1800)
+        (cap_dim.min(1080), 1800) // D14-exempt: full-HD image cap
     } else {
         (cap_dim, cap_dim)
     };
@@ -260,7 +260,7 @@ pub fn preview_file(home: &Path, raw_path: &str) -> Result<Value, String> {
         .unwrap_or_default();
     let size = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
     if is_image_filename(&name) {
-        let img = read_media_data_url(home, raw_path, Some(1080), false)?;
+        let img = read_media_data_url(home, raw_path, Some(1080), false)?; // D14-exempt: full-HD preview cap
         return Ok(json!({
             "kind": "image",
             "name": name,

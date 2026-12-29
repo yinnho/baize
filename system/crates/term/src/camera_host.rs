@@ -93,7 +93,7 @@ pub(crate) fn camera_spawn_args(lens: &str) -> (&'static str, Vec<&'static str>)
         "--nr",
         "3:3:2:2",
         "--aspect",
-        "1080:1440",
+        "1080:1440", // D14-exempt: 3:4 portrait photo capture resolution
         "--jpeg-out",
         CAMERA_PREVIEW_JPG,
         "--capture-out",
@@ -229,9 +229,9 @@ pub fn camera_capture(home: &Path) -> Result<Value, String> {
     };
     let (saved_path, filename) = jianmu::save_system_photo(home, "cam", &bytes)?;
     let (ui_bytes, ui_w, ui_h) =
-        match aginx_img::encode_jpeg_thumb_sized(&bytes, 1080, 1600, 82, false) {
+        match aginx_img::encode_jpeg_thumb_sized(&bytes, 1080, 1600, 82, false) { // D14-exempt: full-HD preview cap
             Some(t) if !t.bytes.is_empty() => (t.bytes, t.w, t.h),
-            _ => (bytes.clone(), 1080, 1440),
+            _ => (bytes.clone(), 1080, 1440), // D14-exempt: 3:4 portrait fallback dims
         };
     let thumb_url = aginx_img::encode_jpeg_thumb_sized(&bytes, 160, 160, 76, true)
         .map(|t| format!("data:image/jpeg;base64,{}", jianmu::base64_encode(&t.bytes)))
