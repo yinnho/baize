@@ -1,8 +1,9 @@
 //! Low-level `diting` UDS NDJSON IPC, read-only SHM `mmap`, wakeup self-pipe, and `window.baize` preload.
 
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -221,6 +222,138 @@ pub(crate) struct AsyncHostReply {
     pub payload: Value,
 }
 
+/// Exported DMA-BUF fds received with `event: "opened"` via Unix `SCM_RIGHTS`,
+/// waiting for `aginx-term`'s main thread to import into DRM (`PRIME_FD_TO_HANDLE` + `ADDFB2`).
+#[derive(Debug)]
+pub(crate) struct PendingDmaBufSet {
+    pub session: String,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub modifier: u64,
+    pub fds: Vec<OwnedFd>,
+}
+
+/// Optional read-only `mmap` over a linear `XRGB8888` DMA-BUF fd, used ONLY when CPU
+/// compositing is required (IME keyboard, volume/info toast, mini-menu, or screenshot dump).
+/// Normal fullscreen Home frames scan out directly via `drmModePageFlip` with zero CPU touch.
+#[derive(Debug)]
+pub(crate) struct DmaBufReadMap {
+    #[allow(dead_code)] // kept alive for mmap lifetime; passed to DMA_BUF_IOCTL_SYNC on Linux/Android
+    fd: OwnedFd,
+    ptr: *const u8,
+    len: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+}
+
+// SAFETY: `ptr` is an immutable read-only `MAP_SHARED` mapping owned exclusively by `DmaBufReadMap`
+// for the lifetime of `fd`, guarded by `SurfaceShared`'s `Mutex` on every access.
+unsafe impl Send for DmaBufReadMap {}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[repr(C)]
+struct DmaBufSync {
+    flags: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DMA_BUF_SYNC_START: u64 = 0 << 2;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+
+impl DmaBufReadMap {
+    pub fn open_dup(src_fd: RawFd, width: usize, height: usize, stride: usize) -> Option<Self> {
+        let len = height.checked_mul(stride)?;
+        if width == 0 || height == 0 || len == 0 {
+            return None;
+        }
+        let dup_raw = unsafe { libc::fcntl(src_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_raw < 0 {
+            return None;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        Some(Self {
+            fd,
+            ptr: ptr as *const u8,
+            len,
+            width,
+            height,
+            stride,
+        })
+    }
+
+    pub fn copy_into_xrgb(
+        &self,
+        dst: &mut [u32],
+        pitch: usize,
+        dst_w: usize,
+        dst_y_off: usize,
+        max_rows: usize,
+    ) {
+        let copy_h = self.height.min(max_rows);
+        let copy_w = self.width.min(dst_w);
+        if copy_h == 0 || copy_w == 0 {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            let sync = DmaBufSync {
+                flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+            };
+            let _ = libc::ioctl(self.fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC as _, &sync);
+        }
+        let raw = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
+        let row_bytes = copy_w * 4;
+        for row in 0..copy_h {
+            let src_off = row * self.stride;
+            let dst_off = (dst_y_off + row) * pitch;
+            if src_off + row_bytes > raw.len() || dst_off + copy_w > dst.len() {
+                break;
+            }
+            let (chunks, _) = raw[src_off..src_off + row_bytes].as_chunks::<4>();
+            for (d, c) in dst[dst_off..dst_off + copy_w].iter_mut().zip(chunks.iter()) {
+                *d = u32::from_le_bytes(*c) & 0x00FF_FFFF;
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            let sync = DmaBufSync {
+                flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
+            };
+            let _ = libc::ioctl(self.fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC as _, &sync);
+        }
+    }
+}
+
+impl Drop for DmaBufReadMap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SurfaceShared {
     pub active: bool,
@@ -232,8 +365,13 @@ pub(crate) struct SurfaceShared {
     pub height: usize,
     pub stride: usize,
     pub pixels: Vec<u32>,
-    /// True once at least one `frame_ready` has populated `pixels` (prevents black-frame flash
-    /// between `open_surface`/`opened` and the first painted frame).
+    /// True once `opened` attached Linux DRM PRIME DMA-BUF fd(s) via `SCM_RIGHTS`.
+    pub dmabuf_active: bool,
+    pub active_dmabuf_slot: usize,
+    pub pending_dmabuf: Option<PendingDmaBufSet>,
+    pub dmabuf_maps: Vec<DmaBufReadMap>,
+    /// True once at least one `frame_ready` has populated `pixels` (or signaled a DMA-BUF slot),
+    /// preventing any black-frame flash between `opened` and the first painted frame.
     pub has_frame: bool,
     pub dirty: bool,
     pub toast: Option<(String, Instant)>,
@@ -241,7 +379,7 @@ pub(crate) struct SurfaceShared {
     pub pending_calls: Vec<PendingHostCall>,
     /// Set when an `app-*` surface requests close so `poll_with_host` returns cleanly to Home.
     pub app_closed_by_page: bool,
-    /// Set when `session == "home"` itself errors/disconnects so we stay on Safe Shell.
+    /// Set when `session == "home"` itself errors/disconnects so we stay on recovery screen.
     pub home_crashed: bool,
     /// True while a `<input>` / `<textarea>` inside the active `diting` surface holds focus.
     pub ime_active: bool,
@@ -390,13 +528,17 @@ impl ShmMapping {
         width: usize,
         height: usize,
         stride: usize,
+        slot_byte_offset: usize,
         dirty_rects: &[(usize, usize, usize, usize)],
         dst: &mut [u32],
     ) -> std::io::Result<()> {
-        let min_bytes = height.checked_mul(stride).ok_or_else(|| {
+        let frame_bytes = height.checked_mul(stride).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "size overflow")
         })?;
-        if self.len < min_bytes || dst.len() < width.saturating_mul(height) {
+        let end_bytes = slot_byte_offset.checked_add(frame_bytes).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "size overflow")
+        })?;
+        if self.len < end_bytes || dst.len() < width.saturating_mul(height) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "shm mapping or dst buffer too small",
@@ -420,7 +562,7 @@ impl ShmMapping {
             let row_px = x1 - x0;
             let row_bytes = row_px * 4;
             for y in y0..y1 {
-                let src_off = y * stride + x0 * 4;
+                let src_off = slot_byte_offset + y * stride + x0 * 4;
                 if src_off + row_bytes > raw_all.len() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -483,20 +625,161 @@ pub(crate) fn theme_payload(cfg: &PhoneUiConfig) -> Value {
     })
 }
 
+/// Line-oriented Unix stream reader backed by `recvmsg` so ancillary `SCM_RIGHTS`
+/// file descriptors (DMA-BUF fds paired with `event: "opened"`) are preserved and
+/// matched cleanly to the exact NDJSON line they accompanied.
+pub(crate) struct UnixMsgLineReader {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    stream_read_pos: usize,
+    stream_consumed_pos: usize,
+    pending_fds: VecDeque<(usize, OwnedFd)>,
+}
+
+impl UnixMsgLineReader {
+    pub fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::with_capacity(4096),
+            stream_read_pos: 0,
+            stream_consumed_pos: 0,
+            pending_fds: VecDeque::new(),
+        }
+    }
+
+    pub fn read_line_with_fds(
+        &mut self,
+        out: &mut String,
+    ) -> std::io::Result<(usize, Vec<OwnedFd>)> {
+        out.clear();
+        loop {
+            if let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
+                let line_len = nl + 1;
+                let line_end_pos = self.stream_consumed_pos + line_len;
+                let raw_line: Vec<u8> = self.buf.drain(..line_len).collect();
+                self.stream_consumed_pos = line_end_pos;
+                let mut fds = Vec::new();
+                while let Some(&(pos, _)) = self.pending_fds.front() {
+                    if pos < line_end_pos {
+                        if let Some((_, fd)) = self.pending_fds.pop_front() {
+                            fds.push(fd);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw_line);
+                out.push_str(&text);
+                return Ok((line_len, fds));
+            }
+
+            let mut chunk = [0u8; 4096];
+            let (n, rx_fds) = recv_chunk_with_fds(self.stream.as_raw_fd(), &mut chunk)?;
+            if n == 0 {
+                if self.buf.is_empty() {
+                    return Ok((0, Vec::new()));
+                }
+                let line_len = self.buf.len();
+                let raw_line = std::mem::take(&mut self.buf);
+                self.stream_consumed_pos += line_len;
+                let fds: Vec<OwnedFd> = self.pending_fds.drain(..).map(|(_, fd)| fd).collect();
+                out.push_str(&String::from_utf8_lossy(&raw_line));
+                return Ok((line_len, fds));
+            }
+            let chunk_start = self.stream_read_pos;
+            self.buf.extend_from_slice(&chunk[..n]);
+            self.stream_read_pos += n;
+            for fd in rx_fds {
+                self.pending_fds.push_back((chunk_start, fd));
+            }
+        }
+    }
+}
+
+fn recv_chunk_with_fds(sock_fd: RawFd, buf: &mut [u8]) -> std::io::Result<(usize, Vec<OwnedFd>)> {
+    const MAX_FDS: usize = 8;
+    let fds_bytes = MAX_FDS * std::mem::size_of::<RawFd>();
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as libc::c_uint) as usize };
+    let mut ctrl = vec![0u8; cmsg_space.max(1)];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_space as _;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = 0;
+
+    let n = loop {
+        let rc = unsafe { libc::recvmsg(sock_fd, &mut msg, flags) };
+        if rc >= 0 {
+            break rc as usize;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    };
+
+    let mut received = Vec::new();
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let hdr_len = libc::CMSG_LEN(0) as usize;
+                let total_len = (*cmsg).cmsg_len as usize;
+                if total_len > hdr_len {
+                    let payload_bytes = total_len - hdr_len;
+                    let fd_count = payload_bytes / std::mem::size_of::<RawFd>();
+                    let data = libc::CMSG_DATA(cmsg);
+                    for i in 0..fd_count {
+                        let mut raw: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            data.add(i * std::mem::size_of::<RawFd>()),
+                            &mut raw as *mut RawFd as *mut u8,
+                            std::mem::size_of::<RawFd>(),
+                        );
+                        if raw >= 0 {
+                            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                            {
+                                let fl = libc::fcntl(raw, libc::F_GETFD);
+                                if fl >= 0 {
+                                    let _ = libc::fcntl(raw, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+                                }
+                            }
+                            received.push(OwnedFd::from_raw_fd(raw));
+                        }
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    Ok((n, received))
+}
+
 pub(crate) fn reader_loop(
     stream: UnixStream,
     shared: Arc<Mutex<SurfaceShared>>,
     session: String,
     wake: Option<Arc<WakePipe>>,
 ) {
-    let mut reader = BufReader::new(stream);
+    let mut reader = UnixMsgLineReader::new(stream);
     let mut line = String::new();
-    let mut local_shm: Option<(PathBuf, usize, usize, usize)> = None;
+    let mut local_shm: Option<(PathBuf, usize, usize, usize, usize)> = None;
     let mut shm_map: Option<ShmMapping> = None;
+    let mut dmabuf_mode = false;
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => {
+        let rx_fds = match reader.read_line_with_fds(&mut line) {
+            Ok((0, _)) | Err(_) => {
                 if let Ok(mut st) = shared.lock()
                     && st.session == session
                     && st.active
@@ -504,19 +787,22 @@ pub(crate) fn reader_loop(
                     st.active = false;
                     st.fullscreen = false;
                     st.ime_active = false;
+                    st.dmabuf_active = false;
+                    st.pending_dmabuf = None;
+                    st.dmabuf_maps.clear();
                     if session == "home" {
                         st.home_crashed = true;
                     } else if session.starts_with("app-") {
                         st.app_closed_by_page = true;
                     }
-                    st.last_error = Some("diting 连接断开，已退回安全壳".into());
+                    st.last_error = Some("diting 连接断开，已退回恢复页".into());
                     st.dirty = true;
                 }
                 notify_wake(&wake);
                 break;
             }
-            Ok(_) => {}
-        }
+            Ok((_, fds)) => fds,
+        };
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -526,43 +812,123 @@ pub(crate) fn reader_loop(
         match v.get("event").and_then(|e| e.as_str()).unwrap_or("") {
             "opened" => {
                 let fmt = v.get("format").and_then(|f| f.as_str()).unwrap_or("xrgb8888");
-                let shm = v.get("shm_path").and_then(|s| s.as_str()).map(PathBuf::from);
                 let rw = v.get("width").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
                 let rh = v.get("height").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
                 let stride = v
                     .get("stride")
                     .and_then(|n| n.as_u64())
                     .unwrap_or((rw * 4) as u64) as usize;
+
+                if let Some(db) = v.get("dmabuf").and_then(|d| d.as_object()) {
+                    let fourcc = db.get("fourcc").and_then(|s| s.as_str()).unwrap_or("");
+                    let modifier = db.get("modifier").and_then(|n| n.as_u64()).unwrap_or(0);
+                    let d_stride = db
+                        .get("stride")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(stride as u64) as usize;
+                    if fourcc == "XR24"
+                        && rw > 0
+                        && rh > 0
+                        && d_stride >= rw * 4
+                        && !rx_fds.is_empty()
+                    {
+                        let mut maps = Vec::with_capacity(rx_fds.len());
+                        if modifier == 0 {
+                            for fd in &rx_fds {
+                                if let Some(m) =
+                                    DmaBufReadMap::open_dup(fd.as_raw_fd(), rw, rh, d_stride)
+                                {
+                                    maps.push(m);
+                                }
+                            }
+                        }
+                        dmabuf_mode = true;
+                        local_shm = None;
+                        shm_map = None;
+                        if let Ok(mut st) = shared.lock() {
+                            st.shm_path = None;
+                            st.width = rw;
+                            st.height = rh;
+                            st.stride = d_stride;
+                            st.pixels.clear();
+                            st.dmabuf_active = true;
+                            st.active_dmabuf_slot = 0;
+                            st.dmabuf_maps = maps;
+                            st.pending_dmabuf = Some(PendingDmaBufSet {
+                                session: session.clone(),
+                                width: rw as u32,
+                                height: rh as u32,
+                                stride: d_stride as u32,
+                                modifier,
+                                fds: rx_fds,
+                            });
+                            st.has_frame = false;
+                            st.dirty = true;
+                        }
+                        notify_wake(&wake);
+                        continue;
+                    }
+                }
+
+                let shm = v
+                    .get("shm_path")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let slots = v
+                    .get("slots")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(1)
+                    .clamp(1, 2) as usize;
                 let Some(shm_path) = shm.filter(|_| fmt == "xrgb8888" && rw > 0 && rh > 0) else {
                     if let Ok(mut st) = shared.lock() {
                         st.active = false;
                         st.fullscreen = false;
+                        st.dmabuf_active = false;
                         if session == "home" {
                             st.home_crashed = true;
                         }
-                        st.last_error = Some("diting opened 参数无效，已退回安全壳".into());
+                        st.last_error = Some("diting opened 参数无效，已退回恢复页".into());
                         st.dirty = true;
                     }
                     notify_wake(&wake);
                     break;
                 };
-                local_shm = Some((shm_path.clone(), rw, rh, stride));
+                dmabuf_mode = false;
+                local_shm = Some((shm_path.clone(), rw, rh, stride, slots));
                 shm_map = rh
                     .checked_mul(stride)
+                    .and_then(|fb| fb.checked_mul(slots))
                     .and_then(|min_bytes| ShmMapping::open(&shm_path, min_bytes).ok());
                 if let Ok(mut st) = shared.lock() {
                     st.shm_path = Some(shm_path);
                     st.width = rw;
                     st.height = rh;
                     st.stride = stride;
+                    st.dmabuf_active = false;
+                    st.pending_dmabuf = None;
+                    st.dmabuf_maps.clear();
                     st.pixels = vec![0u32; rw * rh];
                     st.has_frame = false;
                 }
             }
             "frame_ready" => {
+                let slot = v.get("slot").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+                if dmabuf_mode {
+                    if let Ok(mut st) = shared.lock() {
+                        st.active_dmabuf_slot = slot;
+                        st.has_frame = true;
+                        st.dirty = true;
+                    }
+                    notify_wake(&wake);
+                    continue;
+                }
                 let dirty_rects = parse_dirty_rects(&v);
-                if let Some((ref shm_path, rw, rh, stride)) = local_shm {
-                    let min_bytes = rh.saturating_mul(stride);
+                if let Some((ref shm_path, rw, rh, stride, slots)) = local_shm {
+                    let frame_bytes = rh.saturating_mul(stride);
+                    let slot_idx = if slots > 1 { slot % slots } else { 0 };
+                    let slot_off = slot_idx.saturating_mul(frame_bytes);
+                    let min_bytes = frame_bytes.saturating_mul(slots);
                     let map_valid = shm_map
                         .as_ref()
                         .is_some_and(|m| m.matches(shm_path, min_bytes));
@@ -572,7 +938,7 @@ pub(crate) fn reader_loop(
                     let mut updated = false;
                     if let Ok(mut st) = shared.lock() {
                         let ok = if let Some(ref map) = shm_map {
-                            map.copy_rects_into(rw, rh, stride, &dirty_rects, &mut st.pixels)
+                            map.copy_rects_into(rw, rh, stride, slot_off, &dirty_rects, &mut st.pixels)
                                 .is_ok()
                         } else {
                             read_shm_rects_into(
@@ -580,6 +946,7 @@ pub(crate) fn reader_loop(
                                 rw,
                                 rh,
                                 stride,
+                                slot_off,
                                 &dirty_rects,
                                 &mut st.pixels,
                             )
@@ -728,6 +1095,7 @@ pub(crate) fn read_shm_rects_into(
     width: usize,
     height: usize,
     stride: usize,
+    slot_byte_offset: usize,
     dirty_rects: &[(usize, usize, usize, usize)],
     dst: &mut [u32],
 ) -> std::io::Result<()> {
@@ -752,7 +1120,7 @@ pub(crate) fn read_shm_rects_into(
             raw.resize(row_bytes, 0);
         }
         for y in y0..y1 {
-            let off = (y * stride + x0 * 4) as u64;
+            let off = (slot_byte_offset + y * stride + x0 * 4) as u64;
             f.seek(SeekFrom::Start(off))?;
             f.read_exact(&mut raw)?;
             let dst_row = y * width + x0;
@@ -763,4 +1131,87 @@ pub(crate) fn read_shm_rects_into(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn send_bytes_with_fds(sock_fd: RawFd, payload: &[u8], fds: &[RawFd]) -> std::io::Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let fds_bytes = std::mem::size_of_val(fds);
+    let cmsg_space = if fds.is_empty() {
+        0
+    } else {
+        unsafe { libc::CMSG_SPACE(fds_bytes as libc::c_uint) as usize }
+    };
+    let mut ctrl = vec![0u8; cmsg_space.max(1)];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    if !fds.is_empty() {
+        msg.msg_control = ctrl.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = cmsg_space as _;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as libc::c_uint) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, libc::CMSG_DATA(cmsg), fds_bytes);
+        }
+    }
+    let n = unsafe { libc::sendmsg(sock_fd, &msg, 0) };
+    if n < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn unix_msg_line_reader_delivers_scm_rights_with_exact_coalesced_line() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let dir = std::env::temp_dir().join(format!("baize-scm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p0 = dir.join("slot0.raw");
+        let p1 = dir.join("slot1.raw");
+        std::fs::write(&p0, b"SLOT0-DATA").unwrap();
+        std::fs::write(&p1, b"SLOT1-DATA").unwrap();
+        let f0 = File::open(&p0).unwrap();
+        let f1 = File::open(&p1).unwrap();
+
+        let msg1 = b"{\"event\":\"opened\",\"dmabuf\":{\"fourcc\":\"XR24\"}}\n";
+        let msg2 = b"{\"event\":\"frame_ready\",\"slot\":1}\n";
+        send_bytes_with_fds(tx.as_raw_fd(), msg1, &[f0.as_raw_fd(), f1.as_raw_fd()]).unwrap();
+        (&tx).write_all(msg2).unwrap();
+        drop(tx);
+
+        let mut reader = UnixMsgLineReader::new(rx);
+        let mut line = String::new();
+        let (n1, fds1) = reader.read_line_with_fds(&mut line).unwrap();
+        assert_eq!(n1, msg1.len());
+        assert!(line.contains("\"opened\""));
+        assert_eq!(fds1.len(), 2);
+        let mut s0 = String::new();
+        let mut s1 = String::new();
+        File::from(fds1[0].try_clone().unwrap()).read_to_string(&mut s0).unwrap();
+        File::from(fds1[1].try_clone().unwrap()).read_to_string(&mut s1).unwrap();
+        assert_eq!(s0, "SLOT0-DATA");
+        assert_eq!(s1, "SLOT1-DATA");
+
+        let (n2, fds2) = reader.read_line_with_fds(&mut line).unwrap();
+        assert_eq!(n2, msg2.len());
+        assert!(line.contains("\"frame_ready\""));
+        assert!(fds2.is_empty());
+
+        let (n3, _) = reader.read_line_with_fds(&mut line).unwrap();
+        assert_eq!(n3, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -177,7 +177,6 @@ fn release_panel_off_holder() {
 
     let my_pid = std::process::id();
     let mut victims: Vec<(i32, String)> = Vec::new();
-    let mut diting_pids: Vec<i32> = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for entry in rd.flatten() {
             let name = entry.file_name();
@@ -193,25 +192,7 @@ fn release_panel_off_holder() {
             let cmd_str = String::from_utf8_lossy(&cmdline);
             if comm.trim() == "aginx-panel-off" || cmd_str.contains("aginx-panel-off") {
                 victims.push((pid as i32, "aginx-panel-off".into()));
-            } else if comm.trim() == "diting" && proc_holds_drm_card(&p) {
-                diting_pids.push(pid as i32);
             }
-        }
-    }
-
-    if !diting_pids.is_empty() {
-        for _ in 0..8 {
-            if !diting_pids
-                .iter()
-                .any(|&pid| proc_holds_drm_card(std::path::Path::new(&format!("/proc/{pid}"))))
-            {
-                diting_pids.clear();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        for pid in diting_pids {
-            victims.push((pid, "diting(drm-hijack)".into()));
         }
     }
 
@@ -493,6 +474,7 @@ fn main() {
     let mut down_y = 0usize;
     let (ino_fd, mut ino_wd) = ino_init();
     let mut recorder = ScreenRecorder::new();
+    let mut dmabuf_scanout_live = false;
 
     loop {
         let mut redraw = false;
@@ -1874,6 +1856,9 @@ fn main() {
         }
         web_ime_was_active = web_ime_now;
 
+        // Sync any newly arrived `SCM_RIGHTS` DMA-BUF fds into DRM (or release stale FBs)
+        diting.sync_dmabuf_with_drm(&mut d);
+
         // 9. Present frame (honor synchronized output ?2026h for up to 40ms to prevent TUI tearing)
         let sync_hold = if matches!(mode, Mode::TuiApp(_)) && term.sync_output {
             let started = *sync_wait_since.get_or_insert_with(Instant::now);
@@ -1887,50 +1872,55 @@ fn main() {
             let r = Render { font: &font, w, h, pitch };
             let buf = &mut canvas[..];
             let mut direct = false;
+            let mut presented_dmabuf = false;
             match &mut mode {
                 Mode::Desktop => {
                     if diting.is_active() {
-                        let ime_on = diting.ime_active();
-                        let kb_mode = KeyboardMode::Web {
-                            single_line: diting.ime_input_type() != "textarea",
-                            has_text: diting.ime_has_text(),
-                        };
-                        let clip_bottom = if ime_on
-                            && !diting.is_mini_menu_open()
-                            && !diting.has_toast()
-                        {
-                            Some(kb_mode.top_y(&kg))
+                        if !recorder.is_active() && diting.try_present_dmabuf(&mut d) {
+                            presented_dmabuf = true;
                         } else {
-                            None
-                        };
-                        diting.composite_clipped(
-                            buf,
-                            pitch,
-                            w,
-                            h,
-                            &font,
-                            &phone_shell.cfg,
-                            &clock.time,
-                            phone_ui::live_net_ok(
-                                boot_state_has_internet(),
-                                &phone_shell.net_warn_path,
-                            ),
-                            clip_bottom,
-                        );
-                        if ime_on {
-                            ime_ui::paint_keyboard(
+                            let ime_on = diting.ime_active();
+                            let kb_mode = KeyboardMode::Web {
+                                single_line: diting.ime_input_type() != "textarea",
+                                has_text: diting.ime_has_text(),
+                            };
+                            let clip_bottom = if ime_on
+                                && !diting.is_mini_menu_open()
+                                && !diting.has_toast()
+                            {
+                                Some(kb_mode.top_y(&kg))
+                            } else {
+                                None
+                            };
+                            diting.composite_clipped(
                                 buf,
                                 pitch,
                                 w,
                                 h,
                                 &font,
-                                &kg,
-                                &kb,
-                                &ime,
-                                &dictation,
                                 &phone_shell.cfg,
-                                kb_mode,
+                                &clock.time,
+                                phone_ui::live_net_ok(
+                                    boot_state_has_internet(),
+                                    &phone_shell.net_warn_path,
+                                ),
+                                clip_bottom,
                             );
+                            if ime_on {
+                                ime_ui::paint_keyboard(
+                                    buf,
+                                    pitch,
+                                    w,
+                                    h,
+                                    &font,
+                                    &kg,
+                                    &kb,
+                                    &ime,
+                                    &dictation,
+                                    &phone_shell.cfg,
+                                    kb_mode,
+                                );
+                            }
                         }
                     } else if diting.is_fallback_shell() {
                         phone_shell.render_recovery(buf, pitch, w, h, &font, &clock.time);
@@ -2025,24 +2015,30 @@ fn main() {
             }
             term.clear_row_dirty();
             kb_dirty = false;
-            if !direct {
-                d.back_buf().copy_from_slice(&canvas);
-            }
-            if recorder.is_active() {
-                let src: &[u32] = if direct { d.back_buf() } else { &canvas };
-                recorder.push_frame(src, 38);
-            }
-            let t0 = Instant::now();
-            d.present();
-            let el = t0.elapsed();
-            if el > Duration::from_millis(25) {
-                eprintln!("aginx-term: slow present {}ms", el.as_millis());
+            dmabuf_scanout_live = presented_dmabuf;
+            if !presented_dmabuf {
+                if !direct {
+                    d.back_buf().copy_from_slice(&canvas);
+                }
+                if recorder.is_active() {
+                    let src: &[u32] = if direct { d.back_buf() } else { &canvas };
+                    recorder.push_frame(src, 38);
+                }
+                let t0 = Instant::now();
+                d.present();
+                let el = t0.elapsed();
+                if el > Duration::from_millis(25) {
+                    eprintln!("aginx-term: slow present {}ms", el.as_millis());
+                }
             }
         }
 
         // 10. On-demand live framebuffer screenshot dump & async screen recorder
         if std::path::Path::new("/run/aginx-term.dump").exists() {
             let _ = std::fs::remove_file("/run/aginx-term.dump");
+            if dmabuf_scanout_live {
+                let _ = diting.copy_active_dmabuf_to(&mut canvas, pitch, w, h);
+            }
             let dump_src: &[u32] = if matches!(mode, Mode::VideoPlayer(_) | Mode::Eye) {
                 d.front_buf()
             } else {

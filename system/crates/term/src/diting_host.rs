@@ -6,7 +6,7 @@
 //! - Domain-partitioned `window.baize` host RPC handlers live in [`crate::diting_rpc`].
 
 use std::io::Write;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,7 @@ use crate::chrome::{paint_mini_menu, paint_toast, paint_top_bar, CapsuleGeom, Mi
 use crate::diting_ipc::{
     reader_loop, theme_payload, AsyncHostReply, SurfaceShared, WakePipe, BAIZE_PRELOAD_JS,
 };
+use crate::drm::{Drm, ImportedDmaBuf};
 use crate::phone_ui::PhoneShellRuntime;
 use crate::ui_config::PhoneUiConfig;
 
@@ -97,6 +98,9 @@ pub struct DitingHost {
     pub(crate) cached_unread: usize,
     last_alerted_msg_id: Option<String>,
     pending_alert: Option<InboundAlert>,
+    imported_dmabufs: Vec<ImportedDmaBuf>,
+    dmabuf_session: String,
+    dmabuf_import_failed: bool,
 }
 
 impl DitingHost {
@@ -135,6 +139,9 @@ impl DitingHost {
             cached_unread: 0,
             last_alerted_msg_id: None,
             pending_alert: None,
+            imported_dmabufs: Vec::new(),
+            dmabuf_session: String::new(),
+            dmabuf_import_failed: false,
         }
     }
 
@@ -795,6 +802,10 @@ impl DitingHost {
             st.height = content_h;
             st.stride = screen_w * 4;
             st.pixels.clear();
+            st.dmabuf_active = false;
+            st.active_dmabuf_slot = 0;
+            st.pending_dmabuf = None;
+            st.dmabuf_maps.clear();
             st.has_frame = false;
             st.dirty = false;
             st.last_error = None;
@@ -829,6 +840,8 @@ impl DitingHost {
             "state_path": state_path.to_string_lossy(),
             "theme": theme_payload(cfg),
             "preload_js": BAIZE_PRELOAD_JS,
+            "dmabuf": fullscreen,
+            "double_buffer": true,
         });
         if let Err(e) = self.send_json(&open_cmd) {
             if let Ok(mut st) = self.shared.lock() {
@@ -1096,6 +1109,9 @@ impl DitingHost {
                 s.active = false;
                 s.fullscreen = false;
                 s.ime_active = false;
+                s.dmabuf_active = false;
+                s.pending_dmabuf = None;
+                s.dmabuf_maps.clear();
                 s.dirty = true;
                 s.pending_calls.clear();
                 s.session.clone()
@@ -1121,6 +1137,112 @@ impl DitingHost {
         line.push('\n');
         w.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         w.flush().map_err(|e| e.to_string())
+    }
+
+    /// Import any pending `SCM_RIGHTS` DMA-BUF fd set into DRM (`PRIME_FD_TO_HANDLE` + `ADDFB2`),
+    /// or release stale DRM FBs when the surface closes or changes session.
+    pub fn sync_dmabuf_with_drm(&mut self, drm: &mut Drm) {
+        let (active, cur_session, pending) = if let Ok(mut st) = self.shared.lock() {
+            (st.active, st.session.clone(), st.pending_dmabuf.take())
+        } else {
+            return;
+        };
+        if !active || (!self.dmabuf_session.is_empty() && self.dmabuf_session != cur_session) {
+            self.release_dmabuf_on_drm(drm);
+        }
+        let Some(p) = pending else {
+            return;
+        };
+        self.release_dmabuf_on_drm(drm);
+        self.dmabuf_session = p.session.clone();
+        self.dmabuf_import_failed = false;
+
+        let mut imported = Vec::with_capacity(p.fds.len());
+        for fd in &p.fds {
+            match drm.import_dmabuf(fd.as_raw_fd(), p.width, p.height, p.stride, p.modifier) {
+                Ok(fb) => imported.push(fb),
+                Err(e) => {
+                    eprintln!(
+                        "aginx-term: dmabuf DRM import failed ({e}) — falling back to CPU map"
+                    );
+                    for partial in imported {
+                        drm.destroy_dmabuf(partial);
+                    }
+                    self.dmabuf_import_failed = true;
+                    return;
+                }
+            }
+        }
+        eprintln!(
+            "aginx-term: dmabuf zero-copy ready (session={} {}x{} stride={} mod={:#x} slots={})",
+            p.session,
+            p.width,
+            p.height,
+            p.stride,
+            p.modifier,
+            imported.len()
+        );
+        self.imported_dmabufs = imported;
+    }
+
+    /// Release all imported DMA-BUF framebuffers from DRM cleanly.
+    pub fn release_dmabuf_on_drm(&mut self, drm: &mut Drm) {
+        let old = std::mem::take(&mut self.imported_dmabufs);
+        for fb in old {
+            drm.destroy_dmabuf(fb);
+        }
+        self.dmabuf_session.clear();
+        self.dmabuf_import_failed = false;
+    }
+
+    /// Zero-copy fast path: when rendering fullscreen Home with no native overlays (IME / toast /
+    /// mini-menu), flip the CRTC directly to the imported DMA-BUF framebuffer for the active slot.
+    pub fn try_present_dmabuf(&mut self, drm: &mut Drm) -> bool {
+        if self.dmabuf_import_failed
+            || self.imported_dmabufs.is_empty()
+            || self.mini_menu_open
+        {
+            return false;
+        }
+        let slot = match self.shared.lock() {
+            Ok(st) => {
+                if !st.active
+                    || !st.fullscreen
+                    || !st.dmabuf_active
+                    || !st.has_frame
+                    || st.ime_active
+                    || st.toast.is_some()
+                {
+                    return false;
+                }
+                st.active_dmabuf_slot
+            }
+            Err(_) => return false,
+        };
+        let fb = self.imported_dmabufs[slot % self.imported_dmabufs.len()];
+        match drm.present_external_fb(fb.fb_id) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("aginx-term: dmabuf page flip failed ({e}) — falling back to CPU map");
+                self.dmabuf_import_failed = true;
+                false
+            }
+        }
+    }
+
+    /// Copy the active DMA-BUF slot into an XRGB8888 canvas (for on-demand screenshot dumps
+    /// `/run/aginx-term.dump` or screen recording while zero-copy scanout is active).
+    pub fn copy_active_dmabuf_to(&self, pix: &mut [u32], pitch: usize, w: usize, h: usize) -> bool {
+        if let Ok(st) = self.shared.lock()
+            && st.dmabuf_active
+            && st.has_frame
+            && !st.dmabuf_maps.is_empty()
+        {
+            let map = &st.dmabuf_maps[st.active_dmabuf_slot % st.dmabuf_maps.len()];
+            map.copy_into_xrgb(pix, pitch, w, 0, h);
+            return true;
+        }
+        false
     }
 
     #[cfg(test)]
@@ -1161,28 +1283,30 @@ impl DitingHost {
             let fullscreen = st.active && st.fullscreen;
             let bar_h = if fullscreen { 0 } else { top_bar_height(h) };
             let blit_limit = clip_bottom.map(|c| c.min(h)).unwrap_or(h);
-            if st.has_frame
-                && !st.pixels.is_empty()
-                && st.width > 0
-                && st.height > 0
-                && blit_limit > bar_h
-            {
+            if st.has_frame && st.width > 0 && st.height > 0 && blit_limit > bar_h {
                 let copy_h = st.height.min(blit_limit - bar_h);
-                let copy_w = st.width.min(w);
-                if pitch == w && st.width == w && copy_w == w {
-                    let dst_start = bar_h * pitch;
-                    let total_px = copy_h * w;
-                    if total_px <= st.pixels.len() && dst_start + total_px <= pix.len() {
-                        pix[dst_start..dst_start + total_px]
-                            .copy_from_slice(&st.pixels[..total_px]);
-                    }
-                } else {
-                    for row in 0..copy_h {
-                        let src_off = row * st.width;
-                        let dst_off = (bar_h + row) * pitch;
-                        if src_off + copy_w <= st.pixels.len() && dst_off + copy_w <= pix.len() {
-                            pix[dst_off..dst_off + copy_w]
-                                .copy_from_slice(&st.pixels[src_off..src_off + copy_w]);
+                if st.dmabuf_active && !st.dmabuf_maps.is_empty() {
+                    let map = &st.dmabuf_maps[st.active_dmabuf_slot % st.dmabuf_maps.len()];
+                    map.copy_into_xrgb(pix, pitch, w, bar_h, copy_h);
+                } else if !st.pixels.is_empty() {
+                    let copy_w = st.width.min(w);
+                    if pitch == w && st.width == w && copy_w == w {
+                        let dst_start = bar_h * pitch;
+                        let total_px = copy_h * w;
+                        if total_px <= st.pixels.len() && dst_start + total_px <= pix.len() {
+                            pix[dst_start..dst_start + total_px]
+                                .copy_from_slice(&st.pixels[..total_px]);
+                        }
+                    } else {
+                        for row in 0..copy_h {
+                            let src_off = row * st.width;
+                            let dst_off = (bar_h + row) * pitch;
+                            if src_off + copy_w <= st.pixels.len()
+                                && dst_off + copy_w <= pix.len()
+                            {
+                                pix[dst_off..dst_off + copy_w]
+                                    .copy_from_slice(&st.pixels[src_off..src_off + copy_w]);
+                            }
                         }
                     }
                 }
@@ -1719,7 +1843,7 @@ mod tests {
         });
         let rects = parse_dirty_rects(&msg);
         assert_eq!(rects.len(), 4);
-        read_shm_rects_into(&shm, w, h, w * 4, &rects, &mut dst).unwrap();
+        read_shm_rects_into(&shm, w, h, w * 4, 0, &rects, &mut dst).unwrap();
 
         // Both valid dirty sub-rects updated from SHM
         assert_eq!(dst[15 * w + 15], new_col);
@@ -1741,7 +1865,7 @@ mod tests {
         let mut dst_mmap = vec![bg_col; w * h];
         let map = ShmMapping::open(&shm, w * h * 4).expect("mmap shm");
         assert!(map.matches(&shm, w * h * 4));
-        map.copy_rects_into(w, h, w * 4, &rects, &mut dst_mmap)
+        map.copy_rects_into(w, h, w * 4, 0, &rects, &mut dst_mmap)
             .expect("mmap copy");
         assert_eq!(dst_mmap, dst);
 
@@ -2178,6 +2302,121 @@ mod tests {
         assert_eq!(open_msg["session"], "home");
 
         host.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive + Negative: fullscreen `home` requests `dmabuf: true, double_buffer: true`,
+    /// receives 2 `SCM_RIGHTS` fds with `opened`, switches active slots `0 -> 1` on `frame_ready`
+    /// with zero per-frame copy, and copies exact slot pixels on demand for overlays/dumps.
+    #[test]
+    fn diting_host_dmabuf_opened_and_slot_switch_zero_copy() {
+        let dir = std::env::temp_dir().join(format!("baize-dmabuf-host-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/home")).unwrap();
+        fs::write(dir.join("ui/home/index.html"), "<html><title>home</title></html>").unwrap();
+
+        let w = 8usize;
+        let h = 4usize;
+        let stride = w * 4;
+        let slot0_path = dir.join("dmabuf0.raw");
+        let slot1_path = dir.join("dmabuf1.raw");
+        let mut raw0 = Vec::with_capacity(stride * h);
+        let mut raw1 = Vec::with_capacity(stride * h);
+        for _ in 0..(w * h) {
+            raw0.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // red
+            raw1.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // blue
+        }
+        fs::write(&slot0_path, &raw0).unwrap();
+        fs::write(&slot1_path, &raw1).unwrap();
+
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let s0_c = slot0_path.clone();
+        let s1_c = slot1_path.clone();
+
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let open_msg: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(open_msg["op"], "open");
+            assert_eq!(open_msg["dmabuf"], true);
+            assert_eq!(open_msg["double_buffer"], true);
+
+            let f0 = std::fs::File::open(&s0_c).unwrap();
+            let f1 = std::fs::File::open(&s1_c).unwrap();
+            let opened = format!(
+                "{}\n",
+                json!({
+                    "event": "opened",
+                    "session": "home",
+                    "width": w,
+                    "height": h,
+                    "stride": stride,
+                    "format": "xrgb8888",
+                    "slots": 2,
+                    "dmabuf": { "fourcc": "XR24", "modifier": 0, "stride": stride, "slots": 2 }
+                })
+            );
+            crate::diting_ipc::send_bytes_with_fds(
+                s.as_raw_fd(),
+                opened.as_bytes(),
+                &[f0.as_raw_fd(), f1.as_raw_fd()],
+            )
+            .unwrap();
+            writeln!(
+                s,
+                "{}",
+                json!({ "event": "frame_ready", "session": "home", "seq": 1, "slot": 0, "render_ms": 2 })
+            )
+            .unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            writeln!(
+                s,
+                "{}",
+                json!({ "event": "frame_ready", "session": "home", "seq": 2, "slot": 1, "render_ms": 1 })
+            )
+            .unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+        });
+
+        let mut ps = PhoneShellRuntime::new(dir.clone(), dir.join("missing.sock"));
+        let mut host = DitingHost::new(sock.clone());
+        let (changed, _) = host.poll_with_host(&mut ps, "09:00", "12月29日", true, w, h);
+        assert!(changed);
+
+        // Wait for slot 0 frame_ready
+        let mut seen_slot0 = false;
+        for _ in 0..50 {
+            let mut out = vec![0u32; w * h];
+            if host.copy_active_dmabuf_to(&mut out, w, w, h) && out[0] == 0x00FF_0000 {
+                seen_slot0 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(seen_slot0, "expected red slot 0 frame");
+        assert!(host.shared.lock().unwrap().pending_dmabuf.is_some());
+
+        // Wait for slot 1 switch (zero CPU copy in reader_loop, reads blue on demand)
+        let mut seen_slot1 = false;
+        for _ in 0..80 {
+            let mut out = vec![0u32; w * h];
+            if host.copy_active_dmabuf_to(&mut out, w, w, h) && out[0] == 0x0000_00FF {
+                seen_slot1 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(seen_slot1, "expected blue slot 1 frame");
+        assert!(host.shared.lock().unwrap().pixels.is_empty());
+
+        host.close();
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

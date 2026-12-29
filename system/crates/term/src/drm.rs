@@ -12,12 +12,18 @@
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::time::Duration;
 
 const DRM_IOCTL_BASE: u32 = b'd' as u32;
 const _IOC_READ: u32 = 2;
 const _IOC_WRITE: u32 = 1;
+const fn iow<T>(nr: u32) -> u32 {
+    (_IOC_WRITE << 30)
+        | ((std::mem::size_of::<T>() as u32) << 16)
+        | (DRM_IOCTL_BASE << 8)
+        | nr
+}
 const fn iowr<T>(nr: u32) -> u32 {
     ((_IOC_READ | _IOC_WRITE) << 30)
         | ((std::mem::size_of::<T>() as u32) << 16)
@@ -164,20 +170,46 @@ struct drm_event_vblank {
     _crtc_id: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct drm_prime_handle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct drm_gem_close {
+    handle: u32,
+    pad: u32,
+}
+
+const DRM_IOCTL_GEM_CLOSE: u32 = iow::<drm_gem_close>(0x09);
+const DRM_IOCTL_PRIME_FD_TO_HANDLE: u32 = iowr::<drm_prime_handle>(0x2E);
 const DRM_IOCTL_MODE_GETRESOURCES: u32 = iowr::<drm_mode_card_res>(0xA0);
 const DRM_IOCTL_MODE_SETCRTC: u32 = iowr::<drm_mode_crtc>(0xA2);
 const DRM_IOCTL_MODE_GETENCODER: u32 = iowr::<drm_mode_get_encoder>(0xA6);
 const DRM_IOCTL_MODE_GETCONNECTOR: u32 = iowr::<drm_mode_get_connector>(0xA7);
+const DRM_IOCTL_MODE_RMFB: u32 = iowr::<u32>(0xAF);
 const DRM_IOCTL_MODE_CREATE_DUMB: u32 = iowr::<drm_mode_create_dumb>(0xB2);
 const DRM_IOCTL_MODE_MAP_DUMB: u32 = iowr::<drm_mode_map_dumb>(0xB3);
 const DRM_IOCTL_MODE_ADDFB2: u32 = iowr::<drm_mode_fb_cmd2>(0xB8);
 const DRM_IOCTL_MODE_PAGE_FLIP: u32 = iowr::<drm_mode_crtc_page_flip>(0xB0);
 const DRM_IOCTL_SET_MASTER: u32 = io(0x1e);
 const DRM_FORMAT_XRGB8888: u32 = 0x34325258;
+const DRM_MODE_FB_MODIFIERS: u32 = 0x02;
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 const DRM_EVENT_VBLANK: u32 = 0x01;
 const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
 const FLIP_MAGIC: u64 = 0xA61B_7E5D_C0DE;
+
+/// Kernel DRM framebuffer + GEM handle imported from a PRIME DMA-BUF fd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportedDmaBuf {
+    pub fb_id: u32,
+    pub handle: u32,
+}
 
 pub struct Drm {
     file: File,
@@ -191,6 +223,8 @@ pub struct Drm {
     flip_ok: bool,
     flip_pending: bool,
     pending_next: usize,
+    active_external_fb: Option<u32>,
+    pending_external_fb: Option<u32>,
     crtc_id: u32,
     conn_id: u32,
     mode: drm_mode_modeinfo,
@@ -392,6 +426,8 @@ impl Drm {
             flip_ok: true,
             flip_pending: false,
             pending_next: 0,
+            active_external_fb: None,
+            pending_external_fb: None,
             crtc_id,
             conn_id,
             mode,
@@ -445,8 +481,122 @@ impl Drm {
             return;
         }
         self.wait_flip(FLIP_MAGIC);
-        self.cur = self.pending_next;
+        if let Some(ext) = self.pending_external_fb.take() {
+            self.active_external_fb = Some(ext);
+        } else {
+            self.cur = self.pending_next;
+            self.active_external_fb = None;
+        }
         self.flip_pending = false;
+    }
+
+    /// Import an external `XRGB8888` DMA-BUF fd into this DRM device as a scanout framebuffer
+    /// (`DRM_IOCTL_PRIME_FD_TO_HANDLE` + `DRM_IOCTL_MODE_ADDFB2`).
+    pub fn import_dmabuf(
+        &self,
+        dmabuf_fd: RawFd,
+        width: u32,
+        height: u32,
+        stride: u32,
+        modifier: u64,
+    ) -> Result<ImportedDmaBuf, String> {
+        let fd = self.file.as_raw_fd();
+        let mut prime = drm_prime_handle {
+            handle: 0,
+            flags: 0,
+            fd: dmabuf_fd,
+        };
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE as _, &mut prime) } != 0
+            || prime.handle == 0
+        {
+            return Err(format!(
+                "PRIME_FD_TO_HANDLE failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let mut fb2 = drm_mode_fb_cmd2 {
+            width,
+            height,
+            pixel_format: DRM_FORMAT_XRGB8888,
+            flags: if modifier != 0 { DRM_MODE_FB_MODIFIERS } else { 0 },
+            handles: [prime.handle, 0, 0, 0],
+            pitches: [stride, 0, 0, 0],
+            offsets: [0; 4],
+            modifier: [modifier, 0, 0, 0],
+            fb_id: 0,
+        };
+        let mut rc = unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_ADDFB2 as _, &mut fb2) };
+        if rc != 0 && modifier == 0 {
+            // Retry with explicit DRM_MODE_FB_MODIFIERS + LINEAR(0) if kernel prefers modifier flag.
+            fb2.flags = DRM_MODE_FB_MODIFIERS;
+            rc = unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_ADDFB2 as _, &mut fb2) };
+        }
+        if rc != 0 || fb2.fb_id == 0 {
+            let err = std::io::Error::last_os_error();
+            let mut close = drm_gem_close {
+                handle: prime.handle,
+                pad: 0,
+            };
+            unsafe {
+                libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut close);
+            }
+            return Err(format!(
+                "ADDFB2(dmabuf {width}x{height} stride={stride} mod={modifier:#x}) failed: {err}"
+            ));
+        }
+        Ok(ImportedDmaBuf {
+            fb_id: fb2.fb_id,
+            handle: prime.handle,
+        })
+    }
+
+    /// Release an imported DMA-BUF framebuffer + GEM handle cleanly. If the CRTC is currently
+    /// scanning out this buffer, re-latches our internal dumb buffer first so scanout never drops.
+    pub fn destroy_dmabuf(&mut self, imported: ImportedDmaBuf) {
+        self.finish_pending_flip();
+        if self.active_external_fb == Some(imported.fb_id) {
+            if self.modeset(self.fb[self.cur]).is_ok() {
+                self.active_external_fb = None;
+            }
+        }
+        let fd = self.file.as_raw_fd();
+        let mut fb_id = imported.fb_id;
+        unsafe {
+            libc::ioctl(fd, DRM_IOCTL_MODE_RMFB as _, &mut fb_id);
+        }
+        let mut close = drm_gem_close {
+            handle: imported.handle,
+            pad: 0,
+        };
+        unsafe {
+            libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut close);
+        }
+    }
+
+    /// Zero-copy async page flip directly onto an imported DMA-BUF framebuffer.
+    pub fn present_external_fb(&mut self, fb_id: u32) -> Result<(), String> {
+        self.finish_pending_flip();
+        let fd = self.file.as_raw_fd();
+        if self.flip_ok {
+            let mut pf = drm_mode_crtc_page_flip {
+                fb_id,
+                crtc_id: self.crtc_id,
+                flags: DRM_MODE_PAGE_FLIP_EVENT,
+                user_data: FLIP_MAGIC,
+                ..Default::default()
+            };
+            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP as _, &mut pf) } == 0 {
+                self.flip_pending = true;
+                self.pending_external_fb = Some(fb_id);
+                return Ok(());
+            }
+            // Fall through to SETCRTC relatch on this fb (do not permanently disable flip_ok
+            // in case only this specific modifier/format cannot async-flip).
+        }
+        self.modeset(fb_id)?;
+        self.active_external_fb = Some(fb_id);
+        Ok(())
     }
 
     pub fn back_buf(&mut self) -> &mut [u32] {
@@ -483,8 +633,10 @@ impl Drm {
             let next = 1 - self.cur;
             if self.modeset(self.fb[next]).is_ok() {
                 self.cur = next;
+                self.active_external_fb = None;
             }
         } else {
+            self.active_external_fb = None;
             let mut sc = drm_mode_crtc {
                 crtc_id: self.crtc_id,
                 ..Default::default()
@@ -559,6 +711,7 @@ impl Drm {
             if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP as _, &mut pf) } == 0 {
                 self.flip_pending = true;
                 self.pending_next = next;
+                self.pending_external_fb = None;
                 return;
             }
             self.flip_ok = false;
@@ -568,6 +721,7 @@ impl Drm {
         // the back buffer. present() is event-driven, so relatch every call.
         if self.modeset(self.fb[next]).is_ok() {
             self.cur = next;
+            self.active_external_fb = None;
         }
     }
 }
@@ -582,5 +736,21 @@ impl Drop for Drm {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drm_prime_and_addfb2_ioctl_constants_and_structs() {
+        assert_eq!(std::mem::size_of::<drm_prime_handle>(), 12);
+        assert_eq!(std::mem::size_of::<drm_gem_close>(), 8);
+        assert_eq!(std::mem::size_of::<drm_mode_fb_cmd2>(), 104);
+        assert_eq!(DRM_IOCTL_PRIME_FD_TO_HANDLE, 0xC00C_642E);
+        assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
+        assert_eq!(DRM_IOCTL_MODE_ADDFB2, 0xC068_64B8);
+        assert_eq!(DRM_IOCTL_MODE_RMFB, 0xC004_64AF);
     }
 }
