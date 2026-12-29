@@ -177,7 +177,8 @@ pub fn create_session(
         "url": url,
         "account": account,
         "persistent": true,
-        "keepalive": true,
+        "keepalive": false,
+        "ttl_secs": 300,
         "use_proxy": false,
         "wait_secs": wait_secs,
     });

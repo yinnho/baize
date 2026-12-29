@@ -196,7 +196,8 @@ fn ensure_diting_session(home: &Path, force_new: bool, initial_url: &str) -> Res
             "url": initial_url,
             "account": DITING_ACCOUNT_NAME,
             "persistent": true,
-            "keepalive": true,
+            "keepalive": false,
+            "ttl_secs": 300,
             "use_proxy": false,
             "width": 1440,
             "height": 960
