@@ -448,6 +448,14 @@ body{display:flex;flex-direction:column;font-size:32px;line-height:1.45;}
     document.getElementById("qr-status").textContent = "连接原站登录页…";
     document.getElementById("qr-modal").classList.add("open");
     B.shopQr(platform, !!force).then(function(res){
+      if (res.logged_in){
+        stopQrPoll();
+        document.getElementById("qr-modal").classList.remove("open");
+        toast(res.message || "账号已登录");
+        loadOverview();
+        return;
+      }
+      state.lastQrUrl = res.qr_data_url || "";
       document.getElementById("qr-box").innerHTML = '<img src="' + esc(res.qr_data_url) + '" alt="登录二维码"><div class="qr-tip">' + esc(res.hint || "请扫码确认") + '</div>';
       var stEl = document.getElementById("qr-status");
       stEl.style.color = "#0369a1";
@@ -455,7 +463,14 @@ body{display:flex;flex-direction:column;font-size:32px;line-height:1.45;}
       state.qrTimer = setInterval(function(){
         B.shopPoll(platform).then(function(pr){
           stEl.textContent = pr.message || "等待扫码…";
-          if (pr.status === "scanned") stEl.style.color = "#15803d";
+          if (pr.status === "verify_qr" && pr.qr_data_url){
+            document.getElementById("qr-modal-title").textContent = (platform === "jd" ? "京东" : "淘宝/天猫") + "安全验证（人脸认证）";
+            if (pr.qr_data_url !== state.lastQrUrl){
+              state.lastQrUrl = pr.qr_data_url;
+              document.getElementById("qr-box").innerHTML = '<img src="' + esc(pr.qr_data_url) + '" alt="安全验证二维码"><div class="qr-tip">' + esc(pr.hint || "请再用 App 扫码完成验证") + '</div>';
+            }
+            stEl.style.color = "#d97706";
+          } else if (pr.status === "scanned") stEl.style.color = "#15803d";
           else if (pr.status === "expired") stEl.style.color = "#dc2626";
           else stEl.style.color = "#0369a1";
           if (pr.logged_in){

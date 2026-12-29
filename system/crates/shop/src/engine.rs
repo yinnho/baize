@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::diting;
 use crate::store::{
     account_mut, build_overview, load_state, now_secs, save_state, CartItem, OrderItem, Platform,
-    ProductItem, PurchaseDraft, WatchItem,
+    ProductItem, PurchaseDraft, ShopState, WatchItem,
 };
 
 // ---------------- URL & Cookie Parsers ----------------
@@ -267,7 +267,9 @@ fn is_platform_logged_in(platform: Platform, url: &str, cookies: &[Value]) -> bo
     match platform {
         Platform::Jd => {
             let has_strong_auth = names.iter().any(|n| matches!(n.as_str(), "thor" | "pt_key"));
-            let on_login = url_l.contains("passport.jd.com") || url_l.contains("plogin.m.jd.com");
+            let on_login = url_l.contains("passport.jd.com")
+                || url_l.contains("plogin.m.jd.com")
+                || url_l.contains("aq.jd.com");
             let has_auth = has_strong_auth
                 || names
                     .iter()
@@ -365,13 +367,60 @@ pub fn overview_json(home: &Path) -> Value {
         {
             let cnt = da.get("cookie_count").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
             acc.cookie_count = cnt;
-            if acc.status == "unlinked" && cnt >= 3 {
-                acc.status = "linked".to_string();
-            }
         }
     }
     let ov = build_overview(&st);
     serde_json::to_value(ov).unwrap_or_else(|_| json!({}))
+}
+
+fn finalize_linked_account(
+    home: &Path,
+    st: &mut ShopState,
+    platform: Platform,
+    sid: &str,
+    cookies: &[Value],
+) -> Result<Value> {
+    let mut nick = match platform {
+        Platform::Jd => find_cookie_value(cookies, "unick")
+            .or_else(|| find_cookie_value(cookies, "pin"))
+            .unwrap_or_default(),
+        Platform::Taobao => find_cookie_value(cookies, "_nk_")
+            .or_else(|| find_cookie_value(cookies, "lgc"))
+            .or_else(|| find_cookie_value(cookies, "tracknick"))
+            .unwrap_or_default(),
+    };
+    if nick.is_empty() {
+        nick = probe_nickname(platform, sid);
+    }
+    if nick.is_empty() {
+        let _ = diting::navigate(sid, platform.home_url());
+        thread::sleep(Duration::from_millis(800));
+        nick = probe_nickname(platform, sid);
+    }
+    let acc = account_mut(st, platform);
+    acc.session_id = sid.to_string();
+    acc.status = "linked".to_string();
+    acc.nickname = if nick.is_empty() {
+        format!("{}用户", platform.label())
+    } else {
+        nick
+    };
+    acc.cookie_count = cookies.len();
+    acc.last_error.clear();
+    acc.updated_at = now_secs();
+    let nickname = acc.nickname.clone();
+    let cookie_count = acc.cookie_count;
+    save_state(home, st)?;
+    Ok(json!({
+        "platform": platform.id(),
+        "label": platform.label(),
+        "session_id": sid,
+        "status": "linked",
+        "logged_in": true,
+        "nickname": nickname,
+        "cookie_count": cookie_count,
+        "message": format!("{}账号「{nickname}」登录成功", platform.label())
+    }))
 }
 
 /// Open a live login page for JD or Taobao/Tmall and extract a crisp PNG QR code data URL.
@@ -403,9 +452,14 @@ pub fn start_qr_login(home: &Path, platform: Platform, _force: bool) -> Result<V
             diting::navigate(&sid, platform.login_url())?;
             thread::sleep(Duration::from_millis(1200));
 
+            let cur_url = diting::eval_str(&sid, "location.href", 5000).unwrap_or_default();
+            let cookies = diting::get_session_cookies(&sid)?;
+            if is_platform_logged_in(platform, &cur_url, &cookies) {
+                return finalize_linked_account(home, &mut st, platform, &sid, &cookies);
+            }
+
             // Read QRCodeKey & wlfstk_smdl AFTER passport.jd.com loads so it works identically both
             // now (when <img> does not overwrite them) and after diting stops sending Origin on <img>.
-            let cookies = diting::get_session_cookies(&sid)?;
             let qr_key = find_cookie_value(&cookies, "QRCodeKey");
             let wlfstk = find_cookie_value(&cookies, "wlfstk_smdl");
             let (Some(qr_key), Some(_wlfstk)) = (qr_key, wlfstk) else {
@@ -424,6 +478,34 @@ pub fn start_qr_login(home: &Path, platform: Platform, _force: bool) -> Result<V
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("创建{}登录会话失败：未返回 session_id", platform.label()))?
                 .to_string();
+
+            // Wait up to ~4.5s for either auto-redirect (already logged in) or <canvas> QR to render.
+            let mut has_canvas = false;
+            for _ in 0..15 {
+                let probe = diting::eval_json(
+                    &sid,
+                    r#"(() => JSON.stringify({
+                        url: location.href,
+                        has_canvas: !!document.querySelector('canvas')
+                    }))()"#,
+                    5000,
+                )
+                .unwrap_or_else(|_| json!({}));
+                let cur_url = probe.get("url").and_then(|s| s.as_str()).unwrap_or("");
+                let cookies = diting::get_session_cookies(&sid).unwrap_or_default();
+                if is_platform_logged_in(platform, cur_url, &cookies) {
+                    return finalize_linked_account(home, &mut st, platform, &sid, &cookies);
+                }
+                if probe.get("has_canvas").and_then(|b| b.as_bool()) == Some(true) {
+                    has_canvas = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(300));
+            }
+            if !has_canvas {
+                diting::close_session(&sid);
+                bail!("淘宝登录二维码暂未渲染完成，请刷新重试或改用「导入 Cookie」");
+            }
             // Taobao's login page renders a 352x352 QR code on `<canvas>` directly
             let data_url = diting::screenshot_selector_data_url(&sid, "canvas")?;
             (sid, data_url)
@@ -508,42 +590,66 @@ pub fn poll_qr_login(home: &Path, platform: Platform) -> Result<Value> {
     let cookies = diting::get_session_cookies(&sid).unwrap_or_default();
 
     if is_platform_logged_in(platform, cur_url, &cookies) {
-        let mut nick = match platform {
-            Platform::Jd => find_cookie_value(&cookies, "unick")
-                .or_else(|| find_cookie_value(&cookies, "pin"))
-                .unwrap_or_default(),
-            Platform::Taobao => find_cookie_value(&cookies, "_nk_")
-                .or_else(|| find_cookie_value(&cookies, "lgc"))
-                .unwrap_or_default(),
+        return finalize_linked_account(home, &mut st, platform, &sid, &cookies);
+    }
+
+    // JD secondary security verification ("认证魔方", aq.jd.com/certified/index):
+    // After the user scans the login QR on a new device, JD may ask for Face ID via a second
+    // JD App QR code. Relay that official verification QR directly into the modal so the owner
+    // can complete face authentication on their phone and finish logging in automatically.
+    if platform == Platform::Jd && cur_url.contains("aq.jd.com") {
+        let grab_verify_qr = || -> Option<String> {
+            diting::eval_json(
+                &sid,
+                r#"(() => {
+                    const img = Array.from(document.querySelectorAll('img')).find(
+                        i => (i.src || '').startsWith('data:image/') && (i.naturalWidth >= 100 || i.width >= 100)
+                    );
+                    return JSON.stringify({ qr: img ? img.src : '' });
+                })()"#,
+                5000,
+            )
+            .ok()
+            .and_then(|v| v.get("qr").and_then(|s| s.as_str()).map(str::to_string))
+            .filter(|s| s.len() > 128)
         };
-        if nick.is_empty() {
-            nick = probe_nickname(platform, &sid);
+
+        let mut verify_qr = grab_verify_qr();
+        if verify_qr.is_none() {
+            let _ = diting::eval_str(
+                &sid,
+                r#"(() => {
+                    const btn = document.querySelector('.tip-btnbox button')
+                        || Array.from(document.querySelectorAll('button')).find(b => (b.innerText || '').includes('面部识别'));
+                    if (btn) { btn.click(); return 'clicked'; }
+                    return 'none';
+                })()"#,
+                5000,
+            );
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(350));
+                verify_qr = grab_verify_qr();
+                if verify_qr.is_some() {
+                    break;
+                }
+            }
         }
-        if nick.is_empty() {
-            let _ = diting::navigate(&sid, platform.home_url());
-            thread::sleep(Duration::from_millis(800));
-            nick = probe_nickname(platform, &sid);
+
+        if let Some(qr_url) = verify_qr {
+            return Ok(json!({
+                "platform": "jd",
+                "status": "verify_qr",
+                "logged_in": false,
+                "qr_data_url": qr_url,
+                "hint": "京东新设备安全验证：请用「京东」App 扫此码完成人脸认证",
+                "message": "扫码已确认！请再用「京东」App 扫上方二维码完成人脸认证"
+            }));
         }
-        let acc = account_mut(&mut st, platform);
-        acc.status = "linked".to_string();
-        acc.nickname = if nick.is_empty() {
-            format!("{}用户", platform.label())
-        } else {
-            nick
-        };
-        acc.cookie_count = cookies.len();
-        acc.last_error.clear();
-        acc.updated_at = now_secs();
-        let nickname = acc.nickname.clone();
-        let cookie_count = acc.cookie_count;
-        save_state(home, &mut st)?;
         return Ok(json!({
-            "platform": platform.id(),
-            "status": "linked",
-            "logged_in": true,
-            "nickname": nickname,
-            "cookie_count": cookie_count,
-            "message": format!("{}账号「{nickname}」登录成功", platform.label())
+            "platform": "jd",
+            "status": "verify_pending",
+            "logged_in": false,
+            "message": "京东正在加载新设备安全验证（认证魔方）…"
         }));
     }
 
@@ -754,16 +860,19 @@ fn search_one_platform(
                     const m = href.match(/[?&]id=(\d{{6,}})/);
                     if (!m || seen.has(m[1])) continue;
                     const card = a.closest('[class*="doubleCard"], [class*="Content--contentInner"] > div, .item, [class*="Card--"]') || a.parentElement;
-                    const text = (card?.innerText || a.innerText || '').replace(/\s+/g, ' ').trim();
-                    if (text.length < 4) continue;
+                    const rawText = (card?.innerText || a.innerText || '').replace(/\s*\.\s*/g, '.').replace(/\s+/g, ' ').trim();
+                    if (rawText.length < 4) continue;
                     seen.add(m[1]);
-                    const pm = text.match(/[¥￥]\s*(\d+(?:\.\d{{1,2}})?)/);
+                    const titleEl = card?.querySelector('[class*="title--"], [class*="Title--"]');
+                    const shopEl = card?.querySelector('[class*="shopName"], [class*="ShopName"]');
+                    const pm = rawText.match(/[¥￥]\s*(\d+(?:\.\d{{1,2}})?)/);
                     const img = card?.querySelector('img')?.src || '';
+                    const cleanTitle = (titleEl?.innerText || rawText.replace(/[¥￥]\s*\d+(?:\.\d{{1,2}})?/g, '')).replace(/\s+/g, ' ').trim();
                     out.push({{
                         sku_id: m[1],
-                        title: text.replace(/[¥￥]\s*\d+(?:\.\d{{1,2}})?/g, '').trim().slice(0, 110),
+                        title: cleanTitle.slice(0, 110),
                         price: pm ? pm[1] : '待查看',
-                        shop_name: href.includes('tmall.com') ? '天猫店铺' : '淘宝店铺',
+                        shop_name: (shopEl?.innerText || '').trim().slice(0, 40) || (href.includes('tmall.com') ? '天猫店铺' : '淘宝店铺'),
                         comments: '',
                         self_operated: href.includes('tmall.com'),
                         image_url: img.startsWith('//') ? 'https:' + img : img,
@@ -1016,15 +1125,39 @@ pub fn sync_cart(home: &Path, platform_filter: &str) -> Result<Value> {
             Platform::Taobao => r#"(() => {
                 if (location.href.includes('login.taobao.com')) return JSON.stringify({ login_required: true, items: [] });
                 const out = [];
-                for (const row of document.querySelectorAll('[class*="trade--item"], .item-content, .J_ItemBody')) {
+                const seen = new Set();
+                const links = Array.from(document.querySelectorAll('a[class*="title--"][href*="item.htm"], a[href*="item.taobao.com/item.htm"], a[href*="detail.tmall.com/item.htm"]'));
+                for (const a of links) {
                     if (out.length >= 30) break;
-                    const title = (row.querySelector('a[href*="item.taobao"], a[href*="detail.tmall"], .item-title')?.innerText || '').replace(/\s+/g, ' ').trim();
-                    if (!title) continue;
-                    const href = row.querySelector('a[href*="id="]')?.href || '';
+                    const title = (a.innerText || a.title || '').replace(/\s+/g, ' ').trim();
+                    if (title.length < 4) continue;
+                    const href = a.href || '';
                     const m = href.match(/[?&]id=(\d+)/);
-                    const price = (row.querySelector('[class*="price"], .price-now')?.innerText || '').replace(/[^\d.]/g, '').trim();
-                    const qty = parseInt(row.querySelector('input[type="text"], input[type="number"]')?.value || '1', 10) || 1;
-                    out.push({ sku_id: m ? m[1] : '', title: title.slice(0, 96), spec: '', price, qty, checked: false, url: href });
+                    const sku = m ? m[1] : '';
+                    const dedupKey = sku || title.slice(0, 32);
+                    if (seen.has(dedupKey)) continue;
+                    let row = a.parentElement;
+                    for (let depth = 0; row && depth < 8; depth++) {
+                        const t = row.innerText || '';
+                        if ((t.includes('￥') || t.includes('¥')) && t.length < 900) break;
+                        row = row.parentElement;
+                    }
+                    const rowText = (row ? row.innerText : '').replace(/\s*\.\s*/g, '.').replace(/\s+/g, ' ');
+                    const pm = rowText.match(/[￥¥]\s*(\d+(?:\.\d{1,2})?)/);
+                    const specMatch = rowText.match(/(?:颜色分类|规格|尺寸|套餐|净含量|口味)[:：]\s*([^￥¥]{2,48})/);
+                    const qtyEl = row ? row.querySelector('input[type="text"], input[type="number"]') : null;
+                    const qty = parseInt((qtyEl && qtyEl.value) || '1', 10) || 1;
+                    const checked = !!(row && row.querySelector('input[type="checkbox"]:checked'));
+                    seen.add(dedupKey);
+                    out.push({
+                        sku_id: sku,
+                        title: title.slice(0, 96),
+                        spec: specMatch ? specMatch[1].trim().slice(0, 48) : '',
+                        price: pm ? pm[1] : '',
+                        qty,
+                        checked,
+                        url: href.split('&mi_id=')[0]
+                    });
                 }
                 return JSON.stringify({ login_required: false, items: out });
             })()"#,
@@ -1111,14 +1244,34 @@ pub fn sync_orders(home: &Path, platform_filter: &str) -> Result<Value> {
             Platform::Taobao => r#"(() => {
                 if (location.href.includes('login.taobao.com')) return JSON.stringify({ login_required: true, items: [] });
                 const out = [];
-                for (const box of document.querySelectorAll('[data-id], .js-order-container, [class*="trade-order-main"]')) {
+                const seen = new Set();
+                const detailLinks = Array.from(document.querySelectorAll('a[href*="bizOrderId="]'));
+                for (const a of detailLinks) {
                     if (out.length >= 15) break;
-                    const txt = (box.innerText || '').replace(/\s+/g, ' ').trim();
-                    const om = txt.match(/订单号[:：]?\s*(\d{12,24})/);
-                    if (!om) continue;
-                    const pm = txt.match(/[¥￥]\s*(\d+(?:\.\d{1,2})?)/);
-                    const status = ['待付款','待发货','待收货','交易成功','已发货','交易关闭'].find(s => txt.includes(s)) || '查看详情';
-                    out.push({ order_id: om[1], title: txt.slice(0, 88), status, total_price: pm ? '¥' + pm[1] : '', created_at: '', logistics: '' });
+                    const om = (a.href || '').match(/bizOrderId=(\d{12,24})/);
+                    if (!om || seen.has(om[1])) continue;
+                    let box = a.parentElement;
+                    for (let depth = 0; box && depth < 10; depth++) {
+                        const t = box.innerText || '';
+                        if (t.includes('订单号') && t.includes('实付款') && t.length < 1800) break;
+                        box = box.parentElement;
+                    }
+                    if (!box) continue;
+                    const txt = (box.innerText || '').replace(/\s*\.\s*/g, '.').replace(/\s+/g, ' ').trim();
+                    const titleEl = box.querySelector('a[class*="title--"], a[href*="item.taobao.com/item.htm"], a[href*="detail.tmall.com/item.htm"]');
+                    const title = (titleEl?.innerText || '').replace(/\s+/g, ' ').trim() || txt.slice(0, 72);
+                    const pm = txt.match(/实付款\s*[¥￥]\s*(\d+(?:\.\d{1,2})?)/) || txt.match(/[¥￥]\s*(\d+(?:\.\d{1,2})?)/);
+                    const dm = txt.match(/(20\d{2}-\d{2}-\d{2})/);
+                    const status = ['待付款','待发货','待收货','交易成功','充值成功','已发货','已签收','退款中','交易关闭'].find(s => txt.includes(s)) || '查看详情';
+                    seen.add(om[1]);
+                    out.push({
+                        order_id: om[1],
+                        title: title.slice(0, 90),
+                        status,
+                        total_price: pm ? '¥' + pm[1] : '',
+                        created_at: dm ? dm[1] : '',
+                        logistics: ''
+                    });
                 }
                 return JSON.stringify({ login_required: false, items: out });
             })()"#,
