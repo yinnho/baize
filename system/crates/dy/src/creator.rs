@@ -197,6 +197,7 @@ fn ensure_diting_session(home: &Path, force_new: bool, initial_url: &str) -> Res
             "account": DITING_ACCOUNT_NAME,
             "persistent": true,
             "keepalive": true,
+            "use_proxy": false,
             "width": 1440,
             "height": 960
         }),
@@ -731,6 +732,7 @@ fn probe_diting_login(sid: &str) -> Result<Value> {
       const phoneMatch = txt.match(/1\d{2}\*+\d{2}/);
       const phoneMask = phoneMatch ? phoneMatch[0] : "";
       let user = null;
+      let netErr = "";
       if (!has2faChoice && !has2faSms && url.includes("creator.douyin.com")) {
         try {
           const r = await fetch("/web/api/media/user/info/?device_platform=web", {credentials: "include"});
@@ -751,8 +753,12 @@ fn probe_diting_login(sid: &str) -> Result<Value> {
                 signature: u.signature || ""
               };
             }
+          } else if (r.status >= 500) {
+            netErr = "HTTP " + r.status;
           }
-        } catch (e) {}
+        } catch (e) {
+          netErr = String(e || "network error").slice(0, 120);
+        }
       }
       const loggedIn = user !== null;
       const state = loggedIn ? "logged_in" : (has2faSms ? "verify_sms" : (has2faChoice ? "verify_2fa" : (isScanned ? "scanned" : (isExpired ? "expired" : "waiting"))));
@@ -760,6 +766,7 @@ fn probe_diting_login(sid: &str) -> Result<Value> {
         ok: true,
         logged_in: loggedIn,
         state: state,
+        network_error: netErr,
         account: user || {},
         phone_mask: phoneMask,
         url: url
@@ -776,6 +783,13 @@ fn require_logged_in_session(home: &Path) -> Result<String> {
         apply_account_json(&mut st, &probe);
         let _ = save_creator_state(home, &st);
         return Ok(sid);
+    }
+    if let Some(ne) = probe
+        .get("network_error")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        bail!("抖音创作者接口网络暂时异常（{ne}），稍后自动重试");
     }
     bail!("本机谛听尚未登录抖音创作者中心，请先在「绑定号」扫码绑定")
 }
@@ -1439,18 +1453,37 @@ fn try_send_comment_in_dom(sid: &str, payload_js: &str) -> Result<Value> {
               if (sb.disabled) return JSON.stringify({{ok: false, err: "「发送」按钮仍为禁用态（输入框未触发变更）"}});
               sb.click();
               await new Promise(r => setTimeout(r, 2600));
-              const vis = (document.body.innerText || "").includes(p.reply_text.slice(0, 12));
+              const head = p.reply_text.slice(0, 12);
+              const editorStillHasText = !!(ed && ed.isConnected && (ed.innerText || "").includes(head));
+              const vis = !editorStillHasText && (document.body.innerText || "").includes(head);
               const toastEl = Array.from(document.querySelectorAll("[class*=semi-toast], [class*=toast], [role='alert']"))
                 .map(e => (e.innerText || "").trim())
-                .find(t => t && /频繁|失败|限制|敏感|异常|错误|重试|禁言|审核/.test(t));
-              if (!vis && toastEl) {{
+                .find(t => t && /频繁|失败|限制|敏感|异常|错误|重试|禁言|审核|登录|过期/.test(t));
+              if (toastEl) {{
                 return JSON.stringify({{ok: false, err: "抖音提示：" + toastEl.slice(0, 80)}});
+              }}
+              if (editorStillHasText) {{
+                return JSON.stringify({{ok: false, err: "点击发送后回复仍停留在输入框中（接口可能返回 403/401 拒绝发送）"}});
               }}
               return JSON.stringify({{ok: true, visible: vis}});
             }})()"#
         ),
         25_000,
     )
+}
+
+fn last_comment_publish_http_status(sid: &str) -> Option<u16> {
+    let raw = diting_get_text(&format!("/session/{sid}/network"), "核验抖音评论发送响应").ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let arr = v.get("requests").and_then(|x| x.as_array())?;
+    arr.iter()
+        .rev()
+        .find(|r| {
+            let u = r.get("url").and_then(|x| x.as_str()).unwrap_or("");
+            u.contains("comment/multi_publish") || u.contains("comment/reply")
+        })
+        .and_then(|r| r.get("status").and_then(|x| x.as_u64()))
+        .map(|s| s as u16)
 }
 
 /// Human-approved execution ONLY (never exposed to `aginx-agent`!): drives Douyin's own inline
@@ -1500,11 +1533,22 @@ pub fn approve_and_send_comment(
     }
 
     if step_res.get("ok").and_then(|x| x.as_bool()) != Some(true) {
-        let err = step_res
+        let mut err = step_res
             .get("err")
             .and_then(|x| x.as_str())
-            .unwrap_or("发送评论回复失败");
+            .unwrap_or("发送评论回复失败")
+            .to_string();
+        if let Some(code) = last_comment_publish_http_status(&sid)
+            && code >= 400
+        {
+            err = format!("抖音评论发送接口返回 HTTP {code}（可能风控或会话失效）：{err}");
+        }
         bail!("{err}");
+    }
+    if let Some(code) = last_comment_publish_http_status(&sid)
+        && code >= 400
+    {
+        bail!("抖音评论发送接口返回 HTTP {code}（发送未成功，已阻止误记为已发送）");
     }
 
     let ts = now_secs();
