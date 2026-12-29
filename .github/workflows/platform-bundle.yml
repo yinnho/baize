@@ -32,15 +32,16 @@ jobs:
 
       - name: Install Zig & cargo-zigbuild
         run: |
-          sudo snap install zig --classic --beta || {
-            ZIG_VER=0.14.0
-            curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz" | tar -xJ -C /tmp
-            sudo ln -sf "/tmp/zig-linux-x86_64-${ZIG_VER}/zig" /usr/local/bin/zig
-          }
+          ZIG_VER=0.14.0
+          curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz" | tar -xJ -C /tmp
+          sudo ln -sf "/tmp/zig-linux-x86_64-${ZIG_VER}/zig" /usr/local/bin/zig
           zig version
-          curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/latest/download/cargo-zigbuild-v0.19.8.x86_64-unknown-linux-musl.tar.gz \
-            | tar -xz -C "${HOME}/.cargo/bin" || cargo install --locked cargo-zigbuild
-          cargo zigbuild --version
+
+          mkdir -p /tmp/czb "${HOME}/.cargo/bin"
+          curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" \
+            | tar -xJ -C /tmp/czb
+          find /tmp/czb -type f -name cargo-zigbuild -exec install -m 755 {} "${HOME}/.cargo/bin/cargo-zigbuild" \;
+          cargo-zigbuild --version
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2

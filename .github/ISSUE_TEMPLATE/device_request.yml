@@ -1,0 +1,67 @@
+name: 新机型适配申请 / 认领移植 (Device Port Request)
+description: 提议或认领一台新手机 / ARM64 开发板适配白泽（baize）
+title: "[Device]: <品牌 型号> (<codename>)"
+labels: ["device-port"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先查看 [`PORTING.md`](https://github.com/yinnho/baize/blob/master/PORTING.md) 里的支持机型清单与 [postmarketOS Devices Wiki](https://wiki.postmarketos.org/wiki/Devices)。
+        想自己动手用 AI 助手带刷？看 [`PORT-WITH-AI.md`](https://github.com/yinnho/baize/blob/master/PORT-WITH-AI.md)。
+
+  - type: input
+    id: model
+    attributes:
+      label: 手机 / 设备型号与代号
+      description: 完整型号与设备代号（例如：OnePlus 6T / oneplus-fajita）
+      placeholder: "Xiaomi POCO F1 (xiaomi-beryllium)"
+    validations:
+      required: true
+
+  - type: input
+    id: soc
+    attributes:
+      label: 处理器（SoC）与架构
+      placeholder: "Qualcomm Snapdragon 845 (SDM845), ARM64"
+    validations:
+      required: true
+
+  - type: input
+    id: pmos_link
+    attributes:
+      label: postmarketOS / Armbian 维基链接
+      description: 请贴上该机型在 wiki.postmarketos.org 或 Armbian 的页面（若走 vendor-boot 请说明）
+      placeholder: "https://wiki.postmarketos.org/wiki/Xiaomi_POCO_F1_(xiaomi-beryllium)"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: route
+    attributes:
+      label: 计划接入路线 (boot_style)
+      options:
+        - pmos-ride (首选：postmarketOS 主线内核骑乘)
+        - armbian-ride (开发板 / 无屏盒子)
+        - raw-boot (自编主线内核直刷)
+        - vendor-boot (原厂 Android 内核硬核移植)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: role
+    attributes:
+      label: 你的参与方式
+      options:
+        - 我手里有真机，愿意自己认领移植（或用 AI 跟着 PORT-WITH-AI.md 折腾）
+        - 我手里有真机，愿意帮忙刷包测试并回传 baize-hwcheck 收据
+        - 仅投票许愿，希望社区有人适配
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: 补充说明（BL 解锁情况、已知硬件状态等）
+      placeholder: "例如：Bootloader 已解锁，已成功刷入 postmarketOS console 并连上 SSH..."
+    validations:
+      required: false
