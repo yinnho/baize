@@ -18,6 +18,7 @@ use crate::gzh_tools::{gzh_tool_definitions, try_execute_gzh_tool};
 use crate::knowledge;
 use crate::mail_tools::{mail_tool_definitions, try_execute_mail_tool};
 use crate::research::ResearchEngine;
+use crate::shop_tools::{shop_tool_definitions, try_execute_shop_tool};
 use crate::workspace::Workspace;
 
 const BASH_TIMEOUT_SECS: u64 = 120;
@@ -188,6 +189,9 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
 
     // Append native sandboxed Douyin Assistant tools (anti-algorithm radar / breakdown / ASR transcript)
     defs.extend(dy_tool_definitions(ws));
+
+    // Append native sandboxed Shopping Assistant tools (JD + Taobao/Tmall search / cart / orders / prepare-buy)
+    defs.extend(shop_tool_definitions(ws));
 
     // Append all allowed, non-admin D17 api-leg tools dynamically from /home/channels/*/leg/api-leg.toml
     defs.extend(api_tool_definitions(ws));
@@ -484,6 +488,12 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                 });
             }
             if let Some(content) = try_execute_dy_tool(ws, other, args).await? {
+                return Ok(ToolOutput {
+                    content,
+                    ui_reload: false,
+                });
+            }
+            if let Some(content) = try_execute_shop_tool(ws, other, args).await? {
                 return Ok(ToolOutput {
                     content,
                     ui_reload: false,

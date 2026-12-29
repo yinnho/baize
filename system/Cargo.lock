@@ -237,6 +237,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aginx-shop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aginx-sign"
 version = "0.1.0"
 dependencies = [
@@ -262,6 +272,7 @@ dependencies = [
  "aginx-img",
  "aginx-mail",
  "aginx-qr",
+ "aginx-shop",
  "baize-common",
  "flate2",
  "hwd",

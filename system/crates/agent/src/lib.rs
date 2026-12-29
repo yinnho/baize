@@ -19,6 +19,7 @@ pub mod research;
 pub mod serve;
 pub mod session;
 pub mod shell;
+pub mod shop_tools;
 pub mod tools;
 pub mod ui;
 pub mod workspace;

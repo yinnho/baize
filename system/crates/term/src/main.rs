@@ -45,6 +45,7 @@ mod pinyin;
 mod pty;
 mod recorder;
 mod research_host;
+mod shop_host;
 mod term;
 mod ui_config;
 

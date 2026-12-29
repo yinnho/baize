@@ -30,6 +30,7 @@ aginx-qr = { path = "../qr", default-features = false }
 aginx-mail = { path = "../mail" }
 aginx-gzh = { path = "../gzh" }
 aginx-dy = { path = "../dy" }
+aginx-shop = { path = "../shop" }
 baize-common = { path = "../common" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Native audio (MP3/AAC/FLAC/WAV/OGG) + MP4 container demuxer (100% pure Rust)

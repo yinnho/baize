@@ -193,7 +193,22 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     dyPublishSubmit: function(id, mode){ return h.call("dy_publish_submit", { id: String(id || ""), mode: String(mode || "") }); },
     dyPublishCancel: function(id){ return h.call("dy_publish_cancel", { id: String(id || "") }); },
     dyAutoConfig: function(opts){ return h.call("dy_auto_config", opts || {}); },
-    dyAutoRun: function(force, dryRun){ return h.call("dy_auto_run", { force: force !== false, dry_run: !!dryRun }); }
+    dyAutoRun: function(force, dryRun){ return h.call("dy_auto_run", { force: force !== false, dry_run: !!dryRun }); },
+    shopOverview: function(){ return h.call("shop_overview", {}); },
+    shopQr: function(platform, force){ return h.call("shop_qr", { platform: String(platform || "jd"), force: !!force }); },
+    shopPoll: function(platform){ return h.call("shop_poll", { platform: String(platform || "jd") }); },
+    shopImport: function(platform, input){ return h.call("shop_import", { platform: String(platform || "jd"), input: String(input || "") }); },
+    shopLogout: function(platform){ return h.call("shop_logout", { platform: String(platform || "jd") }); },
+    shopSearch: function(platform, query, limit){ return h.call("shop_search", { platform: String(platform || "all"), query: String(query || ""), limit: Number(limit || 8) }); },
+    shopDetail: function(platform, skuOrUrl){ return h.call("shop_detail", { platform: String(platform || "jd"), sku_or_url: String(skuOrUrl || "") }); },
+    shopCart: function(platform){ return h.call("shop_cart", { platform: String(platform || "all") }); },
+    shopCartAdd: function(platform, skuOrUrl, qty){ return h.call("shop_cart_add", { platform: String(platform || "jd"), sku_or_url: String(skuOrUrl || ""), qty: Number(qty || 1) }); },
+    shopOrders: function(platform){ return h.call("shop_orders", { platform: String(platform || "all") }); },
+    shopBuyPrepare: function(opts){ return h.call("shop_buy_prepare", opts || {}); },
+    shopBuyExecute: function(draftId, cartOnly){ return h.call("shop_buy_execute", { draft_id: String(draftId || ""), cart_only: !!cartOnly }); },
+    shopBuyCancel: function(draftId){ return h.call("shop_buy_cancel", { draft_id: String(draftId || "") }); },
+    shopWatchAdd: function(opts){ return h.call("shop_watch_add", opts || {}); },
+    shopWatchRemove: function(id){ return h.call("shop_watch_remove", { id: String(id || "") }); }
   };
 })();"#;
 

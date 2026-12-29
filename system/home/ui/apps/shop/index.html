@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>购物</title>
+<style>
+:root{
+  --bg:#f4f6f9;--card:#ffffff;--card2:#eef2f7;--line:#dce3ec;
+  --ink:#0f172a;--dim:#64748b;--accent:#07c160;--jd:#e1251b;--tb:#ff5000;--blue:#0284c7;--warn:#b45309;
+}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
+html,body{height:100%;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans CJK SC",sans-serif;overflow:hidden;}
+body{display:flex;flex-direction:column;font-size:32px;line-height:1.45;}
+
+/* Header */
+.hdr{padding:20px 28px 16px;background:var(--card);border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:14px;flex-shrink:0;}
+.hdr-title{font-size:40px;font-weight:700;letter-spacing:0.5px;color:var(--ink);}
+.acc-pills{display:flex;gap:12px;flex-wrap:wrap;}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:8px 18px;border-radius:999px;font-size:24px;font-weight:600;background:#eef2f7;border:1px solid #cbd5e1;color:#475569;}
+.pill.on{color:#065f46;border-color:#10b981;background:#d1fae5;}
+.dot{width:12px;height:12px;border-radius:50%;background:#94a3b8;}
+.pill.on .dot{background:#10b981;}
+
+/* Main scroll body */
+.main{flex:1;overflow-y:auto;padding:22px 24px 36px;-webkit-overflow-scrolling:touch;}
+.pane{display:none;}
+.pane.active{display:block;}
+
+/* Search bar */
+.search-box{display:flex;gap:14px;margin-bottom:18px;}
+.inp{flex:1;min-width:0;height:86px;padding:0 24px;border-radius:20px;border:2px solid #cbd5e1;background:var(--card);color:var(--ink);font-size:32px;outline:none;}
+.inp:focus{border-color:var(--blue);}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;padding:0 28px;height:86px;border-radius:20px;border:none;font-size:30px;font-weight:600;color:#fff;background:#07c160;cursor:pointer;white-space:nowrap;}
+.btn.sm{height:68px;padding:0 24px;font-size:26px;border-radius:16px;}
+.btn.sec{background:#eef2f7;color:#1e293b;border:1px solid #cbd5e1;}
+.btn.jd{background:var(--jd);}
+.btn.tb{background:var(--tb);}
+.btn.blue{background:#0284c7;}
+.btn.danger{background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;}
+.btn:disabled{opacity:0.5;}
+
+.seg-row{display:flex;gap:12px;margin-bottom:18px;flex-wrap:wrap;}
+.seg{padding:12px 24px;border-radius:999px;background:var(--card);border:1px solid #cbd5e1;color:#475569;font-size:26px;font-weight:600;}
+.seg.on{background:#e0f2fe;border-color:#0284c7;color:#0369a1;}
+
+.chips{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:22px;}
+.chip{padding:10px 22px;border-radius:14px;background:#eef2f7;color:#334155;font-size:26px;border:1px solid #cbd5e1;}
+
+/* Cards */
+.sec-hdr{display:flex;align-items:center;justify-content:space-between;margin:10px 0 16px;}
+.sec-title{font-size:32px;font-weight:700;color:var(--ink);}
+.card{background:var(--card);border:1px solid var(--line);border-radius:24px;padding:24px;margin-bottom:18px;}
+.row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;}
+.badge{display:inline-block;padding:5px 14px;border-radius:10px;font-size:22px;font-weight:700;color:#fff;}
+.badge.jd{background:var(--jd);}
+.badge.tb{background:var(--tb);}
+.badge.self{background:#b91c1c;margin-left:8px;}
+.badge.ok{background:#059669;}
+.badge.wait{background:#d97706;}
+.badge.gray{background:#64748b;}
+.prod-title{font-size:31px;font-weight:600;color:var(--ink);margin:12px 0 10px;word-break:break-word;}
+.price{font-size:38px;font-weight:800;color:#e11d48;}
+.meta{font-size:25px;color:var(--dim);margin-top:6px;word-break:break-word;}
+.actions{display:flex;gap:12px;margin-top:18px;flex-wrap:wrap;}
+.empty{text-align:center;padding:56px 24px;color:var(--dim);font-size:28px;background:var(--card);border-radius:24px;border:1px dashed #cbd5e1;}
+.note-box{padding:18px 22px;border-radius:18px;background:#fef3c7;border:1px solid #f59e0b;color:#92400e;font-size:26px;font-weight:500;margin-bottom:18px;word-break:break-word;}
+
+/* QR block */
+.qr-wrap{margin-top:18px;padding:24px;border-radius:20px;background:#ffffff;border:1px solid #e2e8f0;color:#0f172a;text-align:center;}
+.qr-wrap img{width:360px;height:360px;object-fit:contain;display:block;margin:0 auto 14px;image-rendering:pixelated;}
+.qr-tip{font-size:26px;font-weight:600;color:#1e293b;}
+
+/* Modal */
+.modal-bg{position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(15,23,42,0.68);display:none;align-items:center;justify-content:center;padding:28px;z-index:50;}
+.modal-bg.open{display:flex;}
+.modal{width:100%;max-width:960px;background:var(--card);border:1px solid var(--line);border-radius:28px;padding:28px;max-height:88%;overflow-y:auto;}
+.modal-title{font-size:34px;font-weight:700;margin-bottom:14px;color:var(--ink);}
+.ta{width:100%;min-height:240px;padding:18px;border-radius:18px;border:2px solid #cbd5e1;background:var(--bg);color:var(--ink);font-size:26px;outline:none;resize:vertical;}
+.status-line{margin-top:14px;font-size:26px;color:#0369a1;font-weight:600;text-align:center;min-height:36px;}
+
+/* Bottom tab bar */
+.tabs{display:flex;background:var(--card);border-top:1px solid var(--line);padding:12px 12px 24px;flex-shrink:0;}
+.tab{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:10px 6px;border-radius:18px;color:var(--dim);font-size:24px;font-weight:600;position:relative;}
+.tab.on{color:#059669;background:rgba(7,193,96,0.14);}
+.tab svg{width:38px;height:38px;stroke:currentColor;fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round;}
+.tab-dot{position:absolute;top:6px;right:24%;min-width:30px;height:30px;padding:0 8px;border-radius:999px;background:#ef4444;color:#fff;font-size:20px;line-height:30px;text-align:center;display:none;}
+.tab-dot.show{display:block;}
+</style>
+</head>
+<body>
+
+<div class="hdr">
+  <div class="hdr-title">购物助手</div>
+  <div class="acc-pills" id="hdr-pills">
+    <span class="pill" id="pill-jd"><span class="dot"></span>京东 未登录</span>
+    <span class="pill" id="pill-tb"><span class="dot"></span>淘宝 未登录</span>
+  </div>
+</div>
+
+<div class="main">
+  <!-- TAB 1: SEARCH -->
+  <div class="pane active" id="pane-search">
+    <div class="search-box">
+      <input class="inp" id="search-q" type="text" placeholder="搜商品，例如：心相印抽纸 / 矿泉水">
+      <button class="btn" id="btn-search">搜索</button>
+    </div>
+    <div class="seg-row" id="plat-segs">
+      <button class="seg on" data-p="all">全部平台</button>
+      <button class="seg" data-p="jd">京东</button>
+      <button class="seg" data-p="taobao">淘宝/天猫</button>
+    </div>
+    <div class="chips" id="quick-chips">
+      <button class="chip" data-q="心相印抽纸">心相印抽纸</button>
+      <button class="chip" data-q="农夫山泉矿泉水">农夫山泉</button>
+      <button class="chip" data-q="Type-C 快充线">快充线</button>
+      <button class="chip" data-q="蓝月亮洗衣液">洗衣液</button>
+    </div>
+    <div id="search-notes"></div>
+    <div id="search-list">
+      <div class="empty">先在「账户」页扫码或导入京东 / 淘宝账号，即可直接搜商品、比价、加购物车与下单生成支付码。</div>
+    </div>
+  </div>
+
+  <!-- TAB 2: BUY DRAFTS & CART -->
+  <div class="pane" id="pane-buy">
+    <div class="sec-hdr">
+      <div class="sec-title">待确认 / 待付款购物单</div>
+      <button class="btn sm sec" id="btn-refresh-buy">刷新</button>
+    </div>
+    <div id="drafts-list"></div>
+
+    <div class="sec-hdr" style="margin-top:26px;">
+      <div class="sec-title">购物车</div>
+      <button class="btn sm blue" id="btn-sync-cart">同步购物车</button>
+    </div>
+    <div id="cart-notes"></div>
+    <div id="cart-list"></div>
+  </div>
+
+  <!-- TAB 3: ORDERS & WATCHLIST -->
+  <div class="pane" id="pane-orders">
+    <div class="sec-hdr">
+      <div class="sec-title">近期订单与物流</div>
+      <button class="btn sm blue" id="btn-sync-orders">同步订单</button>
+    </div>
+    <div id="orders-notes"></div>
+    <div id="orders-list"></div>
+
+    <div class="sec-hdr" style="margin-top:26px;">
+      <div class="sec-title">降价监控</div>
+    </div>
+    <div id="watch-list"></div>
+  </div>
+
+  <!-- TAB 4: ACCOUNTS -->
+  <div class="pane" id="pane-accounts">
+    <div class="note-box">登录凭证仅保存在本机谛听持久账户库，绝不上传云端；白泽帮您选品后须经您点击「确认下单」并由您扫码付款。</div>
+    <div id="accounts-list"></div>
+  </div>
+</div>
+
+<!-- QR LOGIN MODAL -->
+<div class="modal-bg" id="qr-modal">
+  <div class="modal">
+    <div class="modal-title" id="qr-modal-title">扫码登录</div>
+    <div class="qr-wrap" id="qr-box">
+      <div style="padding:40px 0;font-size:28px;color:#475569;">正在获取原站登录二维码…</div>
+    </div>
+    <div class="status-line" id="qr-status">等待扫码…</div>
+    <div class="actions" style="justify-content:center;">
+      <button class="btn sm blue" id="btn-qr-refresh">刷新二维码</button>
+      <button class="btn sm sec" id="btn-qr-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- COOKIE / CURL IMPORT MODAL -->
+<div class="modal-bg" id="imp-modal">
+  <div class="modal">
+    <div class="modal-title" id="imp-modal-title">导入浏览器登录态</div>
+    <div class="meta" style="margin-bottom:14px;">支持粘贴电脑 Chrome/Safari 开发者工具「Copy as cURL」、原始 Cookie 字符串或 Cookie-Editor JSON。</div>
+    <textarea class="ta" id="imp-input" placeholder="粘贴 Cookie 或 curl 命令…"></textarea>
+    <div class="status-line" id="imp-status"></div>
+    <div class="actions" style="justify-content:flex-end;">
+      <button class="btn sm sec" id="btn-imp-cancel">取消</button>
+      <button class="btn sm" id="btn-imp-submit">导入并验证</button>
+    </div>
+  </div>
+</div>
+
+<div class="tabs">
+  <div class="tab on" data-tab="search">
+    <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.5" y2="16.5"/></svg>
+    <span>搜商品</span>
+  </div>
+  <div class="tab" data-tab="buy">
+    <svg viewBox="0 0 24 24"><circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/><path d="M3 4h2l2.4 11.2a2 2 0 0 0 2 1.6h8.8a2 2 0 0 0 2-1.5L21 8H6"/></svg>
+    <span>待购</span>
+    <span class="tab-dot" id="buy-badge">0</span>
+  </div>
+  <div class="tab" data-tab="orders">
+    <svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><line x1="8" y1="8" x2="16" y2="8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="18" x2="13" y2="18"/></svg>
+    <span>订单</span>
+  </div>
+  <div class="tab" data-tab="accounts">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.6-4 5-6 8-6s6.4 2 8 6"/></svg>
+    <span>账户</span>
+  </div>
+</div>
+
+<script>
+(function(){
+  var B = window.baize || {};
+  var state = { overview: null, platform: "all", searchItems: [], qrPlatform: null, qrTimer: null, impPlatform: null };
+
+  function esc(s){
+    return String(s == null ? "" : s)
+      .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  }
+
+  function toast(msg){
+    if (B.toast) B.toast(msg);
+  }
+
+  function switchTab(name){
+    var tabs = document.querySelectorAll(".tab");
+    for (var i = 0; i < tabs.length; i++){
+      tabs[i].classList.toggle("on", tabs[i].getAttribute("data-tab") === name);
+    }
+    var panes = document.querySelectorAll(".pane");
+    for (var j = 0; j < panes.length; j++){
+      panes[j].classList.toggle("active", panes[j].id === "pane-" + name);
+    }
+  }
+
+  function platBadge(p, selfOp){
+    var isJd = p === "jd";
+    var html = '<span class="badge ' + (isJd ? 'jd' : 'tb') + '">' + (isJd ? '京东' : '淘宝/天猫') + '</span>';
+    if (selfOp) html += '<span class="badge self">' + (isJd ? '自营' : '天猫') + '</span>';
+    return html;
+  }
+
+  function statusBadge(st){
+    if (st === "linked") return '<span class="badge ok">已登录</span>';
+    if (st === "qr_pending") return '<span class="badge wait">待扫码</span>';
+    if (st === "expired") return '<span class="badge wait">已过期</span>';
+    return '<span class="badge gray">未绑定</span>';
+  }
+
+  function draftStatusBadge(st){
+    if (st === "pending_confirm") return '<span class="badge wait">待主人确认</span>';
+    if (st === "awaiting_pay") return '<span class="badge jd">待扫码付款</span>';
+    if (st === "cart_added") return '<span class="badge ok">已加购物车</span>';
+    if (st === "paid") return '<span class="badge ok">已支付</span>';
+    if (st === "cancelled") return '<span class="badge gray">已取消</span>';
+    return '<span class="badge gray">' + esc(st) + '</span>';
+  }
+
+  function renderOverview(){
+    var ov = state.overview;
+    if (!ov) return;
+    var accs = ov.accounts || [];
+    for (var i = 0; i < accs.length; i++){
+      var a = accs[i];
+      var pill = document.getElementById(a.platform === "jd" ? "pill-jd" : "pill-tb");
+      if (pill){
+        var linked = a.status === "linked";
+        pill.className = "pill" + (linked ? " on" : "");
+        pill.innerHTML = '<span class="dot"></span>' + (a.platform === "jd" ? "京东 " : "淘宝 ") + (linked ? (esc(a.nickname || "已登录")) : "未登录");
+      }
+    }
+
+    var badge = document.getElementById("buy-badge");
+    var pending = ov.pending_drafts || 0;
+    badge.textContent = String(pending);
+    badge.className = "tab-dot" + (pending > 0 ? " show" : "");
+
+    renderDrafts(ov.drafts || []);
+    renderCart(ov.cart || []);
+    renderOrders(ov.orders || []);
+    renderWatch(ov.watchlist || []);
+    renderAccounts(accs);
+  }
+
+  function renderDrafts(list){
+    var el = document.getElementById("drafts-list");
+    if (!list.length){
+      el.innerHTML = '<div class="empty">暂无待购单。你可以在「搜商品」点击「下单」，或直接对白泽说「帮我在京东买两提抽纸」。</div>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < list.length; i++){
+      var d = list[i];
+      html += '<div class="card">';
+      html += '<div class="row"><div>' + platBadge(d.platform, false) + '</div><div>' + draftStatusBadge(d.status) + '</div></div>';
+      html += '<div class="prod-title">' + esc(d.title) + '</div>';
+      html += '<div class="row"><div class="price">' + esc(d.estimated_total || d.unit_price || "以结算为准") + '</div><div class="meta">数量 × ' + esc(d.qty) + (d.spec ? (' · ' + esc(d.spec)) : '') + '</div></div>';
+      if (d.reason) html += '<div class="meta">说明：' + esc(d.reason) + '</div>';
+      if (d.checkout_note) html += '<div class="meta" style="color:#93c5fd;">' + esc(d.checkout_note) + '</div>';
+      if (d.pay_qr_data_url){
+        html += '<div class="qr-wrap"><img src="' + esc(d.pay_qr_data_url) + '" alt="支付二维码"><div class="qr-tip">请用微信 / 京东 App 扫一扫完成支付' + (d.order_id ? ('（订单号 ' + esc(d.order_id) + '）') : '') + '</div></div>';
+      }
+      if (d.status === "pending_confirm"){
+        html += '<div class="actions">';
+        html += '<button class="btn sm" data-exec="' + esc(d.id) + '">' + (d.platform === "jd" ? "确认下单出支付码" : "确认加入购物车") + '</button>';
+        if (d.platform === "jd") html += '<button class="btn sm blue" data-cartonly="' + esc(d.id) + '">仅加购物车</button>';
+        html += '<button class="btn sm danger" data-cancel="' + esc(d.id) + '">取消</button>';
+        html += '</div>';
+      } else if (d.status !== "cancelled" && d.status !== "paid"){
+        html += '<div class="actions"><button class="btn sm sec" data-cancel="' + esc(d.id) + '">关闭此单</button></div>';
+      }
+      html += '</div>';
+    }
+    el.innerHTML = html;
+  }
+
+  function renderCart(list){
+    var el = document.getElementById("cart-list");
+    if (!list.length){
+      el.innerHTML = '<div class="empty">购物车为空或尚未同步，点击右上角「同步购物车」拉取最新商品。</div>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < list.length; i++){
+      var c = list[i];
+      html += '<div class="card">';
+      html += '<div class="row">' + platBadge(c.platform, false) + '<span class="meta">× ' + esc(c.qty) + '</span></div>';
+      html += '<div class="prod-title">' + esc(c.title) + '</div>';
+      html += '<div class="row"><span class="price">' + (c.price ? ('¥' + esc(c.price)) : '') + '</span><span class="meta">' + esc(c.spec || '') + '</span></div>';
+      html += '</div>';
+    }
+    el.innerHTML = html;
+  }
+
+  function renderOrders(list){
+    var el = document.getElementById("orders-list");
+    if (!list.length){
+      el.innerHTML = '<div class="empty">暂无缓存订单，点击右上角「同步订单」拉取京东与淘宝/天猫近期订单。</div>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < list.length; i++){
+      var o = list[i];
+      html += '<div class="card">';
+      html += '<div class="row"><div>' + platBadge(o.platform, false) + '</div><span class="badge ok">' + esc(o.status || '进行中') + '</span></div>';
+      html += '<div class="prod-title">' + esc(o.title) + '</div>';
+      html += '<div class="row"><span class="price">' + esc(o.total_price || '') + '</span><span class="meta">单号 ' + esc(o.order_id) + '</span></div>';
+      if (o.created_at) html += '<div class="meta">' + esc(o.created_at) + '</div>';
+      html += '</div>';
+    }
+    el.innerHTML = html;
+  }
+
+  function renderWatch(list){
+    var el = document.getElementById("watch-list");
+    if (!list.length){
+      el.innerHTML = '<div class="empty">暂无降价监控，搜到商品后点「盯价」或对白泽说「降到 XX 元提醒我」。</div>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < list.length; i++){
+      var w = list[i];
+      html += '<div class="card"><div class="row"><div>' + platBadge(w.platform, false) + '</div><button class="btn sm danger" data-unwatch="' + esc(w.id) + '">移除</button></div>';
+      html += '<div class="prod-title">' + esc(w.title) + '</div>';
+      html += '<div class="meta">目标价 <strong style="color:#34d399;">¥' + esc(w.target_price) + '</strong>' + (w.current_price ? (' · 当前 ¥' + esc(w.current_price)) : '') + '</div></div>';
+    }
+    el.innerHTML = html;
+  }
+
+  function renderAccounts(list){
+    var el = document.getElementById("accounts-list");
+    var html = "";
+    for (var i = 0; i < list.length; i++){
+      var a = list[i];
+      var isJd = a.platform === "jd";
+      html += '<div class="card">';
+      html += '<div class="row"><div>' + platBadge(a.platform, false) + ' <strong style="margin-left:10px;font-size:34px;">' + esc(a.label) + '</strong></div><div>' + statusBadge(a.status) + '</div></div>';
+      html += '<div class="meta" style="margin-top:12px;">' + (a.status === "linked" ? ('账号：' + esc(a.nickname || "已连接") + ' · 持久凭证 ' + esc(a.cookie_count) + ' 项') : (isJd ? '推荐：支持京东 App 扫码直接登录，可完整走通搜商品、加购与下单出支付码。' : '支持淘宝 App 扫码或导入浏览器 Cookie（淘宝/天猫账号通用）。')) + '</div>';
+      html += '<div class="actions">';
+      html += '<button class="btn sm ' + (isJd ? 'jd' : 'tb') + '" data-qr="' + esc(a.platform) + '">扫码登录</button>';
+      html += '<button class="btn sm blue" data-imp="' + esc(a.platform) + '">导入 Cookie / cURL</button>';
+      if (a.status === "linked"){
+        html += '<button class="btn sm danger" data-logout="' + esc(a.platform) + '">退出</button>';
+      }
+      html += '</div></div>';
+    }
+    el.innerHTML = html;
+  }
+
+  function renderSearchResults(items, notes){
+    var nb = document.getElementById("search-notes");
+    nb.innerHTML = (notes && notes.length) ? notes.map(function(n){ return '<div class="note-box">' + esc(n) + '</div>'; }).join("") : "";
+    var el = document.getElementById("search-list");
+    if (!items || !items.length){
+      el.innerHTML = '<div class="empty">未找到商品结果，请检查关键词或先登录对应购物平台账号。</div>';
+      return;
+    }
+    state.searchItems = items;
+    var html = "";
+    for (var i = 0; i < items.length; i++){
+      var it = items[i];
+      html += '<div class="card">';
+      html += '<div class="row"><div>' + platBadge(it.platform, it.self_operated) + '</div><div class="meta">' + esc(it.comments || '') + '</div></div>';
+      html += '<div class="prod-title">' + esc(it.title) + '</div>';
+      html += '<div class="row"><div class="price">¥' + esc(it.price) + '</div><div class="meta">' + esc(it.shop_name || '') + '</div></div>';
+      html += '<div class="actions">';
+      html += '<button class="btn sm" data-buy-idx="' + i + '">下单</button>';
+      html += '<button class="btn sm blue" data-addcart-idx="' + i + '">加购物车</button>';
+      html += '<button class="btn sm sec" data-watch-idx="' + i + '">盯降价</button>';
+      html += '</div></div>';
+    }
+    el.innerHTML = html;
+  }
+
+  function loadOverview(){
+    if (!B.shopOverview) return Promise.resolve();
+    return B.shopOverview().then(function(ov){
+      state.overview = ov;
+      renderOverview();
+    }).catch(function(e){ toast("加载状态失败：" + e); });
+  }
+
+  function doSearch(){
+    var q = (document.getElementById("search-q").value || "").trim();
+    if (!q){ toast("请输入搜索关键词"); return; }
+    var btn = document.getElementById("btn-search");
+    btn.disabled = true; btn.textContent = "搜索中…";
+    document.getElementById("search-list").innerHTML = '<div class="empty">正在通过本机谛听检索在售商品…</div>';
+    B.shopSearch(state.platform, q, 8).then(function(res){
+      renderSearchResults(res.items || [], res.notes || []);
+    }).catch(function(e){
+      document.getElementById("search-list").innerHTML = '<div class="empty">搜索失败：' + esc(e) + '</div>';
+    }).finally(function(){
+      btn.disabled = false; btn.textContent = "搜索";
+    });
+  }
+
+  function stopQrPoll(){
+    if (state.qrTimer){ clearInterval(state.qrTimer); state.qrTimer = null; }
+  }
+
+  function openQrModal(platform, force){
+    stopQrPoll();
+    state.qrPlatform = platform;
+    document.getElementById("qr-modal-title").textContent = (platform === "jd" ? "京东" : "淘宝/天猫") + "扫码登录";
+    document.getElementById("qr-box").innerHTML = '<div style="padding:40px 0;font-size:28px;color:#475569;">正在加载登录二维码…</div>';
+    document.getElementById("qr-status").textContent = "连接原站登录页…";
+    document.getElementById("qr-modal").classList.add("open");
+    B.shopQr(platform, !!force).then(function(res){
+      document.getElementById("qr-box").innerHTML = '<img src="' + esc(res.qr_data_url) + '" alt="登录二维码"><div class="qr-tip">' + esc(res.hint || "请扫码确认") + '</div>';
+      document.getElementById("qr-status").textContent = "等待扫码确认…";
+      state.qrTimer = setInterval(function(){
+        B.shopPoll(platform).then(function(pr){
+          document.getElementById("qr-status").textContent = pr.message || "等待扫码…";
+          if (pr.logged_in){
+            stopQrPoll();
+            document.getElementById("qr-modal").classList.remove("open");
+            toast(pr.message || "登录成功");
+            loadOverview();
+          } else if (pr.status === "expired"){
+            stopQrPoll();
+          }
+        }).catch(function(){});
+      }, 2200);
+    }).catch(function(e){
+      document.getElementById("qr-box").innerHTML = '<div style="padding:36px 0;font-size:26px;color:#dc2626;">获取二维码失败：' + esc(e) + '</div>';
+      document.getElementById("qr-status").textContent = "可点刷新重试或改用「导入 Cookie」";
+    });
+  }
+
+  function openImpModal(platform){
+    state.impPlatform = platform;
+    document.getElementById("imp-modal-title").textContent = "导入" + (platform === "jd" ? "京东" : "淘宝/天猫") + "登录态";
+    document.getElementById("imp-input").value = "";
+    document.getElementById("imp-status").textContent = "";
+    document.getElementById("imp-modal").classList.add("open");
+  }
+
+  // Event bindings
+  var tabEls = document.querySelectorAll(".tab");
+  for (var i = 0; i < tabEls.length; i++){
+    tabEls[i].addEventListener("click", function(){
+      switchTab(this.getAttribute("data-tab"));
+    });
+  }
+  document.getElementById("btn-search").addEventListener("click", doSearch);
+  document.getElementById("search-q").addEventListener("keydown", function(e){
+    if (e.key === "Enter") doSearch();
+  });
+  document.getElementById("plat-segs").addEventListener("click", function(e){
+    var b = e.target.closest(".seg");
+    if (!b) return;
+    state.platform = b.getAttribute("data-p") || "all";
+    var all = document.querySelectorAll("#plat-segs .seg");
+    for (var k = 0; k < all.length; k++) all[k].classList.toggle("on", all[k] === b);
+  });
+  document.getElementById("quick-chips").addEventListener("click", function(e){
+    var c = e.target.closest(".chip");
+    if (!c) return;
+    document.getElementById("search-q").value = c.getAttribute("data-q") || "";
+    doSearch();
+  });
+
+  document.getElementById("btn-refresh-buy").addEventListener("click", loadOverview);
+  document.getElementById("btn-sync-cart").addEventListener("click", function(){
+    var btn = this; btn.disabled = true; btn.textContent = "同步中…";
+    B.shopCart("all").then(function(r){
+      document.getElementById("cart-notes").innerHTML = (r.notes || []).map(function(n){ return '<div class="note-box">' + esc(n) + '</div>'; }).join("");
+      loadOverview();
+      toast("购物车已更新（" + (r.count || 0) + " 件）");
+    }).catch(function(e){ toast("同步失败：" + e); }).finally(function(){ btn.disabled = false; btn.textContent = "同步购物车"; });
+  });
+  document.getElementById("btn-sync-orders").addEventListener("click", function(){
+    var btn = this; btn.disabled = true; btn.textContent = "同步中…";
+    B.shopOrders("all").then(function(r){
+      document.getElementById("orders-notes").innerHTML = (r.notes || []).map(function(n){ return '<div class="note-box">' + esc(n) + '</div>'; }).join("");
+      loadOverview();
+      toast("订单已更新（" + (r.count || 0) + " 条）");
+    }).catch(function(e){ toast("同步失败：" + e); }).finally(function(){ btn.disabled = false; btn.textContent = "同步订单"; });
+  });
+
+  document.getElementById("btn-qr-refresh").addEventListener("click", function(){
+    if (state.qrPlatform) openQrModal(state.qrPlatform, true);
+  });
+  document.getElementById("btn-qr-close").addEventListener("click", function(){
+    stopQrPoll();
+    document.getElementById("qr-modal").classList.remove("open");
+  });
+  document.getElementById("btn-imp-cancel").addEventListener("click", function(){
+    document.getElementById("imp-modal").classList.remove("open");
+  });
+  document.getElementById("btn-imp-submit").addEventListener("click", function(){
+    var txt = (document.getElementById("imp-input").value || "").trim();
+    if (!txt){ document.getElementById("imp-status").textContent = "请先粘贴 Cookie 或 cURL"; return; }
+    var btn = this; btn.disabled = true;
+    document.getElementById("imp-status").textContent = "正在导入并验证登录态…";
+    B.shopImport(state.impPlatform, txt).then(function(r){
+      document.getElementById("imp-modal").classList.remove("open");
+      toast(r.message || "导入成功");
+      loadOverview();
+    }).catch(function(e){
+      document.getElementById("imp-status").textContent = String(e);
+    }).finally(function(){ btn.disabled = false; });
+  });
+
+  // Delegated clicks for search/drafts/watch/accounts
+  document.querySelector(".main").addEventListener("click", function(e){
+    var el = e.target.closest("button");
+    if (!el) return;
+    if (el.hasAttribute("data-qr")){
+      openQrModal(el.getAttribute("data-qr"), true);
+    } else if (el.hasAttribute("data-imp")){
+      openImpModal(el.getAttribute("data-imp"));
+    } else if (el.hasAttribute("data-logout")){
+      var p = el.getAttribute("data-logout");
+      el.disabled = true;
+      B.shopLogout(p).then(function(r){ toast(r.message || "已退出"); loadOverview(); }).catch(function(err){ toast("退出失败：" + err); el.disabled = false; });
+    } else if (el.hasAttribute("data-buy-idx")){
+      var it = state.searchItems[Number(el.getAttribute("data-buy-idx"))];
+      if (!it) return;
+      B.shopBuyPrepare({ platform: it.platform, sku: it.sku_id, title: it.title, qty: 1, price: it.price, reason: "从搜商品页发起购买" })
+        .then(function(){ toast("已生成待确认购物单"); switchTab("buy"); loadOverview(); })
+        .catch(function(err){ toast("创建失败：" + err); });
+    } else if (el.hasAttribute("data-addcart-idx")){
+      var it2 = state.searchItems[Number(el.getAttribute("data-addcart-idx"))];
+      if (!it2) return;
+      el.disabled = true; el.textContent = "加购中…";
+      B.shopCartAdd(it2.platform, it2.sku_id, 1).then(function(r){
+        toast(r.message || "已加入购物车");
+      }).catch(function(err){ toast("加购失败：" + err); }).finally(function(){ el.disabled = false; el.textContent = "加购物车"; });
+    } else if (el.hasAttribute("data-watch-idx")){
+      var it3 = state.searchItems[Number(el.getAttribute("data-watch-idx"))];
+      if (!it3) return;
+      var cur = parseFloat(it3.price) || 0;
+      var target = cur > 0 ? (cur * 0.9).toFixed(2) : "0";
+      B.shopWatchAdd({ platform: it3.platform, sku: it3.sku_id, title: it3.title, target_price: target, current_price: it3.price })
+        .then(function(){ toast("已加入降价监控（目标 ¥" + target + "）"); loadOverview(); })
+        .catch(function(err){ toast("添加失败：" + err); });
+    } else if (el.hasAttribute("data-exec") || el.hasAttribute("data-cartonly")){
+      var cartOnly = el.hasAttribute("data-cartonly");
+      var id = el.getAttribute(cartOnly ? "data-cartonly" : "data-exec");
+      el.disabled = true; el.textContent = cartOnly ? "加购中…" : "下单中…";
+      B.shopBuyExecute(id, cartOnly).then(function(d){
+        toast(d.checkout_note || "已完成");
+        loadOverview();
+      }).catch(function(err){ toast("执行失败：" + err); el.disabled = false; });
+    } else if (el.hasAttribute("data-cancel")){
+      var cid = el.getAttribute("data-cancel");
+      B.shopBuyCancel(cid).then(function(){ toast("已取消"); loadOverview(); }).catch(function(err){ toast("取消失败：" + err); });
+    } else if (el.hasAttribute("data-unwatch")){
+      var wid = el.getAttribute("data-unwatch");
+      B.shopWatchRemove(wid).then(function(){ toast("已移除监控"); loadOverview(); }).catch(function(err){ toast("移除失败：" + err); });
+    }
+  });
+
+  loadOverview();
+})();
+</script>
+</body>
+</html>

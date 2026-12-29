@@ -107,6 +107,9 @@ impl DitingHost {
         if m.starts_with("dy_") {
             return self.rpc_dy(call, home_dir);
         }
+        if m.starts_with("shop_") {
+            return self.rpc_shop(call, home_dir);
+        }
         if m == "flow_snapshot" || m.starts_with("research_") {
             return self.rpc_flow(call, home_dir);
         }
@@ -1522,6 +1525,138 @@ impl DitingHost {
                 self.spawn_async_reply(&call, move || {
                     crate::dy_host::dy_auto_run(&home, force, dry_run)
                 });
+            }
+            _ => {}
+        }
+        NOOP
+    }
+
+    /// Jailed host RPCs for the built-in 购物助手 (`app-shop`) mini-app.
+    fn rpc_shop(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        if call.session != "app-shop" {
+            let _ = self.send_host_reply(
+                &call.session,
+                &call.id,
+                false,
+                json!("PermissionDenied: shop_* RPCs are restricted to the built-in 购物 app"),
+            );
+            return NOOP;
+        }
+        let home = home_dir.to_path_buf();
+        let pstr = |k: &str, def: &str| -> String {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or(def)
+                .to_string()
+        };
+        match call.method.as_str() {
+            "shop_overview" => {
+                self.spawn_async_reply(&call, move || Ok(crate::shop_host::shop_overview(&home)));
+            }
+            "shop_qr" => {
+                let platform = pstr("platform", "jd");
+                let force = call.params.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.spawn_async_reply(&call, move || {
+                    crate::shop_host::shop_qr(&home, &platform, force)
+                });
+            }
+            "shop_poll" => {
+                let platform = pstr("platform", "jd");
+                self.spawn_async_reply(&call, move || crate::shop_host::shop_poll(&home, &platform));
+            }
+            "shop_import" => {
+                let platform = pstr("platform", "jd");
+                let input = pstr("input", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::shop_host::shop_import(&home, &platform, &input)
+                });
+            }
+            "shop_logout" => {
+                let platform = pstr("platform", "jd");
+                self.spawn_async_reply(&call, move || {
+                    crate::shop_host::shop_logout(&home, &platform)
+                });
+            }
+            "shop_search" => {
+                let platform = pstr("platform", "all");
+                let query = pstr("query", "");
+                let limit = call
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(8) as usize;
+                self.spawn_async_reply(&call, move || {
+                    crate::shop_host::shop_search(&home, &platform, &query, limit)
+                });
+            }
+            "shop_detail" => {
+                let platform = pstr("platform", "jd");
+                let sku = pstr("sku_or_url", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::shop_host::shop_detail(&home, &platform, &sku)
+                });
+            }
+            "shop_cart" => {
+                let platform = pstr("platform", "all");
+                self.spawn_async_reply(&call, move || crate::shop_host::shop_cart(&home, &platform));
+            }
+            "shop_cart_add" => {
+                let platform = pstr("platform", "jd");
+                let sku = pstr("sku_or_url", "");
+                let qty = call.params.get("qty").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                self.spawn_async_reply(&call, move || {
+                    crate::shop_host::shop_cart_add(&home, &platform, &sku, qty)
+                });
+            }
+            "shop_orders" => {
+                let platform = pstr("platform", "all");
+                self.spawn_async_reply(&call, move || {
+                    crate::shop_host::shop_orders(&home, &platform)
+                });
+            }
+            "shop_buy_prepare" => {
+                let platform = pstr("platform", "jd");
+                let sku = pstr("sku", "");
+                let title = pstr("title", "");
+                let spec = pstr("spec", "");
+                let qty = call.params.get("qty").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                let price = pstr("price", "");
+                let reason = pstr("reason", "");
+                let res = crate::shop_host::shop_buy_prepare(
+                    &home, &platform, &sku, &title, &spec, qty, &price, &reason,
+                );
+                self.reply_result(&call, res);
+            }
+            "shop_buy_execute" => {
+                let id = pstr("draft_id", "");
+                let cart_only = call
+                    .params
+                    .get("cart_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.spawn_async_reply(&call, move || {
+                    crate::shop_host::shop_buy_execute(&home, &id, cart_only)
+                });
+            }
+            "shop_buy_cancel" => {
+                let id = pstr("draft_id", "");
+                let res = crate::shop_host::shop_buy_cancel(&home, &id);
+                self.reply_result(&call, res);
+            }
+            "shop_watch_add" => {
+                let platform = pstr("platform", "jd");
+                let sku = pstr("sku", "");
+                let title = pstr("title", "");
+                let tp = pstr("target_price", "");
+                let cp = pstr("current_price", "");
+                let res = crate::shop_host::shop_watch_add(&home, &platform, &sku, &title, &tp, &cp);
+                self.reply_result(&call, res);
+            }
+            "shop_watch_remove" => {
+                let id = pstr("id", "");
+                let res = crate::shop_host::shop_watch_remove(&home, &id);
+                self.reply_result(&call, res);
             }
             _ => {}
         }

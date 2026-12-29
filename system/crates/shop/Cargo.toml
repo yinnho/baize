@@ -1,0 +1,16 @@
+[package]
+name = "aginx-shop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Shopping Assistant engine for baize (JD + Taobao/Tmall): on-device diting QR/cookie account binding, cross-platform search, cart/orders sync, price watch, and owner-confirmed checkout-to-pay-QR"
+
+[[bin]]
+name = "aginx-shop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

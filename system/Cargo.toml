@@ -30,6 +30,7 @@ members = [
     "crates/mail",
     "crates/gzh",
     "crates/dy",
+    "crates/shop",
 ]
 # 默认检查/测试排除 Linux 专属监督守护（crates/svc），保留在 members 中可按需 `-p aginx-svc` 单独构建。
 default-members = [
@@ -59,6 +60,7 @@ default-members = [
     "crates/mail",
     "crates/gzh",
     "crates/dy",
+    "crates/shop",
 ]
 
 [workspace.package]
