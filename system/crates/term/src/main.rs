@@ -565,7 +565,8 @@ fn main() {
         } else {
             None
         };
-        let ino_idx = if ino_wd >= 0 && matches!(mode, Mode::Eye | Mode::Desktop) {
+        let ino_idx =
+            if ino_wd >= 0 && matches!(mode, Mode::Eye | Mode::Desktop | Mode::VideoPlayer(_)) {
             let idx = nfds;
             fds[nfds].fd = ino_fd;
             nfds += 1;
@@ -1651,7 +1652,11 @@ fn main() {
                 blanked = false;
                 d.dpms(true);
             }
-            diting.show_toast(format!("音量 {vol}%"));
+            media_audio::bg_audio_set_volume(vol);
+            match &mut mode {
+                Mode::VideoPlayer(vid) => vid.set_volume(vol),
+                _ => diting.show_toast(format!("音量 {vol}%")),
+            }
             redraw = true;
         }
         if matches!(mode, Mode::Desktop) {

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,6 +37,7 @@ pub struct AudioPlayer {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     muted_flag: Arc<AtomicBool>,
+    volume_pct: Arc<AtomicU8>,
     shared: Arc<Mutex<AudioShared>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -46,6 +47,7 @@ impl AudioPlayer {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let paused_flag = Arc::new(AtomicBool::new(false));
         let muted_flag = Arc::new(AtomicBool::new(false));
+        let volume_pct = Arc::new(AtomicU8::new(resolve_media_vol(vol_pct)));
         let shared = Arc::new(Mutex::new(AudioShared {
             playing: true,
             paused: false,
@@ -59,12 +61,13 @@ impl AudioPlayer {
         let stop_c = Arc::clone(&stop_flag);
         let pause_c = Arc::clone(&paused_flag);
         let mute_c = Arc::clone(&muted_flag);
+        let vol_c = Arc::clone(&volume_pct);
         let shared_c = Arc::clone(&shared);
 
         let handle = std::thread::Builder::new()
             .name("baize-audio".into())
             .spawn(move || {
-                run_audio_thread(&p_owned, vol_pct, &stop_c, &pause_c, &mute_c, &shared_c);
+                run_audio_thread(&p_owned, &vol_c, &stop_c, &pause_c, &mute_c, &shared_c);
             })
             .ok();
 
@@ -72,6 +75,7 @@ impl AudioPlayer {
             stop_flag,
             paused_flag,
             muted_flag,
+            volume_pct,
             shared,
             handle,
         }
@@ -90,6 +94,15 @@ impl AudioPlayer {
 
     pub fn is_muted(&self) -> bool {
         self.muted_flag.load(Ordering::Relaxed)
+    }
+
+    /// Dynamically adjust live playback volume (`0..=72`) with smooth de-pop gain slewing
+    /// and zero ALSA restart. Unmutes automatically when raising/stepping volume.
+    pub fn set_volume(&self, vol: u8) {
+        self.volume_pct.store(vol.min(72), Ordering::Relaxed);
+        if vol > 0 {
+            self.muted_flag.store(false, Ordering::Relaxed);
+        }
     }
 
     pub fn status_json(&self) -> serde_json::Value {
@@ -119,6 +132,17 @@ impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Perceptual quadratic gain curve mapping safe hardware volume (`0..=72`) to PCM scale
+/// (`0.0..=0.72`). Keeps peak safely below speaker amp distortion while making each ±6 key
+/// press an unmistakable ~2.5 dB loudness step down to whisper-quiet night listening.
+pub(crate) fn vol_pct_to_gain(vol: u8) -> f32 {
+    if vol == 0 {
+        return 0.0;
+    }
+    let norm = (vol.min(72) as f32) / 72.0;
+    0.72 * norm * norm
 }
 
 /// Resolve playback volume (respects `/var/lib/aginx/voice/vol` when set; defaults to 56 to
@@ -197,6 +221,7 @@ impl PcmStreamAdapter {
         ch: usize,
         in_rate: u32,
         muted: bool,
+        target_scale: f32,
         out: &mut Vec<u8>,
     ) -> usize {
         let ch = ch.max(1);
@@ -205,7 +230,11 @@ impl PcmStreamAdapter {
         if in_frames == 0 {
             return 0;
         }
-        let target_gain = if muted { 0.0 } else { 1.0 };
+        let target_gain = if muted {
+            0.0
+        } else {
+            target_scale.clamp(0.0, 1.0)
+        };
         let r_off = if ch >= 2 { 1 } else { 0 };
         let sample_lr = |idx: usize| -> (f32, f32) {
             let base = idx * ch;
@@ -264,10 +293,11 @@ impl PcmStreamAdapter {
     }
 }
 
-/// Probe and stream decoded PCM to `/bin/snd-play <dev> - 48000 2 <vol>`.
+/// Probe and stream decoded PCM to `/bin/snd-play <dev> - 48000 2 100` (unity passthrough;
+/// dynamic perceptual volume & de-pop slewing happen live inside `PcmStreamAdapter`).
 fn run_audio_thread(
     path: &Path,
-    vol_pct: u8,
+    volume_pct: &AtomicU8,
     stop_flag: &AtomicBool,
     paused_flag: &AtomicBool,
     muted_flag: &AtomicBool,
@@ -344,9 +374,8 @@ fn run_audio_thread(
     } else {
         (String::new(), 48_000, 2, false, false)
     };
-    let safe_vol = resolve_media_vol(vol_pct);
-
-    // Spawn `/bin/snd-play` with EBUSY teardown retry (matches `aginx-voice` hardware receipt)
+    // Spawn `/bin/snd-play` at unity gain (100) with EBUSY teardown retry; live volume scaling
+    // is applied smoothly in `PcmStreamAdapter` so physical Vol+/Vol- keys work immediately.
     let spawn_snd = || -> Option<Child> {
         if !has_snd_play {
             return None;
@@ -358,7 +387,7 @@ fn run_audio_thread(
                     "-",
                     &dst_rate.to_string(),
                     &dst_ch.to_string(),
-                    &safe_vol.to_string(),
+                    "100",
                 ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -394,6 +423,9 @@ fn run_audio_thread(
     let mut out_frames_total = 0u64;
     let silence_chunk = vec![0u8; (dst_rate as usize / 50) * dst_ch * 2]; // 20ms silence
     let mut paused_since: Option<Instant> = None;
+    let mut pace_origin = Instant::now();
+    let mut pace_frames_base = 0u64;
+    const AUDIO_LEAD_CAP_MS: u64 = 420;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if paused_flag.load(Ordering::Relaxed) {
@@ -420,12 +452,34 @@ fn run_audio_thread(
             continue;
         }
         if paused_since.take().is_some() {
-            // Smooth 15ms fade-in back from pause
+            // Smooth 15ms fade-in back from pause and reset lead pacer
             adapter.gain = 0.0;
+            pace_origin = Instant::now();
+            pace_frames_base = out_frames_total;
         }
         if has_snd_play && child.is_none() {
             child = spawn_snd();
             adapter.gain = 0.0;
+            pace_origin = Instant::now();
+            pace_frames_base = out_frames_total;
+        }
+
+        // Keep at most ~420ms buffered ahead in pipe + ALSA ring (above 250ms start_threshold
+        // for zero underruns, yet tight enough that Vol+/Vol- changes are heard in ~0.35s).
+        if has_snd_play {
+            let emitted_since_ms =
+                out_frames_total.saturating_sub(pace_frames_base) * 1000 / dst_rate as u64;
+            while !stop_flag.load(Ordering::Relaxed) && !paused_flag.load(Ordering::Relaxed) {
+                let elapsed_ms = pace_origin.elapsed().as_millis() as u64;
+                if emitted_since_ms <= elapsed_ms + AUDIO_LEAD_CAP_MS {
+                    break;
+                }
+                let wait = (emitted_since_ms - elapsed_ms - AUDIO_LEAD_CAP_MS).min(25);
+                std::thread::sleep(Duration::from_millis(wait.max(5)));
+            }
+            if stop_flag.load(Ordering::Relaxed) || paused_flag.load(Ordering::Relaxed) {
+                continue;
+            }
         }
 
         let packet = match format.next_packet() {
@@ -446,11 +500,13 @@ fn run_audio_thread(
         let in_rate = spec.rate.max(8_000);
         let mut sbuf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
         sbuf.copy_interleaved_ref(decoded);
+        let target_scale = vol_pct_to_gain(volume_pct.load(Ordering::Relaxed));
         let out_frames = adapter.process_packet(
             sbuf.samples(),
             ch,
             in_rate,
             muted_flag.load(Ordering::Relaxed),
+            target_scale,
             &mut pcm_bytes,
         );
         if out_frames == 0 {
@@ -528,6 +584,14 @@ pub fn bg_audio_stop() {
         }
 }
 
+pub fn bg_audio_set_volume(vol: u8) {
+    if let Ok(guard) = BG_AUDIO.lock()
+        && let Some(ref p) = *guard
+    {
+        p.set_volume(vol);
+    }
+}
+
 pub fn bg_audio_status() -> serde_json::Value {
     if let Ok(guard) = BG_AUDIO.lock()
         && let Some(ref p) = *guard {
@@ -553,7 +617,7 @@ mod tests {
                 let t = (pkt * 512 + i) as f64 / 24_000.0;
                 mono.push((16000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16);
             }
-            let n = ad.process_packet(&mono, 1, 24_000, false, &mut buf);
+            let n = ad.process_packet(&mono, 1, 24_000, false, 1.0, &mut buf);
             assert!((1023..=1025).contains(&n), "expected ~1024 frames, got {n}");
             for frame in buf.as_chunks::<4>().0 {
                 let l = i16::from_le_bytes([frame[0], frame[1]]);
@@ -581,7 +645,7 @@ mod tests {
                 st.push(v);
                 st.push(-v);
             }
-            emitted_total += ad2.process_packet(&st, 2, 44_100, false, &mut buf);
+            emitted_total += ad2.process_packet(&st, 2, 44_100, false, 1.0, &mut buf);
         }
         let expected = (10_240.0 * 48_000.0 / 44_100.0) as usize;
         assert!(
@@ -591,7 +655,7 @@ mod tests {
 
         // Negative: muting smoothly ramps output all the way to digital zero
         let loud = vec![20_000i16; 2048 * 2];
-        ad2.process_packet(&loud, 2, 48_000, true, &mut buf);
+        ad2.process_packet(&loud, 2, 48_000, true, 1.0, &mut buf);
         let tail_max = buf[buf.len() - 400..]
             .as_chunks::<2>().0.iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]).abs())
@@ -603,10 +667,26 @@ mod tests {
         let mut ad3 = PcmStreamAdapter::new(48_000, 2, true);
         ad3.gain = 1.0;
         let hard_left = [20_000i16, 0, 20_000, 0];
-        ad3.process_packet(&hard_left, 2, 48_000, false, &mut buf);
+        ad3.process_packet(&hard_left, 2, 48_000, false, 1.0, &mut buf);
         let l0 = i16::from_le_bytes([buf[0], buf[1]]);
         let r0 = i16::from_le_bytes([buf[2], buf[3]]);
         assert_eq!(l0, 10_000);
         assert_eq!(r0, 10_000);
+
+        // Positive 4: live perceptual volume scaling is strictly monotonic and safe at ceiling
+        assert_eq!(vol_pct_to_gain(0), 0.0);
+        assert!(vol_pct_to_gain(20) > 0.04 && vol_pct_to_gain(20) < 0.08);
+        assert!(vol_pct_to_gain(56) > vol_pct_to_gain(38));
+        assert!((vol_pct_to_gain(72) - 0.72).abs() < 0.001);
+        assert_eq!(vol_pct_to_gain(100), vol_pct_to_gain(72));
+
+        let mut ad4 = PcmStreamAdapter::new(48_000, 2, false);
+        let tone = vec![20_000i16; 2048 * 2];
+        ad4.process_packet(&tone, 2, 48_000, false, vol_pct_to_gain(20), &mut buf);
+        let amp_lo = i16::from_le_bytes([buf[buf.len() - 4], buf[buf.len() - 3]]).abs();
+        ad4.process_packet(&tone, 2, 48_000, false, vol_pct_to_gain(72), &mut buf);
+        let amp_hi = i16::from_le_bytes([buf[buf.len() - 4], buf[buf.len() - 3]]).abs();
+        assert!(amp_lo > 800 && amp_lo < 1500, "unexpected low-vol amp: {amp_lo}");
+        assert!(amp_hi > 14_000 && amp_hi <= 14_500, "unexpected high-vol amp: {amp_hi}");
     }
 }

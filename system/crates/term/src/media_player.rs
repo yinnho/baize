@@ -624,9 +624,11 @@ pub struct VideoSession {
     // Cached RAM overlay strips (avoid slow read-modify-write on uncached DRM mmap)
     top_strip: Vec<u32>,
     dock_strip: Vec<u32>,
+    vol_strip: Vec<u32>,
     clear_bars_left: u8,
     hud_visible: bool,
     hud_shown_at: Instant,
+    vol_hud: Option<(u8, Instant)>,
     capsule: CapsuleGeom,
     play_rect: Rect,
     mute_rect: Rect,
@@ -723,9 +725,11 @@ impl VideoSession {
             error: None,
             top_strip: Vec::new(),
             dock_strip: Vec::new(),
+            vol_strip: Vec::new(),
             clear_bars_left: 2,
             hud_visible: true,
             hud_shown_at: now,
+            vol_hud: None,
             capsule: CapsuleGeom::default(),
             play_rect: Rect::default(),
             mute_rect: Rect::default(),
@@ -759,8 +763,25 @@ impl VideoSession {
         }
     }
 
-    /// Auto-hide bottom transport HUD after `HUD_AUTOHIDE_SECS` of uninterrupted playback.
+    /// Apply live hardware volume step (`0..=72`) to the video's active audio stream and
+    /// display a translucent volume pill overlay on the video surface.
+    pub fn set_volume(&mut self, vol: u8) {
+        if let Some(ref a) = self.audio {
+            a.set_volume(vol);
+        }
+        self.vol_hud = Some((vol.min(72), Instant::now() + Duration::from_millis(1800)));
+        if let Ok(mut st) = self.state.lock() {
+            st.dirty = true;
+        }
+        if let Some(ref w) = self.wake {
+            w.notify();
+        }
+    }
+
+    /// Auto-hide bottom transport HUD after `HUD_AUTOHIDE_SECS` of uninterrupted playback,
+    /// and clear the volume overlay once its brief display timer expires.
     pub fn check_hud_autohide(&mut self) -> bool {
+        let mut changed = false;
         if self.hud_visible
             && !self.ended
             && !self.paused_flag.load(Ordering::Relaxed)
@@ -769,9 +790,16 @@ impl VideoSession {
         {
             self.hud_visible = false;
             self.clear_bars_left = 2;
-            return true;
+            changed = true;
         }
-        false
+        if let Some((_, until)) = self.vol_hud
+            && Instant::now() >= until
+        {
+            self.vol_hud = None;
+            self.clear_bars_left = 2;
+            changed = true;
+        }
+        changed
     }
 
     pub fn toggle_pause(&mut self) {
@@ -1095,6 +1123,110 @@ impl VideoSession {
             self.capsule = draw_mini_capsule(&mut top_strip, w, w, bar_h, bar_h, sf, true);
             Self::blit_strip_rect(pix, pitch, w, h, &top_strip, 0, self.capsule.rect);
             self.top_strip = top_strip;
+        }
+
+        // 4b. Hardware volume OSD pill (centered below top bar, composited in cached RAM)
+        if let Some((vol, _)) = self.vol_hud {
+            let pill_w = (w * 52 / 100).clamp(320, 560);
+            let pill_h = (84.0 * sf).round() as usize;
+            let pill_y = bar_h + (28.0 * sf) as usize;
+            let pill_r = Rect {
+                x: (w.saturating_sub(pill_w)) / 2,
+                y: pill_y,
+                w: pill_w,
+                h: pill_h,
+            };
+            let strip_h = pill_r.h.min(h.saturating_sub(pill_r.y));
+            if strip_h > 0 {
+                let mut vol_strip = std::mem::take(&mut self.vol_strip);
+                self.seed_strip_from_frame(&mut vol_strip, w, pill_r.y, strip_h);
+                let local_r = Rect {
+                    x: pill_r.x,
+                    y: 0,
+                    w: pill_r.w,
+                    h: strip_h,
+                };
+                fill_glass_rect(
+                    &mut vol_strip,
+                    w,
+                    w,
+                    strip_h,
+                    local_r,
+                    strip_h / 2,
+                    0x0016_181D,
+                    0x0011_1318,
+                    0x003A_3D46,
+                    0x002B_2E36,
+                    232,
+                    None,
+                );
+                let lbl = format!("音量 {vol}%");
+                let pad_x = (28.0 * sf) as usize;
+                ui_text(
+                    &mut vol_strip,
+                    w,
+                    w,
+                    strip_h,
+                    font,
+                    (local_r.x + pad_x) as i32,
+                    ((strip_h as f32 - 24.0 * sf) * 0.44) as i32,
+                    &lbl,
+                    24.0 * sf,
+                    0,
+                    true,
+                    0x00F5_F7FA,
+                );
+                let lbl_w = ui_measure(&lbl, 24.0 * sf, 0) as usize;
+                let bar_x = local_r.x + pad_x + lbl_w + (20.0 * sf) as usize;
+                let bar_w = (local_r.x + local_r.w).saturating_sub(bar_x + pad_x);
+                let bar_h_px = (10.0 * sf).round().max(6.0) as usize;
+                let bar_y = strip_h.saturating_sub(bar_h_px) / 2;
+                if bar_w > 24 {
+                    fill_glass_rect(
+                        &mut vol_strip,
+                        w,
+                        w,
+                        strip_h,
+                        Rect {
+                            x: bar_x,
+                            y: bar_y,
+                            w: bar_w,
+                            h: bar_h_px,
+                        },
+                        bar_h_px / 2,
+                        0x003A_3D46,
+                        0x003A_3D46,
+                        0x003A_3D46,
+                        0x003A_3D46,
+                        255,
+                        None,
+                    );
+                    let fill_w = ((bar_w as f32) * (vol.min(72) as f32 / 72.0)).round() as usize;
+                    if fill_w > 4 {
+                        fill_glass_rect(
+                            &mut vol_strip,
+                            w,
+                            w,
+                            strip_h,
+                            Rect {
+                                x: bar_x,
+                                y: bar_y,
+                                w: fill_w,
+                                h: bar_h_px,
+                            },
+                            bar_h_px / 2,
+                            0x0038_BDF8,
+                            0x0034_D399,
+                            0x0038_BDF8,
+                            0x0034_D399,
+                            255,
+                            None,
+                        );
+                    }
+                }
+                Self::blit_strip_rect(pix, pitch, w, h, &vol_strip, pill_r.y, pill_r);
+                self.vol_strip = vol_strip;
+            }
         }
 
         // 5. Bottom frosted transport dock (auto-hides after 3s; composited in cached RAM)
