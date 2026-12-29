@@ -265,7 +265,7 @@ pub fn get_verdict(sid: &str) -> Result<Value> {
 
 pub fn close_session(sid: &str) {
     if !sid.is_empty() {
-        let _ = post_json(&format!("/session/{sid}/close"), &json!({}), "关闭会话", 8);
+        let _ = delete_req(&format!("/session/{sid}"), "关闭会话");
     }
 }
 

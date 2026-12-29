@@ -223,11 +223,42 @@ pub fn product_url(platform: Platform, sku_id: &str) -> String {
     }
 }
 
+fn parse_cookie_kv(v: &Value) -> Option<(String, String)> {
+    if let Some(s) = v.as_str() {
+        let pair = s.split(';').next().unwrap_or("").trim();
+        let (k, val) = pair.split_once('=')?;
+        let name = k.trim();
+        if name.is_empty() {
+            return None;
+        }
+        return Some((name.to_string(), val.trim().to_string()));
+    }
+    let name = v.get("name").and_then(|s| s.as_str())?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let val = v
+        .get("value")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim();
+    Some((name.to_string(), val.to_string()))
+}
+
 fn cookie_names(cookies: &[Value]) -> Vec<String> {
     cookies
         .iter()
-        .filter_map(|c| c.get("name").and_then(|s| s.as_str()).map(str::to_string))
+        .filter_map(parse_cookie_kv)
+        .map(|(k, _)| k)
         .collect()
+}
+
+fn find_cookie_value(cookies: &[Value], target: &str) -> Option<String> {
+    cookies
+        .iter()
+        .filter_map(parse_cookie_kv)
+        .find(|(k, v)| k == target && !v.is_empty())
+        .map(|(_, v)| v)
 }
 
 fn is_platform_logged_in(platform: Platform, url: &str, cookies: &[Value]) -> bool {
@@ -235,18 +266,21 @@ fn is_platform_logged_in(platform: Platform, url: &str, cookies: &[Value]) -> bo
     let url_l = url.to_ascii_lowercase();
     match platform {
         Platform::Jd => {
+            let has_strong_auth = names.iter().any(|n| matches!(n.as_str(), "thor" | "pt_key"));
             let on_login = url_l.contains("passport.jd.com") || url_l.contains("plogin.m.jd.com");
-            let has_auth = names
-                .iter()
-                .any(|n| matches!(n.as_str(), "pt_key" | "thor" | "pin" | "pt_pin" | "unick"));
-            !on_login && has_auth
+            let has_auth = has_strong_auth
+                || names
+                    .iter()
+                    .any(|n| matches!(n.as_str(), "pin" | "pt_pin" | "unick"));
+            has_strong_auth || (!on_login && has_auth)
         }
         Platform::Taobao => {
             let on_login = url_l.contains("login.taobao.com") || url_l.contains("login.tmall.com");
-            let has_auth = names
+            let has_cookie2 = names.iter().any(|n| n == "cookie2");
+            let has_id = names
                 .iter()
-                .any(|n| matches!(n.as_str(), "cookie2" | "unb" | "_nk_" | "lgc" | "csg"));
-            !on_login && has_auth
+                .any(|n| matches!(n.as_str(), "unb" | "_nk_" | "lgc" | "csg"));
+            (has_cookie2 && has_id) || (!on_login && (has_cookie2 || has_id))
         }
     }
 }
@@ -341,46 +375,58 @@ pub fn overview_json(home: &Path) -> Value {
 }
 
 /// Open a live login page for JD or Taobao/Tmall and extract a crisp PNG QR code data URL.
-pub fn start_qr_login(home: &Path, platform: Platform, force: bool) -> Result<Value> {
+pub fn start_qr_login(home: &Path, platform: Platform, _force: bool) -> Result<Value> {
     let mut st = load_state(home);
     let prev_sid = account_mut(&mut st, platform).session_id.clone();
-    if force && !prev_sid.is_empty() {
+    if !prev_sid.is_empty() {
         diting::close_session(&prev_sid);
     }
 
-    let created = diting::create_session(platform.login_url(), platform.diting_account(), None, 2)?;
-    let sid = created
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("创建{}登录会话失败：未返回 session_id", platform.label()))?
-        .to_string();
-
-    let qr_data_url = match platform {
+    let (sid, qr_data_url) = match platform {
         Platform::Jd => {
-            let ev = diting::eval_json(
-                &sid,
-                r#"(async () => {
-                    const img = document.getElementById('passport-main-qrcode-img')
-                        || document.querySelector('.qrcode-img img');
-                    if (!img || !img.src) return JSON.stringify({ error: '未找到京东登录二维码元素' });
-                    const r = await fetch(img.src, { credentials: 'include' });
-                    const buf = await r.arrayBuffer();
-                    const u = new Uint8Array(buf);
-                    let bin = '';
-                    for (let i = 0; i < u.length; i++) bin += String.fromCharCode(u[i]);
-                    return JSON.stringify({ data_url: 'data:image/png;base64,' + btoa(bin), bytes: u.length });
-                })()"#,
-                15_000,
-            )?;
-            if let Some(u) = ev.get("data_url").and_then(|s| s.as_str()).filter(|s| s.len() > 64) {
-                u.to_string()
-            } else {
-                diting::screenshot_selector_data_url(&sid, "#passport-main-qrcode-img")?
-            }
+            // JD's qr.m.jd.com/show omits QRCodeKey & wlfstk_smdl whenever an Origin header is sent
+            // (which cross-origin <img>/fetch in diting currently attaches). Opening qr.m.jd.com/show
+            // as a top-level document first binds a real QRCodeKey + wlfstk_smdl pair in the
+            // session cookie jar; then navigating the same session to passport.jd.com/new/login.aspx
+            // activates JD's own login.qrcode.2024.js poller + paramsSingUtils ticket validator.
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let qr_show_url = format!("https://qr.m.jd.com/show?appid=133&size=147&t={ts_ms}");
+            let created = diting::create_session(&qr_show_url, platform.diting_account(), None, 1)?;
+            let sid = created
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("创建{}登录会话失败：未返回 session_id", platform.label()))?
+                .to_string();
+            diting::navigate(&sid, platform.login_url())?;
+            thread::sleep(Duration::from_millis(1200));
+
+            // Read QRCodeKey & wlfstk_smdl AFTER passport.jd.com loads so it works identically both
+            // now (when <img> does not overwrite them) and after diting stops sending Origin on <img>.
+            let cookies = diting::get_session_cookies(&sid)?;
+            let qr_key = find_cookie_value(&cookies, "QRCodeKey");
+            let wlfstk = find_cookie_value(&cookies, "wlfstk_smdl");
+            let (Some(qr_key), Some(_wlfstk)) = (qr_key, wlfstk) else {
+                diting::close_session(&sid);
+                bail!("未能获取有效的京东扫码凭证（缺少 QRCodeKey 或 wlfstk_smdl），请刷新重试或改用「导入 Cookie」");
+            };
+            let qr_payload = format!("https://qr.m.jd.com/p?k={qr_key}&appid=133");
+            let data_url = crate::qr::encode_qr_png_data_url(&qr_payload)?;
+            (sid, data_url)
         }
         Platform::Taobao => {
+            let created =
+                diting::create_session(platform.login_url(), platform.diting_account(), None, 2)?;
+            let sid = created
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("创建{}登录会话失败：未返回 session_id", platform.label()))?
+                .to_string();
             // Taobao's login page renders a 352x352 QR code on `<canvas>` directly
-            diting::screenshot_selector_data_url(&sid, "canvas")?
+            let data_url = diting::screenshot_selector_data_url(&sid, "canvas")?;
+            (sid, data_url)
         }
     };
 
@@ -419,25 +465,60 @@ pub fn poll_qr_login(home: &Path, platform: Platform) -> Result<Value> {
 
     let info = diting::eval_json(
         &sid,
-        r#"(() => JSON.stringify({
-            url: location.href,
-            title: document.title || '',
-            expired: (document.body && document.body.innerText || '').includes('二维码已失效')
-                || (document.body && document.body.innerText || '').includes('已过期'),
-            scanned: (document.body && document.body.innerText || '').includes('扫描成功')
-                || (document.body && document.body.innerText || '').includes('请在手机上确认')
-        }))()"#,
+        r#"(() => {
+            const vis = (sel) => {
+                const el = document.querySelector(sel);
+                if (!el || el.classList.contains('hide')) return false;
+                const st = getComputedStyle(el);
+                return !!(st && st.display !== 'none' && st.visibility !== 'hidden');
+            };
+            const txt = (sel) => {
+                const el = document.querySelector(sel);
+                return el ? (el.innerText || '').trim() : '';
+            };
+            const body = (document.body && document.body.innerText) || '';
+            const jdRisk = vis('.qrcode-error-fengkong');
+            const jdErr = vis('.qrcode-error-2016');
+            const jdErrTxt = jdErr ? txt('.qrcode-error-2016 .err-cont') : '';
+            const jdSucc = vis('.qrcode-succ');
+            const tbExpired = body.includes('二维码已失效') || body.includes('二维码已过期');
+            const tbScanned = body.includes('扫描成功') || body.includes('请在手机上确认');
+            return JSON.stringify({
+                url: location.href,
+                title: document.title || '',
+                expired: jdRisk || jdErr || tbExpired,
+                error_text: jdRisk
+                    ? '京东提示本次扫码触发风控，建议改用「导入 Cookie / cURL」'
+                    : (jdErrTxt || ''),
+                scanned: jdSucc || tbScanned
+            });
+        })()"#,
         8000,
     )
     .unwrap_or_else(|_| json!({}));
 
     let cur_url = info.get("url").and_then(|s| s.as_str()).unwrap_or("");
     let expired = info.get("expired").and_then(|b| b.as_bool()).unwrap_or(false);
+    let error_text = info
+        .get("error_text")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim();
     let scanned = info.get("scanned").and_then(|b| b.as_bool()).unwrap_or(false);
     let cookies = diting::get_session_cookies(&sid).unwrap_or_default();
 
     if is_platform_logged_in(platform, cur_url, &cookies) {
-        let mut nick = probe_nickname(platform, &sid);
+        let mut nick = match platform {
+            Platform::Jd => find_cookie_value(&cookies, "unick")
+                .or_else(|| find_cookie_value(&cookies, "pin"))
+                .unwrap_or_default(),
+            Platform::Taobao => find_cookie_value(&cookies, "_nk_")
+                .or_else(|| find_cookie_value(&cookies, "lgc"))
+                .unwrap_or_default(),
+        };
+        if nick.is_empty() {
+            nick = probe_nickname(platform, &sid);
+        }
         if nick.is_empty() {
             let _ = diting::navigate(&sid, platform.home_url());
             thread::sleep(Duration::from_millis(800));
@@ -467,15 +548,21 @@ pub fn poll_qr_login(home: &Path, platform: Platform) -> Result<Value> {
     }
 
     if expired {
+        let msg = if error_text.is_empty() {
+            "二维码已过期，请点击刷新".to_string()
+        } else {
+            format!("{error_text}（可点刷新重试）")
+        };
         let acc = account_mut(&mut st, platform);
         acc.status = "expired".to_string();
+        acc.last_error = msg.clone();
         acc.updated_at = now_secs();
         let _ = save_state(home, &mut st);
         return Ok(json!({
             "platform": platform.id(),
             "status": "expired",
             "logged_in": false,
-            "message": "二维码已过期，请点击刷新"
+            "message": msg
         }));
     }
 
@@ -483,7 +570,11 @@ pub fn poll_qr_login(home: &Path, platform: Platform) -> Result<Value> {
         "platform": platform.id(),
         "status": if scanned { "scanned" } else { "qr_pending" },
         "logged_in": false,
-        "message": if scanned { "已扫码，请在手机 App 上点击确认登录" } else { "等待扫码确认…" }
+        "message": if scanned {
+            "已扫码，请在手机 App 上点击确认登录！"
+        } else {
+            "等待扫码确认…"
+        }
     }))
 }
 
@@ -1461,7 +1552,11 @@ mod tests {
                 } else if path == "/sessions" {
                     json!({ "sessions": [{ "session_id": "s_shop_1" }] })
                 } else if path == "/session/s_shop_1/cookies" {
-                    json!({ "cookies": [{ "name": "pt_key", "value": "x" }, { "name": "unick", "value": "owner" }] })
+                    // Use diting's real Set-Cookie string format (as well as object compat)
+                    json!({ "cookies": [
+                        "pt_key=x; Domain=jd.com; Path=/; HttpOnly",
+                        "unick=owner; Domain=jd.com; Path=/"
+                    ] })
                 } else if path == "/session/s_shop_1/verdict" {
                     json!({ "verdict": "landed" })
                 } else if path == "/session/s_shop_1/navigate" {
@@ -1535,5 +1630,53 @@ mod tests {
         unsafe { std::env::remove_var("DITING_URL") };
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_diting_set_cookie_strings_and_checks_login_state() {
+        let diting_cookies = vec![
+            json!("guid=abc; Domain=qr.m.jd.com; Path=/"),
+            json!("QRCodeKey=AAEA_TEST_KEY; Domain=qr.m.jd.com; Path=/; HttpOnly"),
+            json!("wlfstk_smdl=tok123; Domain=jd.com; Path=/"),
+        ];
+        assert_eq!(
+            find_cookie_value(&diting_cookies, "QRCodeKey").as_deref(),
+            Some("AAEA_TEST_KEY")
+        );
+        assert_eq!(
+            find_cookie_value(&diting_cookies, "wlfstk_smdl").as_deref(),
+            Some("tok123")
+        );
+        // Negative: QR cookies alone must NOT count as logged in
+        assert!(!is_platform_logged_in(
+            Platform::Jd,
+            "https://passport.jd.com/new/login.aspx",
+            &diting_cookies
+        ));
+
+        let jd_logged = vec![
+            json!("thor=SECRET_THOR; Domain=jd.com; Path=/; HttpOnly"),
+            json!("unick=baize_owner; Domain=jd.com; Path=/"),
+        ];
+        assert!(is_platform_logged_in(
+            Platform::Jd,
+            "https://www.jd.com/",
+            &jd_logged
+        ));
+        assert!(is_platform_logged_in(
+            Platform::Jd,
+            "https://passport.jd.com/new/login.aspx",
+            &jd_logged
+        ));
+
+        let tb_logged = vec![
+            json!("cookie2=abc; Domain=.taobao.com; Path=/; HttpOnly"),
+            json!("unb=123456; Domain=.taobao.com; Path=/"),
+        ];
+        assert!(is_platform_logged_in(
+            Platform::Taobao,
+            "https://www.taobao.com/",
+            &tb_logged
+        ));
     }
 }

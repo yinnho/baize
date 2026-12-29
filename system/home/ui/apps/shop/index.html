@@ -449,10 +449,15 @@ body{display:flex;flex-direction:column;font-size:32px;line-height:1.45;}
     document.getElementById("qr-modal").classList.add("open");
     B.shopQr(platform, !!force).then(function(res){
       document.getElementById("qr-box").innerHTML = '<img src="' + esc(res.qr_data_url) + '" alt="登录二维码"><div class="qr-tip">' + esc(res.hint || "请扫码确认") + '</div>';
-      document.getElementById("qr-status").textContent = "等待扫码确认…";
+      var stEl = document.getElementById("qr-status");
+      stEl.style.color = "#0369a1";
+      stEl.textContent = "等待扫码确认…";
       state.qrTimer = setInterval(function(){
         B.shopPoll(platform).then(function(pr){
-          document.getElementById("qr-status").textContent = pr.message || "等待扫码…";
+          stEl.textContent = pr.message || "等待扫码…";
+          if (pr.status === "scanned") stEl.style.color = "#15803d";
+          else if (pr.status === "expired") stEl.style.color = "#dc2626";
+          else stEl.style.color = "#0369a1";
           if (pr.logged_in){
             stopQrPoll();
             document.getElementById("qr-modal").classList.remove("open");

@@ -6,6 +6,7 @@
 
 pub mod diting;
 pub mod engine;
+pub mod qr;
 pub mod store;
 
 pub use engine::{
