@@ -374,6 +374,25 @@ fn ask_local_agent(conv: &str, message: &str) -> Result<String> {
     }
 }
 
+fn clean_human_reply(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .replace("——", "，")
+        .replace('—', "，")
+        .replace(['『', '』', '「', '」'], "")
+        .replace("\r\n", " ")
+        .replace('\n', " ");
+    while s.contains("，，") {
+        s = s.replace("，，", "，");
+    }
+    while s.contains("  ") {
+        s = s.replace("  ", " ");
+    }
+    s.trim_start_matches(['，', '。', '、', ' '])
+        .trim()
+        .to_string()
+}
+
 fn build_triage_prompt(
     persona: &str,
     brand_kb: &str,
@@ -391,15 +410,25 @@ fn build_triage_prompt(
     }
     let list_str = serde_json::to_string_pretty(&items_json).unwrap_or_else(|_| "[]".into());
     format!(
-        "你是抖音号 @谛听浏览器 的主理人分身，正在执行定时评论分流与拟稿任务。\n\
+        "你是抖音号 @谛听浏览器 的作者本人，正在用手机随手回复评论区留言。\n\
          【重要指令】不要调用任何工具！不要输出解释或 Markdown 代码块，只输出一个严格的 JSON 数组。\n\n\
-         【回复口吻人设】\n{persona}\n\n\
-         【账号产品知识库（唯一事实真源，严禁编造）】\n{brand_kb}\n\n\
+         【说话人设】\n{persona}\n\n\
+         【去 AI 味铁律（违者重来）】\n\
+         - 短平快像手机打字：多数回复 8–40 字（1 句话就够），复杂技术追问最多 2 短句、绝不超过 70 字。\n\
+         - 问啥答啥、不背说明书：不要把三台机型/跑分/内存/GitHub 链接往每条回复里硬塞！只有对方明确问「开源/源码/怎么装」时再提 github 搜 yinnho。\n\
+         - 禁用一切 AI 标点与套话：绝对禁止用破折号「——」、禁止用「『』/「」」、禁止用冒号列举三件套、禁止用「不是X，而是Y」对仗金句、禁止「方向反了/这题我想得很清楚/刻在架构里/主打一个/欢迎蹲后续/欢迎打假」等公关腔或端着装酷的语气。\n\
+         - 同批多条回复语气和开头要有变化，不要千篇一律，也不用每条都加表情。\n\
+         - 正反参考：\n\
+           * 问「是ARM吗？」→ 好：「对，全ARM64，手头三台旧机子跑的同一份」 / 差：「是，而且很纯——Pixel 5、一加6、Panther X2……」（太长像背书）\n\
+           * 问「开源了吗」→ 好：「开源了，github搜yinnho就能看到」 / 差：「开了——代码和实测数据全摆在明面上，欢迎随便扒」\n\
+           * 问「看着就卡死了」→ 好：「拍那个的时候还是纯CPU画的确实卡，这两天刚接上GPU加速好多了」 / 差：「眼力不错但情报过时了——……丝滑是版本目标，欢迎蹲后续实测」\n\
+           * 问「你写了多久」→ 好：「没细算，断断续续写了好几个月了，想到哪改到哪」\n\n\
+         【产品事实底稿（仅用于核对事实，严禁照抄背诵或编造）】\n{brand_kb}\n\n\
          【当前模式】：{mode}\n\
          【分流规则】：\n\
          1. action=\"ignore\"（category=\"水评\"）：纯敷衍/纯表情/纯数字（如 666、可以、[赞]、沙发、顶）等无实质讨论价值的评论。\n\
-         2. action=\"hold\"（category 为 \"负面\" / \"合作\" / \"敏感\"）：商务合作、广告推广、索要联系方式/报价、激烈负面吐槽或投诉、政治/违禁/不确定事实的问题。务必仍给出高质量 reply 草稿留待主人审阅！\n\
-         3. action=\"send\"（category 为 \"提问\" / \"互动\" / \"夸赞\"）：技术提问、开源咨询、机型/架构探讨、友好互动夸赞——严格按知识库事实给出 1–3 句真诚干练的真人回复（≤180字）。\n\n\
+         2. action=\"hold\"（category 为 \"负面\" / \"合作\" / \"敏感\"）：商务合作、广告推广、索要联系方式/报价、激烈负面吐槽或投诉、政治/违禁/不确定事实的问题。仍按真人短平快口吻给 reply 草稿留待主人审阅。\n\
+         3. action=\"send\"（category 为 \"提问\" / \"互动\" / \"夸赞\"）：技术提问、开源咨询、机型/架构探讨、友好互动夸赞——严格遵守上述去 AI 味铁律和知识库事实。\n\n\
          【待处理新评论】：\n{list_str}\n\n\
          请严格返回 JSON 数组，每项字段为：comment_id, action(\"send\"|\"hold\"|\"ignore\"), category, reason(<=15字), reply。"
     )
@@ -531,9 +560,10 @@ pub fn run_auto_reply(home: &Path, force: bool, dry_run: bool) -> Result<Value> 
     }
 
     // Step 2: ONE batched LLM triage + KB-grounded drafting call via local aginx-agent
+    // Use a fresh per-run conv_id so past replies never few-shot-lock the LLM into one template.
     let kb = effective_brand_kb(home, &st);
     let prompt = build_triage_prompt(&st.reply_persona, &kb, &st.auto_reply.mode, &new_comments);
-    let conv_id = format!("dy-auto-{}", cst_date_string(now));
+    let conv_id = format!("dy-auto-{now}");
     let llm_raw = ask_local_agent(&conv_id, &prompt)?;
     let decisions = parse_triage_json(&llm_raw)?;
 
@@ -556,7 +586,7 @@ pub fn run_auto_reply(home: &Path, force: bool, dry_run: bool) -> Result<Value> 
         } else {
             dec.category.trim().to_string()
         };
-        let reply_text = dec.reply.trim().to_string();
+        let reply_text = clean_human_reply(&dec.reply);
 
         match safe_action {
             SafeAction::Ignore => {
@@ -839,6 +869,40 @@ mod tests {
         roll_daily_quota(&mut cfg, 1_798_474_200);
         assert_eq!(cfg.today_date, "2026-12-29");
         assert_eq!(cfg.today_sent, 0);
+    }
+
+    #[test]
+    fn clean_human_reply_strips_ai_em_dashes_and_corner_quotes() {
+        assert_eq!(
+            clean_human_reply("  开了——『baize』和「diting」都开源了  "),
+            "开了，baize和diting都开源了"
+        );
+        // Clean human text passes through untouched
+        assert_eq!(
+            clean_human_reply("开源了，github搜yinnho就能看到"),
+            "开源了，github搜yinnho就能看到"
+        );
+        // Prompt enforces anti-AI-slop rules
+        let sample = CommentItem {
+            comment_id: "c9".into(),
+            item_id: "v1".into(),
+            video_title: "Rust手机".into(),
+            user_name: "路人".into(),
+            text: "是ARM吗？".into(),
+            create_time: 0,
+            digg_count: 0,
+            reply_count: 0,
+            replied_by_author: false,
+            status: "pending".into(),
+            category: String::new(),
+            draft_reply: String::new(),
+            sent_reply: String::new(),
+            sent_at: 0,
+            updated_at: 0,
+        };
+        let p = build_triage_prompt("口语简短", "事实", "smart", &[&sample]);
+        assert!(p.contains("去 AI 味铁律"));
+        assert!(p.contains("禁用一切 AI 标点"));
     }
 
     #[test]
