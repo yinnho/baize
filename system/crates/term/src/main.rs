@@ -355,6 +355,14 @@ fn main() {
         );
         return;
     }
+    if args.len() > 2 && args[1] == "--bench-video" {
+        let max_f = args
+            .get(3)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(90);
+        media_player::bench_video(std::path::Path::new(&args[2]), max_f);
+        return;
+    }
 
     if !phone_ui::should_start_phone_shell(hwd::load_or_exit()) {
         eprintln!("aginx-term: headless device (shell=terminal) — exiting cleanly");
@@ -615,13 +623,24 @@ fn main() {
         } else {
             None
         };
+        let vid_wake_idx = if let Mode::VideoPlayer(ref vid) = mode
+            && let Some(wfd) = vid.wake_fd()
+        {
+            let idx = nfds;
+            fds[nfds].fd = wfd;
+            nfds += 1;
+            Some(idx)
+        } else {
+            None
+        };
 
         let mut timeout: libc::c_int = if matches!(mode, Mode::TuiApp(_)) && term.sync_output {
             10
-        } else if matches!(mode, Mode::VideoPlayer(_)) {
-            16
         } else if redraw {
             0
+        } else if matches!(mode, Mode::VideoPlayer(_)) {
+            // `baize-video` wakes poll() instantly via `vid_wake_idx`; 100ms lets HUD auto-hide tick cleanly.
+            100
         } else if held.is_some() || power_down.is_some() {
             30
         } else if dictation.is_active() {
@@ -1331,6 +1350,12 @@ fn main() {
             {
                 diting.drain_wake();
             }
+            if let Some(idx) = vid_wake_idx
+                && fds[idx].revents & libc::POLLIN != 0
+                && let Mode::VideoPlayer(ref vid) = mode
+            {
+                vid.drain_wake();
+            }
         }
 
         // 3. Power hold shutdown & non-Desktop idle blank
@@ -1829,7 +1854,13 @@ fn main() {
                         return_app,
                     } => {
                         diting.close();
-                        match media_player::VideoSession::open(path, title, return_app.clone()) {
+                        match media_player::VideoSession::open(
+                            path,
+                            title,
+                            return_app.clone(),
+                            w,
+                            h,
+                        ) {
                             Ok(vid) => {
                                 mode = Mode::VideoPlayer(Box::new(vid));
                                 redraw = true;
@@ -1906,10 +1937,13 @@ fn main() {
             }
         }
 
-        if let Mode::VideoPlayer(ref vid) = mode
-            && vid.take_dirty() {
+        if let Mode::VideoPlayer(ref mut vid) = mode {
+            let dirty = vid.take_dirty();
+            let hid = vid.check_hud_autohide();
+            if dirty || hid {
                 redraw = true;
             }
+        }
         let web_ime_now = matches!(mode, Mode::Desktop) && diting.is_active() && diting.ime_active();
         if web_ime_now && !web_ime_was_active {
             // Default Web inputs to full-sentence Chinese Pinyin (user can tap 🌐 anytime)
@@ -2018,7 +2052,8 @@ fn main() {
                     }
                 }
                 Mode::VideoPlayer(vid) => {
-                    vid.render(buf, pitch, w, h, &font);
+                    direct = true;
+                    vid.render(d.back_buf(), pitch, w, h, &font);
                 }
                 Mode::Eye => {
                     direct = voice.blit_eye_raw(d.back_buf(), pitch, w, h);
@@ -2125,7 +2160,12 @@ fn main() {
         // 10. On-demand live framebuffer screenshot dump & async screen recorder
         if std::path::Path::new("/run/aginx-term.dump").exists() {
             let _ = std::fs::remove_file("/run/aginx-term.dump");
-            match ppm_dump("/run/aginx-term.ppm", &canvas, w, h, pitch) {
+            let dump_src: &[u32] = if matches!(mode, Mode::VideoPlayer(_) | Mode::Eye) {
+                d.front_buf()
+            } else {
+                &canvas
+            };
+            match ppm_dump("/run/aginx-term.ppm", dump_src, w, h, pitch) {
                 Ok(()) => eprintln!("aginx-term: dumped /run/aginx-term.ppm"),
                 Err(e) => eprintln!("aginx-term: dump: {e}"),
             }

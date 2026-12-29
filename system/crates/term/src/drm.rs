@@ -177,6 +177,7 @@ const DRM_FORMAT_XRGB8888: u32 = 0x34325258;
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 const DRM_EVENT_VBLANK: u32 = 0x01;
 const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
+const FLIP_MAGIC: u64 = 0xA61B_7E5D_C0DE;
 
 pub struct Drm {
     file: File,
@@ -188,6 +189,8 @@ pub struct Drm {
     map_len: usize,
     cur: usize,
     flip_ok: bool,
+    flip_pending: bool,
+    pending_next: usize,
     crtc_id: u32,
     conn_id: u32,
     mode: drm_mode_modeinfo,
@@ -387,6 +390,8 @@ impl Drm {
             map_len,
             cur: 0,
             flip_ok: true,
+            flip_pending: false,
+            pending_next: 0,
             crtc_id,
             conn_id,
             mode,
@@ -429,9 +434,33 @@ impl Drm {
         Ok(())
     }
 
+    /// Complete any in-flight `DRM_IOCTL_MODE_PAGE_FLIP` before touching the
+    /// next back buffer, changing DPMS, or tearing down mappings. Deferring the
+    /// vblank wait until the NEXT frame's draw lets the 16–30ms DSI panel
+    /// transfer overlap completely with decode / `poll()` while still preserving
+    /// strict kmscube tear-free discipline (never writing into the active
+    /// scanout buffer).
+    pub fn finish_pending_flip(&mut self) {
+        if !self.flip_pending {
+            return;
+        }
+        self.wait_flip(FLIP_MAGIC);
+        self.cur = self.pending_next;
+        self.flip_pending = false;
+    }
+
     pub fn back_buf(&mut self) -> &mut [u32] {
+        self.finish_pending_flip();
         let p = self.maps[1 - self.cur];
         unsafe { std::slice::from_raw_parts_mut(p, self.pitch_px * self.height as usize) }
+    }
+
+    /// Read-only view of the currently displayed front buffer (used for
+    /// on-demand framebuffer dumps when a mode renders directly into `back_buf`).
+    pub fn front_buf(&mut self) -> &[u32] {
+        self.finish_pending_flip();
+        let p = self.maps[self.cur];
+        unsafe { std::slice::from_raw_parts(p, self.pitch_px * self.height as usize) }
     }
 
     pub fn pitch_px(&self) -> usize {
@@ -448,6 +477,7 @@ impl Drm {
     /// startup initial_modeset, both proven on this panel. Callers must
     /// not present() while blanked (a SETCRTC relatch would re-enable).
     pub fn dpms(&mut self, on: bool) {
+        self.finish_pending_flip();
         let fd = self.file.as_raw_fd();
         if on {
             let next = 1 - self.cur;
@@ -515,22 +545,20 @@ impl Drm {
     }
 
     pub fn present(&mut self) {
+        self.finish_pending_flip();
         let next = 1 - self.cur;
         let fd = self.file.as_raw_fd();
         if self.flip_ok {
-            // user_data magic that survives a stale event from a previous
-            // wait_flip that bailed on its poll budget
-            const MAGIC: u64 = 0xA61B_7E5D_C0DE;
             let mut pf = drm_mode_crtc_page_flip {
                 fb_id: self.fb[next],
                 crtc_id: self.crtc_id,
                 flags: DRM_MODE_PAGE_FLIP_EVENT,
-                user_data: MAGIC,
+                user_data: FLIP_MAGIC,
                 ..Default::default()
             };
             if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP as _, &mut pf) } == 0 {
-                self.wait_flip(MAGIC);
-                self.cur = next;
+                self.flip_pending = true;
+                self.pending_next = next;
                 return;
             }
             self.flip_ok = false;
@@ -546,6 +574,7 @@ impl Drm {
 
 impl Drop for Drm {
     fn drop(&mut self) {
+        self.finish_pending_flip();
         unsafe {
             for m in self.maps {
                 if !m.is_null() {
