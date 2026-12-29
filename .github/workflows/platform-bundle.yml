@@ -1,0 +1,104 @@
+name: Platform Bundle (aarch64-musl)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Platform binary profile (core or full)'
+        required: false
+        default: 'core'
+        type: choice
+        options:
+          - core
+          - full
+
+permissions:
+  contents: write
+
+jobs:
+  build-platform-aarch64:
+    name: Build baize-platform-aarch64 & baize-hwcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install Zig & cargo-zigbuild
+        run: |
+          sudo snap install zig --classic --beta || {
+            ZIG_VER=0.14.0
+            curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz" | tar -xJ -C /tmp
+            sudo ln -sf "/tmp/zig-linux-x86_64-${ZIG_VER}/zig" /usr/local/bin/zig
+          }
+          zig version
+          curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/latest/download/cargo-zigbuild-v0.19.8.x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C "${HOME}/.cargo/bin" || cargo install --locked cargo-zigbuild
+          cargo zigbuild --version
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: system
+
+      - name: Build universal baize-platform-aarch64.tar.gz
+        run: |
+          PROFILE="${{ github.event.inputs.profile || 'core' }}"
+          ./system/scripts/pack-platform.sh --profile "${PROFILE}"
+
+      - name: Stage standalone baize-hwcheck-aarch64
+        run: |
+          cp system/target/aarch64-unknown-linux-musl/release/baize-hwcheck system/out/baize-hwcheck-aarch64
+          chmod 755 system/out/baize-hwcheck-aarch64
+          (cd system/out && sha256sum baize-hwcheck-aarch64 > baize-hwcheck-aarch64.sha256)
+
+      - name: Smoke-test pack-device.sh (Phone pmos-ride & Box armbian-ride)
+        run: |
+          ./system/scripts/pack-device.sh _template --out /tmp/baize-_template-rootfs.tar.gz
+          tar -tzf /tmp/baize-_template-rootfs.tar.gz | grep -qE '^\./etc/aginx/device\.toml$'
+          tar -tzf /tmp/baize-_template-rootfs.tar.gz | grep -qE '^\./etc/aginx/panel\.on$'
+          tar -tzf /tmp/baize-_template-rootfs.tar.gz | grep -qE '^\./var/lib/aginx/units/aginx-term\.toml$'
+          tar -tzf /tmp/baize-_template-rootfs.tar.gz | grep -qE '^\./init$'
+
+          ./system/scripts/pack-device.sh panther-x2 --out /tmp/baize-panther-x2-rootfs.tar.gz
+          tar -tzf /tmp/baize-panther-x2-rootfs.tar.gz | grep -qE '^\./etc/aginx/device\.toml$'
+          ! tar -tzf /tmp/baize-panther-x2-rootfs.tar.gz | grep -qE '^\./etc/aginx/panel\.on$'
+          ! tar -tzf /tmp/baize-panther-x2-rootfs.tar.gz | grep -qE '^\./var/lib/aginx/units/aginx-term\.toml$'
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: baize-platform-aarch64
+          path: |
+            system/out/baize-platform-aarch64.tar.gz
+            system/out/baize-platform-aarch64.tar.gz.sha256
+            system/out/baize-hwcheck-aarch64
+            system/out/baize-hwcheck-aarch64.sha256
+
+      - name: Publish GitHub Release assets on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --clobber \
+              system/out/baize-platform-aarch64.tar.gz \
+              system/out/baize-platform-aarch64.tar.gz.sha256 \
+              system/out/baize-hwcheck-aarch64 \
+              system/out/baize-hwcheck-aarch64.sha256
+          else
+            gh release create "${TAG}" \
+              --title "baize ${TAG} — Universal ARM64 Platform Bundle" \
+              --notes "Device-agnostic \`baize-platform-aarch64.tar.gz\` and standalone \`baize-hwcheck-aarch64\` for external device porters. See \`PORTING.md\` for usage with \`./system/scripts/pack-device.sh <codename>\`." \
+              system/out/baize-platform-aarch64.tar.gz \
+              system/out/baize-platform-aarch64.tar.gz.sha256 \
+              system/out/baize-hwcheck-aarch64 \
+              system/out/baize-hwcheck-aarch64.sha256
+          fi

@@ -551,13 +551,22 @@ install -m 644 "${DEVDIR}/device.toml" "${TREE}/etc/aginx/device.toml"
 if [ "${BOOT_STYLE}" = "armbian-ride" ] || [ "${BOOT_STYLE}" = "pmos-ride" ]; then
   if [ -f "${DEVDIR}/boot/ride-init" ]; then
     install -m 755 "${DEVDIR}/boot/ride-init" "${TREE}/init"
+  elif [ "${BOOT_STYLE}" = "pmos-ride" ] && [ -f "${ROOT}/devices/_template/boot/ride-init" ]; then
+    install -m 755 "${ROOT}/devices/_template/boot/ride-init" "${TREE}/init"
   fi
+fi
+if [ "${BOOT_STYLE}" = "armbian-ride" ]; then
   # wifi 固件腿（#453）：BCM43430 brcmfmac 件——模块走上面的通用
   # modules.txt 路（.local/…/modules/），固件树在此门（缺件宁死不烤，
   # 同 raw-boot 纪律；内核 request_firmware 在 init ns 根下解析，
   # 骑乘世界 PID1 chroot 后即本树的 /lib/firmware）。
   test -e "${ASSETS}/firmware/brcm/brcmfmac43430-sdio.bin" \
     || { echo "FATAL: ${ASSETS}/firmware/brcm/brcmfmac43430-sdio.bin missing — harvest from the seller p2 (devices/${DEVICE}/boot/assets.md)" >&2; exit 1; }
+  mkdir -p "${TREE}/lib/firmware"
+  cp -R "${ASSETS}/firmware/." "${TREE}/lib/firmware/"
+elif [ "${BOOT_STYLE}" = "pmos-ride" ] && [ -d "${ASSETS}/firmware" ]; then
+  # pmos-ride 默认通过 ride-init 只读 bind-mount 宿主机 /lib/firmware，
+  # 如本地资产额外放了 firmware/ 也顺手带入。
   mkdir -p "${TREE}/lib/firmware"
   cp -R "${ASSETS}/firmware/." "${TREE}/lib/firmware/"
 fi

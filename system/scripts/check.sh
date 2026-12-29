@@ -161,6 +161,26 @@ fi
 test -d "${ROOT}/rootfs/etc/aginx" \
   || { echo "PLATFORM-ROOT: missing rootfs/etc/aginx recipe dir" >&2; exit 1; }
 
+# ---- 3d. DECOUPLED-PACK gate (pack-platform.sh + pack-device.sh, D14) -------
+# External porters pack devices without compiling Rust or touching `.local/`.
+echo "==> DECOUPLED-PACK gate (pack-platform / pack-device / ride-init)"
+PP="${ROOT}/scripts/pack-platform.sh"
+PD="${ROOT}/scripts/pack-device.sh"
+RI="${ROOT}/devices/_template/boot/ride-init"
+test -x "${PP}" && test -x "${PD}" && test -x "${RI}" \
+  || { echo "DECOUPLED-PACK: pack-platform.sh, pack-device.sh, and _template/boot/ride-init must exist and be executable" >&2; exit 1; }
+bash -n "${PP}" || { echo "DECOUPLED-PACK: syntax error in pack-platform.sh" >&2; exit 1; }
+bash -n "${PD}" || { echo "DECOUPLED-PACK: syntax error in pack-device.sh" >&2; exit 1; }
+sh -n "${RI}"   || { echo "DECOUPLED-PACK: syntax error in _template/boot/ride-init" >&2; exit 1; }
+grep -q 'rm -f "${TREE}/etc/aginx/device.toml"' "${PP}" \
+  || { echo "DECOUPLED-PACK: pack-platform.sh must strip device.toml (D14)" >&2; exit 1; }
+grep -q 'platform\.json' "${PP}" \
+  || { echo "DECOUPLED-PACK: pack-platform.sh must emit /etc/aginx/platform.json" >&2; exit 1; }
+grep -q 'baize-hwcheck' "${PD}" \
+  || { echo "DECOUPLED-PACK: pack-device.sh must invoke baize-hwcheck" >&2; exit 1; }
+grep -q 'platform bundle must not pre-contain /etc/aginx/device.toml' "${PD}" \
+  || { echo "DECOUPLED-PACK: pack-device.sh must reject D14-violating platform bundles" >&2; exit 1; }
+
 # ---- 4. registry lint (CLI file-is-registry + aginx: metadata) -------------
 # Faces live in rootfs/usr/bin (scripts + .aginxmd sidecars). Host gate
 # plants non-shebang stubs beside sidecars so read_strict uses metadata

@@ -83,17 +83,46 @@ cargo run -p hwd --bin baize-hwcheck -- --all-devices devices
 cargo test -p hwd
 ```
 
-### 第 4 步：编译 `baize-hwcheck` 上机跑出真机验收收据
-```sh
-# 交叉编译单文件静态 ARM64 二进制（约 750 KB，零运行时依赖）
-cd system
-cargo zigbuild --release --target aarch64-unknown-linux-musl -p hwd --bin baize-hwcheck
+### 第 4 步：打包并部署到目标机（无需编译整套 Rust！）
 
-# 推到目标机运行（同时支持 --markdown 与 --json）
-adb push target/aarch64-unknown-linux-musl/release/baize-hwcheck /tmp/baize-hwcheck
-adb shell 'chmod +x /tmp/baize-hwcheck && /tmp/baize-hwcheck --profile /etc/aginx/device.toml --markdown'
+`baize` 已将**平台通用包**与**机型 BSP 叠加层**完全解耦（零 `.local/` 依赖）：
+
+```sh
+# 4a. 获取通用平台包（二选一）：
+#   方式 A（推荐，零 Rust 编译）：从 GitHub Releases 下载 baize-platform-aarch64.tar.gz (+ .sha256)
+#   方式 B（自行从源码编译）：
+./system/scripts/pack-platform.sh --profile core
+#   产出：system/out/baize-platform-aarch64.tar.gz（含全部核心 Rust/C 静态二进制 + /usr/bin/baize-hwcheck）
+
+# 4b. 将你的机型 BSP 叠加出可启动整机 rootfs：
+./system/scripts/pack-device.sh <codename> \
+  --platform system/out/baize-platform-aarch64.tar.gz
+#   可选参数：
+#     --modules-dir  <dir>   按 devices/<codename>/modules.txt 注入内核 .ko
+#     --firmware-dir <dir>   注入 /lib/firmware/
+#     --diting       <bin>   注入 ARM64 diting 引擎并自动生成 /var/lib/aginx/units/diting.toml
+#     --cam-bin      <bin>   注入 Tier 3 相机后端 (/usr/bin/aginx-cam-shot)
+#   产出：system/out/baize-<codename>-rootfs.tar.gz
 ```
-（如使用 SSH 设备，用 `scp` 传到 `/tmp/baize-hwcheck` 后执行即可。）
+
+**`pmos-ride` / `armbian-ride` 机型上机三步**（自带防变砖兜底，任何异常自动回退宿主机 `/sbin/init`）：
+```sh
+# 在目标机（postmarketOS / Armbian）上执行：
+mkdir -p /baize && tar -xzf baize-<codename>-rootfs.tar.gz -C /baize
+
+# 用 init=/baize/init 引导（ride-init 会自动只读挂载宿主机 /lib/modules 与 /lib/firmware，
+# 并在 exec chroot 前先非破坏性预检 /sbin/init，失败即秒退回原系统 SSH）
+
+# 启动进入白泽后，跑出真机硬件验收收据：
+/usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown
+```
+
+如仅想先在原系统（如 postmarketOS/SSH/ADB 调试环境）跑 `baize-hwcheck` 摸底硬件，也可直接下载 Release 的 `baize-hwcheck-aarch64` 或单编：
+```sh
+cd system && cargo zigbuild --release --target aarch64-unknown-linux-musl -p hwd --bin baize-hwcheck
+# 推到目标机后运行（支持 --markdown 与 --json）：
+/tmp/baize-hwcheck --profile /tmp/device.toml --markdown
+```
 
 ### 第 5 步：提交 PR
 每个新机型 PR 必须包含：

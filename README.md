@@ -74,6 +74,6 @@ cd system && cargo test -p hwd -p baize-common -p channels -p aginx-term -p agin
 ## 硬件与开放驱动适配
 
 - **已真机在役**：Google Pixel 5 (`redfin` · Tier 3)、Panther X2 (`panther-x2` · Box Tier 1) 等 ARM64 设备（`aarch64-unknown-linux-musl` 静态编译）。
-- **欢迎移植新手机 / 开发板**：`baize` 遵循「机型是数据，不是代码（D14）」，支持 **postmarketOS 主线内核骑乘（`pmos-ride`）** 与原厂内核路线。只需新增 `system/devices/<codename>/` 并附真机 `baize-hwcheck --markdown` 收据即可提交 PR，详见 [**`PORTING.md`**](PORTING.md) 与 [`system/devices/_template/`](system/devices/_template/)。
+- **欢迎移植新手机 / 开发板**：`baize` 遵循「机型是数据，不是代码（D14）」，提供通用平台包与机型 BSP 解耦打包链（`pack-platform.sh` / Releases `baize-platform-aarch64.tar.gz` → `pack-device.sh <codename>`），移植者**无需编译 Rust 平台**，原生支持 **postmarketOS 主线内核骑乘（`pmos-ride`）** 与原厂内核路线。只需新增 `system/devices/<codename>/` 并附真机 `baize-hwcheck --markdown` 收据即可提交 PR，详见 [**`PORTING.md`**](PORTING.md) 与 [`system/devices/_template/`](system/devices/_template/)。
 - **整机实机演示视频**：[Watch the live Pixel 5 demo on X](https://x.com/aginxbrowser/status/2137011723030630491)
 - **开源协议**：[Apache-2.0](LICENSE)

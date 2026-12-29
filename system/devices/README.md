@@ -1,7 +1,7 @@
 # devices/ — 机型是数据（D14）
 
 > **PLATFORM-ROOT 契约**：仓内真源=`devices/<codename>/`；运行时平台根=`/etc/aginx/`（`device.toml` 等）。人格/记忆只在 `/home`——形状文见仓根 `docs/PLATFORM-ROOT.md`；门在 `scripts/check.sh`。
-> **对外开源移植指南与 Tier 0–3 验收规范**：见仓根 [`../../PORTING.md`](../../PORTING.md) 与新机模板 [`_template/`](_template/)；单机验收工具：`baize-hwcheck`（`crates/hwd`）。
+> **对外开源移植指南与 Tier 0–3 验收规范**：见仓根 [`../../PORTING.md`](../../PORTING.md) 与新机模板 [`_template/`](_template/)；单机验收工具：`baize-hwcheck`（`crates/hwd`）；外部解耦打包入口：`scripts/pack-platform.sh` + `scripts/pack-device.sh <codename>`（零 `.local/` 依赖）。
 
 平台（`crates/` + `rootfs/` 通用配方 + `scripts/` 通用入口）对具体机型零引用。
 一切机型差异住 `devices/<codename>/`，烤机时 `DEVICE=<codename>

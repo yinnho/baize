@@ -1,0 +1,52 @@
+#!/baize/bin/busybox sh
+# Generic `pmos-ride` / `armbian-ride` PID 1 chroot entrypoint for baize.
+#
+# Deploy the packed device rootfs tarball into `/baize` on an existing
+# postmarketOS or Armbian root partition, then boot with `init=/baize/init`.
+#
+# Safety laws (proven on panther-x2):
+#   1. Re-use the host distro's mainline `/lib/modules` and `/lib/firmware`
+#      via read-only bind mounts so zero proprietary blobs need to be copied.
+#   2. Pre-check `chroot /baize /sbin/init` as a non-PID1 subprocess BEFORE
+#      calling `exec`: busybox init MUST answer "must be run as PID 1".
+#   3. On ANY failure, immediately `exec /sbin/init` back into the host OS
+#      so SSH / recovery is never lost.
+
+ROOT=/baize
+B=$ROOT/bin/busybox
+LOG=/baize-ride.log
+
+fallback() {
+  echo "ride-init: $1 — falling back to host /sbin/init" >> "$LOG" 2>&1
+  exec /sbin/init
+}
+
+{
+  echo "=== baize ride-init pid=$$ ==="
+  [ -x "$B" ] || fallback "$B not executable"
+  [ -f "$ROOT/etc/aginx/device.toml" ] || fallback "missing $ROOT/etc/aginx/device.toml"
+
+  $B mkdir -p "$ROOT/dev" "$ROOT/proc" "$ROOT/sys" "$ROOT/lib/modules" "$ROOT/lib/firmware"
+  $B mount -t devtmpfs devtmpfs "$ROOT/dev" 2>&1 || true
+
+  # Bind host mainline modules & firmware if present and target dir is empty
+  if [ -d /lib/modules ] && [ -z "$($B ls -A "$ROOT/lib/modules" 2>/dev/null)" ]; then
+    $B mount --bind /lib/modules "$ROOT/lib/modules" 2>&1 || true
+    $B mount -o remount,ro,bind "$ROOT/lib/modules" 2>&1 || true
+  fi
+  if [ -d /lib/firmware ] && [ -z "$($B ls -A "$ROOT/lib/firmware" 2>/dev/null)" ]; then
+    $B mount --bind /lib/firmware "$ROOT/lib/firmware" 2>&1 || true
+    $B mount -o remount,ro,bind "$ROOT/lib/firmware" 2>&1 || true
+  fi
+
+  # Non-destructive chroot pre-check (non-PID1 child MUST be rejected with "must be run as PID 1")
+  OUT=$($B chroot "$ROOT" /sbin/init 2>&1)
+  echo "pre-check: $OUT"
+  case "$OUT" in
+    *"must be run as PID 1"*) ;;
+    *) fallback "chroot pre-check failed" ;;
+  esac
+} >> "$LOG" 2>&1
+
+echo "ride-init: exec chroot $ROOT /sbin/init" >> "$LOG" 2>&1
+exec $B chroot "$ROOT" /sbin/init
