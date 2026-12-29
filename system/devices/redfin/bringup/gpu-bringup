@@ -93,7 +93,18 @@ mount_apex() {
 mount_apex /system_a/system/apex/com.android.runtime.apex /apex/com.android.runtime || true
 mount_apex /system_a/system/apex/com.android.vndk.current.apex /apex/com.android.vndk.current || true
 
-# 4. Vulkan HAL symlink + Bionic /system/etc/hosts bridge.
+# 4. Prefer Mesa Freedreno Turnip (KGSL + VK_EXT_external_memory_dma_buf) when installed
+#    via read-only VFS bind mount over /vendor/lib64/hw/vulkan.adreno.so, falling back to
+#    stock Qualcomm Adreno Vulkan if Turnip is absent.
+if [ -r /var/lib/diting-gpu/vulkan.turnip.so ] && [ -e /vendor/lib64/hw/vulkan.adreno.so ]; then
+  if ! /bin/busybox grep -q '/vendor/lib64/hw/vulkan.adreno.so' /proc/mounts 2>/dev/null; then
+    /bin/busybox mount --bind /var/lib/diting-gpu/vulkan.turnip.so /vendor/lib64/hw/vulkan.adreno.so \
+      && echo "vulkan: bound Mesa Turnip over /vendor/lib64/hw/vulkan.adreno.so" \
+      || echo "warn: Turnip bind-mount failed, using stock Adreno Vulkan"
+  fi
+fi
+
+# 5. Vulkan HAL symlink + Bionic /system/etc/hosts bridge.
 /bin/busybox mkdir -p /system/lib64/hw /system/etc
 [ -e /vendor/lib64/hw/vulkan.adreno.so ] && \
   /bin/busybox ln -sf /vendor/lib64/hw/vulkan.adreno.so /system/lib64/hw/vulkan.default.so
