@@ -813,8 +813,9 @@ fn search_one_platform(
                     return JSON.stringify({{ login_required: true, items: [] }});
                 }}
                 const out = [];
-                const cards = document.querySelectorAll('#J_goodsList .gl-item, .gl-warp .gl-item');
-                for (const el of cards) {{
+                const seen = new Set();
+                // 1) Legacy JD search cards (#J_goodsList .gl-item)
+                for (const el of document.querySelectorAll('#J_goodsList .gl-item, .gl-warp .gl-item')) {{
                     if (out.length >= {limit}) break;
                     const sku = (el.getAttribute('data-sku') || '').trim();
                     const titleEl = el.querySelector('.p-name em, .p-name a');
@@ -825,7 +826,8 @@ fn search_one_platform(
                     const iconsTxt = (el.querySelector('.p-icons')?.innerText || '');
                     const title = (titleEl?.innerText || '').replace(/\s+/g, ' ').trim();
                     const price = (priceEl?.innerText || '').replace(/[^\d.]/g, '').trim();
-                    if (!sku || !title) continue;
+                    if (!sku || !title || seen.has(sku)) continue;
+                    seen.add(sku);
                     let img = imgEl ? (imgEl.getAttribute('data-lazy-img') || imgEl.src || '') : '';
                     if (img.startsWith('//')) img = 'https:' + img;
                     out.push({{
@@ -838,6 +840,39 @@ fn search_one_platform(
                         image_url: img,
                         url: 'https://item.jd.com/' + sku + '.html'
                     }});
+                }}
+                // 2) Modern 2025/2026 JD React search cards ([data-sku].plugin_goodsCardWrapper)
+                if (out.length === 0) {{
+                    for (const el of document.querySelectorAll('[data-sku]')) {{
+                        if (out.length >= {limit}) break;
+                        const sku = (el.getAttribute('data-sku') || '').trim();
+                        if (!/^\d{{5,}}$/.test(sku) || seen.has(sku)) continue;
+                        const raw = (el.innerText || '').replace(/\s*\.\s*/g, '.').replace(/\s+/g, ' ').trim();
+                        if (raw.length < 4) continue;
+                        const titled = el.querySelector('[title]');
+                        const attrTitle = titled ? (titled.getAttribute('title') || '').trim() : '';
+                        const pm = raw.match(/[¥￥]\s*(\d+(?:\.\d{{1,2}})?)/);
+                        const sold = raw.match(/(已售[^\s]+|[\d万.+]+条评价)/);
+                        const shopMatch = raw.match(/([^\s]+(?:旗舰店|专卖店|专营店|官方店|自营店|超市|书店|大药房))/);
+                        const imgEl = el.querySelector('img[data-src], img[src]');
+                        let img = imgEl ? (imgEl.getAttribute('data-src') || imgEl.getAttribute('src') || '') : '';
+                        if (img.startsWith('//')) img = 'https:' + img;
+                        const title = attrTitle.length >= 4
+                            ? attrTitle
+                            : raw.split(/[¥￥]/)[0].trim();
+                        if (!title) continue;
+                        seen.add(sku);
+                        out.push({{
+                            sku_id: sku,
+                            title: title.slice(0, 120),
+                            price: pm ? pm[1] : '待查看',
+                            shop_name: shopMatch ? shopMatch[1].slice(0, 48) : '',
+                            comments: sold ? sold[1].slice(0, 24) : '',
+                            self_operated: raw.includes('京东自营') || raw.includes('自营旗舰店') || raw.includes('自营'),
+                            image_url: img,
+                            url: 'https://item.jd.com/' + sku + '.html'
+                        }});
+                    }}
                 }}
                 return JSON.stringify({{ login_required: false, items: out }});
             }})()"#
@@ -1007,12 +1042,20 @@ pub fn fetch_product_detail(home: &Path, platform: Platform, sku_or_url: &str) -
             return JSON.stringify({ title, price, shop, stock, specs, url: location.href });
         })()"#,
         Platform::Taobao => r#"(() => {
+            const body = (document.body && document.body.innerText) || '';
+            const riskBlocked = body.includes('访问异常提示') || body.includes('当前访问存在异常');
             const title = (document.querySelector('h1, [class*="ItemHeader--mainTitle"]')?.innerText || document.title || '').replace(/\s+/g, ' ').trim();
             const price = (document.querySelector('[class*="Price--priceText"], .tb-rmb-num')?.innerText || '').replace(/[^\d.]/g, '').trim();
             const shop = (document.querySelector('[class*="ShopHeader--title"], .tb-shop-name')?.innerText || '').trim();
             const specs = Array.from(document.querySelectorAll('[class*="skuItem"], .J_TSaleProp li')).slice(0, 12)
                 .map(e => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
-            return JSON.stringify({ title, price, shop, stock: '以结算页为准', specs, url: location.href });
+            return JSON.stringify({
+                title, price, shop,
+                stock: riskBlocked ? '天猫详情页触发访问异常，建议改选京东同款（支持一键下单出支付码）' : '以结算页为准',
+                risk_blocked: riskBlocked,
+                specs,
+                url: location.href
+            });
         })()"#,
     };
     let mut v = diting::eval_json(&sid, script, 15_000)?;
@@ -1063,20 +1106,34 @@ pub fn add_to_cart(home: &Path, platform: Platform, sku_or_url: &str, qty: u32) 
             let ev = diting::eval_json(
                 &sid,
                 r#"(() => {
+                    const body = (document.body && document.body.innerText) || '';
+                    if (body.includes('访问异常提示') || body.includes('当前访问存在异常')) {
+                        return JSON.stringify({ clicked: false, risk_blocked: true, url: location.href });
+                    }
                     const btn = Array.from(document.querySelectorAll('button, a, div'))
                         .find(e => ((e.innerText || '').trim() === '加入购物车'));
-                    if (btn) { btn.click(); return JSON.stringify({ clicked: true }); }
-                    return JSON.stringify({ clicked: false, url: location.href });
+                    if (btn) { btn.click(); return JSON.stringify({ clicked: true, risk_blocked: false }); }
+                    return JSON.stringify({ clicked: false, risk_blocked: false, url: location.href });
                 })()"#,
                 12_000,
             )?;
             let clicked = ev.get("clicked").and_then(|b| b.as_bool()).unwrap_or(false);
+            let risk_blocked = ev
+                .get("risk_blocked")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
             Ok(json!({
                 "ok": clicked,
                 "platform": "taobao",
                 "sku_id": sku,
                 "qty": count,
-                "message": if clicked { format!("已点击淘宝商品 {sku}「加入购物车」（若需选规格请在淘宝确认）") } else { "未找到「加入购物车」按钮，可能需要先登录或选择规格".to_string() }
+                "message": if clicked {
+                    format!("已点击淘宝商品 {sku}「加入购物车」（若需选规格请在淘宝确认）")
+                } else if risk_blocked {
+                    "天猫详情页触发阿里访问异常提示，无法自动加购；建议改选京东同款商品（支持直接下单出支付码）".to_string()
+                } else {
+                    "未找到「加入购物车」按钮，可能需要先登录或选择规格".to_string()
+                }
             }))
         }
     }
@@ -1108,17 +1165,52 @@ pub fn sync_cart(home: &Path, platform_filter: &str) -> Result<Value> {
             Platform::Jd => r#"(() => {
                 if (location.href.includes('passport.jd.com')) return JSON.stringify({ login_required: true, items: [] });
                 const out = [];
+                const seen = new Set();
                 for (const row of document.querySelectorAll('.item-item, .item-single')) {
                     if (out.length >= 30) break;
                     const title = (row.querySelector('.p-name a')?.innerText || '').replace(/\s+/g, ' ').trim();
                     if (!title) continue;
                     const href = row.querySelector('.p-name a')?.href || '';
                     const m = href.match(/\/(\d+)\.html/);
+                    const sku = m ? m[1] : '';
+                    if (sku && seen.has(sku)) continue;
+                    if (sku) seen.add(sku);
                     const price = (row.querySelector('.p-price strong, .plus-switch strong')?.innerText || '').replace(/[^\d.]/g, '').trim();
                     const qty = parseInt(row.querySelector('.itxt, input[type="text"]')?.value || '1', 10) || 1;
                     const spec = (row.querySelector('.p-props, .props-txt')?.innerText || '').replace(/\s+/g, ' ').trim();
                     const checked = !!(row.querySelector('input[type="checkbox"]:checked') || row.classList.contains('item-selected'));
-                    out.push({ sku_id: m ? m[1] : '', title: title.slice(0, 96), spec: spec.slice(0, 60), price, qty, checked, url: href });
+                    out.push({ sku_id: sku, title: title.slice(0, 96), spec: spec.slice(0, 60), price, qty, checked, url: href });
+                }
+                if (out.length === 0) {
+                    for (const a of document.querySelectorAll('a[href*="item.jd.com/"]')) {
+                        if (out.length >= 30) break;
+                        const href = a.href || '';
+                        const m = href.match(/item\.jd\.com\/(\d+)\.html/);
+                        if (!m || seen.has(m[1])) continue;
+                        const title = (a.innerText || a.title || '').replace(/\s+/g, ' ').trim();
+                        if (title.length < 4) continue;
+                        let row = a.parentElement;
+                        for (let depth = 0; row && depth < 8; depth++) {
+                            const t = row.innerText || '';
+                            if ((t.includes('¥') || t.includes('￥')) && t.length < 1000) break;
+                            row = row.parentElement;
+                        }
+                        const rowText = (row ? row.innerText : '').replace(/\s*\.\s*/g, '.').replace(/\s+/g, ' ');
+                        const pm = rowText.match(/[¥￥]\s*(\d+(?:\.\d{1,2})?)/);
+                        const qtyEl = row ? row.querySelector('input[type="text"], input[type="number"]') : null;
+                        const qty = parseInt((qtyEl && qtyEl.value) || '1', 10) || 1;
+                        const checked = !!(row && row.querySelector('input[type="checkbox"]:checked'));
+                        seen.add(m[1]);
+                        out.push({
+                            sku_id: m[1],
+                            title: title.slice(0, 96),
+                            spec: '',
+                            price: pm ? pm[1] : '',
+                            qty,
+                            checked,
+                            url: 'https://item.jd.com/' + m[1] + '.html'
+                        });
+                    }
                 }
                 return JSON.stringify({ login_required: false, items: out });
             })()"#,
@@ -1409,17 +1501,28 @@ pub fn execute_purchase_draft(home: &Path, draft_id: &str, cart_only: bool) -> R
     // 1. Add item to cart first
     let cart_res = add_to_cart(home, draft.platform, &draft.sku_id, draft.qty)?;
     if cart_only || draft.platform == Platform::Taobao {
+        let ok = cart_res.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+        let msg = cart_res
+            .get("message")
+            .and_then(|s| s.as_str())
+            .unwrap_or("加购未成功")
+            .to_string();
+        if !ok {
+            let mut st2 = load_state(home);
+            if let Some(d) = st2.drafts.iter_mut().find(|d| d.id == draft_id) {
+                d.checkout_note = msg.clone();
+                d.updated_at = now_secs();
+                let _ = save_state(home, &mut st2);
+            }
+            bail!("{msg}");
+        }
         let mut st2 = load_state(home);
         if let Some(d) = st2.drafts.iter_mut().find(|d| d.id == draft_id) {
             d.status = "cart_added".to_string();
             d.checkout_note = if draft.platform == Platform::Taobao && !cart_only {
                 "已加入淘宝/天猫购物车；阿里风控要求在淘宝 App 内核对规格并付款".to_string()
             } else {
-                cart_res
-                    .get("message")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("已加入购物车")
-                    .to_string()
+                msg
             };
             d.updated_at = now_secs();
             let cloned = d.clone();
