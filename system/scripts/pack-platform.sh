@@ -77,6 +77,8 @@ EXTRA_PKGS=(
   -p aginx-fg
   -p aginx-dy
   -p aginx-shop
+  -p aginx-gzh
+  -p aginx-mail
 )
 
 BUILD_PKGS=("${CORE_PKGS[@]}")
@@ -147,6 +149,11 @@ if [ -d "${REPO_ROOT}/seed" ]; then
   mkdir -p "${TREE}/usr/share/baize/seed"
   cp -R "${REPO_ROOT}/seed/." "${TREE}/usr/share/baize/seed/"
 fi
+# Open-source Noto CJK subset font for terminal/TUI rendering
+if [ -f "${RECIPE}/usr/share/fonts/agterm-cjk.otf" ]; then
+  mkdir -p "${TREE}/usr/share/fonts"
+  install -m 644 "${RECIPE}/usr/share/fonts/agterm-cjk.otf" "${TREE}/usr/share/fonts/agterm-cjk.otf"
+fi
 # Personality shell CLI (`baize`, `baize-day`, `baize-k`, etc.)
 if [ -d "${REPO_ROOT}/bin" ]; then
   for bf in "${REPO_ROOT}"/bin/baize*; do
@@ -190,21 +197,43 @@ install_bin "aginx-done"     "usr/bin/aginx-done"
 install_bin "aginx-secret"   "usr/bin/aginx-secret"
 install_bin "baize-hwcheck"  "usr/bin/baize-hwcheck"
 
-# Core Baize runtime (/var/bin — matches live unit paths)
-install_bin "aginx"          "var/bin/aginx"
-install_bin "aginx-agent"    "var/bin/aginx-agent"
-install_bin "aginx-term"     "var/bin/aginx-term"
-install_bin "aginx-channels" "var/bin/aginx-channels"
-install_bin "aginx-secretd"  "var/bin/aginx-secretd"
+install_var_bin() {
+  local src_name="$1"
+  local dst_name="$2"
+  local summary="$3"
+  local group="$4"
+  local hidden="${5:-false}"
+  install_bin "${src_name}" "var/bin/${dst_name}"
+  case "${dst_name}" in
+    aginx-*)
+      {
+        printf '# aginx:summary=%s\n' "${summary}"
+        printf '# aginx:group=%s\n' "${group}"
+        if [ "${hidden}" = "true" ]; then
+          printf '# aginx:hidden=true\n'
+        fi
+      } > "${TREE}/var/bin/${dst_name}.aginxmd"
+      ;;
+  esac
+}
+
+# Core Baize runtime (/var/bin — matches live unit paths + .aginxmd router sidecars)
+install_bin     "aginx"          "var/bin/aginx"
+install_var_bin "aginx-agent"    "aginx-agent"    "native agent kernel daemon and CLI"                 "agent" "false"
+install_var_bin "aginx-term"     "aginx-term"     "pure-Rust DRM phone shell and terminal runtime"     "sys"   "true"
+install_var_bin "aginx-channels" "aginx-channels" "outbound multi-channel hub (weixin/wecom/feishu/dingtalk)" "agent" "false"
+install_var_bin "aginx-secretd"  "aginx-secretd"  "local secret store daemon"                          "sec"   "true"
 
 if [ "${PROFILE}" = "full" ]; then
-  install_bin "aginx-voice"    "var/bin/aginx-voice"
-  install_bin "aginx-qr"       "var/bin/aginx-qr"
-  install_bin "aginx-update"   "var/bin/aginx-update"
-  install_bin "aginx-netgate"  "var/bin/aginx-netgate"
-  install_bin "aginx-fg"       "var/bin/aginx-fg"
-  install_bin "aginx-dy"       "var/bin/aginx-dy"
-  install_bin "aginx-shop"     "var/bin/aginx-shop"
+  install_var_bin "aginx-voice"   "aginx-voice"   "voice wake, ASR and TTS daemon"                     "snd"   "false"
+  install_var_bin "aginx-qr"      "aginx-qr"      "QR payload decoder and Wi-Fi/app pairing helper"    "cam"   "false"
+  install_var_bin "aginx-update"  "aginx-update"  "signed A/B OTA system updater"                      "sys"   "false"
+  install_var_bin "aginx-netgate" "aginx-netgate" "listening socket and network surface audit gate"    "net"   "true"
+  install_var_bin "aginx-fg"      "aginx-fg"      "battery fuel gauge telemetry collector"             "sys"   "true"
+  install_var_bin "aginx-dy"      "aginx-dy"      "local Douyin creator and video helper"              "web"   "false"
+  install_var_bin "aginx-shop"    "aginx-shop"    "local shopping assistant (human-confirmed pay)"     "web"   "false"
+  install_var_bin "aginx-gzh"     "aginx-gzh"     "WeChat Official Account draft and material CLI"     "api"   "false"
+  install_var_bin "aginx-mail"    "aginx-mail"    "IMAP/SMTP local mail client and classifier"         "api"   "false"
 fi
 
 # ---- 4. Compile open-source C hardware helpers (zero .local/ deps) -----------

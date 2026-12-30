@@ -65,7 +65,15 @@
 
 ## 2. 拿到上述任意一台手机，4 步跑起白泽（`pmos-ride` 标准流程）
 
-### 第 1 步：先刷最轻量的 postmarketOS（`console` 版）并连上 SSH
+> **懒人一键自动拉驱动合包**：不想手动去镜像站翻文件？可直接用仓库内置的 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 自动从 Nura 官方镜像站（`https://images.nura.eco/bpo/`）拉取对应机型的开源主线内核与驱动镜像、校验 SHA-256，并与白泽通用平台包合成一键刷机包 `baize-<机型>-v26.12.zip`（含 `flash-nura.sh` + `install-baize-over-ssh.sh`）：
+> ```sh
+> ./system/scripts/pack-pmos-image.sh --list-devices          # 实时列出 Nura 官方预构建机型
+> ./system/scripts/pack-pmos-image.sh oneplus-fajita --dry-run # 预览拉取链接（不下载）
+> ./system/scripts/pack-pmos-image.sh oneplus-fajita           # 拉驱动并打成一键刷机 zip
+> ```
+> **Pixel 5 (`redfin`) 玩家**可直接从 [GitHub Releases](https://github.com/yinnho/baize/releases) 下载官方满配一键刷机包 `baize-redfin-v*.zip`（已含驱动、Turnip GPU、`diting` 与完整手机壳，零私人密钥，解压 `GO=1 ./flash.sh` 即刷）。
+
+### 第 1 步：先刷最轻量的 Nura / postmarketOS 镜像并连上 SSH
 不需要装 Phosh / Plasma 图形桌面，只需要 postmarketOS 的主线内核 + 驱动 + SSH：
 ```sh
 # 1. 备份手机数据并解锁 Bootloader（进入 fastboot）

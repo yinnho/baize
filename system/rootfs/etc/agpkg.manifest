@@ -17,10 +17,9 @@
 # the canonical source is GitHub releases. On networks where GitHub stalls,
 # prefix the URL with https://gh-proxy.com/ (sha256 still verified).
 #
-# #87 (2026-09-03): the canonical DOWNLOAD source is our own mirror,
-# https://pkgs.aginx.net (nginx on 86quan, /data/pkgs.aginx.net). GitHub
-# releases stay the upstream of record — the mirror is refilled from there
-# by /data/pkgs.aginx.net/sync.sh (socks5 127.0.0.1:8800, sha-gated, retry
+# #87 (2026-09-03): the canonical DOWNLOAD source is our mirror,
+# https://pkgs.aginx.net. GitHub
+# releases stay the upstream of record (sha-gated, retry
 # loop: release-assets' Azure blob throttles bursts with 200+XML bodies).
 # Same files, same sha256 pins — the phone saw GitHub stall dead on this
 # network (bake #10 recovery: 39MB of 64MB then silence), the mirror is

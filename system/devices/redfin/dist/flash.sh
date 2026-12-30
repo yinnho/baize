@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# flash.sh — AginxOS device package, redfin. PUBLIC artifact.
+# flash.sh — baize Phone Edition turnkey device package for Google Pixel 5 (redfin).
 #
 # Deterministic fresh-install flash. Dry-run by default; GO=1 executes.
-# Gates: exactly one fastboot device, and `fastboot getvar product` must be
-# "redfin". Order is crash-safe: userdata first, vendor_boot last (the
-# commit point), then reboot.
+# Safety gates:
+#   1. SHA256SUMS verification over every payload image
+#   2. Exactly one fastboot device attached
+#   3. `fastboot getvar product` MUST equal "redfin"
+#   4. Crash-safe order: userdata first, vendor_boot last (commit point), then reboot
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -30,20 +32,20 @@ sha_verify() {
 recover_hint() {
   say ""
   say "Recovery: fastboot flash vendor_boot ${STOCK_VB} && fastboot reboot"
-  say "returns the phone to the stock boot chain. Re-running this script is safe."
+  say "returns Pixel 5 to its stock boot chain. Re-running this script is safe."
 }
 trap recover_hint ERR
 
-command -v fastboot >/dev/null 2>&1 || { say "fastboot not on PATH (Android platform-tools)" >&2; exit 1; }
+command -v fastboot >/dev/null 2>&1 || { say "fastboot not on PATH (install Android platform-tools)" >&2; exit 1; }
 
 if [ -z "${GO:-}" ]; then
-  say "dry-run (GO=1 to flash) — plan:"
+  say "baize (redfin / Google Pixel 5) — dry-run (set GO=1 to flash):"
   say "  verify  : SHA256SUMS over payload"
-  say "  gate    : exactly one fastboot device, getvar product == ${DEVICE}"
-  say "  flash 1 : userdata    ← ${ROOTFS}"
-  say "  flash 2 : vendor_boot ← ${VENDOR_BOOT} (commit point)"
-  say "  reboot  : into the new system"
-  say "  after   : adb enumerates → /run/boot.state → configure (see SKILL.md)"
+  say "  gate    : exactly 1 fastboot device, getvar product == ${DEVICE}"
+  say "  flash 1 : userdata    <- ${ROOTFS}"
+  say "  flash 2 : vendor_boot <- ${VENDOR_BOOT} (commit point)"
+  say "  reboot  : boots straight into baize Phone Desktop (DRM + Turnip GPU + diting)"
+  say "  after   : connect Wi-Fi -> open Settings app to configure your own LLM API Key"
   exit 0
 fi
 
@@ -76,6 +78,8 @@ fastboot reboot
 
 trap - ERR
 say ""
-say "done. Next: wait for adb, then follow SKILL.md §verify and §configure."
-say "The screen staying dark after the bootloader stage is CORRECT — this is"
-say "a headless OS; proof of life is adb + /run/boot.state, not the panel."
+say "done! Pixel 5 will expand userdata on first boot (~30-60s) and launch baize Phone Desktop."
+say "Next steps (see SKILL.md):"
+say "  1. Configure Wi-Fi (/etc/wifi.conf via adb, or QR pairing)"
+say "  2. Tap the built-in Settings app on the phone to set your own LLM API Key & optional Proxy"
+say "  3. Verify hardware with: adb shell '/usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown'"

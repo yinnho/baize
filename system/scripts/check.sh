@@ -166,11 +166,15 @@ test -d "${ROOT}/rootfs/etc/aginx" \
 echo "==> DECOUPLED-PACK gate (pack-platform / pack-device / ride-init)"
 PP="${ROOT}/scripts/pack-platform.sh"
 PD="${ROOT}/scripts/pack-device.sh"
+PR="${ROOT}/scripts/pack-redfin-zip.sh"
+PM="${ROOT}/scripts/pack-pmos-image.sh"
 RI="${ROOT}/devices/_template/boot/ride-init"
-test -x "${PP}" && test -x "${PD}" && test -x "${RI}" \
-  || { echo "DECOUPLED-PACK: pack-platform.sh, pack-device.sh, and _template/boot/ride-init must exist and be executable" >&2; exit 1; }
+test -x "${PP}" && test -x "${PD}" && test -x "${PR}" && test -x "${PM}" && test -x "${RI}" \
+  || { echo "DECOUPLED-PACK: pack-platform.sh, pack-device.sh, pack-redfin-zip.sh, pack-pmos-image.sh, and _template/boot/ride-init must exist and be executable" >&2; exit 1; }
 bash -n "${PP}" || { echo "DECOUPLED-PACK: syntax error in pack-platform.sh" >&2; exit 1; }
 bash -n "${PD}" || { echo "DECOUPLED-PACK: syntax error in pack-device.sh" >&2; exit 1; }
+bash -n "${PR}" || { echo "DECOUPLED-PACK: syntax error in pack-redfin-zip.sh" >&2; exit 1; }
+bash -n "${PM}" || { echo "DECOUPLED-PACK: syntax error in pack-pmos-image.sh" >&2; exit 1; }
 sh -n "${RI}"   || { echo "DECOUPLED-PACK: syntax error in _template/boot/ride-init" >&2; exit 1; }
 grep -q 'rm -f "${TREE}/etc/aginx/device.toml"' "${PP}" \
   || { echo "DECOUPLED-PACK: pack-platform.sh must strip device.toml (D14)" >&2; exit 1; }
