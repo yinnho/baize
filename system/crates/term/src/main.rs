@@ -1532,7 +1532,6 @@ fn main() {
                 kb_dirty = true;
                 term.mark_all();
             }
-            let mut opened_override = false;
             match exit {
                 TermEyeExit::Hit(payloads) => {
                     if let Some(agent_qr) = payloads
@@ -1540,23 +1539,39 @@ fn main() {
                         .find(|p| jianmu_host::is_agent_peer_qr(p))
                         .cloned()
                     {
-                        match jianmu_host::add_peer_from_qr(&phone_shell.home_dir, &agent_qr) {
-                            Ok(peer) => {
-                                let _ = diting.open_app(
-                                    "jianmu",
-                                    "建木",
-                                    &phone_shell.home_dir,
-                                    w,
-                                    h,
-                                    &phone_shell.cfg,
-                                );
-                                diting.show_toast(format!("已扫码添加好友「{}」", peer.name));
-                                opened_override = true;
-                            }
-                            Err(e) => {
-                                diting.show_toast(format!("添加好友失败: {e}"));
-                            }
-                        }
+                        let is_merchant_hint = agent_qr.contains("kind=merchant")
+                            || agent_qr.trim().starts_with("agents://");
+                        diting.show_toast(if is_merchant_hint {
+                            "正在查验商号名片并接入…"
+                        } else {
+                            "正在扫码接入白泽号…"
+                        });
+                        let home_clone = phone_shell.home_dir.clone();
+                        std::thread::spawn(move || {
+                            let toast = match jianmu_host::add_peer_from_qr(&home_clone, &agent_qr) {
+                                Ok(peer) if peer.kind == "merchant" => {
+                                    if !peer.app_manifest_url.is_empty() {
+                                        format!("已扫码接入商号「{}」（可固定桌面应用）", peer.name)
+                                    } else {
+                                        format!("已扫码接入商号「{}」", peer.name)
+                                    }
+                                }
+                                Ok(peer) => format!("已扫码添加好友「{}」", peer.name),
+                                Err(err) => {
+                                    eprintln!("aginx-term: qr agent add failed: {err}");
+                                    format!("扫码接入失败: {err}")
+                                }
+                            };
+                            let _ = std::fs::write(
+                                home_clone.join("ui/.open_app"),
+                                serde_json::json!({
+                                    "app": "jianmu",
+                                    "title": "建木",
+                                    "toast": toast
+                                })
+                                .to_string(),
+                            );
+                        });
                     } else if let Some(mail_qr) = payloads
                         .iter()
                         .find(|p| mail_host::is_mail_auth_qr(p))
@@ -1666,14 +1681,14 @@ fn main() {
                             );
                         });
                     } else {
-                        diting.show_toast("未识别为白泽好友、微应用或 Wi-Fi 二维码");
+                        diting.show_toast("未识别为白泽好友、商号、微应用或 Wi-Fi 二维码");
                     }
                 }
                 TermEyeExit::GiveUp(msg) => {
                     diting.show_toast(msg);
                 }
             }
-            if was_app_scan && !opened_override {
+            if was_app_scan {
                 if let Some((aid, atitle)) = ret_app {
                     let _ = diting.open_app(
                         &aid,
