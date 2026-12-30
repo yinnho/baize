@@ -532,10 +532,33 @@ pub fn run_auto_reply(home: &Path, force: bool, dry_run: bool) -> Result<Value> 
     // Reload fresh state & comment queue after sync
     st = load_creator_state(home);
     roll_daily_quota(&mut st.auto_reply, now);
+    let author_nick = st.nickname.trim().to_ascii_lowercase();
     let queue = load_comment_queue(home);
+    // Auto-ignore the author's own top-level/topic comments so Baize never replies to itself.
+    let mut skipped_self = 0usize;
+    for c in &queue {
+        if c.status == "new"
+            && !author_nick.is_empty()
+            && c.user_name.trim().to_ascii_lowercase() == author_nick
+        {
+            if !dry_run {
+                let _ = ignore_comment(home, &c.comment_id);
+            }
+            skipped_self += 1;
+        }
+    }
+    let queue = if skipped_self > 0 && !dry_run {
+        load_comment_queue(home)
+    } else {
+        queue
+    };
     let new_comments: Vec<&CommentItem> = queue
         .iter()
-        .filter(|c| c.status == "new")
+        .filter(|c| {
+            c.status == "new"
+                && (author_nick.is_empty()
+                    || c.user_name.trim().to_ascii_lowercase() != author_nick)
+        })
         .take((st.auto_reply.max_per_run * 2).clamp(4, 12))
         .collect();
 
