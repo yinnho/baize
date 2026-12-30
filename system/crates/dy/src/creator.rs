@@ -29,8 +29,10 @@ use crate::store::dy_root;
 const DEFAULT_DITING_URL: &str = "http://127.0.0.1:8089";
 const DITING_ACCOUNT_NAME: &str = "douyin_creator";
 const MAX_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_COMMENT_QUEUE: usize = 120;
+const MAX_COMMENT_QUEUE: usize = 300;
 const MAX_PUBLISH_QUEUE: usize = 40;
+const MAX_SYNC_VIDEOS: usize = 5;
+const VIDEO_LIST_REFRESH_SECS: u64 = 900;
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -348,6 +350,8 @@ pub struct CreatorState {
     #[serde(default)]
     pub last_synced_at: u64,
     #[serde(default)]
+    pub last_videos_synced_at: u64,
+    #[serde(default)]
     pub diting_session_id: String,
     #[serde(default = "default_reply_persona")]
     pub reply_persona: String,
@@ -375,6 +379,7 @@ impl Default for CreatorState {
             total_favorited: 0,
             signature: String::new(),
             last_synced_at: 0,
+            last_videos_synced_at: 0,
             diting_session_id: String::new(),
             reply_persona: default_reply_persona(),
             brand_kb: default_brand_kb(),
@@ -1111,6 +1116,11 @@ pub fn creator_videos(home: &Path, count: usize) -> Result<Value> {
             }
         }
     }
+    let now = now_secs();
+    if st.last_videos_synced_at != now {
+        st.last_videos_synced_at = now;
+        dirty = true;
+    }
     if dirty {
         let _ = save_creator_state(home, &st);
         let mut queue = load_comment_queue(home);
@@ -1130,24 +1140,66 @@ pub fn creator_videos(home: &Path, count: usize) -> Result<Value> {
     Ok(v)
 }
 
+/// Select target `item_id`s to poll for comments: explicit single item when specified,
+/// otherwise the `max_videos` newest videos in reverse-chronological order so newly published
+/// videos never starve older viral videos.
+fn select_sync_target_items(
+    explicit_item: &str,
+    video_titles: &BTreeMap<String, String>,
+    max_videos: usize,
+) -> Vec<String> {
+    let trimmed = explicit_item.trim();
+    if !trimmed.is_empty() {
+        return vec![trimmed.to_string()];
+    }
+    video_titles
+        .keys()
+        .rev()
+        .take(max_videos.max(1))
+        .cloned()
+        .collect()
+}
+
+fn normalize_title_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .take(14)
+        .collect()
+}
+
+fn video_title_matches(current_heading: &str, target_title: &str) -> bool {
+    let key = normalize_title_key(target_title);
+    if key.is_empty() {
+        return true;
+    }
+    let cur: String = current_heading.chars().filter(|c| !c.is_whitespace()).collect();
+    let short_key: String = key.chars().take(10).collect();
+    cur.contains(&key) || (!short_key.is_empty() && cur.contains(&short_key))
+}
+
 /// Pull fresh comments directly from Pixel 5's own local `diting` session on `creator.douyin.com`
-/// and merge into `/home/dy/comment_queue.json`, preserving drafts, sent replies, and ignored items.
+/// across up to 5 recent videos (or one explicit `item_id`) and merge into `/home/dy/comment_queue.json`,
+/// preserving drafts, sent replies, and ignored items.
 pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> {
     let lim = count.clamp(1, 60);
     let sid = require_logged_in_session(home)?;
     let mut st = load_creator_state(home);
 
-    // Ensure we know at least the latest video item_id so comment API query targets it directly
-    let mut target_item = item_id.trim().to_string();
-    if target_item.is_empty() {
-        if st.video_titles.is_empty() {
-            let _ = creator_videos(home, 10);
-            st = load_creator_state(home);
-        }
-        if let Some((latest_id, _)) = st.video_titles.iter().next_back() {
-            target_item = latest_id.clone();
-        }
+    let explicit = item_id.trim();
+    if explicit.is_empty()
+        && (st.video_titles.is_empty()
+            || now_secs().saturating_sub(st.last_videos_synced_at) >= VIDEO_LIST_REFRESH_SECS)
+    {
+        let _ = creator_videos(home, 10);
+        st = load_creator_state(home);
     }
+
+    let target_items = select_sync_target_items(explicit, &st.video_titles, MAX_SYNC_VIDEOS);
+    let per_video_lim = if target_items.len() > 1 {
+        lim.clamp(1, 30)
+    } else {
+        lim
+    };
 
     let cur_url = diting_eval_str(&sid, "location.href", 4000).unwrap_or_default();
     if !cur_url.contains("/creator-micro/interactive/comment") {
@@ -1155,16 +1207,17 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
         thread::sleep(Duration::from_millis(2500));
     }
 
-    let item_js = serde_json::to_string(&target_item)?;
+    let items_js = serde_json::to_string(&target_items)?;
     let script = format!(
         r#"(async function(){{
-          const awemeId = {item_js};
+          const awemeIds = {items_js};
           const out = [];
           const seen = new Set();
-          if (awemeId) {{
+          for (const awemeId of awemeIds) {{
+            if (!awemeId) continue;
             const eps = [
-              "/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/select/?aweme_id=" + encodeURIComponent(awemeId) + "&cursor=0&count={lim}&keyword=&sort_options=0&comment_select_options=0&channel_id=618&app_id=2906&aid=2906&device_platform=webapp",
-              "/aweme/v1/creator/comment/list/?item_id=" + encodeURIComponent(awemeId) + "&cursor=0&count={lim}&aid=2906"
+              "/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/select/?aweme_id=" + encodeURIComponent(awemeId) + "&cursor=0&count={per_video_lim}&keyword=&sort_options=0&comment_select_options=0&channel_id=618&app_id=2906&aid=2906&device_platform=webapp",
+              "/aweme/v1/creator/comment/list/?item_id=" + encodeURIComponent(awemeId) + "&cursor=0&count={per_video_lim}&aid=2906"
             ];
             for (const u of eps) {{
               try {{
@@ -1172,11 +1225,13 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
                 if (!r.ok) continue;
                 const j = await r.json();
                 const arr = j.comment_info_list || j.comments || (j.data && (j.data.comment_info_list || j.data.comments || j.data.list)) || [];
+                let added = 0;
                 for (const c of arr) {{
                   const cid = String(c.comment_id || c.cid || c.id || "");
                   const txt = String(c.text || c.content || "").trim();
                   if (!cid || !txt || seen.has(cid)) continue;
                   seen.add(cid);
+                  added++;
                   const ui = c.user_info || c.user || {{}};
                   out.push({{
                     comment_id: cid,
@@ -1190,12 +1245,13 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
                     replied_by_author: Boolean(c.is_author_digged || c.has_replied || c.author_replied || false)
                   }});
                 }}
-                if (out.length) break;
+                if (added > 0) break;
               }} catch (e) {{}}
             }}
           }}
           // Fallback: parse rendered comment cards on interactive/comment page
           if (!out.length) {{
+            const fallbackAweme = awemeIds[0] || "";
             const cards = Array.from(document.querySelectorAll("[class*=comment-item-]"));
             let idx = 0;
             for (const c of cards.slice(0, {lim})) {{
@@ -1206,8 +1262,8 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
                 if (body) {{
                   idx++;
                   out.push({{
-                    comment_id: "dom_" + awemeId + "_" + idx + "_" + body.slice(0,8),
-                    item_id: awemeId,
+                    comment_id: "dom_" + fallbackAweme + "_" + idx + "_" + body.slice(0,8),
+                    item_id: fallbackAweme,
                     video_title: "",
                     user_name: uname,
                     text: body,
@@ -1220,11 +1276,11 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
               }}
             }}
           }}
-          return JSON.stringify({{ok: true, count: out.length, comments: out}});
+          return JSON.stringify({{ok: true, count: out.length, polled_videos: awemeIds.length, comments: out}});
         }})()"#
     );
 
-    let v = diting_eval_json(&sid, &script, 18_000)?;
+    let v = diting_eval_json(&sid, &script, 25_000)?;
     let incoming = v
         .get("comments")
         .and_then(|x| x.as_array())
@@ -1487,6 +1543,71 @@ fn last_comment_publish_http_status(sid: &str) -> Option<u16> {
         .map(|s| s as u16)
 }
 
+fn switch_comment_page_video(sid: &str, target_title: &str) -> Result<bool> {
+    let key = normalize_title_key(target_title);
+    if key.is_empty() {
+        return Ok(false);
+    }
+    let short_key: String = key.chars().take(10).collect();
+    let cur = diting_eval_str(
+        sid,
+        "((document.querySelector('[class*=title-]')||{}).innerText || '').trim()",
+        4000,
+    )
+    .unwrap_or_default();
+    if video_title_matches(&cur, target_title) {
+        return Ok(false);
+    }
+    let keys_js = serde_json::to_string(&json!({ "key": key, "short_key": short_key }))?;
+    let res = diting_eval_json(
+        sid,
+        &format!(
+            r#"(async function(){{
+              const k = {keys_js};
+              const norm = (s) => String(s || "").replace(/\s+/g, "");
+              const btn = Array.from(document.querySelectorAll("button"))
+                .find(x => (x.innerText || "").trim() === "选择作品");
+              if (!btn) return JSON.stringify({{ok: false, err: "未找到选择作品按钮"}});
+              btn.click();
+              let rows = [];
+              for (let i = 0; i < 10; i++) {{
+                await new Promise(r => setTimeout(r, 300));
+                rows = Array.from(document.querySelectorAll(".creator-unified-work-title"));
+                if (rows.length > 0) break;
+              }}
+              if (!rows.length) return JSON.stringify({{ok: false, err: "作品选择弹窗未加载"}});
+              const hit = rows.find(r => {{
+                const t = norm(r.innerText);
+                return t.includes(k.key) || (k.short_key && t.includes(k.short_key));
+              }});
+              if (!hit) {{
+                const close = document.querySelector("[class*=modal-close], [aria-label='Close']");
+                if (close) close.click();
+                return JSON.stringify({{ok: false, err: "作品列表中未找到目标视频"}});
+              }}
+              hit.click();
+              await new Promise(r => setTimeout(r, 1500));
+              return JSON.stringify({{ok: true, switched: (hit.innerText || "").slice(0, 40)}});
+            }})()"#
+        ),
+        12_000,
+    )?;
+    if res.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+        let _ = diting_post(
+            &format!("/session/{sid}/wait"),
+            &json!({
+                "predicate": "document.querySelectorAll('[class*=comment-item-]').length > 0",
+                "timeout_ms": 8000
+            }),
+            "等待切换后作品评论列表加载",
+        );
+        thread::sleep(Duration::from_millis(600));
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Human-approved execution ONLY (never exposed to `aginx-agent`!): drives Douyin's own inline
 /// `回复` → editor → `发送` flow directly inside Pixel 5's local `diting` session.
 pub fn approve_and_send_comment(
@@ -1513,11 +1634,24 @@ pub fn approve_and_send_comment(
     }
 
     let sid = require_logged_in_session(home)?;
+    let st = load_creator_state(home);
+    let target_title = if !queue[idx].video_title.trim().is_empty() {
+        queue[idx].video_title.clone()
+    } else {
+        st.video_titles
+            .get(&queue[idx].item_id)
+            .cloned()
+            .unwrap_or_default()
+    };
+
     let cur_url = diting_eval_str(&sid, "location.href", 4000).unwrap_or_default();
     let mut freshly_loaded = false;
     if !cur_url.contains("/creator-micro/interactive/comment") {
         reload_comment_page(&sid);
         freshly_loaded = true;
+    }
+    if !target_title.is_empty() {
+        let _ = switch_comment_page_video(&sid, &target_title);
     }
 
     let payload_js = serde_json::to_string(&json!({
@@ -1528,8 +1662,11 @@ pub fn approve_and_send_comment(
 
     let mut step_res = try_send_comment_in_dom(&sid, &payload_js)?;
     if step_res.get("not_found").and_then(|x| x.as_bool()) == Some(true) && !freshly_loaded {
-        // Stale DOM (e.g. brand-new comment pulled via JSON API after page first loaded) — reload & retry once!
+        // Stale DOM (e.g. brand-new comment pulled via JSON API after page first loaded) — reload, switch video, & retry once!
         reload_comment_page(&sid);
+        if !target_title.is_empty() {
+            let _ = switch_comment_page_video(&sid, &target_title);
+        }
         step_res = try_send_comment_in_dom(&sid, &payload_js)?;
     }
 
@@ -1880,6 +2017,11 @@ pub fn submit_publish_task(
             };
             let out = queue[idx].clone();
             save_publish_queue(home, &queue)?;
+            if final_mode == "publish" {
+                let mut st = load_creator_state(home);
+                st.last_videos_synced_at = 0;
+                let _ = save_creator_state(home, &st);
+            }
             Ok(out)
         }
         Err(e) => {
@@ -2025,6 +2167,37 @@ mod tests {
         assert!(kb.contains("W3C BiDi 97.6% 全球第一"));
         assert!(kb.contains("Metal GPU 硬件加速"));
         assert!(!kb.contains("UNRELATED_DO_NOT_LOAD"));
+
+        // Multi-video comment patrol selection (positive + negative)
+        let mut vids = BTreeMap::new();
+        for i in 1..=7u64 {
+            vids.insert(format!("772000000000000000{i}"), format!("视频标题 {i}"));
+        }
+        let targets = select_sync_target_items("", &vids, 5);
+        assert_eq!(
+            targets,
+            vec![
+                "7720000000000000007",
+                "7720000000000000006",
+                "7720000000000000005",
+                "7720000000000000004",
+                "7720000000000000003",
+            ]
+        );
+        // Explicit single item overrides multi-video patrol
+        assert_eq!(
+            select_sync_target_items("7720000000000000001", &vids, 5),
+            vec!["7720000000000000001"]
+        );
+        // Title matching across videos (positive + negative)
+        assert!(video_title_matches(
+            "我用Rust写的Agent手机系统📱 这款系统可以安装各种终端版软件",
+            "我用Rust写的Agent手机系统📱 这款系统可以安装"
+        ));
+        assert!(!video_title_matches(
+            "旧手机刷白泽全部放开！21款机型清单+续航实话+内置设置",
+            "我用Rust写的Agent手机系统📱 这款系统可以安装"
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
