@@ -188,13 +188,27 @@ grep -q 'platform bundle must not pre-contain /etc/aginx/device.toml' "${PD}" \
   || { echo "DECOUPLED-PACK: pack-device.sh must reject D14-violating platform bundles" >&2; exit 1; }
 
 # ---- 3e. PRIVACY-SEED gate (no personal projects in open-source OS/seed) ----
-echo "==> PRIVACY-SEED gate (zero personal project names in seed/crates/scripts)"
+echo "==> PRIVACY-SEED gate (zero personal project names in seed/crates/scripts/skills)"
 BAD_PRIV="$(grep -rnE --exclude=check.sh --exclude=pack-redfin-zip.sh \
   'taishigong|duanju|shenhua|bencao|qujiu|86quan|太史公|刀环|白泽神话库|本草研究|短剧产线' \
-  "${ROOT}/../seed" "${ROOT}/crates" "${ROOT}/scripts" 2>/dev/null || true)"
+  "${ROOT}/../seed" "${ROOT}/crates" "${ROOT}/scripts" \
+  "${ROOT}/../INSTALL.md" "${ROOT}/../skills" "${ROOT}/../manual" 2>/dev/null || true)"
 if [ -n "${BAD_PRIV}" ]; then
-  echo "PRIVACY-SEED: personal project references must NOT live in open-source seed/crates/scripts:" >&2
+  echo "PRIVACY-SEED: personal project references must NOT live in open-source seed/crates/scripts/skills:" >&2
   echo "${BAD_PRIV}" >&2
+  exit 1
+fi
+
+# ---- 3g. AGENT-INSTALL gate (INSTALL.md + install-baize skill + zero dead refs) ----
+echo "==> AGENT-INSTALL gate (INSTALL.md + skills/install-baize/SKILL.md + manual/01-install.md)"
+for f in "${ROOT}/../INSTALL.md" "${ROOT}/../skills/install-baize/SKILL.md" "${ROOT}/../manual/01-install.md"; do
+  test -s "${f}" || { echo "AGENT-INSTALL: missing or empty ${f}" >&2; exit 1; }
+done
+BAD_OLD_INST="$(grep -rnE 'v0\.0\.1|v0\.0\.2|build-rootfs\.sh|AGINXBRAIN_API_KEY' \
+  "${ROOT}/../INSTALL.md" "${ROOT}/../skills/install-baize/SKILL.md" "${ROOT}/../manual/01-install.md" 2>/dev/null || true)"
+if [ -n "${BAD_OLD_INST}" ]; then
+  echo "AGENT-INSTALL: stale deleted release/script references found in install docs:" >&2
+  echo "${BAD_OLD_INST}" >&2
   exit 1
 fi
 

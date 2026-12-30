@@ -1,0 +1,41 @@
+---
+name: install-baize
+description: Install baize (白泽) — Pure-Rust Agent-Native Personal OS — onto a connected Google Pixel 5 (redfin), any Nura/postmarketOS mainline Android phone (20+ models via pack-pmos-image.sh), or an ARM64 Linux SBC/server. Use whenever the user asks to install baize, flash baize onto an old phone, set up 白泽 OS on Pixel 5 / OnePlus 6 / 6T / Pixel 3a / POCO F1 / Linux box, or "装白泽" / "刷白泽系统".
+---
+
+# Install `baize` (白泽) Skill
+
+You are installing **baize** (`https://github.com/yinnho/baize`) onto a user's physical device. The canonical, full step-by-step state machine lives in [`INSTALL.md`](../../INSTALL.md) (raw URL: `https://raw.githubusercontent.com/yinnho/baize/master/INSTALL.md`). Always read `INSTALL.md` in full before taking any write action.
+
+## Hard Safety Rules (Non-Negotiable)
+
+1. **Single-device & product gate**: Never guess when `fastboot devices` or `adb devices` lists more than 1 device. Stop and confirm the exact serial/model with the user.
+2. **Explicit human confirmation before destructive writes**: Before any `fastboot oem/flashing unlock`, `fastboot flash`, `dd`, or partition wipe, explain clearly that device data will be erased and wait for explicit user confirmation.
+3. **Mandatory SHA-256 verification**: Verify every downloaded archive/image (`shasum -a 256 -c` or `sha256sum -c`) before flashing or unpacking. Abort on mismatch.
+4. **Zero secrets in repo or logs**: Open-source `baize` ships with zero API keys (BYOK). Never write user API keys, Wi-Fi passwords, or SSH keys into git or echo them in final summaries; store them only on-device (`chmod 600` `/etc/aginx/env` or the on-device Settings app).
+5. **Never edit `system/crates/` during installation**: Use prebuilt GitHub Release artifacts and the repo's packaging scripts.
+
+## Fast Decision Tree
+
+1. **Probe host tools & connected devices** (`fastboot`, `adb`, `ssh`, `curl`, `unzip`, `xz`, `git`; `fastboot devices`, `adb devices -l`). If nothing is attached, ask for the exact device model (or SSH target) and confirm backup status.
+2. **Route 1 — Google Pixel 5 (`redfin`)** (~3 min):
+   - Download `baize-redfin-0.2.0.zip` + `.sha256` from Release `redfin-v0.2.0` (`https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0`).
+   - Verify zip SHA-256 and inner `SHA256SUMS`.
+   - Run `./flash.sh` (dry-run), obtain explicit confirmation, then `GO=1 ./flash.sh`.
+   - Verify after boot via `adb shell '/usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown'` and `adb shell '/usr/bin/aginx-svc list'`.
+3. **Route 2 — Nura / postmarketOS Prebuilt Mainline Phones (20+ models)** (~10 min):
+   - Run `./system/scripts/pack-pmos-image.sh --list-devices` to verify the device slug (e.g. `oneplus-fajita`, `oneplus-enchilada`, `google-sargo`, `xiaomi-beryllium`, `xiaomi-davinci`, `xiaomi-surya`).
+   - Run `./system/scripts/pack-pmos-image.sh <slug> --dry-run`, then `./system/scripts/pack-pmos-image.sh <slug>` to auto-fetch verified Nura mainline drivers + `baize-platform-aarch64.tar.gz`.
+   - Verify `SHA256SUMS`, run dry-run `./flash-nura.sh`, obtain confirmation, run `GO=1 ./flash-nura.sh`, wait ~30s for USB SSH (`172.16.42.1`), then run `./install-baize-over-ssh.sh` (`init=/baize/init` with safe auto-fallback).
+   - Verify on-device with `/usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown`.
+4. **Route 3 — ARM64 Linux Box / SBC / Server** (~2 min):
+   - Verify `uname -m` is `aarch64`.
+   - Download `baize-platform-aarch64.tar.gz` + `baize-hwcheck-aarch64` (+ `.sha256`) from `https://github.com/yinnho/baize/releases/latest`.
+   - Verify SHA-256, unpack into `/baize`, seed `/baize/home` only if empty (never overwrite existing `/baize/home`), run `baize-hwcheck-aarch64 --probe-only`.
+5. **Route 4 — Unsupported / Locked-Bootloader Device**:
+   - Stop immediately, explain why, never blind-flash, and refer the user to `PORTING.md` and `PORT-WITH-AI.md`.
+
+## Post-Install & Receipt
+
+- Guide the user to open the phone's **Settings** app (or edit `chmod 600` `/etc/aginx/env` on headless boxes) to configure their own LLM API Key (BYOK) and optional HTTP/SOCKS5 proxy.
+- Report a 5-line receipt: device + route, SHA-256 verified, version + service status, `baize-hwcheck` verdict, and stock recovery command (if flashed).
