@@ -243,10 +243,24 @@ pub async fn request_access(
     client_name: &str,
     timeout: Duration,
 ) -> Result<RequestAccessOutcome> {
+    request_access_with_referrer(url, client_name, None, timeout).await
+}
+
+/// Request a scoped visitor/customer `ac-` token with optional first-touch `referrerDirectory`
+/// attribution (CPA-only discovery attribution; repeat orders carry zero referral fee).
+pub async fn request_access_with_referrer(
+    url: &AgentUrl,
+    client_name: &str,
+    referrer_directory: Option<&str>,
+    timeout: Duration,
+) -> Result<RequestAccessOutcome> {
     let mut conn = AcpConn::connect(url, timeout).await?;
     let mut params = json!({ "clientName": client_name });
     if let Some(ref a) = url.agent {
         params["agent"] = json!(a);
+    }
+    if let Some(ref_dir) = referrer_directory.map(str::trim).filter(|s| !s.is_empty()) {
+        params["referrerDirectory"] = json!(ref_dir);
     }
     let res = conn.rpc("requestAccess", params, timeout).await?;
     Ok(RequestAccessOutcome {

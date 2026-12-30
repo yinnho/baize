@@ -299,6 +299,7 @@ impl Handler {
                 allowed_methods: Vec::new(),
                 allow_system: false,
                 principal: Some(entry.principal.clone()),
+                referrer_directory: None,
             }));
         }
 
@@ -339,6 +340,7 @@ impl Handler {
                     allowed_methods: claims.methods,
                     allow_system: claims.sys,
                     principal: None,
+                    referrer_directory: None,
                 };
                 return Some(AuthLevel::Authorized(client));
             }
@@ -766,6 +768,8 @@ impl Handler {
             client_name: String,
             #[serde(default)]
             agent: Option<String>,
+            #[serde(default)]
+            referrer_directory: Option<String>,
         }
         let p: P = match request.params {
             Some(ref v) => match serde_json::from_value(v.clone()) {
@@ -779,6 +783,10 @@ impl Handler {
             return AcpResponse::error(request.id, -32602, "clientName required");
         }
         let agent = p.agent.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+        let referrer_dir = p
+            .referrer_directory
+            .map(|r| r.trim().chars().take(64).collect::<String>())
+            .filter(|r| !r.is_empty());
 
         if self.auto_approve {
             let Some(ref target_agent) = agent else {
@@ -819,9 +827,15 @@ impl Handler {
                 );
             }
             let allowed = vec![target_agent.clone()];
-            let client = m.issue_client(&name, allowed, Some(expire_days));
+            let mut client = m.issue_client(&name, allowed, Some(expire_days));
+            client.referrer_directory = referrer_dir.clone();
             m.add_client(client.clone()).ok();
-            tracing::info!(client = %client.id, agent = %target_agent, "auto-approve: scoped merchant token issued");
+            tracing::info!(
+                client = %client.id,
+                agent = %target_agent,
+                referrer = ?referrer_dir,
+                "auto-approve: scoped merchant token issued"
+            );
             return AcpResponse::success(request.id, serde_json::json!({
                 "status": "approved",
                 "clientId": client.id,
@@ -1356,6 +1370,7 @@ mod principal_tests {
             allowed_methods: vec![],
             allow_system: false,
             principal: None,
+            referrer_directory: None,
         }
     }
 

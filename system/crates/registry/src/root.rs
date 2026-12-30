@@ -34,9 +34,17 @@ pub struct DirectorySubscriber {
     pub city: String,
     #[serde(default)]
     pub categories: Vec<String>,
-    /// Dynamic DNS recommendation reputation (`0.0..=5.0`, starts at `1.0`).
+    /// Dynamic DNS behavioral trust seed (`0.0..=5.0`, starts at `1.0`).
     #[serde(default = "default_rep_score")]
     pub reputation_score: f64,
+    /// Trust-Seeded Friend-Link PageRank weight computed across all subscribed directories.
+    #[serde(default = "default_rep_score")]
+    pub pagerank_weight: f64,
+    /// Friend-link endorsements (`directoryId`s this directory vouches for, like search-engine friend links).
+    #[serde(default)]
+    pub endorsed_directories: Vec<String>,
+    #[serde(default)]
+    pub untrusted_incidents: u64,
     #[serde(default)]
     pub good_feedback: u64,
     #[serde(default)]
@@ -362,15 +370,53 @@ impl RootService {
                 .to_string();
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // Preserve earned reputation if re-subscribing
+        // Preserve earned reputation, friend-links, and PageRank if re-subscribing
         if let Some(prev) = st.subscribers.get(&sub.directory_id) {
             sub.reputation_score = prev.reputation_score;
+            sub.pagerank_weight = prev.pagerank_weight;
+            sub.untrusted_incidents = prev.untrusted_incidents;
             sub.good_feedback = prev.good_feedback;
             sub.bad_feedback = prev.bad_feedback;
+            if sub.endorsed_directories.is_empty() {
+                sub.endorsed_directories = prev.endorsed_directories.clone();
+            }
         }
         st.subscribers.insert(sub.directory_id.clone(), sub.clone());
+        recompute_subscribers_pagerank(&mut st);
+        let saved = st.subscribers.get(&sub.directory_id).cloned().unwrap_or(sub);
         save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
-        Ok(sub)
+        Ok(saved)
+    }
+
+    /// Update a directory's friend-link endorsements (`endorsed_directories`) and recompute
+    /// Trust-Seeded PageRank across all directories in Root DNS.
+    pub fn set_directory_endorsements(
+        &self,
+        directory_id: &str,
+        endorsed: Vec<String>,
+    ) -> Result<DirectorySubscriber> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let clean: Vec<String> = endorsed
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != directory_id.trim())
+            .take(20)
+            .collect();
+        {
+            let sub = st
+                .subscribers
+                .get_mut(directory_id.trim())
+                .ok_or_else(|| anyhow!("黄页中心不存在: {directory_id}"))?;
+            sub.endorsed_directories = clean;
+        }
+        recompute_subscribers_pagerank(&mut st);
+        let saved = st
+            .subscribers
+            .get(directory_id.trim())
+            .cloned()
+            .ok_or_else(|| anyhow!("黄页中心不存在: {directory_id}"))?;
+        save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
+        Ok(saved)
     }
 
     /// DNS-style discovery endpoint: return high-reputation Alexa curated directories so Baize
@@ -409,42 +455,89 @@ impl RootService {
             .cloned()
             .collect();
         dirs.sort_by(|a, b| {
-            b.reputation_score
-                .partial_cmp(&a.reputation_score)
+            b.pagerank_weight
+                .partial_cmp(&a.pagerank_weight)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.reputation_score
+                        .partial_cmp(&a.reputation_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .then_with(|| a.directory_id.cmp(&b.directory_id))
         });
         dirs.truncate(limit.clamp(1, 30));
         dirs
     }
 
-    /// Anonymous quality/trust feedback from Baize clients so well-curated directories rise and
-    /// stale/dishonest ones lose DNS recommendation share.
-    pub fn record_directory_feedback(&self, directory_id: &str, outcome: &str) -> Result<f64> {
+    /// Anonymous behavioral retention & trust feedback from Baize clients:
+    /// - `repeat_order`: verified repeat-buyer retention (+0.12, strongest positive signal!)
+    /// - `good`: valid fast response (+0.05)
+    /// - `silent_drop`: owner tried once & chose not to reorder (-0.05)
+    /// - `bad`: timeouts / broken listings (-0.15)
+    /// - `untrusted`: smuggled forged/unregistered merchant (-0.50 + untrusted flag, penalizing friend-link colluders!)
+    pub fn record_directory_feedback(&self, directory_id: &str, outcome: &str) -> Result<(f64, f64)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let sub = st
+                .subscribers
+                .get_mut(directory_id.trim())
+                .ok_or_else(|| anyhow!("黄页中心不存在: {directory_id}"))?;
+            match outcome.trim().to_ascii_lowercase().as_str() {
+                "repeat_order" => {
+                    sub.good_feedback += 1;
+                    sub.reputation_score = (sub.reputation_score + 0.12).min(5.0);
+                }
+                "good" => {
+                    sub.good_feedback += 1;
+                    sub.reputation_score = (sub.reputation_score + 0.05).min(5.0);
+                }
+                "silent_drop" => {
+                    sub.bad_feedback += 1;
+                    sub.reputation_score = (sub.reputation_score - 0.05).max(0.0);
+                }
+                "bad" => {
+                    sub.bad_feedback += 1;
+                    sub.reputation_score = (sub.reputation_score - 0.15).max(0.0);
+                }
+                "untrusted" => {
+                    sub.bad_feedback += 1;
+                    sub.untrusted_incidents += 1;
+                    sub.reputation_score = (sub.reputation_score - 0.50).max(0.0);
+                }
+                other => bail!("invalid outcome '{other}': expected repeat_order | good | silent_drop | bad | untrusted"),
+            }
+        }
+        recompute_subscribers_pagerank(&mut st);
         let sub = st
             .subscribers
-            .get_mut(directory_id.trim())
+            .get(directory_id.trim())
             .ok_or_else(|| anyhow!("黄页中心不存在: {directory_id}"))?;
-        match outcome.trim().to_ascii_lowercase().as_str() {
-            "good" => {
-                sub.good_feedback += 1;
-                sub.reputation_score = (sub.reputation_score + 0.05).min(5.0);
-            }
-            "bad" => {
-                sub.bad_feedback += 1;
-                sub.reputation_score = (sub.reputation_score - 0.15).max(0.0);
-            }
-            "untrusted" => {
-                sub.bad_feedback += 1;
-                sub.reputation_score = (sub.reputation_score - 0.50).max(0.0);
-            }
-            other => bail!("invalid outcome '{other}': expected good | bad | untrusted"),
-        }
-        let new_score = sub.reputation_score;
+        let out = (sub.reputation_score, sub.pagerank_weight);
         save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
-        Ok(new_score)
+        Ok(out)
     }
+}
+
+fn recompute_subscribers_pagerank(st: &mut RootStateFile) {
+    let nodes: Vec<baize_acp::DirectoryGraphNode> = st
+        .subscribers
+        .values()
+        .map(|s| baize_acp::DirectoryGraphNode {
+            directory_id: s.directory_id.clone(),
+            behavior_score: s.reputation_score,
+            untrusted_incidents: s.untrusted_incidents,
+            endorsed_directories: s.endorsed_directories.clone(),
+        })
+        .collect();
+    let pr = baize_acp::compute_directory_pagerank(&nodes);
+    for (id, sub) in st.subscribers.iter_mut() {
+        if let Some(&w) = pr.get(id) {
+            sub.pagerank_weight = w;
+        }
+    }
+}
+
+impl RootService {
 
     pub fn feed_since(&self, since_seq: u64) -> (u64, Vec<RootAttestation>) {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());

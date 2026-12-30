@@ -93,6 +93,8 @@ struct SubscribeBody {
     city: String,
     #[serde(default)]
     categories: Vec<String>,
+    #[serde(default)]
+    endorsed_directories: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +102,13 @@ struct SubscribeBody {
 struct DirectoryFeedbackBody {
     directory_id: String,
     outcome: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectoryEndorseBody {
+    directory_id: String,
+    endorsed_directories: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -180,6 +189,9 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
                 city: body.city,
                 categories: body.categories,
                 reputation_score: 1.0,
+                pagerank_weight: 1.0,
+                endorsed_directories: body.endorsed_directories,
+                untrusted_incidents: 0,
                 good_feedback: 0,
                 bad_feedback: 0,
                 subscribed_at: chrono::Utc::now().timestamp(),
@@ -187,6 +199,16 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
             match svc.subscribe_directory(sub) {
                 Ok(saved) => HttpResponse::ok(serde_json::json!({ "ok": true, "subscriber": saved })),
                 Err(e) => HttpResponse::err(400, &e.to_string()),
+            }
+        }
+        ("POST", "/api/v1/root/directories/endorse") => {
+            let body: DirectoryEndorseBody = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::err(400, &format!("invalid JSON: {e}")),
+            };
+            match svc.set_directory_endorsements(&body.directory_id, body.endorsed_directories) {
+                Ok(saved) => HttpResponse::ok(serde_json::json!({ "ok": true, "subscriber": saved })),
+                Err(e) => HttpResponse::err(404, &e.to_string()),
             }
         }
         ("GET", "/api/v1/root/directories") => {
@@ -211,10 +233,11 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
                 Err(e) => return HttpResponse::err(400, &format!("invalid JSON: {e}")),
             };
             match svc.record_directory_feedback(&body.directory_id, &body.outcome) {
-                Ok(score) => HttpResponse::ok(serde_json::json!({
+                Ok((rep, pr)) => HttpResponse::ok(serde_json::json!({
                     "ok": true,
                     "directoryId": body.directory_id,
-                    "reputationScore": score,
+                    "reputationScore": rep,
+                    "pagerankWeight": pr,
                 })),
                 Err(e) => HttpResponse::err(404, &e.to_string()),
             }

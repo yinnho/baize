@@ -358,6 +358,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 allowed_methods,
                 allow_system: system,
                 principal: None,
+                referrer_directory: None,
             })?;
             drop(mgr);
 

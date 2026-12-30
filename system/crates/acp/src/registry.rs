@@ -85,6 +85,138 @@ pub struct CuratedListing {
     pub last_heartbeat: i64,
     #[serde(default)]
     pub curated_at: i64,
+    /// Revealed-preference retention metric: fraction of customers who placed repeat orders (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_rate: Option<f64>,
+    /// Cumulative verified orders observed (used to weight confidence of `repeat_rate`).
+    #[serde(default)]
+    pub verified_orders: u64,
+}
+
+/// Private on-device "vote with feet" preference stored in `/home/jianmu/merchant_prefs.json`.
+/// When the owner tells Baize "that shop wasn't good, skip it next time", Baize silently sets
+/// `muted = true` locally instead of posting toxic public reviews.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMerchantPref {
+    pub merchant_id: String,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub preferred: bool,
+    #[serde(default)]
+    pub repeat_count: u32,
+    #[serde(default)]
+    pub last_order_ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer_directory: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Input node for Trust-Seeded Friend-Link PageRank among Alexa curated directories.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryGraphNode {
+    pub directory_id: String,
+    /// Objective behavioral trust seed (derived from anonymous repeat-order retention & uptime).
+    pub behavior_score: f64,
+    /// Count of verified untrusted/forged-merchant incidents reported by clients.
+    pub untrusted_incidents: u64,
+    /// Friend-link endorsements (`directory_id`s that this directory explicitly vouches for).
+    pub endorsed_directories: Vec<String>,
+}
+
+/// Compute Trust-Seeded Friend-Link PageRank (`d = 0.85`) across Alexa curated directories:
+/// - High-trust directories transfer authority along `endorsed_directories` friend links.
+/// - Dishonest directories (`untrusted_incidents > 0`) receive 0 teleportation seed AND impose
+///   a guilt-by-association penalty on any upstream directory endorsing them (anti-link-farm).
+pub fn compute_directory_pagerank(nodes: &[DirectoryGraphNode]) -> HashMap<String, f64> {
+    if nodes.is_empty() {
+        return HashMap::new();
+    }
+    const DAMPING: f64 = 0.85;
+    const ITERS: usize = 20;
+
+    let id_to_idx: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.directory_id.as_str(), i))
+        .collect();
+    let n = nodes.len();
+
+    // Base behavioral seed (untrusted nodes drop to 0)
+    let mut seeds = vec![0.0f64; n];
+    for (i, node) in nodes.iter().enumerate() {
+        if node.untrusted_incidents == 0 {
+            seeds[i] = node.behavior_score.clamp(0.05, 5.0);
+        } else {
+            seeds[i] = 0.0;
+        }
+    }
+    let seed_sum: f64 = seeds.iter().sum();
+    if seed_sum > 0.0 {
+        for s in &mut seeds {
+            *s /= seed_sum;
+        }
+    } else {
+        for s in &mut seeds {
+            *s = 1.0 / (n as f64);
+        }
+    }
+
+    // Valid outgoing friend-links (dedup, no self-loops)
+    let mut out_links: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut rogue_penalty = vec![0.0f64; n];
+    for (i, node) in nodes.iter().enumerate() {
+        let mut seen = std::collections::HashSet::new();
+        for target in &node.endorsed_directories {
+            if let Some(&j) = id_to_idx.get(target.as_str())
+                && j != i
+                && seen.insert(j)
+            {
+                if nodes[j].untrusted_incidents > 0 {
+                    // Endorsing a dishonest directory incurs guilt-by-association penalty!
+                    rogue_penalty[i] += 0.35;
+                } else {
+                    out_links[i].push(j);
+                }
+            }
+        }
+    }
+
+    let mut pr = seeds.clone();
+    for _ in 0..ITERS {
+        let mut next = vec![0.0f64; n];
+        let mut dangling_mass = 0.0f64;
+        for i in 0..n {
+            if out_links[i].is_empty() {
+                dangling_mass += pr[i];
+            } else {
+                let share = pr[i] / (out_links[i].len() as f64);
+                for &j in &out_links[i] {
+                    next[j] += DAMPING * share;
+                }
+            }
+        }
+        for i in 0..n {
+            next[i] += (1.0 - DAMPING) * seeds[i] + DAMPING * dangling_mass * seeds[i];
+        }
+        pr = next;
+    }
+
+    // Scale into intuitive `[0.0, 5.0]` weight range anchored around `1.0` average, applying penalties
+    let scale = n as f64;
+    let mut out = HashMap::with_capacity(n);
+    for (i, node) in nodes.iter().enumerate() {
+        let mut w = (pr[i] * scale) - rogue_penalty[i];
+        if node.untrusted_incidents > 0 {
+            w = (w * 0.1).min(0.05);
+        }
+        w = (w.clamp(0.0, 5.0) * 1000.0).round() / 1000.0;
+        out.insert(node.directory_id.clone(), w);
+    }
+    out
 }
 
 /// A subscribed Alexa/curated directory source on the consumer's Baize device.
@@ -284,12 +416,7 @@ pub fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     EARTH_R_KM * c
 }
 
-/// Merge listings fetched from multiple Alexa curated directories:
-/// 1. Hard-verifies every entry's `RootAttestation` locally against `root_pub_hex` (curators cannot
-///    inject unregistered merchants or tamper with `agent_uri`).
-/// 2. Keeps only `curation_status == "approved"`, applies optional geo/online filters.
-/// 3. Deduplicates by `merchant_id`, keeping the highest-`seq` verified attestation and summing
-///    `directory.weight * curator_score` across endorsing directories.
+/// Merge listings fetched from multiple Alexa curated directories (without local preference overrides).
 pub fn merge_and_verify_listings(
     batches: Vec<(DirectorySource, Vec<CuratedListing>)>,
     root_pub_hex: &str,
@@ -297,6 +424,32 @@ pub fn merge_and_verify_listings(
     max_km: Option<f64>,
     only_online: bool,
     now_unix: i64,
+) -> DirectoryMergeOutcome {
+    merge_and_verify_listings_with_prefs(
+        batches,
+        root_pub_hex,
+        user_geo,
+        max_km,
+        only_online,
+        now_unix,
+        &HashMap::new(),
+    )
+}
+
+/// Anti-Sybil multi-Alexa merge with behavioral retention & private on-device "vote with feet":
+/// 1. Hard-verifies every entry's `RootAttestation` locally against `root_pub_hex`.
+/// 2. Silently excludes any merchant locally muted by the owner (`pref.muted == true`).
+/// 3. Uses **Weighted Average** `Σ(w_i * eff_score_i) / Σ(w_i)` + **Log-Capped Consensus Bonus**
+///    `min(0.8, 0.35 * ln(1 + Σw_i))` so spinning up 10 low-weight Sybil directories can NEVER
+///    outscore 1 authoritative directory + high real repeat-order retention!
+pub fn merge_and_verify_listings_with_prefs(
+    batches: Vec<(DirectorySource, Vec<CuratedListing>)>,
+    root_pub_hex: &str,
+    user_geo: Option<(f64, f64)>,
+    max_km: Option<f64>,
+    only_online: bool,
+    now_unix: i64,
+    local_prefs: &HashMap<String, LocalMerchantPref>,
 ) -> DirectoryMergeOutcome {
     let mut rejected_untrusted = 0usize;
     let mut filtered_out = 0usize;
@@ -306,7 +459,8 @@ pub fn merge_and_verify_listings(
         online: bool,
         verified_badge: bool,
         category: String,
-        score_sum: f64,
+        weighted_score_num: f64,
+        weight_sum: f64,
         tags: Vec<String>,
         endorsed_by: Vec<DirectoryEndorsement>,
         distance_km: Option<f64>,
@@ -327,6 +481,15 @@ pub fn merge_and_verify_listings(
                 continue;
             }
             if only_online && !item.online {
+                filtered_out += 1;
+                continue;
+            }
+            // Private on-device "vote with feet": if owner muted this shop, silently skip it
+            if local_prefs
+                .get(&item.attestation.merchant_id)
+                .map(|p| p.muted)
+                .unwrap_or(false)
+            {
                 filtered_out += 1;
                 continue;
             }
@@ -352,7 +515,16 @@ pub fn merge_and_verify_listings(
             }
 
             let score = item.curator_score.clamp(0.0, 5.0);
-            let contrib = dir_weight * (score + if item.verified_badge { 0.5 } else { 0.0 });
+            // Revealed-preference boost: verified repeat-order retention outweighs empty star-talk
+            let repeat_boost = item
+                .repeat_rate
+                .map(|r| {
+                    let conf = ((item.verified_orders.max(1) as f64) / 20.0).min(1.0);
+                    r.clamp(0.0, 1.0) * 1.4 * (0.4 + 0.6 * conf)
+                })
+                .unwrap_or(0.0);
+            let effective_listing_score =
+                score + if item.verified_badge { 0.4 } else { 0.0 } + repeat_boost;
             let eff_cat = if !item.curated_category.trim().is_empty() {
                 item.curated_category.trim().to_string()
             } else {
@@ -384,18 +556,19 @@ pub fn merge_and_verify_listings(
                 }
                 acc.online = acc.online || item.online;
                 acc.verified_badge = acc.verified_badge || item.verified_badge;
-                acc.score_sum += contrib;
-                for t in item.tags {
-                    if !acc.tags.contains(&t) && acc.tags.len() < 12 {
-                        acc.tags.push(t);
-                    }
-                }
                 if !acc
                     .endorsed_by
                     .iter()
                     .any(|e| e.directory_id == endorsement.directory_id)
                 {
+                    acc.weighted_score_num += dir_weight * effective_listing_score;
+                    acc.weight_sum += dir_weight;
                     acc.endorsed_by.push(endorsement);
+                }
+                for t in item.tags {
+                    if !acc.tags.contains(&t) && acc.tags.len() < 12 {
+                        acc.tags.push(t);
+                    }
                 }
             } else {
                 by_id.insert(
@@ -405,7 +578,8 @@ pub fn merge_and_verify_listings(
                         online: item.online,
                         verified_badge: item.verified_badge,
                         category: eff_cat,
-                        score_sum: contrib,
+                        weighted_score_num: dir_weight * effective_listing_score,
+                        weight_sum: dir_weight,
                         tags: item.tags.into_iter().take(12).collect(),
                         endorsed_by: vec![endorsement],
                         distance_km: dist,
@@ -418,12 +592,30 @@ pub fn merge_and_verify_listings(
     let mut merchants: Vec<RankedMerchant> = by_id
         .into_values()
         .map(|acc| {
-            let online_bonus = if acc.online { 1.0 } else { 0.0 };
+            let weighted_avg = if acc.weight_sum > 0.0 {
+                acc.weighted_score_num / acc.weight_sum
+            } else {
+                0.0
+            };
+            // Capped logarithmic consensus bonus: multi-authority endorsement helps, Sybil farms cannot explode score
+            let consensus_bonus = (0.35 * (1.0 + acc.weight_sum).ln()).min(0.8);
+            let online_bonus = if acc.online { 0.8 } else { 0.0 };
             let dist_penalty = acc
                 .distance_km
                 .map(|d| (d * 0.15).min(2.0))
                 .unwrap_or(0.0);
-            let weighted_score = ((acc.score_sum + online_bonus - dist_penalty) * 100.0).round() / 100.0;
+            let local_boost = local_prefs
+                .get(&acc.att.merchant_id)
+                .map(|p| {
+                    let rep = (0.45 * (p.repeat_count as f64)).min(1.5);
+                    let pref = if p.preferred { 0.6 } else { 0.0 };
+                    rep + pref
+                })
+                .unwrap_or(0.0);
+            let weighted_score =
+                ((weighted_avg + consensus_bonus + online_bonus + local_boost - dist_penalty) * 100.0)
+                    .round()
+                    / 100.0;
             RankedMerchant {
                 merchant_id: acc.att.merchant_id,
                 agent_uri: acc.att.agent_uri,
@@ -543,6 +735,8 @@ mod tests {
             online: true,
             last_heartbeat: now,
             curated_at: now,
+            repeat_rate: None,
+            verified_orders: 0,
         };
 
         let out = merge_and_verify_listings(
@@ -575,5 +769,71 @@ mod tests {
         assert_eq!(out.merchants[0].merchant_id, "m_noodle", "dual-endorsed high-weight merchant ranks #1");
         assert_eq!(out.merchants[0].endorsed_by.len(), 2);
         assert_eq!(out.merchants[1].merchant_id, "m_hmj");
+
+        // 6. Anti-Sybil + Behavioral Repeat-Rate + Local Mute test:
+        //    8 low-weight spam directories (w=0.1 each) giving a mediocre store 4.0 stars
+        //    MUST NOT beat 1 authoritative directory (w=2.0) + 75% real repeat buyer retention!
+        let mut good_shop = sample_att("m_good", "agent://good.relay.aginx.net/shop", 23.1291, 113.2644, 5.0, now);
+        sign_attestation(&root_priv, &mut good_shop).unwrap();
+        let mut spam_shop = sample_att("m_spam", "agent://spam.relay.aginx.net/shop", 23.1291, 113.2644, 5.0, now);
+        sign_attestation(&root_priv, &mut spam_shop).unwrap();
+
+        let mut sybil_batches = Vec::new();
+        let mut good_l = make_listing(good_shop.clone(), "auth-dir", "权威老饕榜", 4.7, true);
+        good_l.repeat_rate = Some(0.75);
+        good_l.verified_orders = 120;
+        sybil_batches.push((
+            DirectorySource { id: "auth-dir".into(), name: "权威老饕榜".into(), url: "https://a.ex".into(), weight: 2.0, enabled: true },
+            vec![good_l],
+        ));
+        for k in 0..8 {
+            let sid = format!("sybil-{k}");
+            let mut sl = make_listing(spam_shop.clone(), &sid, "刷榜野黄页", 4.0, false);
+            sl.repeat_rate = Some(0.05);
+            sl.verified_orders = 10;
+            sybil_batches.push((
+                DirectorySource { id: sid, name: "刷榜野黄页".into(), url: "https://s.ex".into(), weight: 0.1, enabled: true },
+                vec![sl],
+            ));
+        }
+        let mut prefs = HashMap::new();
+        let anti = merge_and_verify_listings_with_prefs(sybil_batches.clone(), &root_pub, None, None, true, now, &prefs);
+        assert_eq!(anti.merchants[0].merchant_id, "m_good", "authoritative + high repeat_rate must beat 8 Sybil directories");
+
+        // Owner silently mutes m_good locally ("不好吃以后别点") -> silently excluded without public review bombing
+        prefs.insert("m_good".into(), LocalMerchantPref { merchant_id: "m_good".into(), muted: true, ..Default::default() });
+        let after_mute = merge_and_verify_listings_with_prefs(sybil_batches, &root_pub, None, None, true, now, &prefs);
+        assert_eq!(after_mute.merchants.len(), 1);
+        assert_eq!(after_mute.merchants[0].merchant_id, "m_spam");
+
+        // 7. Friend-link PageRank: authoritative endorsement boosts ally, endorsing untrusted directory incurs guilt penalty
+        let pr = compute_directory_pagerank(&[
+            DirectoryGraphNode {
+                directory_id: "authority".into(),
+                behavior_score: 3.0,
+                untrusted_incidents: 0,
+                endorsed_directories: vec!["honest-ally".into()],
+            },
+            DirectoryGraphNode {
+                directory_id: "honest-ally".into(),
+                behavior_score: 1.0,
+                untrusted_incidents: 0,
+                endorsed_directories: vec![],
+            },
+            DirectoryGraphNode {
+                directory_id: "colluder".into(),
+                behavior_score: 1.0,
+                untrusted_incidents: 0,
+                endorsed_directories: vec!["rogue-dir".into()],
+            },
+            DirectoryGraphNode {
+                directory_id: "rogue-dir".into(),
+                behavior_score: 1.0,
+                untrusted_incidents: 2,
+                endorsed_directories: vec!["colluder".into()],
+            },
+        ]);
+        assert!(pr["honest-ally"] > pr["colluder"], "ally backed by honest authority must beat colluder endorsing rogue dir: {pr:?}");
+        assert!(pr["rogue-dir"] <= 0.05, "rogue directory must sink near zero: {pr:?}");
     }
 }

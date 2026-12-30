@@ -223,6 +223,8 @@ impl DirectoryService {
                 online: true,
                 last_heartbeat: now,
                 curated_at: now,
+                repeat_rate: None,
+                verified_orders: 0,
                 attestation: att.clone(),
             };
             st.listings.insert(att.merchant_id.clone(), listing);

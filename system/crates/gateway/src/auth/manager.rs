@@ -42,6 +42,9 @@ pub struct AuthorizedClient {
     /// id 命名空间（client:<id>）。存量 clients.json 无此键 → None，兼容。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// 首次拉新来源黄页 ID（仅首次 `requestAccess` 记账一次，供商号统计各黄页真实带客量；老客复购零归因）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer_directory: Option<String>,
 }
 
 /// Pending access request (consent flow, stored in pending_requests.json).
@@ -223,6 +226,7 @@ impl AuthManager {
             allowed_methods: Vec::new(),
             allow_system: false,
             principal: None,
+            referrer_directory: None,
         }
     }
 
@@ -510,7 +514,7 @@ mod tests {
             token_hash: String::new(),
             created_at: now - 100, expires_at: Some(now - 1),
             allowed_agents: vec![], allowed_methods: vec![], allow_system: false,
-            principal: None,
+            principal: None, referrer_directory: None,
         }).unwrap();
         assert_eq!(m.clean_expired(), 1);
         assert!(m.list_clients().is_empty());

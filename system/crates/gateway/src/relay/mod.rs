@@ -293,6 +293,7 @@ impl RelayClient {
                                             allowed_methods: Vec::new(),
                                             allow_system: false,
                                             principal: Some(p.clone()),
+                                            referrer_directory: None,
                                         })),
                                     );
                                 }

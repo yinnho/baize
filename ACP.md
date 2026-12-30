@@ -706,7 +706,7 @@ materials 体量超限统一报内层 -32002。台账 JSONL 只记
    - 社区、媒体、大学城、商圈均可独立运营黄页中心，充当栏目审核员（分类、打标签、实地探店评分、加权、隐藏低质店）。
    - **硬锁**：黄页中心在 `ingest` 时强制校验 `rootSig`（无根签名一律 `403` 拒收）；审核接口（`POST /api/v1/directory/curate`）不接受自定义 `agentUri` 且不可修改 `attestation`——**审核员绝无法乱塞未在根注册局注册的商号**。
 3. **消费端白泽手机（DNS 获取好黄页 → 缓存本地 → 不好用回 DNS 换榜）**：
-   - 手机内置/固定根注册局 Ed25519 公钥；冷启动或主动换榜时从根注册局 DNS（`GET /api/v1/root/directories`）拉取高口碑黄页中心列表并**缓存在本地** `/home/jianmu/directories.json`，日常查店直连本地缓存的黄页（零 DNS 往返）。
-   - 收到黄页结果后**逐条在本地二次验签 `rootSig`**（任何伪造、篡改 `agentUri`、过期或已吊销条目当场硬丢弃；若某黄页夹带假店则**立即本地拉黑并向根 DNS 上报 `untrusted` 扣信誉**，若连续超时/空结果则自动回根 DNS 重拉新一批好黄页）——用真实优胜劣汰倒逼黄页中心好好干活。
+   - 手机内置/固定根注册局 Ed25519 公钥；冷启动或主动换榜时从根注册局 DNS（`GET /api/v1/root/directories`）拉取按 **Trust-Seeded 友链 PageRank**（`POST /api/v1/root/directories/endorse` 友链背书 + 欺诈连坐惩罚）排序的高口碑黄页列表并**缓存在本地** `/home/jianmu/directories.json`，日常查店直连本地缓存黄页（零 DNS 往返）。
+   - **抗女巫多黄页合并 + 用脚投票评价体系**：收到结果后逐条本地验签 `rootSig`（伪造/篡改硬丢弃并自动拉黑该黄页向 DNS 报 `untrusted`）；同一商号被 N 个黄页收录时采用**加权平均分 + 对数封顶共识加分 + 真实复购留存率（`repeatRate`）**合并排序（防野黄页刷榜）；主人说「不好吃以后别点」时由白泽在本机静默 `mute`（`merchant_local_preference`，不发公开恶评）并自动调低推荐黄页的本地权重；首次连入新商号时 `requestAccess` 可选附带 `referrerDirectory` 作一次性拉新归因（老客复购永远零归因零抽成）。
 4. **小商户手机「店小二 (`merchant_clerk`)」隔离接单**：
    - 小商户手机无公网 IP 时通过 `[relay] public_merchant = true` 经中继统一 TLS 暴露 `agent://<shop>.relay.aginx.net/shop`，后端直连内核沙箱 `merchant_clerk`（仅可读写 `/home/shop/` 菜单与订单草稿并提醒店主，物理隔离店主私人记忆、短信、邮件与文件）。

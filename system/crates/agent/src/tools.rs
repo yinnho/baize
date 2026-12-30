@@ -255,6 +255,20 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
                 }
             }),
         ));
+        defs.push(fn_schema(
+            "merchant_local_preference",
+            "Record the owner's private on-device 'vote with feet' preference for a merchant (never posts public toxic reviews): mute ('不好吃/以后别点'), prefer/repeat_order ('好吃/常回购'), or unmute. Automatically tunes the local weight of the referring Alexa directory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "merchant_id": { "type": "string", "description": "Merchant ID (e.g. 'm_laowang')" },
+                    "action": { "type": "string", "enum": ["mute", "unmute", "prefer", "repeat_order"] },
+                    "referrer_directory": { "type": "string", "description": "Optional directory ID that originally recommended this merchant" },
+                    "note": { "type": "string", "description": "Optional private owner note (e.g. '太咸了')" }
+                },
+                "required": ["merchant_id", "action"]
+            }),
+        ));
     }
 
     // Append native sandboxed email tools (QQ Mail / IMAP / SMTP with owner-confirm outbox)
@@ -690,6 +704,12 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                 bail!("PermissionDenied: merchant_directory_search is restricted to owner system workspace");
             }
             execute_merchant_directory_search(ws, args).await
+        }
+        "merchant_local_preference" => {
+            if ws.agent_id != "system" {
+                bail!("PermissionDenied: merchant_local_preference is restricted to owner system workspace");
+            }
+            execute_merchant_local_preference(ws, args).await
         }
         other => {
             if let Some(content) = try_execute_mail_tool(ws, other, args).await? {
@@ -1504,7 +1524,11 @@ async fn refresh_directories_from_dns(
             let id = d.get("directoryId").and_then(|x| x.as_str()).unwrap_or("").trim();
             let name = d.get("name").and_then(|x| x.as_str()).unwrap_or(id).trim();
             let purl = d.get("publicUrl").and_then(|x| x.as_str()).unwrap_or("").trim();
-            let rep = d.get("reputationScore").and_then(|x| x.as_f64()).unwrap_or(1.0);
+            let rep = d
+                .get("pagerankWeight")
+                .or_else(|| d.get("reputationScore"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(1.0);
             if id.is_empty() || purl.is_empty() {
                 continue;
             }
@@ -1704,13 +1728,15 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
         }
 
         let user_geo = lat.zip(lng);
-        let merged = baize_acp::merge_and_verify_listings(
+        let local_prefs = load_local_merchant_prefs(&ws.home_dir);
+        let merged = baize_acp::merge_and_verify_listings_with_prefs(
             batches,
             &cfg.root_pubkey,
             user_geo,
             max_km,
             only_online,
             now,
+            &local_prefs,
         );
         save_directories_config(&cfg_path, &cfg);
 
@@ -1750,6 +1776,136 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
             serde_json::to_string_pretty(&payload).unwrap_or_default(),
             merged.rejected_untrusted,
             banned_dirs.len()
+        ),
+        ui_reload: false,
+    })
+}
+
+fn merchant_prefs_path(home: &Path) -> PathBuf {
+    home.join("jianmu").join("merchant_prefs.json")
+}
+
+fn load_local_merchant_prefs(home: &Path) -> std::collections::HashMap<String, baize_acp::LocalMerchantPref> {
+    std::fs::read_to_string(merchant_prefs_path(home))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_local_merchant_prefs(
+    home: &Path,
+    prefs: &std::collections::HashMap<String, baize_acp::LocalMerchantPref>,
+) {
+    let p = merchant_prefs_path(home);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(prefs) {
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, raw).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+/// Private on-device "vote with feet": quietly mute disliked shops or record repeat orders,
+/// adjusting the referring directory's local trust weight without public review bombing.
+async fn execute_merchant_local_preference(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
+    let mid = args
+        .get("merchant_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing merchant_id"))?;
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let ref_dir = args
+        .get("referrer_directory")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let note = args
+        .get("note")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect::<String>();
+
+    let now = chrono::Utc::now().timestamp();
+    let mut prefs = load_local_merchant_prefs(&ws.home_dir);
+    let entry = prefs
+        .entry(mid.to_string())
+        .or_insert_with(|| baize_acp::LocalMerchantPref {
+            merchant_id: mid.to_string(),
+            ..Default::default()
+        });
+    if let Some(ref rd) = ref_dir {
+        entry.referrer_directory = Some(rd.clone());
+    }
+    if !note.is_empty() {
+        entry.note = note;
+    }
+
+    let dns_outcome = match action {
+        "mute" => {
+            entry.muted = true;
+            entry.preferred = false;
+            Some("silent_drop")
+        }
+        "unmute" => {
+            entry.muted = false;
+            None
+        }
+        "prefer" => {
+            entry.muted = false;
+            entry.preferred = true;
+            Some("good")
+        }
+        "repeat_order" => {
+            entry.muted = false;
+            entry.repeat_count = entry.repeat_count.saturating_add(1);
+            entry.last_order_ts = now;
+            Some("repeat_order")
+        }
+        other => bail!("invalid action '{other}': expected mute | unmute | prefer | repeat_order"),
+    };
+    let effective_ref = entry.referrer_directory.clone();
+    let saved = entry.clone();
+    save_local_merchant_prefs(&ws.home_dir, &prefs);
+
+    // Tune local trust weight of the referring Alexa directory & send anonymous retention signal to DNS
+    if let (Some(did), Some(outcome)) = (effective_ref, dns_outcome) {
+        let cfg_path = ws.home_dir.join("jianmu").join("directories.json");
+        if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+            && let Ok(mut cfg) = serde_json::from_str::<DirectoriesConfigFile>(&raw)
+        {
+            if let Some(d) = cfg.directories.iter_mut().find(|x| x.id == did) {
+                match outcome {
+                    "repeat_order" => d.weight = (d.weight + 0.15).min(5.0),
+                    "good" => d.weight = (d.weight + 0.05).min(5.0),
+                    "silent_drop" => d.weight = (d.weight - 0.10).max(0.1),
+                    _ => {}
+                }
+            }
+            save_directories_config(&cfg_path, &cfg);
+            if cfg.root_url.is_some()
+                && let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(4)).build()
+            {
+                send_dns_feedback(&client, &cfg.root_url, &did, outcome).await;
+            }
+        }
+    }
+
+    Ok(ToolOutput {
+        content: format!(
+            "已在本机静默更新商号「{mid}」偏好（不发公开差评）：{}",
+            serde_json::to_string(&saved).unwrap_or_default()
         ),
         ui_reload: false,
     })
