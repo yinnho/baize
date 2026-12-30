@@ -22,7 +22,9 @@ use crate::jianmu_channels::{
     list_external_channel_chats, read_channel_bot_sessions, read_generic_channel_peers,
     read_weixin_accounts,
 };
-pub use crate::jianmu_send::{draft_reply_blocking, jianmu_send_blocking};
+pub use crate::jianmu_send::{
+    draft_reply_blocking, jianmu_card_action_blocking, jianmu_send_blocking,
+};
 use crate::media_host::{list_files, list_photos, resolve_jailed_file};
 
 /// Only built-in OS shell & core apps may access local media, files, and channels.
@@ -94,6 +96,13 @@ fn thread_preview(home: &Path, tid: &str, fallback: &str) -> (String, u64, usize
                 } else {
                     format!("[语音] {}", m.text.trim())
                 }
+            }
+            "card" => {
+                let title = serde_json::from_str::<Value>(&m.text)
+                    .ok()
+                    .and_then(|v| v.get("title").and_then(|x| x.as_str()).map(str::to_string))
+                    .unwrap_or_else(|| "服务卡片".to_string());
+                format!("[卡片] {title}")
             }
             _ => m.text.trim().to_string(),
         };
@@ -260,23 +269,50 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         }
     }
 
-    // 3. External `agent://` peers (`/home/peers/*/peer.toml`)
+    // 3. External `agent://` / `agents://` peers & 商号 (`/home/peers/*/peer.toml`)
     let peers = jianmu::list_peers(home);
     for p in &peers {
         let tid = format!("agent:{}", p.id);
-        let (prev, ts, unread) = thread_preview(home, &tid, &p.uri);
+        let is_merchant = p.kind == "merchant";
+        let fallback_sub = if is_merchant {
+            if !p.tagline.trim().is_empty() {
+                format!("商号 · {}", p.tagline.trim())
+            } else {
+                format!("商号 · {}", p.uri)
+            }
+        } else {
+            p.uri.clone()
+        };
+        let (prev, ts, unread) = thread_preview(home, &tid, &fallback_sub);
         unread_total += unread;
+        let subtitle = if is_merchant {
+            if !p.tagline.trim().is_empty() {
+                format!("商号 · {}", p.tagline.trim())
+            } else {
+                "商号 · agent:// 服务".to_string()
+            }
+        } else if p.mode == "agent_proxy" {
+            "agent:// · 白泽代聊（沙箱）".to_string()
+        } else {
+            "agent:// · 端到端直聊".to_string()
+        };
         dynamic_threads.push((
             ts,
             json!({
                 "id": tid,
                 "peer_id": p.id,
+                "kind": if is_merchant { "merchant" } else { "friend" },
                 "title": p.name,
-                "subtitle": if p.mode == "agent_proxy" { "agent:// · 白泽代聊" } else { "agent:// · 端到端直聊" },
+                "subtitle": subtitle,
                 "transport": TRANSPORT_AGENT_URI,
                 "peer_uri": p.uri,
                 "mode": p.mode,
                 "note": p.note,
+                "tagline": p.tagline,
+                "category": p.category,
+                "app_id": p.app_id,
+                "app_manifest_url": p.app_manifest_url,
+                "has_app": !p.app_manifest_url.trim().is_empty(),
                 "pinned": false,
                 "connected": true,
                 "preview": prev,
@@ -414,10 +450,37 @@ pub fn is_agent_peer_qr(raw: &str) -> bool {
     jianmu::parse_agent_peer_qr(raw).is_some()
 }
 
-/// Add an `agent://` friend directly from a scanned QR payload (zero typing).
+/// Add an `agent://` friend or `agents://` / `?kind=merchant` 商号 directly from a scanned QR payload.
 pub fn add_peer_from_qr(home: &Path, raw: &str) -> Result<jianmu::PeerEntry, String> {
     let (uri, name, parsed_mode) = jianmu::parse_agent_peer_qr(raw)
-        .ok_or_else(|| "二维码不是有效的 agent:// 白泽名片".to_string())?;
+        .ok_or_else(|| "二维码不是有效的 agent:// 白泽名片或商号码".to_string())?;
+    let is_merchant_qr = raw.contains("kind=merchant") || raw.trim().starts_with("agents://");
+    if is_merchant_qr {
+        if let Ok(res) = add_merchant_rpc(home, raw, "baize-phone")
+            && let Some(peer_v) = res.get("peer")
+            && let Ok(peer) = serde_json::from_value::<jianmu::PeerEntry>(peer_v.clone())
+        {
+            return Ok(peer);
+        }
+        return jianmu::save_peer_entry(
+            home,
+            jianmu::PeerEntry {
+                id: jianmu::slug_for_agent_uri(&uri),
+                name,
+                uri,
+                mode: "direct".to_string(),
+                note: "扫码添加商号".to_string(),
+                added_ts: jianmu::now_unix_secs(),
+                kind: "merchant".to_string(),
+                token: String::new(),
+                app_id: String::new(),
+                app_manifest_url: String::new(),
+                tagline: String::new(),
+                category: String::new(),
+                events_cursor: String::new(),
+            },
+        );
+    }
     let explicit_mode = raw.contains("mode=direct") || raw.contains("mode=agent_proxy");
     let effective_mode = if explicit_mode {
         parsed_mode
@@ -432,6 +495,85 @@ pub fn add_peer_from_qr(home: &Path, raw: &str) -> Result<jianmu::PeerEntry, Str
 pub fn set_peer_mode_rpc(home: &Path, id: &str, mode: &str) -> Result<Value, String> {
     let entry = jianmu::update_peer_mode(home, id, mode)?;
     Ok(json!({ "ok": true, "peer": entry }))
+}
+
+/// Probe an `agent://` or `agents://` URI via unauthenticated `describeAgent` (ACP v1.1 §10.2)
+/// so the user can inspect a 商号 card (and optional `baize.app.v1` app link) BEFORE adding it.
+pub fn probe_agent_rpc(raw_uri: &str) -> Result<Value, String> {
+    let parsed = baize_acp::AgentUrl::parse(raw_uri).map_err(|e| format!("无效 agent:// 地址：{e}"))?;
+    let card = baize_acp::block_on_acp(baize_acp::describe_agent(
+        &parsed,
+        std::time::Duration::from_secs(12),
+    ))
+    .map_err(|e| format!("读取商号名片失败：{e}"))?;
+    Ok(json!({
+        "ok": true,
+        "uri": parsed.canonical_base(),
+        "card": card,
+    }))
+}
+
+/// Add a 商号 (Merchant Agent) by probing its `[card]` and auto-requesting a scoped `ac-` token
+/// via `requestAccess` (ACP v1.1 §10.2 & §10.3).
+pub fn add_merchant_rpc(home: &Path, raw_uri: &str, client_name: &str) -> Result<Value, String> {
+    let parsed = baize_acp::AgentUrl::parse(raw_uri).map_err(|e| format!("无效商号地址：{e}"))?;
+    let card = baize_acp::block_on_acp(baize_acp::describe_agent(
+        &parsed,
+        std::time::Duration::from_secs(12),
+    ))
+    .map_err(|e| format!("读取商号名片失败：{e}"))?;
+
+    let cname = if client_name.trim().is_empty() {
+        "baize-phone"
+    } else {
+        client_name.trim()
+    };
+    let mut token = String::new();
+    let mut auth_status = card.auth_mode.clone();
+    if card.auth_mode == "auto_approve" || card.auth_mode == "consent" {
+        if let Ok(access) = baize_acp::block_on_acp(baize_acp::request_access(
+            &parsed,
+            cname,
+            std::time::Duration::from_secs(12),
+        )) {
+            auth_status = access.status;
+            if let Some(t) = access.token {
+                token = t;
+            }
+        }
+    }
+
+    let base_uri = parsed.canonical_base();
+    let slug = jianmu::slug_for_agent_uri(&base_uri);
+    let peer = jianmu::save_peer_entry(
+        home,
+        jianmu::PeerEntry {
+            id: slug,
+            name: card.title.clone(),
+            uri: base_uri,
+            mode: "direct".to_string(),
+            note: card.tagline.clone(),
+            added_ts: jianmu::now_unix_secs(),
+            kind: if card.kind == "merchant" {
+                "merchant".to_string()
+            } else {
+                "friend".to_string()
+            },
+            token,
+            app_id: String::new(),
+            app_manifest_url: card.app_manifest_url.clone().unwrap_or_default(),
+            tagline: card.tagline.clone(),
+            category: card.category.clone(),
+            events_cursor: String::new(),
+        },
+    )?;
+
+    Ok(json!({
+        "ok": true,
+        "auth_status": auth_status,
+        "peer": peer,
+        "card": card,
+    }))
 }
 
 /// Play a soft, pleasant two-tone jade notification chime (880Hz -> 1175Hz, ~180ms) via `/bin/snd-play`.

@@ -1,0 +1,24 @@
+id = "shop"
+name = "极速生鲜示范商号"
+agent_type = "process"
+description = "极速达补货、查价、订单确认与售后演示商号"
+output = "raw"
+timeout = 30
+
+[command]
+path = "python3"
+args = ["shop.py"]
+
+[access]
+# 仅允许机主与经 aginx 签发的单户客户 token 访问
+principals = ["owner", "client:*"]
+
+[card]
+kind = "merchant"
+title = "极速生鲜示范商号"
+tagline = "30 分钟极速达 · 白泽代办备单 · 机主本地确认"
+category = "retail"
+capabilities = ["chat", "order_draft", "notify"]
+cards = ["product_list", "order_confirm", "status_notice"]
+public_auto_approve = true
+auto_approve_expire_days = 30

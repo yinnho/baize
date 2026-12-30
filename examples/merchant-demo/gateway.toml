@@ -1,0 +1,14 @@
+# 示例商号网关配置（生产公网请配置 tls_cert / tls_key 并改用 port = 8443）
+[server]
+mode = "direct"
+host = "127.0.0.1"
+port = 8866
+access = "private"
+auto_approve = true
+# 强安全白名单：仅允许 shop 走扫码自动签发单户 token，禁止空 agent 或其他分身
+auto_approve_agents = ["shop"]
+max_auto_clients = 10000
+request_access_rpm_per_ip = 10
+# 生产公网（agents://shop.example.com/shop）请取消注释：
+# tls_cert = "/etc/aginx/tls/fullchain.pem"
+# tls_key = "/etc/aginx/tls/privkey.pem"

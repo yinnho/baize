@@ -1,0 +1,47 @@
+[package]
+name = "aginx-gateway"
+version = "0.4.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Baize native agent:// & agents:// protocol gateway (Direct TLS, Relay, UDS aginx-agent, and 商号 gatekeeper)"
+
+[[bin]]
+name = "aginx-gateway"
+path = "src/main.rs"
+
+[dependencies]
+baize-common = { path = "../common" }
+baize-acp = { path = "../acp" }
+
+tokio.workspace = true
+clap = { version = "4", features = ["derive", "env", "color", "suggestions"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+base64.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rand.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-pemfile.workspace = true
+webpki-roots.workspace = true
+
+dirs = "5"
+shellexpand = "3"
+jsonwebtoken = "9"
+once_cell = "1"
+which = "8"
+local-ip-address = "0.6"
+
+[dev-dependencies]
+tempfile.workspace = true
+rcgen = "0.13"

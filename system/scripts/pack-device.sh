@@ -185,6 +185,19 @@ envs = ["AGINX_HOME=/home", "TZ=${DEV_TZ}"]
 type = "simple"
 EOF
 
+cat > "${TREE}/var/lib/aginx/units/aginx-gateway.toml" <<EOF
+[unit]
+name = "aginx-gateway"
+
+[service]
+cmd = "/var/bin/aginx-gateway"
+args = ["-c", "/etc/aginx/config.toml"]
+env_file = "/etc/aginx/env"
+envs = ["AGINX_DATA_DIR=/var/lib/aginx/gateway", "AGINX_HOME=/home", "BAIZE_HOME=/home", "TZ=${DEV_TZ}"]
+requires_weak = ["aginx-agent", "aginx-secretd"]
+type = "simple"
+EOF
+
 if [ "${HAS_DISPLAY}" = "1" ]; then
   cat > "${TREE}/var/lib/aginx/units/aginx-term.toml" <<EOF
 [unit]

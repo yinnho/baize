@@ -250,6 +250,12 @@ grep -q 'pub const GUEST_PROXY_AGENT' "${ROOT}/crates/common/src/jianmu/mod.rs" 
   && grep -q 'pub fn is_guest_sandbox' "${ROOT}/crates/agent/src/workspace.rs" \
   && grep -q 'fn resolve_reply_execution_policy' "${ROOT}/crates/channels/src/daemon.rs" \
   || { echo "ISOLATION-SPEC: missing kernel-level guest_proxy / owner-binding isolation anchors" >&2; exit 1; }
+test -f "${ROOT}/../ACP.md" \
+  && grep -q 'pub fn load_tls_acceptor' "${ROOT}/crates/gateway/src/server/tcp.rs" \
+  && grep -q 'handle_describe_agent' "${ROOT}/crates/gateway/src/acp/handler.rs" \
+  && grep -q 'auto_approve_agents' "${ROOT}/crates/gateway/src/config/mod.rs" \
+  && grep -q '"aginx-gateway"' "${ROOT}/scripts/pack-platform.sh" \
+  || { echo "ACP-GATEWAY: missing monorepo aginx-gateway / ACP v1.1 merchant anchors" >&2; exit 1; }
 grep -q 'pub fn store_install' "${ROOT}/crates/term/src/store_host.rs" \
   || { echo "APP-SPEC: missing store_install in store_host.rs" >&2; exit 1; }
 grep -q 'rpc_store' "${ROOT}/crates/term/src/diting_rpc.rs" \

@@ -1,0 +1,403 @@
+//! Reusable native Rust ACP v1.1 client over Direct TCP, Direct TLS (`agents://`),
+//! and Relay TLS (`agent://<id>.relay.<domain>`).
+//!
+//! Used directly by Jianmu (`aginx-term`), `aginx-agent` (`jianmu_merchant_call`), and CLI tools
+//! without forking external subprocesses.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use crate::types::{AgentCardView, BaizeCard, CardActionReceipt, EventsPollResult};
+use crate::url::AgentUrl;
+
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct AcpPromptOutput {
+    pub text: String,
+    pub cards: Vec<BaizeCard>,
+    pub session_id: Option<String>,
+    pub stop_reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestAccessOutcome {
+    pub status: String,
+    pub token: Option<String>,
+    pub request_id: Option<String>,
+    pub client_id: Option<String>,
+    pub allowed_agents: Vec<String>,
+}
+
+struct AcpConn {
+    reader: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
+    next_id: i64,
+}
+
+impl AcpConn {
+    async fn connect(url: &AgentUrl, timeout: Duration) -> Result<Self> {
+        let dial = url.dial_addr();
+        let tcp = tokio::time::timeout(timeout, TcpStream::connect(&dial))
+            .await
+            .map_err(|_| anyhow!("连接 {dial} 超时"))?
+            .with_context(|| format!("连接 {dial} 失败"))?;
+
+        let (reader, writer): (
+            Box<dyn AsyncRead + Unpin + Send>,
+            Box<dyn AsyncWrite + Unpin + Send>,
+        ) = if url.use_tls {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let connector = TlsConnector::from(Arc::new(cfg));
+            let sni = rustls_pki_types::ServerName::try_from(url.tls_domain.clone())
+                .map_err(|e| anyhow!("无效 TLS 域名 {}: {e}", url.tls_domain))?;
+            let tls = tokio::time::timeout(timeout, connector.connect(sni, tcp))
+                .await
+                .map_err(|_| anyhow!("TLS 握手超时"))?
+                .context("TLS 握手失败")?;
+            let (r, w) = tokio::io::split(tls);
+            (Box::new(r), Box::new(w))
+        } else {
+            let (r, w) = tcp.into_split();
+            (Box::new(r), Box::new(w))
+        };
+
+        let mut conn = Self {
+            reader: BufReader::new(reader),
+            writer,
+            next_id: 1,
+        };
+
+        if let Some(ref target) = url.relay_target {
+            let mut connect_frame = json!({
+                "type": "connect",
+                "target": target,
+            });
+            if let Some(ref tok) = url.relay_token {
+                connect_frame["token"] = json!(tok);
+            }
+            conn.send_value(&connect_frame).await?;
+            loop {
+                let frame = conn.recv_value(timeout).await?;
+                match frame.get("type").and_then(|v| v.as_str()) {
+                    Some("ping") => {
+                        conn.send_value(&json!({"type": "pong"})).await?;
+                    }
+                    Some("pong") => continue,
+                    Some("connected") => break,
+                    Some("error") => {
+                        let msg = frame
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("relay connect failed");
+                        bail!("Relay 连接失败：{msg}");
+                    }
+                    other => bail!("Relay 握手收到未知帧：{other:?}"),
+                }
+            }
+        }
+
+        Ok(conn)
+    }
+
+    async fn send_value(&mut self, v: &Value) -> Result<()> {
+        let mut s = serde_json::to_string(v)?;
+        s.push('\n');
+        self.writer.write_all(s.as_bytes()).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+
+    async fn recv_value(&mut self, timeout: Duration) -> Result<Value> {
+        let mut line = String::new();
+        let n = tokio::time::timeout(timeout, self.reader.read_line(&mut line))
+            .await
+            .map_err(|_| anyhow!("等待响应超时"))??;
+        if n == 0 {
+            bail!("连接已关闭");
+        }
+        if line.len() > MAX_LINE_BYTES {
+            bail!("响应单行超过 4MB 安全上限");
+        }
+        serde_json::from_str(line.trim()).context("解析 JSON-RPC 帧失败")
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_value(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .await?;
+
+        loop {
+            let v = self.recv_value(timeout).await?;
+            if v.get("type").and_then(|t| t.as_str()) == Some("ping") {
+                self.send_value(&json!({"type": "pong"})).await?;
+                continue;
+            }
+            if v.get("type").and_then(|t| t.as_str()) == Some("pong") {
+                continue;
+            }
+            if let Some(err) = v.get("error") {
+                let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown error");
+                bail!("ACP 错误 ({code}): {msg}");
+            }
+            if v.get("id").and_then(|x| x.as_i64()) == Some(id) {
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+
+    async fn initialize(&mut self, token: Option<&str>, timeout: Duration) -> Result<bool> {
+        let mut params = json!({
+            "protocolVersion": "0.1.0",
+            "clientInfo": { "name": "baize-acp", "version": env!("CARGO_PKG_VERSION") }
+        });
+        if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+            params["_meta"] = json!({ "authToken": tok });
+        }
+        let res = self.rpc("initialize", params, timeout).await?;
+        Ok(res
+            .get("authenticated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+}
+
+/// Unauthenticated read-only discovery of a merchant or personal agent card (`describeAgent`).
+pub async fn describe_agent(url: &AgentUrl, timeout: Duration) -> Result<AgentCardView> {
+    let agent = url
+        .agent
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("URL 缺少目标 agent 路径段"))?;
+    let mut conn = AcpConn::connect(url, timeout).await?;
+    let res = conn
+        .rpc("describeAgent", json!({ "agent": agent }), timeout)
+        .await?;
+    serde_json::from_value(res).context("解析 AgentCardView 失败")
+}
+
+/// Request scoped access token via `requestAccess` (auto-approved for merchant cards, or pending for consent).
+pub async fn request_access(
+    url: &AgentUrl,
+    client_name: &str,
+    timeout: Duration,
+) -> Result<RequestAccessOutcome> {
+    let mut conn = AcpConn::connect(url, timeout).await?;
+    let mut params = json!({ "clientName": client_name });
+    if let Some(ref a) = url.agent {
+        params["agent"] = json!(a);
+    }
+    let res = conn.rpc("requestAccess", params, timeout).await?;
+    Ok(RequestAccessOutcome {
+        status: res
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        token: res
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        request_id: res
+            .get("requestId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        client_id: res
+            .get("clientId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        allowed_agents: res
+            .get("allowedAgents")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+/// Execute one streaming ACP `prompt` turn, collecting text chunks and structured `BaizeCard`s.
+pub async fn prompt_agent(
+    url: &AgentUrl,
+    token: Option<&str>,
+    message: &str,
+    conversation: Option<&str>,
+    card_action: Option<CardActionReceipt>,
+    timeout: Duration,
+) -> Result<AcpPromptOutput> {
+    let agent = url
+        .agent
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("system");
+    let mut conn = AcpConn::connect(url, timeout).await?;
+    let _ = conn.initialize(token, timeout).await?;
+
+    let id = conn.next_id;
+    conn.next_id += 1;
+    let mut params = json!({
+        "agent": agent,
+        "message": message,
+    });
+    if let Some(conv) = conversation.map(str::trim).filter(|s| !s.is_empty()) {
+        params["conversation"] = json!(conv);
+    }
+    if let Some(action) = card_action {
+        params["cardAction"] = serde_json::to_value(action)?;
+    }
+
+    conn.send_value(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "prompt",
+        "params": params,
+    }))
+    .await?;
+
+    let mut text = String::new();
+    let mut cards: Vec<BaizeCard> = Vec::new();
+    let mut session_id: Option<String> = None;
+    let mut stop_reason = "endTurn".to_string();
+
+    loop {
+        let v = conn.recv_value(timeout).await?;
+        if let Some(t) = v.get("type").and_then(|x| x.as_str()) {
+            if t == "ping" {
+                conn.send_value(&json!({"type": "pong"})).await?;
+                continue;
+            }
+            if t == "pong" {
+                continue;
+            }
+        }
+        if let Some(err) = v.get("error") {
+            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("prompt error");
+            bail!("ACP prompt 错误 ({code}): {msg}");
+        }
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some("chunk") => {
+                if let Some(p) = v.get("params") {
+                    if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                        text.push_str(t);
+                    }
+                    if session_id.is_none() {
+                        session_id = p
+                            .get("sessionId")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string);
+                    }
+                }
+            }
+            Some("card") => {
+                if let Some(p) = v.get("params")
+                    && let Ok(card) = serde_json::from_value::<BaizeCard>(p.clone())
+                {
+                    if !cards.iter().any(|c| c.card_id == card.card_id) {
+                        cards.push(card);
+                    }
+                }
+            }
+            _ => {
+                if let Some(res) = v.get("result") {
+                    if res.get("streaming").and_then(|x| x.as_bool()) == Some(true)
+                        && res.get("stopReason").is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(sr) = res.get("stopReason").and_then(|x| x.as_str()) {
+                        stop_reason = sr.to_string();
+                    }
+                    if let Some(sid) = res.get("sessionId").and_then(|x| x.as_str()) {
+                        session_id = Some(sid.to_string());
+                    }
+                    if text.is_empty()
+                        && let Some(r) = res.get("response").and_then(|x| x.as_str())
+                    {
+                        text.push_str(r);
+                    }
+                    if let Some(arr) = res.get("cards").and_then(|x| x.as_array()) {
+                        for item in arr {
+                            if let Ok(card) = serde_json::from_value::<BaizeCard>(item.clone())
+                                && !cards.iter().any(|c| c.card_id == card.card_id)
+                            {
+                                cards.push(card);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(AcpPromptOutput {
+        text,
+        cards,
+        session_id,
+        stop_reason,
+    })
+}
+
+/// Outbound merchant proactive notification poll (`events/poll`, zero inbound ports).
+pub async fn poll_events(
+    url: &AgentUrl,
+    token: Option<&str>,
+    cursor: Option<&str>,
+    wait_secs: u64,
+    timeout: Duration,
+) -> Result<EventsPollResult> {
+    let agent = url
+        .agent
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("URL 缺少目标 agent"))?;
+    let mut conn = AcpConn::connect(url, timeout).await?;
+    let _ = conn.initialize(token, timeout).await?;
+    let mut params = json!({
+        "agent": agent,
+        "waitSecs": wait_secs.min(30),
+    });
+    if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        params["cursor"] = json!(c);
+    }
+    let res = conn.rpc("events/poll", params, timeout).await?;
+    serde_json::from_value(res).context("解析 EventsPollResult 失败")
+}
+
+/// Blocking helper for sync host threads (e.g. `aginx-term` RPC workers).
+pub fn block_on_acp<F, T>(fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("create ACP runtime")?;
+    rt.block_on(fut)
+}

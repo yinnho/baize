@@ -313,17 +313,97 @@ pub fn jianmu_send_blocking(
                 size: fsize,
             },
         );
-        // Attempt `agc` delivery when installed; otherwise keep honest local record ready for peer relay.
-        let agc_bin = Path::new("/var/bin/agc");
-        if agc_bin.is_file() && !text.is_empty() {
-            match Command::new(agc_bin)
-                .env("HOME", home)
-                .args(build_agc_send_args(&peer.uri, text))
-                .output()
-            {
-                Ok(out) if out.status.success() => {
-                    let rep = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !rep.is_empty() {
+        // 1. Native `baize-acp` transport (Direct TLS `agents://`, Relay TLS, or LAN TCP — zero fork,
+        // carries scoped per-peer `token` and receives structured `BaizeCard`s!).
+        if !text.is_empty() {
+            if let Ok(parsed) = baize_acp::AgentUrl::parse(&peer.uri) {
+                let tok = (!peer.token.trim().is_empty()).then_some(peer.token.as_str());
+                match baize_acp::block_on_acp(baize_acp::prompt_agent(
+                    &parsed,
+                    tok,
+                    text,
+                    Some("jianmu"),
+                    None,
+                    Duration::from_secs(45),
+                )) {
+                    Ok(out) => {
+                        if !out.text.trim().is_empty() {
+                            let _ = jianmu::append_message(
+                                home,
+                                &JianmuMessage {
+                                    id: jianmu::new_msg_id(),
+                                    thread_id: thread_id.to_string(),
+                                    transport: TRANSPORT_AGENT_URI.into(),
+                                    peer_uri: peer.uri.clone(),
+                                    direction: "in".into(),
+                                    sender: peer.name.clone(),
+                                    ts: jianmu::now_unix_secs(),
+                                    kind: "text".into(),
+                                    text: out.text.clone(),
+                                    saved_path: None,
+                                    filename: None,
+                                    size: None,
+                                },
+                            );
+                        }
+                        for card in &out.cards {
+                            if let Ok(card_json) = serde_json::to_string(card) {
+                                let _ = jianmu::append_message(
+                                    home,
+                                    &JianmuMessage {
+                                        id: jianmu::new_msg_id(),
+                                        thread_id: thread_id.to_string(),
+                                        transport: TRANSPORT_AGENT_URI.into(),
+                                        peer_uri: peer.uri.clone(),
+                                        direction: "in".into(),
+                                        sender: peer.name.clone(),
+                                        ts: jianmu::now_unix_secs(),
+                                        kind: "card".into(),
+                                        text: card_json,
+                                        saved_path: None,
+                                        filename: None,
+                                        size: None,
+                                    },
+                                );
+                            }
+                        }
+                        return Ok(json!({ "ok": true, "delivered": true, "cards": out.cards.len() }));
+                    }
+                    Err(acp_err) => {
+                        // Fall back to `/var/bin/agc` ONLY when peer has no inline token
+                        // (legacy relay peer whose token/relay_secret lives in `~/.aginx/agc/`).
+                        let agc_bin = Path::new("/var/bin/agc");
+                        if peer.token.trim().is_empty() && agc_bin.is_file() {
+                            if let Ok(out) = Command::new(agc_bin)
+                                .env("HOME", home)
+                                .args(build_agc_send_args(&peer.uri, text))
+                                .output()
+                            {
+                                if out.status.success() {
+                                    let rep = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                    if !rep.is_empty() {
+                                        let _ = jianmu::append_message(
+                                            home,
+                                            &JianmuMessage {
+                                                id: jianmu::new_msg_id(),
+                                                thread_id: thread_id.to_string(),
+                                                transport: TRANSPORT_AGENT_URI.into(),
+                                                peer_uri: peer.uri.clone(),
+                                                direction: "in".into(),
+                                                sender: peer.name,
+                                                ts: jianmu::now_unix_secs(),
+                                                kind: "text".into(),
+                                                text: rep,
+                                                saved_path: None,
+                                                filename: None,
+                                                size: None,
+                                            },
+                                        );
+                                    }
+                                    return Ok(json!({ "ok": true, "delivered": true }));
+                                }
+                            }
+                        }
                         let _ = jianmu::append_message(
                             home,
                             &JianmuMessage {
@@ -332,40 +412,18 @@ pub fn jianmu_send_blocking(
                                 transport: TRANSPORT_AGENT_URI.into(),
                                 peer_uri: peer.uri.clone(),
                                 direction: "in".into(),
-                                sender: peer.name,
+                                sender: "建木系统".into(),
                                 ts: jianmu::now_unix_secs(),
                                 kind: "text".into(),
-                                text: rep.clone(),
+                                text: format!("（agent:// 投递未达：{acp_err}）"),
                                 saved_path: None,
                                 filename: None,
                                 size: None,
                             },
                         );
+                        return Ok(json!({ "ok": true, "delivered": false }));
                     }
-                    return Ok(json!({ "ok": true, "delivered": true }));
                 }
-                Ok(out) => {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let _ = jianmu::append_message(
-                        home,
-                        &JianmuMessage {
-                            id: jianmu::new_msg_id(),
-                            thread_id: thread_id.to_string(),
-                            transport: TRANSPORT_AGENT_URI.into(),
-                            peer_uri: peer.uri.clone(),
-                            direction: "in".into(),
-                            sender: "建木系统".into(),
-                            ts: jianmu::now_unix_secs(),
-                            kind: "text".into(),
-                            text: format!("（agent:// 投递未达：{}）", if err.is_empty() { "对端离线或未鉴权" } else { &err }),
-                            saved_path: None,
-                            filename: None,
-                            size: None,
-                        },
-                    );
-                    return Ok(json!({ "ok": true, "delivered": false }));
-                }
-                Err(_) => {}
             }
         }
         let _ = jianmu::append_message(
@@ -379,7 +437,7 @@ pub fn jianmu_send_blocking(
                 sender: "建木系统".into(),
                 ts: jianmu::now_unix_secs(),
                 kind: "text".into(),
-                text: "（已记入建木账本；配置对端 relay 信任后将通过 agent:// 自动直达对方白泽）".into(),
+                text: "（已记入建木账本；配置对端地址与凭证后将通过 agent:// 自动直达）".into(),
                 saved_path: None,
                 filename: None,
                 size: None,
@@ -389,6 +447,103 @@ pub fn jianmu_send_blocking(
     } else {
         Err(format!("未知会话：{thread_id}"))
     }
+}
+
+/// Submit an explicit owner-confirmed `BaizeCard` action receipt to a 商号 over `baize-acp`.
+/// Only invoked from Phone Shell local touch confirmation — never autonomously by any LLM.
+pub fn jianmu_card_action_blocking(
+    home: &Path,
+    thread_id: &str,
+    card_id: &str,
+    action_id: &str,
+    label: &str,
+) -> Result<Value, String> {
+    let peer_id = thread_id
+        .strip_prefix("agent:")
+        .ok_or_else(|| "仅支持对 agent:// 商号卡片提交确认回执".to_string())?;
+    let peer = jianmu::list_peers(home)
+        .into_iter()
+        .find(|p| p.id == peer_id)
+        .ok_or_else(|| format!("未找到商号：{peer_id}"))?;
+    let parsed = baize_acp::AgentUrl::parse(&peer.uri).map_err(|e| format!("解析商号地址失败：{e}"))?;
+    let tok = (!peer.token.trim().is_empty()).then_some(peer.token.as_str());
+    let summary = if label.trim().is_empty() {
+        format!("已确认操作：{action_id}")
+    } else {
+        format!("已点击「{}」", label.trim())
+    };
+    let _ = jianmu::append_message(
+        home,
+        &JianmuMessage {
+            id: jianmu::new_msg_id(),
+            thread_id: thread_id.to_string(),
+            transport: TRANSPORT_AGENT_URI.into(),
+            peer_uri: peer.uri.clone(),
+            direction: "out".into(),
+            sender: "我（本机确认）".into(),
+            ts: jianmu::now_unix_secs(),
+            kind: "text".into(),
+            text: summary.clone(),
+            saved_path: None,
+            filename: None,
+            size: None,
+        },
+    );
+    let receipt = baize_acp::CardActionReceipt {
+        card_id: card_id.to_string(),
+        action_id: action_id.to_string(),
+        nonce: Some(jianmu::new_msg_id()),
+    };
+    let out = baize_acp::block_on_acp(baize_acp::prompt_agent(
+        &parsed,
+        tok,
+        &summary,
+        Some("jianmu"),
+        Some(receipt),
+        Duration::from_secs(45),
+    ))
+    .map_err(|e| format!("商号确认回执发送失败：{e}"))?;
+    if !out.text.trim().is_empty() {
+        let _ = jianmu::append_message(
+            home,
+            &JianmuMessage {
+                id: jianmu::new_msg_id(),
+                thread_id: thread_id.to_string(),
+                transport: TRANSPORT_AGENT_URI.into(),
+                peer_uri: peer.uri.clone(),
+                direction: "in".into(),
+                sender: peer.name.clone(),
+                ts: jianmu::now_unix_secs(),
+                kind: "text".into(),
+                text: out.text.clone(),
+                saved_path: None,
+                filename: None,
+                size: None,
+            },
+        );
+    }
+    for card in &out.cards {
+        if let Ok(card_json) = serde_json::to_string(card) {
+            let _ = jianmu::append_message(
+                home,
+                &JianmuMessage {
+                    id: jianmu::new_msg_id(),
+                    thread_id: thread_id.to_string(),
+                    transport: TRANSPORT_AGENT_URI.into(),
+                    peer_uri: peer.uri.clone(),
+                    direction: "in".into(),
+                    sender: peer.name.clone(),
+                    ts: jianmu::now_unix_secs(),
+                    kind: "card".into(),
+                    text: card_json,
+                    saved_path: None,
+                    filename: None,
+                    size: None,
+                },
+            );
+        }
+    }
+    Ok(json!({ "ok": true, "reply": out.text, "cards": out.cards.len() }))
 }
 
 /// Ask local `aginx-agent` to draft ONE concise, natural reply based on recent chat messages

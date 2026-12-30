@@ -18,6 +18,7 @@ path = "src/lib.rs"
 [dependencies]
 aginx-secret = { path = "../secret" }
 baize-common = { path = "../common" }
+baize-acp = { path = "../acp" }
 hwd = { path = "../hwd" }
 
 anyhow.workspace = true

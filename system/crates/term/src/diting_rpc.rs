@@ -562,6 +562,28 @@ impl DitingHost {
                 .map(|peer| json!({ "ok": true, "peer": peer }));
                 self.reply_result(&call, res);
             }
+            "jianmu_probe_agent" => {
+                let uri = pstr("uri", "").to_string();
+                self.spawn_async_reply(&call, move || crate::jianmu_host::probe_agent_rpc(&uri));
+            }
+            "jianmu_add_merchant" => {
+                let uri = pstr("uri", "").to_string();
+                let cname = pstr("client_name", "baize-phone").to_string();
+                let home_owned = home_dir.to_path_buf();
+                self.spawn_async_reply(&call, move || {
+                    crate::jianmu_host::add_merchant_rpc(&home_owned, &uri, &cname)
+                });
+            }
+            "jianmu_card_action" => {
+                let tid = pstr("thread_id", "").to_string();
+                let cid = pstr("card_id", "").to_string();
+                let aid = pstr("action_id", "").to_string();
+                let lbl = pstr("label", "").to_string();
+                let home_owned = home_dir.to_path_buf();
+                self.spawn_async_reply(&call, move || {
+                    crate::jianmu_host::jianmu_card_action_blocking(&home_owned, &tid, &cid, &aid, &lbl)
+                });
+            }
             "jianmu_delete_peer" => {
                 let res = baize_common::jianmu::delete_peer(home_dir, pstr("id", ""))
                     .map(|()| json!({ "ok": true }));

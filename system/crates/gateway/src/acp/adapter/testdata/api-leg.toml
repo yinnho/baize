@@ -1,0 +1,91 @@
+# aginx 腿（api-leg）· weixin-oa 发布链 · 格式样板 v1（2026-10-24）
+#
+# 三件套之二；由 API-COMPILATION.md 铸出。字段基线=opencarrier api_tools
+# 四相（docs/API-TOOLS.md，2026-07）；`[AginxOS 扩展]` 注释=本样板定���的
+# 新面，铸腿运行时须实现。分发：duphub `api-leg` 类工件。
+# 凭据：账户选择器 → /home/channels/weixin-oa/accounts/<appid>/ + secretd。
+
+# ---------------- 铸腿区：纯 HTTP 声明件 ----------------
+
+[[tool]]
+name = "weixin_mp_token"
+description = "获取公众号 access_token（有效期 7200s）。其余 mp 工具自动走 token 链，通常无需直接调用。"
+url = "https://api.weixin.qq.com/cgi-bin/token"
+method = "GET"
+
+[tool.auth] # [AginxOS 扩展] 账户选择器（替代单键 auth_env；多账户正解见 DESIGN.md §四）
+account_kind = "weixin-oa"
+
+[tool.auth.fields] # [AginxOS 扩展] 账户凭据字段 → query 参数映射
+appid = "appid"
+secret = "secret"
+
+[tool.params]
+grant_type = { type = "string", default = "client_credential" }
+account = { type = "string", description = "目标公众号（appid 或 account.toml 昵称）；缺省=频道默认号" }
+
+[tool.extract]
+access_token = { path = "access_token" }
+expires_in = { path = "expires_in", type = "int" }
+
+[tool.error_check] # [AginxOS 扩展] 微信错误约定=成功无 errcode
+field = "errcode"
+expect_absent = true
+
+[[tool]]
+name = "weixin_mp_draft_add"
+description = "新建公众号草稿。AI 产出的终点：落草稿箱等人审，不直接发布。封面需先有 thumb_media_id。"
+url = "https://api.weixin.qq.com/cgi-bin/draft/add"
+method = "POST" # [AginxOS 扩展] POST 的 params 序列化为 JSON body（articles 单层包裹由运行时做，语义待钉）
+
+[tool.auth]
+account_kind = "weixin-oa"
+# [AginxOS 扩展] token 链：自动调 weixin_mp_token 取 access_token、缓存、40001 失效重取重放
+token = { tool = "weixin_mp_token", param = "access_token", cache_s = 7000, retry_on = 40001 }
+
+[tool.params]
+account = { type = "string", description = "目标公众号；缺省=默认号" }
+title = { required = true, type = "string", description = "标题" }
+author = { type = "string", description = "作者" }
+digest = { type = "string", description = "摘要；空=自动截取正文" }
+content_html = { required = true, type = "string", description = "正文 HTML（内联样式，规范住分身 knowledge）" }
+thumb_media_id = { required = true, type = "string", description = "封面素材 id（weixin-mp-material-upload 产出）" }
+need_open_comment = { type = "int", default = 0 }
+
+[tool.extract]
+draft_media_id = { path = "media_id" }
+
+[tool.error_check]
+field = "errcode"
+expect_absent = true
+
+[[tool]]
+name = "weixin_mp_freepublish_submit"
+description = "发布草稿（异步，publish_id 轮询 get）。admin 门：人审后手动触发，AI 不得自动调。未认证服务号=48001 硬墙。"
+url = "https://api.weixin.qq.com/cgi-bin/freepublish/submit"
+method = "POST"
+admin = true # [AginxOS 扩展] 权限分级随腿走：admin=true 须过人审门才可调用
+
+[tool.auth]
+account_kind = "weixin-oa"
+token = { tool = "weixin_mp_token", param = "access_token", cache_s = 7000, retry_on = 40001 }
+
+[tool.params]
+account = { type = "string", description = "目标公众号；缺省=默认号" }
+media_id = { required = true, type = "string", description = "草稿 id（weixin_mp_draft_add 的 draft_media_id）" }
+
+[tool.extract]
+publish_id = { path = "publish_id" }
+
+[tool.error_check]
+field = "errcode"
+expect_absent = true
+
+# ---------------- 降级区：超 TOML 表达力 → cli 件（D17 四元组分工活例） ----------------
+#
+# weixin-mp-material-upload
+#   POST /cgi-bin/material/add_material?access_token=&type=image  （multipart 文件上传）
+#   声明件表达不了 multipart；单接口降级 cli，随腿包走，整腿不退 cli。
+#   形状：aginx-mp-material-upload --account <号> --type image <file> → media_id/url（stdout JSON）
+#   依赖闭环：draft_add.thumb_media_id 的来源；
+#   [tool.resolve] 链（封面文件→upload→media_id→draft）待铸腿运行时定形。

@@ -1,0 +1,29 @@
+[package]
+name = "aginx-relay"
+version = "0.2.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Self-hostable TLS relay server for Baize agent:// protocol"
+
+[[bin]]
+name = "aginx-relay"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+rand.workspace = true
+sha2.workspace = true
+chrono.workspace = true
+rustls-pemfile.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

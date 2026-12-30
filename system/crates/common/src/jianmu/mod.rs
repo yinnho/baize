@@ -239,7 +239,8 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
     }
 }
 
-/// External `agent://` peer contact stored at `/home/peers/<id>/peer.toml` (`DESIGN.md`).
+/// External `agent://` / `agents://` peer or 商号 (merchant) contact stored at
+/// `/home/peers/<id>/peer.toml` (`DESIGN.md` & `ACP.md` §10).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerEntry {
     #[serde(default)]
@@ -253,10 +254,33 @@ pub struct PeerEntry {
     pub note: String,
     #[serde(default)]
     pub added_ts: u64,
+    /// `"friend"` (个人白泽好友, default) or `"merchant"` (商号, ACP v1.1).
+    #[serde(default = "default_peer_kind")]
+    pub kind: String,
+    /// Per-peer scoped `ac-` auth token issued by the remote `aginx-gateway`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    /// Optional installed desktop `baize.app.v1` app ID linked to this 商号 (一码双态).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app_id: String,
+    /// Optional `baize.app.v1` manifest URL announced by the 商号's `[card]`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app_manifest_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tagline: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    /// Outbound `events/poll` cursor for proactive merchant notifications.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub events_cursor: String,
 }
 
 fn default_peer_mode() -> String {
     "agent_proxy".to_string()
+}
+
+fn default_peer_kind() -> String {
+    "friend".to_string()
 }
 
 /// Metadata for a media item inside a chat's `Image/`, `Video/`, or `File/` bucket.

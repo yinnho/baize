@@ -1389,6 +1389,8 @@
         if (!t.connected) badge += '<span class="t-badge warn">' + (t.expired ? "过期" : "扫码") + '</span>';
         else if (t.mode === "assistant") badge += '<span class="t-badge">主人AI</span>';
         else if (t.mode === "proxy") badge += '<span class="t-badge green">沙箱代聊</span>';
+      } else if (t.transport === "agent_uri" && t.kind === "merchant") {
+        badge = '<span class="t-badge" style="background:#d97706">商号</span>';
       } else if (t.transport === "agent_uri" && t.mode === "agent_proxy") {
         badge = '<span class="t-badge green">代聊</span>';
       }
@@ -1411,7 +1413,8 @@
     if (!overview) return;
     var box = document.getElementById("contactsBody");
     var wxList = overview.weixin_accounts || [];
-    var peers = (overview.threads || []).filter(function (t) { return t.transport === "agent_uri"; });
+    var peers = (overview.threads || []).filter(function (t) { return t.transport === "agent_uri" && t.kind !== "merchant"; });
+    var merchants = (overview.threads || []).filter(function (t) { return t.transport === "agent_uri" && t.kind === "merchant"; });
     var html =
       '<div class="grp">' +
         '<div class="g-row" id="cInviteWx"><div class="g-ico" style="background:#f59e0b"><svg width="38" height="38" viewBox="0 0 24 24" fill="none"><circle cx="10" cy="8.5" r="3.4" fill="#FFFFFF"/><path d="M4 19 C4 15.8 6.7 14 10 14 C13.3 14 16 15.8 16 19 Z" fill="#FFFFFF"/><path d="M18.5 9.5 L18.5 14.5 M16 12 L21 12" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/></svg></div><div class="g-info"><div class="g-title">全渠道扫码加好友</div><div class="g-sub">微信 / 企微 / 飞书 / 钉钉 / 白泽号</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
@@ -1428,6 +1431,16 @@
         var w = wxList[i];
         html += '<div class="g-row" data-cwx="' + esc(w.uid) + '"><div class="g-ico" style="background:' + (w.mode === "assistant" ? "#07c160" : colorFor(w.uid)) + '">' + esc((w.alias || "微").slice(0, 1)) + '</div><div class="g-info"><div class="g-title">' + esc(w.alias || "微信联系人") + '</div></div><div class="g-right"><span>' + esc(w.connected ? modeLabel(w.mode) : "已过期") + '</span>' + chevSvg() + '</div></div>';
         if (i < wxList.length - 1) html += '<div class="g-sep"></div>';
+      }
+    }
+    html += '</div><div class="grp-label">商号（agent:// 服务）</div><div class="grp">';
+    if (merchants.length === 0) {
+      html += '<div class="g-row"><div class="g-info"><div class="g-sub">暂无接入商号，点上方「扫一扫」接入商号服务</div></div></div>';
+    } else {
+      for (var mc = 0; mc < merchants.length; mc++) {
+        var mp = merchants[mc];
+        html += '<div class="g-row" data-cpeer="' + esc(mp.id) + '"><div class="g-ico" style="background:#d97706">' + esc((mp.title || "商").slice(0, 1)) + '</div><div class="g-info"><div class="g-title">' + esc(mp.title) + '</div>' + (mp.tagline ? ('<div class="g-sub">' + esc(mp.tagline) + '</div>') : '') + '</div><div class="g-right"><span>' + (mp.has_app ? "商号 · 双态" : "商号") + '</span>' + chevSvg() + '</div></div>';
+        if (mc < merchants.length - 1) html += '<div class="g-sep"></div>';
       }
     }
     html += '</div><div class="grp-label">agent:// 白泽好友</div><div class="grp">';
@@ -1724,6 +1737,35 @@
               (activeThreadId !== "self:baize" ? ('<span class="act-link" data-act="ask-file" data-path="' + fsp + '">问白泽</span>') : '') + '</div></div>';
           }
           colHtml += '</div>';
+        } else if (m.kind === "card") {
+          var cardObj = null;
+          try { cardObj = JSON.parse(m.text || "{}"); } catch (e) {}
+          if (cardObj && cardObj.title) {
+            var needConfirm = !!(cardObj.requiresOwnerConfirm || cardObj.type === "order_confirm" || cardObj.type === "action_confirm");
+            var fHtml = "";
+            if (Array.isArray(cardObj.fields)) {
+              for (var fi = 0; fi < cardObj.fields.length; fi++) {
+                fHtml += '<div style="display:flex;justify-content:space-between;gap:14px;font-size:26px;color:#333;padding:6px 0;border-top:1px solid #f0f0f0"><span style="color:#76767a">' + esc(cardObj.fields[fi].label || "") + '</span><span style="font-weight:500;text-align:right">' + esc(cardObj.fields[fi].value || "") + '</span></div>';
+              }
+            }
+            var aHtml = "";
+            if (Array.isArray(cardObj.actions) && cardObj.actions.length > 0) {
+              aHtml += '<div style="display:flex;gap:12px;margin-top:14px;flex-wrap:wrap">';
+              for (var ai = 0; ai < cardObj.actions.length; ai++) {
+                var ac = cardObj.actions[ai];
+                var isPrim = ac.style === "primary";
+                aHtml += '<div data-act="card-action" data-card-id="' + esc(cardObj.cardId || "") + '" data-action-id="' + esc(ac.id || "") + '" data-action-label="' + esc(ac.label || "") + '" data-confirm="' + esc(ac.confirmText || (needConfirm ? ("确认执行「" + (ac.label || "") + "」？") : "")) + '" style="flex:1;min-width:160px;text-align:center;padding:16px 18px;border-radius:14px;font-size:27px;font-weight:600;background:' + (isPrim ? "#07c160" : "#f2f2f7") + ';color:' + (isPrim ? "#ffffff" : "#191919") + '">' + esc(ac.label || "确认") + '</div>';
+              }
+              aHtml += '</div>';
+            }
+            colHtml += '<div style="background:#ffffff;border-radius:20px;padding:22px 24px;min-width:520px;max-width:740px;border:1px solid ' + (needConfirm ? "#f59e0b" : "#e5e5ea") + '">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px"><div style="font-size:30px;font-weight:700;color:#191919">' + esc(cardObj.title) + '</div>' +
+              (needConfirm ? '<span style="font-size:21px;padding:4px 12px;border-radius:999px;background:#fef3c7;color:#b45309;font-weight:600">需本机确认</span>' : '') + '</div>' +
+              (cardObj.summary ? ('<div style="font-size:26px;color:#555;margin-bottom:10px">' + esc(cardObj.summary) + '</div>') : '') +
+              fHtml + aHtml + '</div>';
+          } else {
+            colHtml += '<div class="bubble">' + formatBubbleHtml(m.text || "") + '</div>';
+          }
         } else {
           colHtml += '<div class="bubble">' + formatBubbleHtml(m.text || "") + '</div>';
         }
@@ -1847,6 +1889,12 @@
         html += '<div class="grp-spacer"></div><div class="grp"><div class="g-row" id="ciToggleOwner"><div class="g-info"><div class="g-title">' + (isOwner ? "取消主号权限绑定" : "设为主人本人微信") + '</div><div class="g-sub">' + (isOwner ? "取消后该微信号将降级为普通联系人" : "仅本机主本人微信号应开启，切勿授予他人") + '</div></div><div class="g-right">' + chevSvg() + '</div></div></div>';
       }
       html += '<div class="grp-spacer"></div><div class="grp"><div class="g-row" id="ciRescan"><div class="g-info"><div class="g-title">重扫续期 / 新增接入</div><div class="g-sub">令牌到期或新增渠道账号时重新扫码</div></div><div class="g-right">' + chevSvg() + '</div></div></div>';
+    } else if (t.transport === "agent_uri" && t.peer_id && t.kind === "merchant") {
+      html +=
+        '<div class="grp-label">商号安全边界</div><div class="grp"><div class="g-row"><div class="g-info"><div class="g-title">单向最小授权商号</div><div class="g-sub">商号无法读取你的本地记忆、短信与照片；高危下单与隐私授权必须由你在本机卡片上亲自点击确认</div></div></div></div>';
+      if (t.app_manifest_url) {
+        html += '<div class="grp-spacer"></div><div class="grp"><div class="g-row" id="ciInstallMerchantApp"><div class="g-info"><div class="g-title">固定为桌面应用</div><div class="g-sub">该商号提供配套桌面图形 App，可一键安装到主屏</div></div><div class="g-right">' + chevSvg() + '</div></div></div>';
+      }
     } else if (t.transport === "agent_uri" && t.peer_id) {
       var pMode = t.mode || "agent_proxy";
       html +=
@@ -1905,6 +1953,12 @@
       });
     } else if (t.transport === "agent_uri" && t.peer_id) {
       var pid = t.peer_id;
+      var instBtn = document.getElementById("ciInstallMerchantApp");
+      if (instBtn && t.app_manifest_url) {
+        instBtn.addEventListener("click", function () {
+          toast("请前往桌面「应用商店」安装：" + t.app_manifest_url);
+        });
+      }
       var pmRows = body.querySelectorAll("[data-peermode]");
       for (var pmi = 0; pmi < pmRows.length; pmi++) {
         pmRows[pmi].addEventListener("click", function () {
@@ -2322,6 +2376,30 @@
       window.baize.jianmuSaveToFiles(path).then(function (r) { el.textContent = "已存文件"; el.className = "act-link done"; toast("已另存到系统文件：" + (r && r.name || "")); refreshOverview(); }).catch(function (err) { el.textContent = "另存到文件"; toast("另存失败：" + err); });
     } else if (act === "ask-img" && path) forwardToBaize(path, "image");
     else if (act === "ask-file" && path) forwardToBaize(path, "file");
+    else if (act === "card-action") {
+      var cardId = el.getAttribute("data-card-id") || "";
+      var actionId = el.getAttribute("data-action-id") || "";
+      var actionLabel = el.getAttribute("data-action-label") || "确认";
+      var confirmMsg = el.getAttribute("data-confirm") || "";
+      if (confirmMsg && el.getAttribute("data-armed") !== "1") {
+        el.setAttribute("data-armed", "1");
+        el.textContent = "再点确认 · " + actionLabel;
+        toast(confirmMsg);
+        return;
+      }
+      el.textContent = "提交中…";
+      if (window.baize && window.baize.jianmuCardAction) {
+        window.baize.jianmuCardAction(activeThreadId, cardId, actionId, actionLabel).then(function () {
+          el.textContent = "已提交";
+          toast("已向商号提交「" + actionLabel + "」");
+          loadMessages(true);
+        }).catch(function (err) {
+          el.setAttribute("data-armed", "0");
+          el.textContent = actionLabel;
+          toast("提交失败：" + err);
+        });
+      }
+    }
   });
   document.getElementById("cmBody").addEventListener("click", function (e) {
     var el = e.target && e.target.closest ? e.target.closest("[data-cm-act]") : null;

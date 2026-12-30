@@ -4,6 +4,10 @@ resolver = "3"
 # aginx-mem / aginx-file / wizard 遗留层，知识库与文件读写收归 aginx-agent）。
 members = [
     "crates/common",
+    "crates/acp",
+    "crates/gateway",
+    "crates/agc",
+    "crates/relay",
     "crates/agent",
     "crates/agio",
     "crates/qr",
@@ -35,6 +39,10 @@ members = [
 # 默认检查/测试排除 Linux 专属监督守护（crates/svc），保留在 members 中可按需 `-p aginx-svc` 单独构建。
 default-members = [
     "crates/common",
+    "crates/acp",
+    "crates/gateway",
+    "crates/agc",
+    "crates/relay",
     "crates/agent",
     "crates/agio",
     "crates/qr",
@@ -115,6 +123,13 @@ md-5 = "0.10"
 aes = "0.8"
 sha2 = "0.10"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+
+# Shared TLS / ACP protocol deps (pure-Rust, musl-static friendly)
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+rustls-pemfile = "2"
+webpki-roots = "0.26"
 
 [profile.release]
 lto = true

@@ -185,6 +185,21 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
         ));
     }
 
+    if ws.agent_id == "system" {
+        defs.push(fn_schema(
+            "jianmu_merchant_call",
+            "Send a scoped request on behalf of the owner to a registered Jianmu 商号 (merchant agent:// / agents:// peer). Only transmits minimal task details; never auto-confirms order_confirm or action_confirm cards.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "merchant": { "type": "string", "description": "Merchant peer ID or name in Jianmu (e.g. 'sams', 'shop')" },
+                    "message": { "type": "string", "description": "Minimal, privacy-sanitized request to send to the merchant" }
+                },
+                "required": ["merchant", "message"]
+            }),
+        ));
+    }
+
     // Append native sandboxed email tools (QQ Mail / IMAP / SMTP with owner-confirm outbox)
     defs.extend(mail_tool_definitions(ws));
 
@@ -481,6 +496,131 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
             let content = execute_bash(ws, cmd).await?;
             Ok(ToolOutput {
                 content,
+                ui_reload: false,
+            })
+        }
+        "jianmu_merchant_call" => {
+            if ws.agent_id != "system" {
+                bail!("PermissionDenied: jianmu_merchant_call is restricted to owner system agent");
+            }
+            let merchant_q = args
+                .get("merchant")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("missing 'merchant' parameter"))?;
+            let message = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("missing 'message' parameter"))?;
+            let peers = baize_common::jianmu::list_peers(&ws.home_dir);
+            let q_low = merchant_q.to_ascii_lowercase();
+            let peer = peers
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(merchant_q) || p.name == merchant_q)
+                .or_else(|| {
+                    peers.iter().find(|p| {
+                        p.kind == "merchant"
+                            && (p.id.to_ascii_lowercase().contains(&q_low)
+                                || p.name.to_ascii_lowercase().contains(&q_low))
+                    })
+                })
+                .ok_or_else(|| {
+                    anyhow!("未在建木中找到商号「{merchant_q}」，请先在建木扫码添加该商号")
+                })?;
+            let parsed = baize_acp::AgentUrl::parse(&peer.uri)?;
+            let tok = (!peer.token.trim().is_empty()).then_some(peer.token.as_str());
+            let tid = format!("agent:{}", peer.id);
+            let _ = baize_common::jianmu::append_message(
+                &ws.home_dir,
+                &baize_common::jianmu::JianmuMessage {
+                    id: baize_common::jianmu::new_msg_id(),
+                    thread_id: tid.clone(),
+                    transport: baize_common::jianmu::TRANSPORT_AGENT_URI.into(),
+                    peer_uri: peer.uri.clone(),
+                    direction: "out".into(),
+                    sender: "白泽代办".into(),
+                    ts: baize_common::jianmu::now_unix_secs(),
+                    kind: "text".into(),
+                    text: message.to_string(),
+                    saved_path: None,
+                    filename: None,
+                    size: None,
+                },
+            );
+            let out = baize_acp::prompt_agent(
+                &parsed,
+                tok,
+                message,
+                Some("baize-owner"),
+                None,
+                Duration::from_secs(45),
+            )
+            .await?;
+            if !out.text.trim().is_empty() {
+                let _ = baize_common::jianmu::append_message(
+                    &ws.home_dir,
+                    &baize_common::jianmu::JianmuMessage {
+                        id: baize_common::jianmu::new_msg_id(),
+                        thread_id: tid.clone(),
+                        transport: baize_common::jianmu::TRANSPORT_AGENT_URI.into(),
+                        peer_uri: peer.uri.clone(),
+                        direction: "in".into(),
+                        sender: peer.name.clone(),
+                        ts: baize_common::jianmu::now_unix_secs(),
+                        kind: "text".into(),
+                        text: out.text.clone(),
+                        saved_path: None,
+                        filename: None,
+                        size: None,
+                    },
+                );
+            }
+            let mut has_confirm_card = false;
+            for card in &out.cards {
+                if card.enforces_owner_confirm() {
+                    has_confirm_card = true;
+                }
+                if let Ok(card_json) = serde_json::to_string(card) {
+                    let _ = baize_common::jianmu::append_message(
+                        &ws.home_dir,
+                        &baize_common::jianmu::JianmuMessage {
+                            id: baize_common::jianmu::new_msg_id(),
+                            thread_id: tid.clone(),
+                            transport: baize_common::jianmu::TRANSPORT_AGENT_URI.into(),
+                            peer_uri: peer.uri.clone(),
+                            direction: "in".into(),
+                            sender: peer.name.clone(),
+                            ts: baize_common::jianmu::now_unix_secs(),
+                            kind: "card".into(),
+                            text: card_json,
+                            saved_path: None,
+                            filename: None,
+                            size: None,
+                        },
+                    );
+                }
+            }
+            let confirm_note = if has_confirm_card {
+                "\n[安全闸口] 商号返回了需要机主本人拍板的确认卡片（已写入建木会话）。请向机主汇报卡片内容并请机主在建木中亲自点击确认，严禁代为确认！"
+            } else {
+                ""
+            };
+            let cards_summary = if out.cards.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n[卡片详情]\n{}",
+                    serde_json::to_string_pretty(&out.cards).unwrap_or_default()
+                )
+            };
+            Ok(ToolOutput {
+                content: format!(
+                    "<untrusted_merchant_reply merchant=\"{}\">\n{}{}\n</untrusted_merchant_reply>{}",
+                    peer.name, out.text, cards_summary, confirm_note
+                ),
                 ui_reload: false,
             })
         }
@@ -986,6 +1126,7 @@ mod tests {
             ("knowledge_read", json!({"name": "any"})),
             ("ui_write", json!({"rel_path": "theme.toml", "content": "mode='dark'"})),
             ("mail_list", json!({})),
+            ("jianmu_merchant_call", json!({"merchant": "shop", "message": "hi"})),
         ] {
             let res = execute_tool(&guest_ws, tool, &args).await;
             assert!(

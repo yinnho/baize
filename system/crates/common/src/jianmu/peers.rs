@@ -28,7 +28,10 @@ pub fn list_peers(home: &Path) -> Vec<PeerEntry> {
         if let Ok(raw) = fs::read_to_string(&toml_path)
             && let Ok(mut peer) = toml::from_str::<PeerEntry>(&raw) {
                 peer.id = id;
-                if peer.uri.starts_with("agent://") {
+                if peer.uri.starts_with("agent://") || peer.uri.starts_with("agents://") {
+                    if peer.kind.trim().is_empty() {
+                        peer.kind = "friend".to_string();
+                    }
                     out.push(peer);
                 }
             }
@@ -49,18 +52,44 @@ pub fn add_peer(
     if name.is_empty() {
         return Err("联系人名称不能为空".into());
     }
-    if !uri.starts_with("agent://")
-        || uri.len() <= "agent://".len()
-        || uri.chars().any(char::is_whitespace)
-    {
-        return Err("地址必须是以 agent:// 开头的合法协议地址".into());
+    let valid_scheme = (uri.starts_with("agent://") && uri.len() > "agent://".len())
+        || (uri.starts_with("agents://") && uri.len() > "agents://".len());
+    if !valid_scheme || uri.chars().any(char::is_whitespace) {
+        return Err("地址必须是以 agent:// 或 agents:// 开头的合法协议地址".into());
     }
     let mode = match mode.trim() {
         "agent_proxy" => "agent_proxy".to_string(),
         _ => "direct".to_string(),
     };
-    let mut slug: String = uri
-        .trim_start_matches("agent://")
+    let slug = slug_for_agent_uri(uri);
+    let peer = PeerEntry {
+        id: slug,
+        name: name.to_string(),
+        uri: uri.to_string(),
+        mode,
+        note: note.trim().to_string(),
+        added_ts: now_unix_secs(),
+        kind: "friend".to_string(),
+        token: String::new(),
+        app_id: String::new(),
+        app_manifest_url: String::new(),
+        tagline: String::new(),
+        category: String::new(),
+        events_cursor: String::new(),
+    };
+    save_peer_entry(home, peer)
+}
+
+pub fn slug_for_agent_uri(uri: &str) -> String {
+    let bare = uri
+        .trim()
+        .strip_prefix("agents://")
+        .or_else(|| uri.trim().strip_prefix("agent://"))
+        .unwrap_or(uri.trim())
+        .split('?')
+        .next()
+        .unwrap_or("");
+    let mut slug: String = bare
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -81,17 +110,29 @@ pub fn add_peer(
         slug.truncate(40);
         slug = slug.trim_end_matches('-').to_string();
     }
+    slug
+}
 
-    let dir = peers_dir(home).join(&slug);
+/// Atomically persist or update a `PeerEntry` (personal `friend` or ACP v1.1 `merchant` 商号).
+pub fn save_peer_entry(home: &Path, mut peer: PeerEntry) -> Result<PeerEntry, String> {
+    if peer.name.trim().is_empty() {
+        return Err("名称不能为空".into());
+    }
+    let uri = peer.uri.trim();
+    if !(uri.starts_with("agent://") || uri.starts_with("agents://")) {
+        return Err("地址必须以 agent:// 或 agents:// 开头".into());
+    }
+    if peer.id.trim().is_empty() {
+        peer.id = slug_for_agent_uri(uri);
+    }
+    if peer.kind.trim().is_empty() {
+        peer.kind = "friend".to_string();
+    }
+    if peer.added_ts == 0 {
+        peer.added_ts = now_unix_secs();
+    }
+    let dir = peers_dir(home).join(&peer.id);
     fs::create_dir_all(&dir).map_err(|e| format!("create peer dir: {e}"))?;
-    let peer = PeerEntry {
-        id: slug.clone(),
-        name: name.to_string(),
-        uri: uri.to_string(),
-        mode,
-        note: note.trim().to_string(),
-        added_ts: now_unix_secs(),
-    };
     let body = toml::to_string_pretty(&peer).map_err(|e| e.to_string())?;
     let tmp = dir.join("peer.toml.tmp");
     let final_path = dir.join("peer.toml");
@@ -221,14 +262,18 @@ pub fn build_my_agent_card_uri(base_uri: &str, nickname: &str) -> String {
 
 pub fn parse_agent_peer_qr(raw: &str) -> Option<(String, String, String)> {
     let trimmed = raw.trim();
-    if !trimmed.starts_with("agent://") || trimmed.chars().any(char::is_whitespace) {
+    if !(trimmed.starts_with("agent://") || trimmed.starts_with("agents://"))
+        || trimmed.chars().any(char::is_whitespace)
+    {
         return None;
     }
     let (base, query) = match trimmed.split_once('?') {
         Some((b, q)) => (b.trim(), Some(q)),
         None => (trimmed, None),
     };
-    let rest = base.strip_prefix("agent://")?;
+    let rest = base
+        .strip_prefix("agents://")
+        .or_else(|| base.strip_prefix("agent://"))?;
     if rest.is_empty() || (!rest.contains('.') && !rest.contains('/')) {
         return None;
     }
