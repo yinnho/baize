@@ -564,6 +564,7 @@
     if (key.indexOf("mail") >= 0) return ["#38bdf8", "#007aff", "#ffffff"];
     if (key.indexOf("gzh") >= 0 || key.indexOf("wechat") >= 0) return ["#34d399", "#07c160", "#ffffff"];
     if (key.indexOf("douyin") >= 0 || key === "dy") return ["#262635", "#111118", "#ffffff"];
+    if (key.indexOf("shop") >= 0) return ["#ff6b35", "#e1251b", "#ffffff"];
     if (key.indexOf("morning") >= 0) return ["#f59e0b", "#d97706", "#ffffff"];
     if (key.indexOf("claude") >= 0) return ["#e88358", "#c25027", "#ffffff"];
     if (key.indexOf("grok") >= 0) return ["#27272a", "#09090b", "#ffffff"];
@@ -594,6 +595,12 @@
         '<rect x="11" y="11" width="42" height="42" rx="10" fill="#ffffff"/>' +
         '<path d="M20 23 H44 M20 33 H38 M20 43 H31" stroke="#07c160" stroke-width="4.4" stroke-linecap="round"/>' +
         '<circle cx="42" cy="42" r="5" fill="#07c160"/></svg>';
+    }
+    if (id.indexOf("shop") >= 0 || title.indexOf("购物") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M16 22 H48 L45 50 C44.7 52.5 42.6 54 40 54 H24 C21.4 54 19.3 52.5 19 50 L16 22 Z" fill="#ffffff"/>' +
+        '<path d="M24 22 V18 C24 13.6 27.6 10 32 10 C36.4 10 40 13.6 40 18 V22" stroke="#ffffff" stroke-width="4.2" stroke-linecap="round"/>' +
+        '<circle cx="26" cy="31" r="2.6" fill="#e1251b"/><circle cx="38" cy="31" r="2.6" fill="#e1251b"/></svg>';
     }
     if (id.indexOf("douyin") >= 0 || title.indexOf("抖音") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +

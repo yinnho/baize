@@ -98,6 +98,7 @@ mkdir -p "${TREE}"/{dev,proc,sys,etc,home,media,mnt,opt,root,run,srv,tmp,aginxos
 mkdir -p "${TREE}"/var/lib/aginx/{skills,units,stamps,pkgfiles,done,secret,voice}
 
 # ---- 2. Overlay Pixel 5 (redfin) BSP, drivers, adbd keep-island & helpers ----
+# PLATFORM-ROOT (D14): device.toml lives exclusively in /etc/aginx/ (never /home).
 echo "==> Overlaying Pixel 5 (redfin) hardware BSP & drivers"
 install -m 644 "${DEVDIR}/device.toml" "${TREE}/etc/aginx/device.toml"
 : > "${TREE}/etc/aginx/panel.on"
@@ -220,6 +221,7 @@ EOF
 fi
 
 # ---- 4. Clean open-source /home seed & Phone Edition svcd units --------------
+# HOME-PHASE Seed: 仅整机首刷播入 /home 开源种子（OTA 不覆盖 /home，已有用户态原位保留）。
 echo "==> Seeding clean open-source /home (zero keys, zero personal projects)"
 mkdir -p "${TREE}/home"/{photos,files,data,apps/bin,jianmu,ui/apps}
 if [ -d "${REPO_ROOT}/seed" ]; then

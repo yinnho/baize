@@ -78,24 +78,24 @@ fi
 
 
 # ---- 3b. HOME Seed→Finalize→Resync gate (omacom borrow, 2026-10-31) --------
-# Hard table: Seed=bake home/ only; Finalize≠silent /home write from
+# Hard table: Seed=pack-redfin-zip seed/ only; Finalize≠silent /home write from
 # provision; Resync=/home in state tar (preserve), not skel-clobber on boot.
 echo "==> HOME-PHASE gate (Seed/Finalize/Resync)"
 PROV="${ROOT}/rootfs/etc/init.d/provision"
-BRF="${ROOT}/scripts/build-rootfs.sh"
+PKR="${ROOT}/scripts/pack-redfin-zip.sh"
 UPD="${ROOT}/crates/update/src/main.rs"
-test -f "${PROV}" && test -f "${BRF}" && test -f "${UPD}" \
-  || { echo "HOME-PHASE: missing provision/build-rootfs/update" >&2; exit 1; }
+test -f "${PROV}" && test -f "${PKR}" && test -f "${UPD}" \
+  || { echo "HOME-PHASE: missing provision/pack-redfin-zip/update" >&2; exit 1; }
 for anchor in "HOME-PHASE Seed" "HOME-PHASE Finalize" "HOME-PHASE Resync"; do
   grep -q "${anchor}" "${PROV}" \
     || { echo "HOME-PHASE: provision missing anchor '${anchor}'" >&2; exit 1; }
 done
-grep -q 'HOME-PHASE Seed' "${BRF}" \
-  || { echo "HOME-PHASE: build-rootfs missing Seed anchor" >&2; exit 1; }
-grep -q 'cp -R "${ROOT}/home/." "${TREE}/home/"' "${BRF}" \
-  || { echo "HOME-PHASE: build-rootfs missing home seed cp" >&2; exit 1; }
-grep -q 'OTA 不覆盖 /home' "${BRF}" \
-  || { echo "HOME-PHASE: build-rootfs missing OTA-must-not-clobber-/home note" >&2; exit 1; }
+grep -q 'HOME-PHASE Seed' "${PKR}" \
+  || { echo "HOME-PHASE: pack-redfin-zip missing Seed anchor" >&2; exit 1; }
+grep -q 'cp -R "${REPO_ROOT}/seed/." "${TREE}/home/"' "${PKR}" \
+  || { echo "HOME-PHASE: pack-redfin-zip missing seed cp" >&2; exit 1; }
+grep -q 'OTA 不覆盖 /home' "${PKR}" \
+  || { echo "HOME-PHASE: pack-redfin-zip missing OTA-must-not-clobber-/home note" >&2; exit 1; }
 BAD_HOME="$(grep -n '/home' "${PROV}" | grep -v 'HOME-PHASE' | grep -vE '^[[:digit:]]+:[[:space:]]*#' || true)"
 if [ -n "${BAD_HOME}" ]; then
   echo "HOME-PHASE Finalize: provision must not reference /home:" >&2
@@ -119,13 +119,15 @@ fi
 # Bake source: devices/<codename>/. Personality = /home only (not here).
 echo "==> PLATFORM-ROOT gate (devices → /etc/aginx vs /home)"
 HWD="${ROOT}/crates/hwd/src/lib.rs"
-BRF="${ROOT}/scripts/build-rootfs.sh"
-test -f "${HWD}" && test -f "${BRF}" \
-  || { echo "PLATFORM-ROOT: missing hwd or build-rootfs" >&2; exit 1; }
-grep -q 'PLATFORM-ROOT' "${BRF}" \
-  || { echo "PLATFORM-ROOT: build-rootfs missing PLATFORM-ROOT anchor" >&2; exit 1; }
-grep -q 'install -m 644 "${DEVDIR}/device.toml" "${TREE}/etc/aginx/device.toml"' "${BRF}" \
-  || { echo "PLATFORM-ROOT: bake must install device.toml → /etc/aginx/device.toml" >&2; exit 1; }
+PKD="${ROOT}/scripts/pack-device.sh"
+test -f "${HWD}" && test -f "${PKR}" && test -f "${PKD}" \
+  || { echo "PLATFORM-ROOT: missing hwd/pack-redfin-zip/pack-device" >&2; exit 1; }
+grep -q 'PLATFORM-ROOT' "${PKR}" \
+  || { echo "PLATFORM-ROOT: pack-redfin-zip missing PLATFORM-ROOT anchor" >&2; exit 1; }
+grep -q 'install -m 644 "${DEVDIR}/device.toml" "${TREE}/etc/aginx/device.toml"' "${PKR}" \
+  || { echo "PLATFORM-ROOT: pack-redfin-zip must install device.toml → /etc/aginx/device.toml" >&2; exit 1; }
+grep -q 'install -m 644 "${DEVDIR}/device.toml" "${TREE}/etc/aginx/device.toml"' "${PKD}" \
+  || { echo "PLATFORM-ROOT: pack-device must install device.toml → /etc/aginx/device.toml" >&2; exit 1; }
 grep -q 'DEVICE_TOML_PATH.*/etc/aginx/device.toml' "${HWD}" \
   || { echo "PLATFORM-ROOT: hwd must read /etc/aginx/device.toml" >&2; exit 1; }
 
@@ -151,10 +153,10 @@ if [ -e "${ROOT}/rootfs/etc/aginx/AGENTS.md" ] || [ -e "${ROOT}/rootfs/etc/aginx
   echo "PLATFORM-ROOT: refuse personality under rootfs/etc/aginx (belongs in /home)" >&2
   exit 1
 fi
-# Machine archive must not live under home seed.
-HOME_SEED="${ROOT}/home"
+# Machine archive must not live under open-source home seed.
+HOME_SEED="${ROOT}/../seed"
 if [ -f "${HOME_SEED}/device.toml" ] || [ -f "${HOME_SEED}/etc/aginx/device.toml" ]; then
-  echo "PLATFORM-ROOT: refuse device.toml under home/ seed (belongs in devices/ → /etc/aginx)" >&2
+  echo "PLATFORM-ROOT: refuse device.toml under seed/ (belongs in devices/ → /etc/aginx)" >&2
   exit 1
 fi
 # Recipe etc/aginx is the platform-root shape (groups/secret/svc/env); device.toml is bake-injected.
@@ -186,11 +188,12 @@ grep -q 'platform bundle must not pre-contain /etc/aginx/device.toml' "${PD}" \
   || { echo "DECOUPLED-PACK: pack-device.sh must reject D14-violating platform bundles" >&2; exit 1; }
 
 # ---- 3e. PRIVACY-SEED gate (no personal projects in open-source OS/seed) ----
-echo "==> PRIVACY-SEED gate (zero personal project names in seed/home/crates)"
-BAD_PRIV="$(grep -rnE 'taishigong|duanju|shenhua|bencao|qujiu|86quan|太史公|刀环|白泽神话库|本草研究|短剧产线' \
-  "${ROOT}/../seed" "${ROOT}/home" "${ROOT}/crates" 2>/dev/null || true)"
+echo "==> PRIVACY-SEED gate (zero personal project names in seed/crates/scripts)"
+BAD_PRIV="$(grep -rnE --exclude=check.sh --exclude=pack-redfin-zip.sh \
+  'taishigong|duanju|shenhua|bencao|qujiu|86quan|太史公|刀环|白泽神话库|本草研究|短剧产线' \
+  "${ROOT}/../seed" "${ROOT}/crates" "${ROOT}/scripts" 2>/dev/null || true)"
 if [ -n "${BAD_PRIV}" ]; then
-  echo "PRIVACY-SEED: personal project references must NOT live in open-source seed/home/crates:" >&2
+  echo "PRIVACY-SEED: personal project references must NOT live in open-source seed/crates/scripts:" >&2
   echo "${BAD_PRIV}" >&2
   exit 1
 fi

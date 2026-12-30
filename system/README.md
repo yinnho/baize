@@ -12,11 +12,10 @@
   - `common` (`baize-common`) — 共享类型、建木 `/home/jianmu/` 独立会话账本与多渠道描述符
   - `img` (`aginx-img`) — NEON 加速图片解码、缩略图裁剪与原生帧编码
   - `hwd` — D14 硬件档案单源解析（`/etc/aginx/device.toml`）
-  - `router` (`aginx`)、`pkg` (`aginx-pkg`)、`update` (`aginx-update` A/B OTA)、`svc` (`aginx-svcd`/`aginx-svc`)、`sign`、`download`、`secret`、`api`、`pair`、`wificonf`、`netgate`、`homemig`、`usage`、`fg`、`call`、`qr`
-- `rootfs/` — 极简 L0 根文件系统配方（kernel + init + svc + network + dropbear + pkg，其余能力均按包/服务形态解耦）。
-- `scripts/` — 镜像构建链（`DEVICE=<codename> ./scripts/build-rootfs.sh`）与架构门禁（`./scripts/check.sh lint`）。
+  - `router` (`aginx`)、`pkg` (`aginx-pkg`)、`update` (`aginx-update` A/B OTA)、`svc` (`aginx-svcd`/`aginx-svc`)、`sign`、`download`、`secret`、`api`、`wificonf`、`netgate`、`homemig`、`usage`、`fg`、`qr`、`mail`、`gzh`、`dy`、`shop`
+- `rootfs/` — 极简 L0 根文件系统配方（kernel + init + svc + network + dropbear + pkg）。
+- `scripts/` — 镜像与平台构建链（`pack-platform.sh` / `pack-device.sh` / `pack-redfin-zip.sh` / `pack-pmos-image.sh`）与架构门禁（`./scripts/check.sh lint`）。
 - `devices/` — 机器即数据（D14）：每机型独立目录（`device.toml` / `modules.txt` / `boot/` 配方 / `cam/` 原生相机栈）。
-- `pkgs/` — 机上独立软件包配方。
 
 ## 公开边界（永不上架）
 

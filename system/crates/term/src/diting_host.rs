@@ -30,7 +30,7 @@ pub use crate::diting_ipc::resolve_diting_socket;
 /// Default modern Web Desktop embedded directly into `aginx-term` so any fresh device
 /// without `/home/ui/home/index.html` auto-seeds the real Web Desktop instead of falling
 /// back to a legacy pixel screen.
-const DEFAULT_HOME_HTML: &str = include_str!("../../../home/ui/home/index.html");
+const DEFAULT_HOME_HTML: &str = include_str!("../../../../seed/ui/home/index.html");
 
 /// Side-effect actions requested by the Web Desktop surface for `main.rs` to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
