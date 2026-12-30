@@ -96,6 +96,12 @@ pub fn detect_provider(base_url: &str) -> &'static str {
         "aginxbrain"
     } else if u.contains("api.deepseek.com") {
         "deepseek"
+    } else if u.contains("api.moonshot.cn") || u.contains("api.moonshot.ai") || u.contains("api.kimi.com") {
+        "kimi"
+    } else if u.contains("api.minimaxi.com") || u.contains("api.minimax.io") || u.contains("api.minimax.chat") {
+        "minimax"
+    } else if u.contains("api.xiaomimimo.com") {
+        "mimo"
     } else if u.contains("api.siliconflow.cn") || u.contains("siliconflow.com") {
         "siliconflow"
     } else if u.contains("dashscope.aliyuncs.com") {
@@ -111,6 +117,67 @@ pub fn detect_provider(base_url: &str) -> &'static str {
     } else {
         "custom"
     }
+}
+
+/// Read configured proxy env vars from `/etc/aginx/env` for TUI child processes (`pty.rs`).
+pub fn configured_tui_proxy_env() -> Option<Vec<(String, String)>> {
+    let map = parse_env_file(Path::new(ENV_FILE_PATH));
+    let url = env_pick(&map, &["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY"]);
+    if url.is_empty() {
+        return None;
+    }
+    let no_proxy = {
+        let v = env_pick(&map, &["BAIZE_NO_PROXY", "NO_PROXY"]);
+        if v.is_empty() {
+            baize_common::DEFAULT_NO_PROXY.to_string()
+        } else {
+            v
+        }
+    };
+    Some(vec![
+        ("HTTPS_PROXY".into(), url.clone()),
+        ("HTTP_PROXY".into(), url.clone()),
+        ("ALL_PROXY".into(), url.clone()),
+        ("https_proxy".into(), url.clone()),
+        ("http_proxy".into(), url.clone()),
+        ("all_proxy".into(), url),
+        ("NO_PROXY".into(), no_proxy.clone()),
+        ("no_proxy".into(), no_proxy),
+    ])
+}
+
+fn build_http_client_for(
+    env_map: &BTreeMap<String, String>,
+    target_url: &str,
+    timeout_secs: u64,
+    is_llm_call: bool,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut b = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(8));
+
+    let proxy_for_llm = env_pick(env_map, &["BAIZE_PROXY_FOR_LLM"]);
+    let allow_proxy = !is_llm_call || !matches!(proxy_for_llm.as_str(), "0" | "false" | "off" | "no");
+    if allow_proxy {
+        let proxy_url = env_pick(env_map, &["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY"]);
+        if !proxy_url.is_empty() {
+            let no_proxy = {
+                let v = env_pick(env_map, &["BAIZE_NO_PROXY", "NO_PROXY"]);
+                if v.is_empty() {
+                    baize_common::DEFAULT_NO_PROXY.to_string()
+                } else {
+                    v
+                }
+            };
+            if !baize_common::host_matches_no_proxy(target_url, &no_proxy) {
+                let p = reqwest::Proxy::all(&proxy_url)
+                    .map_err(|e| format!("代理地址无效（{proxy_url}）：{e}"))?;
+                b = b.proxy(p);
+            }
+        }
+    }
+    b.build().map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
 }
 
 /// Parse `KEY=VALUE` lines from an env file (ignores blanks and `#` comments).
@@ -379,6 +446,22 @@ pub fn settings_overview(home: &Path) -> Value {
         if p.is_empty() { "auto".to_string() } else { p }
     };
 
+    let proxy_url = env_pick(&env_map, &["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY"]);
+    let proxy_no_proxy = {
+        let v = env_pick(&env_map, &["BAIZE_NO_PROXY", "NO_PROXY"]);
+        if v.is_empty() {
+            baize_common::DEFAULT_NO_PROXY.to_string()
+        } else {
+            v
+        }
+    };
+    let proxy_for_llm = !matches!(
+        env_pick(&env_map, &["BAIZE_PROXY_FOR_LLM"]).as_str(),
+        "0" | "false" | "off" | "no"
+    );
+    let local_aginx_proxy_open =
+        baize_common::local_socks_proxy_open(baize_common::DEFAULT_SOCKS_PROXY_ADDR);
+
     let version_str = fs::read_to_string(VERSION_FILE_PATH)
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
@@ -436,6 +519,13 @@ pub fn settings_overview(home: &Path) -> Value {
             "siliconflow_masked": mask_secret(&sf_key),
             "groq_set": !groq_key.is_empty(),
             "groq_masked": mask_secret(&groq_key),
+        },
+        "proxy": {
+            "enabled": !proxy_url.is_empty(),
+            "url": proxy_url,
+            "no_proxy": proxy_no_proxy,
+            "for_llm": proxy_for_llm,
+            "local_aginx_proxy_open": local_aginx_proxy_open,
         },
         "system": {
             "version": version_str,
@@ -565,12 +655,7 @@ pub fn settings_test_llm(
     }
 
     let endpoint = completions_url(&url);
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+    let client = build_http_client_for(&env_map, &endpoint, 15, true)?;
 
     let body = json!({
         "model": mdl,
@@ -708,12 +793,14 @@ pub fn settings_update_check() -> Result<Value, String> {
         })
     };
 
-    let github_latest = match reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .user_agent("baize-settings")
-        .build()
-        .and_then(|c| c.get(GITHUB_LATEST_RELEASE_URL).send())
+    let env_map = parse_env_file(Path::new(ENV_FILE_PATH));
+    let github_latest = match build_http_client_for(&env_map, GITHUB_LATEST_RELEASE_URL, 10, false)
+        .and_then(|c| {
+            c.get(GITHUB_LATEST_RELEASE_URL)
+                .header("User-Agent", "baize-settings")
+                .send()
+                .map_err(|e| e.to_string())
+        })
     {
         Ok(resp) if resp.status().is_success() => {
             let v: Value = resp.json().unwrap_or(Value::Null);
@@ -795,6 +882,126 @@ pub fn settings_update_apply() -> Result<Value, String> {
         return Err(format!("升级未完成（exit={code}）：{out}"));
     }
     Ok(json!({ "ok": true, "output": out }))
+}
+
+pub fn settings_save_proxy(
+    env_path: &Path,
+    url: &str,
+    no_proxy: &str,
+    for_llm: bool,
+    restart_agent: bool,
+) -> Result<Value, String> {
+    let clean_url = baize_common::validate_proxy_url(url)?;
+    let clean_no_proxy = no_proxy.trim();
+    if clean_no_proxy.chars().any(|c| c.is_control()) {
+        return Err("NO_PROXY 包含非法控制字符".into());
+    }
+    let effective_no_proxy = if clean_no_proxy.is_empty() {
+        baize_common::DEFAULT_NO_PROXY
+    } else {
+        clean_no_proxy
+    };
+
+    if clean_url.is_empty() {
+        update_env_file(
+            env_path,
+            &[
+                ("BAIZE_PROXY_URL", None),
+                ("BAIZE_NO_PROXY", None),
+                ("BAIZE_PROXY_FOR_LLM", None),
+                ("HTTP_PROXY", None),
+                ("HTTPS_PROXY", None),
+                ("ALL_PROXY", None),
+                ("NO_PROXY", None),
+                ("http_proxy", None),
+                ("https_proxy", None),
+                ("all_proxy", None),
+                ("no_proxy", None),
+            ],
+        )?;
+    } else {
+        let llm_flag = if for_llm { "1" } else { "0" };
+        update_env_file(
+            env_path,
+            &[
+                ("BAIZE_PROXY_URL", Some(clean_url.as_str())),
+                ("BAIZE_NO_PROXY", Some(effective_no_proxy)),
+                ("BAIZE_PROXY_FOR_LLM", Some(llm_flag)),
+                ("HTTP_PROXY", Some(clean_url.as_str())),
+                ("HTTPS_PROXY", Some(clean_url.as_str())),
+                ("ALL_PROXY", Some(clean_url.as_str())),
+                ("NO_PROXY", Some(effective_no_proxy)),
+                ("http_proxy", Some(clean_url.as_str())),
+                ("https_proxy", Some(clean_url.as_str())),
+                ("all_proxy", Some(clean_url.as_str())),
+                ("no_proxy", Some(effective_no_proxy)),
+            ],
+        )?;
+    }
+
+    let mut restarted = false;
+    if restart_agent
+        && let Some(svc) = find_bin(&["/usr/bin/aginx-svc", "/var/bin/aginx-svc"])
+    {
+        restarted = Command::new(svc)
+            .args(["restart", "aginx-agent"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+
+    Ok(json!({
+        "saved": true,
+        "enabled": !clean_url.is_empty(),
+        "url": clean_url,
+        "no_proxy": effective_no_proxy,
+        "for_llm": for_llm,
+        "restarted": restarted,
+    }))
+}
+
+pub fn settings_test_proxy(env_path: &Path, url_override: &str) -> Result<Value, String> {
+    let env_map = parse_env_file(env_path);
+    let raw = if !url_override.trim().is_empty() {
+        url_override.trim().to_string()
+    } else {
+        env_pick(&env_map, &["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY"])
+    };
+    let clean_url = baize_common::validate_proxy_url(&raw)?;
+    if clean_url.is_empty() {
+        return Err("请先填入代理地址（例如 http://192.168.1.5:7890 或 socks5h://127.0.0.1:8800）".into());
+    }
+    let proxy = reqwest::Proxy::all(&clean_url)
+        .map_err(|e| format!("代理地址无效：{e}"))?;
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("初始化代理客户端失败：{e}"))?;
+
+    let probe_url = "https://api.github.com/zen";
+    let started = Instant::now();
+    let resp = client
+        .get(probe_url)
+        .header("User-Agent", "baize-settings")
+        .send()
+        .map_err(|e| format!("代理连接失败（{clean_url}）：{e}"))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status().as_u16();
+    let body: String = resp.text().unwrap_or_default().trim().chars().take(100).collect();
+    if !(200..400).contains(&status) {
+        return Err(format!("代理已连上，但目标返回 HTTP {status}：{body}"));
+    }
+    Ok(json!({
+        "ok": true,
+        "proxy": clean_url,
+        "target": probe_url,
+        "status": status,
+        "latency_ms": latency_ms,
+        "preview": body,
+    }))
 }
 
 pub fn settings_hwcheck() -> Result<Value, String> {
@@ -945,6 +1152,11 @@ mod tests {
     #[test]
     fn provider_detection_and_completions_url_cover_mainstream_backends() {
         assert_eq!(detect_provider("https://api.deepseek.com/v1"), "deepseek");
+        assert_eq!(detect_provider("https://api.moonshot.cn/v1"), "kimi");
+        assert_eq!(detect_provider("https://api.moonshot.ai/v1"), "kimi");
+        assert_eq!(detect_provider("https://api.minimaxi.com/v1"), "minimax");
+        assert_eq!(detect_provider("https://api.minimax.io/v1"), "minimax");
+        assert_eq!(detect_provider("https://api.xiaomimimo.com/v1"), "mimo");
         assert_eq!(detect_provider("https://api.siliconflow.cn/v1"), "siliconflow");
         assert_eq!(detect_provider("https://dashscope.aliyuncs.com/compatible-mode/v1"), "qwen");
         assert_eq!(detect_provider("https://openrouter.ai/api/v1"), "openrouter");
@@ -955,8 +1167,58 @@ mod tests {
             "https://api.deepseek.com/v1/chat/completions"
         );
         assert_eq!(
+            completions_url("https://api.xiaomimimo.com/v1"),
+            "https://api.xiaomimimo.com/v1/chat/completions"
+        );
+        assert_eq!(
             completions_url("https://brain.aginx.net"),
             "https://brain.aginx.net/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn proxy_save_enable_disable_validation_and_no_proxy_bypass() {
+        let dir = std::env::temp_dir().join(format!("baize-proxy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env_file = dir.join("env");
+        fs::write(&env_file, "HOME=/home\n").unwrap();
+
+        // Enable SOCKS5 proxy
+        settings_save_proxy(
+            &env_file,
+            "socks5h://127.0.0.1:8800",
+            "",
+            true,
+            false,
+        )
+        .unwrap();
+        let m = parse_env_file(&env_file);
+        assert_eq!(m.get("BAIZE_PROXY_URL").map(String::as_str), Some("socks5h://127.0.0.1:8800"));
+        assert_eq!(m.get("HTTPS_PROXY").map(String::as_str), Some("socks5h://127.0.0.1:8800"));
+        assert_eq!(m.get("BAIZE_PROXY_FOR_LLM").map(String::as_str), Some("1"));
+
+        // Domestic LLMs bypass proxy while overseas endpoints use proxy
+        let np = m.get("NO_PROXY").unwrap();
+        assert!(baize_common::host_matches_no_proxy("https://api.deepseek.com/v1", np));
+        assert!(baize_common::host_matches_no_proxy("https://api.moonshot.cn/v1", np));
+        assert!(baize_common::host_matches_no_proxy("https://api.minimaxi.com/v1", np));
+        assert!(baize_common::host_matches_no_proxy("https://api.xiaomimimo.com/v1", np));
+        assert!(baize_common::host_matches_no_proxy("http://192.168.1.10:11434/v1", np));
+        assert!(!baize_common::host_matches_no_proxy("https://api.openai.com/v1", np));
+        assert!(!baize_common::host_matches_no_proxy("https://openrouter.ai/api/v1", np));
+
+        // Disable proxy cleanly removes all proxy keys while keeping HOME
+        settings_save_proxy(&env_file, "", "", true, false).unwrap();
+        let m2 = parse_env_file(&env_file);
+        assert_eq!(m2.get("HOME").map(String::as_str), Some("/home"));
+        assert!(!m2.contains_key("BAIZE_PROXY_URL"));
+        assert!(!m2.contains_key("HTTPS_PROXY"));
+
+        // Negative: invalid scheme / injection rejected
+        assert!(settings_save_proxy(&env_file, "ftp://1.2.3.4:21", "", true, false).is_err());
+        assert!(settings_save_proxy(&env_file, "http://1.2.3.4:8080\nEVIL=1", "", true, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

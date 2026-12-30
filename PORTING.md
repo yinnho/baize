@@ -129,9 +129,9 @@ sudo reboot
 ```
 重启亮屏进入白泽后，做最后两件事：
 
-1. **配置你自己的大模型（BYOK · 1 分钟就能聊起来）**
-   开源通用平台包里**不含任何私人 API Key**（`/etc/aginx/env` 默认仅含 `HOME=/home`）。白泽支持任意 **OpenAI 兼容接口**（DeepSeek、硅基流动 SiliconFlow、通义千问、OpenRouter、OpenAI、局域网本地 Ollama 等），二选一配置即可：
-   - **方式 A（手机桌面可视化，推荐）**：点开桌面内置的 **「设置 → 大模型设置」**，一键选提供商、填 API Key → 点 **「测试连接」** 绿灯通过 → 点 **「保存并生效」**（自动写入 `0600` `/etc/aginx/env` 并重启 `aginx-agent`）。同时可在 **「设置 → 系统更新 / 硬件自检」** 里直接查 GitHub 最新 Release、配置 A/B OTA 频道或一键跑 `baize-hwcheck`。
+1. **配置你自己的大模型与网络代理（BYOK · 1 分钟就能聊起来）**
+   开源通用平台包里**不含任何私人 API Key**（`/etc/aginx/env` 默认仅含 `HOME=/home`）。白泽支持任意 **OpenAI 兼容接口**（DeepSeek、Kimi、MiniMax、小米 MiMo、硅基流动、通义千问、OpenRouter、OpenAI、局域网本地 Ollama 等），二选一配置即可：
+   - **方式 A（手机桌面可视化，推荐）**：点开桌面内置的 **「设置 → 大模型设置」**，一键选提供商、填 API Key → 点 **「测试连接」** 绿灯通过 → 点 **「保存并生效」**（自动写入 `0600` `/etc/aginx/env` 并重启 `aginx-agent`）。如需访问境外大模型、GitHub 或终端内的 Claude Code / Codex / Grok，可在 **「设置 → 网络代理」** 一键配置 HTTP/SOCKS5 代理（国内大模型与局域网通过 `NO_PROXY` 自动直连）；同时支持 **「设置 → 系统更新 / 硬件自检」**。
    - **方式 B（SSH / 无屏盒子命令行）**：编辑设备上 `/etc/aginx/env`（`chmod 600`）并重启 `aginx-agent`：
      ```sh
      cat <<'EOF' >> /etc/aginx/env

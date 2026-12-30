@@ -1734,6 +1734,26 @@ impl DitingHost {
                     )
                 });
             }
+            "settings_save_proxy" => {
+                let url = pstr("url", "");
+                let no_proxy = pstr("no_proxy", "");
+                let for_llm = call.params.get("for_llm").and_then(|v| v.as_bool()).unwrap_or(true);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_host::settings_save_proxy(
+                        &env_path,
+                        &url,
+                        &no_proxy,
+                        for_llm,
+                        true,
+                    )
+                });
+            }
+            "settings_test_proxy" => {
+                let url = pstr("url", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_host::settings_test_proxy(&env_path, &url)
+                });
+            }
             "settings_update_check" => {
                 self.spawn_async_reply(&call, crate::settings_host::settings_update_check);
             }

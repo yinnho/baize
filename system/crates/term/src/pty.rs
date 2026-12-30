@@ -101,13 +101,20 @@ pub fn spawn_shell_in(
     let has_explicit_proxy = ["HTTPS_PROXY", "ALL_PROXY", "https_proxy", "all_proxy"]
         .iter()
         .any(|k| {
-            std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty())
-                || extra_env
-                    .iter()
-                    .any(|(ek, ev)| ek == k && !ev.trim().is_empty())
+            extra_env
+                .iter()
+                .any(|(ek, ev)| ek == k && !ev.trim().is_empty())
         });
-    let mut child_env =
-        default_tui_proxy_env(local_socks_proxy_open(DEFAULT_SOCKS_PROXY_ADDR), has_explicit_proxy);
+    let mut child_env = if has_explicit_proxy {
+        Vec::new()
+    } else if let Some(saved_proxy) = crate::settings_host::configured_tui_proxy_env() {
+        saved_proxy
+    } else {
+        let env_has_proxy = ["HTTPS_PROXY", "ALL_PROXY", "https_proxy", "all_proxy"]
+            .iter()
+            .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+        default_tui_proxy_env(local_socks_proxy_open(DEFAULT_SOCKS_PROXY_ADDR), env_has_proxy)
+    };
     child_env.extend(extra_env.iter().cloned());
     let child_env_c: Vec<(std::ffi::CString, std::ffi::CString)> = child_env
         .into_iter()

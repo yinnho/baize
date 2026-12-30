@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 pub const DEFAULT_AGENT_SOCKET: &str = "/run/aginx-agent.sock";
 pub const DEFAULT_SOCKS_PROXY_ADDR: &str = "127.0.0.1:8800";
 pub const DEFAULT_SOCKS_PROXY_URL: &str = "socks5h://127.0.0.1:8800";
-pub const DEFAULT_NO_PROXY: &str = "127.0.0.1,localhost,brain.aginx.net,api.siliconflow.cn,*.cn";
+pub const DEFAULT_NO_PROXY: &str = "127.0.0.1,localhost,10.0.0.0/8,192.168.0.0/16,brain.aginx.net,api.deepseek.com,api.moonshot.cn,api.minimaxi.com,api.xiaomimimo.com,api.siliconflow.cn,dashscope.aliyuncs.com,*.cn";
 
 /// Resolve the single canonical baize home root: `AGINX_HOME` > `BAIZE_HOME` > `/home`.
 pub fn home_dir() -> PathBuf {
@@ -38,6 +38,89 @@ pub fn local_socks_proxy_open(addr: &str) -> bool {
         return false;
     };
     std::net::TcpStream::connect_timeout(&sock, Duration::from_millis(60)).is_ok()
+}
+
+/// Validate a user-configured HTTP/SOCKS5 proxy URL (`""` means disabled/direct).
+pub fn validate_proxy_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("代理地址不能包含空格或控制字符".into());
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("socks5://"))
+        .or_else(|| trimmed.strip_prefix("socks5h://"))
+        .ok_or_else(|| {
+            "代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头".to_string()
+        })?;
+    let host_part = rest.rsplit('@').next().unwrap_or(rest).split('/').next().unwrap_or("");
+    if host_part.is_empty() || host_part.starts_with(':') {
+        return Err("代理地址缺少主机名或 IP（例如 http://192.168.1.5:7890）".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Extract lowercase hostname from an HTTP(S) URL.
+fn extract_url_host(url: &str) -> String {
+    let s = url
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .to_string();
+    let authority = s.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("").to_string()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_string()
+    }
+}
+
+/// True when `target_url`'s host should bypass the proxy per a comma-separated `no_proxy` list.
+/// Supports exact hosts, `*.suffix` / `.suffix`, and common LAN CIDR shortcuts (`10.0.0.0/8`,
+/// `192.168.0.0/16`, `172.16.0.0/12`).
+pub fn host_matches_no_proxy(target_url: &str, no_proxy: &str) -> bool {
+    let host = extract_url_host(target_url);
+    if host.is_empty() {
+        return false;
+    }
+    for raw_rule in no_proxy.split(',') {
+        let rule = raw_rule.trim().to_ascii_lowercase();
+        if rule.is_empty() {
+            continue;
+        }
+        if rule == "*" || rule == host {
+            return true;
+        }
+        if let Some(suffix) = rule.strip_prefix("*.") {
+            if host == suffix || host.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if let Some(suffix) = rule.strip_prefix('.') {
+            if host == suffix || host.ends_with(&rule) {
+                return true;
+            }
+        } else if rule == "10.0.0.0/8" && host.starts_with("10.") {
+            return true;
+        } else if rule == "192.168.0.0/16" && host.starts_with("192.168.") {
+            return true;
+        } else if rule == "172.16.0.0/12"
+            && host.starts_with("172.")
+            && host
+                .split('.')
+                .nth(1)
+                .and_then(|s| s.parse::<u8>().ok())
+                .is_some_and(|n| (16..=31).contains(&n))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Strict app-id validator: ASCII alphanumeric, `-`, `_` only, 1..=48 chars (immune to path traversal).

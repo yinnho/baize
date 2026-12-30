@@ -392,18 +392,47 @@ pub fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
+fn resolve_llm_proxy_url(base_url: &str) -> Option<String> {
+    if std::env::var("BAIZE_PROXY_FOR_LLM")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
+    {
+        return None;
+    }
+    let proxy = env_non_empty(&[
+        "BAIZE_PROXY_URL",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ])?;
+    let no_proxy = env_non_empty(&["BAIZE_NO_PROXY", "NO_PROXY", "no_proxy"])
+        .unwrap_or_else(|| baize_common::DEFAULT_NO_PROXY.to_string());
+    if baize_common::host_matches_no_proxy(base_url, &no_proxy) {
+        return None;
+    }
+    Some(proxy)
+}
+
 fn build_http_client(cfg: &BrainConfig) -> Result<reqwest::Client> {
-    // Match crates/channels mobile hardening: HTTP/1.1 + no ambient proxy +
-    // short idle pool so Wi-Fi AP drops shed half-open sockets quickly.
-    reqwest::Client::builder()
+    // Match crates/channels mobile hardening: HTTP/1.1 + short idle pool so Wi-Fi AP drops
+    // shed half-open sockets quickly. Honor explicit BAIZE_PROXY_URL / HTTPS_PROXY for
+    // overseas endpoints (OpenAI / OpenRouter / Groq) while bypassing domestic/LAN hosts via NO_PROXY.
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .http1_only()
         .pool_max_idle_per_host(1)
         .pool_idle_timeout(Duration::from_secs(20))
         .tcp_nodelay(true)
-        .connect_timeout(cfg.connect_timeout)
-        .build()
-        .context("failed to build reqwest client")
+        .connect_timeout(cfg.connect_timeout);
+    if let Some(proxy_url) = resolve_llm_proxy_url(&cfg.base_url) {
+        let proxy = reqwest::Proxy::all(&proxy_url)
+            .with_context(|| format!("invalid LLM proxy URL: {proxy_url}"))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().context("failed to build reqwest client")
 }
 
 #[derive(Clone)]

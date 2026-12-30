@@ -7,29 +7,48 @@ HOME=/home
 
 # ---- 1. 大模型设置 (BYOK · 支持任意 OpenAI 兼容接口) -------------------------
 # 优先级：BAIZE_LLM_* > AGINXBRAIN_* > OPENAI_*
-# 支持 DeepSeek / 硅基流动 / 通义千问 / OpenRouter / OpenAI / 本地 Ollama 等，
-# 自动识别 URL 末尾的 /v1（不会重复拼 /v1/v1）。
+# 支持 DeepSeek / Kimi / MiniMax / 小米 MiMo / 硅基流动 / 通义千问 /
+# OpenRouter / OpenAI / 本地 Ollama 等，自动识别 URL 末尾的 /v1（不会重复拼 /v1/v1）。
 #
 # 示例 A：DeepSeek
 # OPENAI_BASE_URL=https://api.deepseek.com/v1
 # OPENAI_API_KEY=sk-your-deepseek-key
 # OPENAI_MODEL=deepseek-chat
 #
-# 示例 B：硅基流动 SiliconFlow
+# 示例 B：Kimi (月之暗面)
+# OPENAI_BASE_URL=https://api.moonshot.cn/v1
+# OPENAI_API_KEY=sk-your-kimi-key
+# OPENAI_MODEL=kimi-k2.5
+#
+# 示例 C：MiniMax
+# OPENAI_BASE_URL=https://api.minimaxi.com/v1
+# OPENAI_API_KEY=your-minimax-key
+# OPENAI_MODEL=MiniMax-M2.5
+#
+# 示例 D：小米 MiMo
+# OPENAI_BASE_URL=https://api.xiaomimimo.com/v1
+# OPENAI_API_KEY=sk-your-mimo-key
+# OPENAI_MODEL=mimo-v2.6-pro
+# BAIZE_FAST_MODEL=mimo-v2.6-flash
+#
+# 示例 E：硅基流动 SiliconFlow
 # OPENAI_BASE_URL=https://api.siliconflow.cn/v1
 # OPENAI_API_KEY=sk-your-siliconflow-key
 # OPENAI_MODEL=Qwen/Qwen2.5-72B-Instruct
 # BAIZE_FAST_MODEL=Qwen/Qwen2.5-7B-Instruct
 #
-# 示例 C：通义千问 DashScope
-# OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-# OPENAI_API_KEY=sk-your-dashscope-key
-# OPENAI_MODEL=qwen-plus
-#
-# 示例 D：局域网本地 Ollama（无需 API Key）
+# 示例 F：局域网本地 Ollama（无需 API Key）
 # OPENAI_BASE_URL=http://192.168.1.10:11434/v1
 # OPENAI_MODEL=qwen2.5:7b
 
-# ---- 2. 语音识别 ASR（可选；未配置则自动离线回退） ---------------------------
+# ---- 2. 网络代理（可选；支持 http:// / https:// / socks5:// / socks5h://） ----
+# 也可在桌面「设置 → 网络代理」可视化配置并测试连通性。
+# 自动用于境外大模型、GitHub 更新检查与终端 Claude Code / Codex / Grok / git；
+# 国内大模型与局域网通过 NO_PROXY 自动直连。
+# BAIZE_PROXY_URL=http://192.168.1.5:7890
+# BAIZE_PROXY_FOR_LLM=1
+# NO_PROXY=127.0.0.1,localhost,10.0.0.0/8,192.168.0.0/16,api.deepseek.com,api.moonshot.cn,api.minimaxi.com,api.xiaomimimo.com,api.siliconflow.cn,dashscope.aliyuncs.com,*.cn
+
+# ---- 3. 语音识别 ASR（可选；未配置则自动离线回退） ---------------------------
 # SILICONFLOW_API_KEY=sk-your-siliconflow-key
 # GROQ_API_KEY=gsk_your-groq-key

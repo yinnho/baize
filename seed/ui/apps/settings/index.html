@@ -190,6 +190,19 @@
           </div>
           <div class="row-right"><span class="pill" id="pill-voice">--</span><span class="chev">›</span></div>
         </div>
+
+        <div class="row-item" id="row-proxy">
+          <div class="row-left">
+            <div class="row-ico" style="background:linear-gradient(135deg,#7c3aed,#6366f1)">
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+            </div>
+            <div class="row-meta">
+              <div class="row-name">网络代理</div>
+              <div class="row-desc" id="sum-proxy">加载中…</div>
+            </div>
+          </div>
+          <div class="row-right"><span class="pill" id="pill-proxy">--</span><span class="chev">›</span></div>
+        </div>
       </div>
 
       <div class="sec-label">系统与设备</div>
@@ -223,7 +236,7 @@
 
       <div class="card">
         <div class="card-title">说明</div>
-        <div class="card-sub">白泽采用「自带大模型（BYOK）」模式，开源系统包内不含任何私人密钥。填入任意 OpenAI 兼容接口（DeepSeek / 硅基流动 / 通义千问 / OpenRouter / OpenAI / 本地 Ollama）保存后立即生效，密钥仅保存在本机 <code>/etc/aginx/env</code>（0600 权限）。</div>
+        <div class="card-sub">白泽采用「自带大模型（BYOK）」模式，开源系统包内不含任何私人密钥。填入任意 OpenAI 兼容接口（DeepSeek / Kimi / MiniMax / 小米 MiMo / 硅基流动 / 通义千问 / OpenRouter / OpenAI / 本地 Ollama）保存后立即生效，密钥仅保存在本机 <code>/etc/aginx/env</code>（0600 权限）。</div>
       </div>
     </div></div>
   </div>
@@ -298,6 +311,45 @@
         </div>
         <div class="btn-row">
           <div class="btn green" id="btn-voice-save">保存语音设置</div>
+        </div>
+      </div>
+    </div></div>
+  </div>
+
+  <!-- PROXY VIEW -->
+  <div id="view-proxy" class="view">
+    <div class="nav">
+      <div class="nav-left"><div class="nav-btn" data-back="home">‹ 返回</div></div>
+      <div class="nav-center"><div class="nav-title">网络代理</div></div>
+      <div class="nav-right"></div>
+    </div>
+    <div class="vscroll" data-scroll="proxy"><div class="vinner">
+      <div class="card">
+        <div class="card-title">快捷填入</div>
+        <div class="presets" id="proxy-presets"></div>
+        <div class="card-sub" id="hint-local-proxy">自动应用于境外大模型（OpenAI / OpenRouter / Groq）、GitHub 更新检查及终端里的 Claude Code / Codex / Grok / git；国内接口与局域网通过 NO_PROXY 自动直连。</div>
+      </div>
+
+      <div class="card">
+        <div class="field">
+          <div class="label">代理地址（留空表示关闭代理 / 直连）</div>
+          <input class="inp" id="inp-proxy-url" type="text" placeholder="http://192.168.1.5:7890 或 socks5h://127.0.0.1:8800" />
+        </div>
+        <div class="field">
+          <div class="label">直连白名单（NO_PROXY，逗号分隔）</div>
+          <input class="inp" id="inp-proxy-no" type="text" placeholder="127.0.0.1,localhost,*.cn,api.deepseek.com" />
+          <div class="hint">国内大模型（DeepSeek / Kimi / MiniMax / 小米 MiMo / 硅基流动 / 通义千问）与局域网默认直连不走代理。</div>
+        </div>
+        <div class="kv">
+          <span class="kv-k">境外大模型走此代理</span>
+          <span class="chip active" id="btn-proxy-llm-toggle">已开启</span>
+        </div>
+
+        <div class="status-box" id="box-proxy-status"></div>
+
+        <div class="btn-row">
+          <div class="btn soft" id="btn-proxy-test">测试代理</div>
+          <div class="btn primary" id="btn-proxy-save">保存并生效</div>
         </div>
       </div>
     </div></div>
@@ -383,12 +435,21 @@
 (function () {
   var PRESETS = [
     { id: "deepseek",    label: "DeepSeek",   url: "https://api.deepseek.com/v1",                      model: "deepseek-chat" },
+    { id: "kimi",        label: "Kimi",       url: "https://api.moonshot.cn/v1",                       model: "kimi-k2.5" },
+    { id: "minimax",     label: "MiniMax",    url: "https://api.minimaxi.com/v1",                      model: "MiniMax-M2.5" },
+    { id: "mimo",        label: "小米 MiMo",   url: "https://api.xiaomimimo.com/v1",                    model: "mimo-v2.6-pro" },
     { id: "siliconflow", label: "硅基流动",    url: "https://api.siliconflow.cn/v1",                    model: "Qwen/Qwen2.5-72B-Instruct" },
     { id: "qwen",        label: "通义千问",    url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
     { id: "openrouter",  label: "OpenRouter", url: "https://openrouter.ai/api/v1",                     model: "anthropic/claude-sonnet-4" },
     { id: "openai",      label: "OpenAI",     url: "https://api.openai.com/v1",                        model: "gpt-4o" },
     { id: "ollama",      label: "本地 Ollama", url: "http://192.168.1.10:11434/v1",                    model: "qwen2.5:7b" },
     { id: "custom",      label: "自定义",      url: "",                                                 model: "" }
+  ];
+  var PROXY_PRESETS = [
+    { id: "off",    label: "关闭（直连）",     url: "" },
+    { id: "local",  label: "本机 aginx-proxy", url: "socks5h://127.0.0.1:8800" },
+    { id: "http",   label: "局域网 HTTP 7890", url: "http://192.168.1.5:7890" },
+    { id: "socks5", label: "局域网 SOCKS5",    url: "socks5h://192.168.1.5:7891" }
   ];
   var VOICE_PRESETS = [
     { id: "auto",        label: "自动（推荐）" },
@@ -397,8 +458,8 @@
     { id: "local",       label: "仅本地离线" }
   ];
 
-  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", rebootArmed: false };
-  var scrollY = { home: 0, llm: 0, voice: 0, update: 0, device: 0 };
+  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", proxyForLlm: true, rebootArmed: false };
+  var scrollY = { home: 0, llm: 0, voice: 0, proxy: 0, update: 0, device: 0 };
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -449,10 +510,33 @@
   }
 
   function showView(name) {
-    ["home", "llm", "voice", "update", "device"].forEach(function (v) {
+    ["home", "llm", "voice", "proxy", "update", "device"].forEach(function (v) {
       $("view-" + v).classList.toggle("active", v === name);
     });
     setScroll(name, 0);
+  }
+
+  function renderProxyPresets() {
+    var wrap = $("proxy-presets");
+    var cur = ($("inp-proxy-url").value || "").trim();
+    wrap.innerHTML = PROXY_PRESETS.map(function (p) {
+      var active = (p.id === "off" && !cur) || (p.url && cur === p.url);
+      return '<div class="chip' + (active ? ' active' : '') + '" data-pp="' + p.id + '">' + esc(p.label) + '</div>';
+    }).join("");
+    wrap.querySelectorAll(".chip").forEach(function (el) {
+      el.addEventListener("click", function () {
+        var id = el.getAttribute("data-pp");
+        var p = PROXY_PRESETS.find(function (x) { return x.id === id; });
+        if (p) $("inp-proxy-url").value = p.url;
+        renderProxyPresets();
+      });
+    });
+  }
+
+  function syncProxyLlmToggle() {
+    var b = $("btn-proxy-llm-toggle");
+    b.textContent = state.proxyForLlm ? "已开启" : "仅终端使用";
+    b.className = "chip" + (state.proxyForLlm ? " active" : "");
   }
 
   function computeEndpointPreview(url) {
@@ -499,6 +583,7 @@
     state.overview = d;
     var llm = d.llm || {};
     var voice = d.voice || {};
+    var proxy = d.proxy || {};
     var sys = d.system || {};
     var dev = sys.device || {};
 
@@ -516,6 +601,13 @@
     var pv = $("pill-voice");
     pv.textContent = (voice.siliconflow_set || voice.groq_set) ? "云端+离线" : "离线";
     pv.className = "pill " + ((voice.siliconflow_set || voice.groq_set) ? "ok" : "");
+
+    $("sum-proxy").textContent = proxy.enabled
+      ? proxy.url
+      : (proxy.local_aginx_proxy_open ? "直连（检测到本机 8800 代理可用）" : "直连（未配置代理）");
+    var ppr = $("pill-proxy");
+    ppr.textContent = proxy.enabled ? "已开启" : "直连";
+    ppr.className = "pill " + (proxy.enabled ? "ok" : "");
 
     $("sum-update").textContent = sys.version || (sys.platform_commit ? ("commit " + sys.platform_commit) : "点击检查更新");
     $("sum-device").textContent = (dev.model || dev.codename || "ARM64") + " · " + (sys.ip || "未连网");
@@ -540,6 +632,16 @@
     $("hint-sf-key").textContent = voice.siliconflow_set ? ("已配置：" + voice.siliconflow_masked) : "当前未配置";
     $("hint-groq-key").textContent = voice.groq_set ? ("已配置：" + voice.groq_masked) : "当前未配置";
     renderVoicePresets();
+
+    // Populate Proxy view
+    $("inp-proxy-url").value = proxy.url || "";
+    $("inp-proxy-no").value = proxy.no_proxy || "";
+    state.proxyForLlm = proxy.for_llm !== false;
+    $("hint-local-proxy").textContent = proxy.local_aginx_proxy_open
+      ? "检测到本机 aginx-proxy（127.0.0.1:8800）正在运行，可一键选用；国内大模型与局域网通过 NO_PROXY 自动直连。"
+      : "自动应用于境外大模型（OpenAI / OpenRouter / Groq）、GitHub 更新检查及终端里的 Claude Code / Codex / Grok / git；国内接口与局域网通过 NO_PROXY 自动直连。";
+    renderProxyPresets();
+    syncProxyLlmToggle();
 
     // Populate Update view
     $("upd-ver").textContent = sys.version || "未知";
@@ -589,8 +691,48 @@
   $("btn-refresh").addEventListener("click", function () { toast("刷新中…"); loadOverview(); });
   $("row-llm").addEventListener("click", function () { showView("llm"); });
   $("row-voice").addEventListener("click", function () { showView("voice"); });
+  $("row-proxy").addEventListener("click", function () { showView("proxy"); });
   $("row-update").addEventListener("click", function () { showView("update"); });
   $("row-device").addEventListener("click", function () { showView("device"); });
+
+  $("btn-proxy-llm-toggle").addEventListener("click", function () {
+    state.proxyForLlm = !state.proxyForLlm;
+    syncProxyLlmToggle();
+  });
+
+  $("btn-proxy-test").addEventListener("click", function () {
+    var box = $("box-proxy-status");
+    box.className = "status-box show";
+    box.textContent = "正在通过代理探测 GitHub…";
+    rpc("settings_test_proxy", { url: $("inp-proxy-url").value }).then(function (r) {
+      box.className = "status-box show ok";
+      box.textContent = "代理连通 · " + r.latency_ms + " ms · HTTP " + r.status + (r.preview ? (" · " + r.preview) : "");
+    }).catch(function (e) {
+      box.className = "status-box show err";
+      box.textContent = "测试失败：" + e;
+    });
+  });
+
+  $("btn-proxy-save").addEventListener("click", function () {
+    var box = $("box-proxy-status");
+    box.className = "status-box show";
+    box.textContent = "正在保存代理设置并重启 aginx-agent…";
+    rpc("settings_save_proxy", {
+      url: $("inp-proxy-url").value,
+      no_proxy: $("inp-proxy-no").value,
+      for_llm: state.proxyForLlm
+    }).then(function (r) {
+      box.className = "status-box show ok";
+      box.textContent = r.enabled
+        ? ("已启用代理：" + r.url + (r.restarted ? "（aginx-agent 已重启生效）" : ""))
+        : ("已关闭代理，恢复直连" + (r.restarted ? "（aginx-agent 已重启生效）" : ""));
+      toast(r.enabled ? "网络代理已生效" : "已切换为直连");
+      loadOverview();
+    }).catch(function (e) {
+      box.className = "status-box show err";
+      box.textContent = "保存失败：" + e;
+    });
+  });
   document.querySelectorAll("[data-back]").forEach(function (b) {
     b.addEventListener("click", function () { showView(b.getAttribute("data-back")); });
   });
