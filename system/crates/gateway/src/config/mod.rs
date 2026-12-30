@@ -236,6 +236,10 @@ pub struct RelayConfig {
     /// 与 relay_secret 二选一，设备侧 fail-closed 见 validate）
     #[serde(default)]
     pub device_secret: Option<String>,
+    /// 是否作为「公开商号」向中继开放陌生白泽手机连入（由本机网关 ac- token 与
+    /// auto_approve_agents 自行把关；个人私有设备默认 false，绝不开放）
+    #[serde(default)]
+    pub public_merchant: bool,
 }
 
 fn default_relay_domain() -> String { DEFAULT_RELAY_DOMAIN.to_string() }
@@ -257,6 +261,7 @@ impl Default for RelayConfig {
             reconnect_interval: default_reconnect_interval(),
             relay_secret: None,
             device_secret: None,
+            public_merchant: false,
         }
     }
 }

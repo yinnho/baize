@@ -60,6 +60,11 @@ pub const WX_MODE_PROXY: &str = "proxy";
 /// and `aginx-channels` for ALL non-owner / external-contact auto-replies (`proxy` mode).
 pub const GUEST_PROXY_AGENT: &str = "guest_proxy";
 
+/// Isolated small-merchant storefront clerk sandbox (`/home/shop/` only): reads menu/hours,
+/// drafts `order_confirm` cards into `/home/shop/orders.jsonl`, and alerts the shop owner —
+/// while strictly isolated from owner's private `/home` memory, SMS, mail, photos, and files.
+pub const MERCHANT_CLERK_AGENT: &str = "merchant_clerk";
+
 pub(super) static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -929,6 +934,58 @@ pub fn delete_chat_dir(home: &Path, thread_id: &str) -> Result<(), String> {
     }
     bump_seq_event(home, thread_id, &new_msg_id(), "delete");
     Ok(())
+}
+
+/// Persistent record of a confirmed/acted 商号 card so buttons stay disabled across restarts
+/// and accidental duplicate orders are impossible.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ActedCardRecord {
+    pub card_id: String,
+    pub action_id: String,
+    #[serde(default)]
+    pub label: String,
+    pub ts: u64,
+}
+
+fn acted_cards_path(home: &Path, thread_id: &str) -> PathBuf {
+    chat_dir(home, thread_id).join("acted_cards.json")
+}
+
+pub fn read_acted_cards(home: &Path, thread_id: &str) -> std::collections::BTreeMap<String, ActedCardRecord> {
+    let p = acted_cards_path(home, thread_id);
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn mark_card_acted(
+    home: &Path,
+    thread_id: &str,
+    card_id: &str,
+    action_id: &str,
+    label: &str,
+) -> Result<ActedCardRecord, String> {
+    let cid = card_id.trim();
+    if cid.is_empty() {
+        return Err("card_id 不能为空".into());
+    }
+    let dir = chat_dir(home, thread_id);
+    fs::create_dir_all(&dir).map_err(|e| format!("create chat dir: {e}"))?;
+    let mut map = read_acted_cards(home, thread_id);
+    let rec = ActedCardRecord {
+        card_id: cid.to_string(),
+        action_id: action_id.trim().to_string(),
+        label: label.trim().to_string(),
+        ts: now_unix_secs(),
+    };
+    map.insert(cid.to_string(), rec.clone());
+    let p = acted_cards_path(home, thread_id);
+    let tmp = p.with_extension("json.tmp");
+    let raw = serde_json::to_string_pretty(&map).map_err(|e| format!("serialize acted cards: {e}"))?;
+    fs::write(&tmp, raw).map_err(|e| format!("write acted cards: {e}"))?;
+    fs::rename(&tmp, &p).map_err(|e| format!("rename acted cards: {e}"))?;
+    Ok(rec)
 }
 
 // ---------------------------------------------------------------------------

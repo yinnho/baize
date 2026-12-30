@@ -77,6 +77,10 @@ pub struct Handler {
     jwt_secret: Option<String>,
     /// 机内服务凭证表（刀B）：token → 声明式 principal
     local_clients: std::collections::HashMap<String, crate::config::LocalClientEntry>,
+    /// 本网关签发过的确认卡归属账本：(principal, card_id) -> expires_at（0=不限）
+    issued_cards: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), i64>>>,
+    /// 已消费的确认卡 ID / nonce 防重放账本
+    consumed_cards: Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
 }
 
 /// Admin methods: Bound (owner device) only. Visitors holding Authorized
@@ -105,6 +109,8 @@ impl Handler {
             request_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
             jwt_secret: None,
             local_clients: std::collections::HashMap::new(),
+            issued_cards: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            consumed_cards: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -1237,6 +1243,82 @@ impl Handler {
             (params.message.clone(), None)
         };
 
+        // ACP v1.1 确认卡防重放 / 归属 / 过期守门（服务端硬拦截）
+        if let Some(ref ca) = params.cardAction {
+            let cid = ca.card_id.trim();
+            if cid.is_empty() || ca.action_id.trim().is_empty() {
+                return AcpResponse::error(request.id, -32602, "cardAction requires non-empty cardId and actionId");
+            }
+            let now = chrono::Utc::now().timestamp();
+            {
+                let mut consumed = self.consumed_cards.lock().unwrap_or_else(|e| e.into_inner());
+                // 清理超过 24h 的旧记录避免无限增长
+                consumed.retain(|_, ts| now - *ts < 86_400);
+                if consumed.contains_key(cid) {
+                    return AcpResponse::error(request.id, -32600, "Card action already consumed (replay rejected)");
+                }
+                if let Some(ref nonce) = ca.nonce {
+                    let nk = format!("nonce:{nonce}");
+                    if consumed.contains_key(&nk) {
+                        return AcpResponse::error(request.id, -32600, "Duplicate cardAction nonce rejected");
+                    }
+                }
+                let issued = self.issued_cards.lock().unwrap_or_else(|e| e.into_inner());
+                if !issued.is_empty() {
+                    match issued.get(&(principal.clone(), cid.to_string())) {
+                        Some(&exp) if exp > 0 && now > exp => {
+                            return AcpResponse::error(request.id, -32600, "Card has expired");
+                        }
+                        Some(_) => {}
+                        None => {
+                            return AcpResponse::error(
+                                request.id,
+                                -32600,
+                                "Card ID not issued to this principal",
+                            );
+                        }
+                    }
+                }
+                consumed.insert(cid.to_string(), now);
+                if let Some(ref nonce) = ca.nonce {
+                    consumed.insert(format!("nonce:{nonce}"), now);
+                }
+            }
+        }
+
+        // 拦截发出的 method=="card" 通知，登记 (principal, cardId) -> expiresAt 供回执防伪校验
+        let (tap_tx, mut tap_rx) = mpsc::channel::<String>(128);
+        let issued_ref = self.issued_cards.clone();
+        let tap_principal = principal.clone();
+        let forward_handle = tokio::spawn(async move {
+            while let Some(line) = tap_rx.recv().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if v.get("method").and_then(|m| m.as_str()) == Some("card") {
+                        if let Some(cid) = v
+                            .get("params")
+                            .and_then(|p| p.get("cardId"))
+                            .and_then(|c| c.as_str())
+                        {
+                            let exp = v
+                                .get("params")
+                                .and_then(|p| p.get("expiresAt"))
+                                .and_then(|e| e.as_i64())
+                                .unwrap_or(0);
+                            if let Ok(mut map) = issued_ref.lock() {
+                                if map.len() > 20_000 {
+                                    map.clear();
+                                }
+                                map.insert((tap_principal.clone(), cid.to_string()), exp);
+                            }
+                        }
+                    }
+                }
+                if tx.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         adapter
             .prompt(
                 &prompt_message,
@@ -1244,10 +1326,11 @@ impl Handler {
                 params.cwd.as_deref(),
                 &principal,
                 params.cardAction.as_ref(),
-                tx,
+                tap_tx,
                 conv_ctx,
             )
             .await;
+        let _ = forward_handle.await;
 
         AcpResponse::success(request.id, serde_json::json!({
             "streaming": true,

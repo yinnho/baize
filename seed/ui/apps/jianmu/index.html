@@ -1110,6 +1110,7 @@
   var curView = "main";
   var activeThreadId = null;
   var messages = [];
+  var actedCards = {};
   var sending = false;
   var pendingAttach = null;
   var pickTab = "photos";
@@ -1660,7 +1661,8 @@
 
   function renderMessages(scrollBottom, force) {
     var lastId = (messages && messages.length > 0) ? (messages[messages.length - 1].id || "") : "";
-    var key = (activeThreadId || "") + "|" + (messages ? messages.length : 0) + "|" + lastId + "|" + (sending ? "1" : "0");
+    var actedCount = actedCards ? Object.keys(actedCards).length : 0;
+    var key = (activeThreadId || "") + "|" + (messages ? messages.length : 0) + "|" + lastId + "|" + actedCount + "|" + (sending ? "1" : "0");
     if (!force && key === lastMsgRenderKey) return;
     lastMsgRenderKey = key;
 
@@ -1749,12 +1751,19 @@
               }
             }
             var aHtml = "";
-            if (Array.isArray(cardObj.actions) && cardObj.actions.length > 0) {
+            var cid = cardObj.cardId || "";
+            var actedRec = (cid && actedCards && actedCards[cid]) ? actedCards[cid] : null;
+            var isExpired = !!(cardObj.expiresAt && cardObj.expiresAt > 0 && Math.floor(Date.now() / 1000) > cardObj.expiresAt);
+            if (actedRec) {
+              aHtml = '<div style="margin-top:14px;padding:14px 18px;border-radius:14px;background:#ecfdf5;color:#047857;font-size:26px;font-weight:600;text-align:center">✓ 已完成：' + esc(actedRec.label || actedRec.action_id || "已确认") + '</div>';
+            } else if (isExpired) {
+              aHtml = '<div style="margin-top:14px;padding:14px 18px;border-radius:14px;background:#f2f2f7;color:#8e8e93;font-size:26px;font-weight:600;text-align:center">卡片已过期 · 请向商号重新备单</div>';
+            } else if (Array.isArray(cardObj.actions) && cardObj.actions.length > 0) {
               aHtml += '<div style="display:flex;gap:12px;margin-top:14px;flex-wrap:wrap">';
               for (var ai = 0; ai < cardObj.actions.length; ai++) {
                 var ac = cardObj.actions[ai];
                 var isPrim = ac.style === "primary";
-                aHtml += '<div data-act="card-action" data-card-id="' + esc(cardObj.cardId || "") + '" data-action-id="' + esc(ac.id || "") + '" data-action-label="' + esc(ac.label || "") + '" data-confirm="' + esc(ac.confirmText || (needConfirm ? ("确认执行「" + (ac.label || "") + "」？") : "")) + '" style="flex:1;min-width:160px;text-align:center;padding:16px 18px;border-radius:14px;font-size:27px;font-weight:600;background:' + (isPrim ? "#07c160" : "#f2f2f7") + ';color:' + (isPrim ? "#ffffff" : "#191919") + '">' + esc(ac.label || "确认") + '</div>';
+                aHtml += '<div data-act="card-action" data-card-id="' + esc(cid) + '" data-action-id="' + esc(ac.id || "") + '" data-action-label="' + esc(ac.label || "") + '" data-confirm="' + esc(ac.confirmText || (needConfirm ? ("确认执行「" + (ac.label || "") + "」？") : "")) + '" style="flex:1;min-width:160px;text-align:center;padding:16px 18px;border-radius:14px;font-size:27px;font-weight:600;background:' + (isPrim ? "#07c160" : "#f2f2f7") + ';color:' + (isPrim ? "#ffffff" : "#191919") + '">' + esc(ac.label || "确认") + '</div>';
               }
               aHtml += '</div>';
             }
@@ -1848,6 +1857,7 @@
     window.baize.jianmuMessages(tid, 80).then(function (r) {
       if (activeThreadId !== tid) return;
       messages = (r && Array.isArray(r.messages)) ? r.messages : [];
+      actedCards = (r && r.acted_cards && typeof r.acted_cards === "object") ? r.acted_cards : {};
       var latestTs = messages.length > 0 ? (messages[messages.length - 1].ts || 0) : 0;
       if (latestTs > (markedReadTs[tid] || 0) && window.baize.jianmuMarkRead) {
         markedReadTs[tid] = latestTs;

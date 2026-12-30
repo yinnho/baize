@@ -175,6 +175,11 @@ struct RelayState {
     aginx_clients: HashMap<String, Vec<String>>,
     /// 硬件指纹 -> aginx_id 映射 (用于恢复 ID)
     fingerprint_to_id: HashMap<String, String>,
+    /// 声明为「公开商号」的设备 ID 集合：允许陌生白泽手机免中继 token 连入，
+    /// 由中继按来源 IP 限流，具体业务鉴权交由商户侧 aginx-gateway 的 ac- token 把关。
+    public_merchants: std::collections::HashSet<String>,
+    /// 公开商号免 token 连入的每 IP 滑动窗口（60s 最多 30 次）
+    public_connect_rate: HashMap<String, Vec<i64>>,
 }
 
 impl RelayState {
@@ -184,7 +189,20 @@ impl RelayState {
             client_senders: HashMap::new(),
             aginx_clients: HashMap::new(),
             fingerprint_to_id: HashMap::new(),
+            public_merchants: std::collections::HashSet::new(),
+            public_connect_rate: HashMap::new(),
         }
+    }
+
+    fn check_public_connect_rate(&mut self, ip: &str, now_secs: i64) -> bool {
+        let cutoff = now_secs - 60;
+        let bucket = self.public_connect_rate.entry(ip.to_string()).or_default();
+        bucket.retain(|&ts| ts >= cutoff);
+        if bucket.len() >= 30 {
+            return false;
+        }
+        bucket.push(now_secs);
+        true
     }
 }
 
@@ -334,26 +352,51 @@ async fn handle_connection(
                     return Ok(());
                 }
             }
-            // 提取硬件指纹 (可选)
+            // 提取硬件指纹 (可选) 与公开商号标志 (可选)
             let fingerprint = json.get("fingerprint").and_then(|v| v.as_str()).map(|s| s.to_string());
-            handle_aginx(reader, writer, state, domain, peer_addr, requested_id, fingerprint).await
+            let public_merchant = json
+                .get("public_merchant")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            handle_aginx(reader, writer, state, domain, peer_addr, requested_id, fingerprint, public_merchant).await
         }
         "connect" => {
-            // 客户端连接：clients 注册表 token 对表（principal 随转发断言），
-            // 旧共享密钥仅迁移窗（principal=None → 设备侧回落 "relay"）
-            let principal = match auth_client_connect(&paths, json.get("token").and_then(|v| v.as_str()), &secret) {
-                Ok(p) => p,
-                Err(reason) => {
-                    tracing::warn!("Connect rejected from {}: {}", peer_addr, reason);
-                    send_error(&writer, &reason).await;
-                    return Ok(());
-                }
-            };
             let target = json.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if target.is_empty() {
                 send_error(&writer, "Missing target").await;
                 return Ok(());
             }
+            // 客户端连接：clients 注册表 token 对表 → 断言 principal；
+            // 若目标设备已显式注册为公开商号（public_merchant=true），允许陌生白泽手机
+            // 在每 IP 限流下以 principal=None 透传到商户网关，由商户网关自己的 ac- token 把关。
+            let principal = match auth_client_connect(&paths, json.get("token").and_then(|v| v.as_str()), &secret) {
+                Ok(p) => p,
+                Err(reason) => {
+                    let mut st = state.write().await;
+                    let is_public = st.public_merchants.contains(&target);
+                    if is_public {
+                        let ip = peer_addr.ip().to_string();
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        if !st.check_public_connect_rate(&ip, now) {
+                            drop(st);
+                            tracing::warn!("Public merchant connect rate-limited from {} -> [{}]", peer_addr, target);
+                            send_error(&writer, "Too many requests to merchant relay; try again shortly").await;
+                            return Ok(());
+                        }
+                        drop(st);
+                        tracing::info!("Public merchant anonymous relay connect to [{}] from {}", target, peer_addr);
+                        None
+                    } else {
+                        drop(st);
+                        tracing::warn!("Connect rejected from {}: {}", peer_addr, reason);
+                        send_error(&writer, &reason).await;
+                        return Ok(());
+                    }
+                }
+            };
             tracing::info!("Client to [{}] principal={:?} from {}", target, principal, peer_addr);
             handle_client(reader, writer, state, target, peer_addr, principal).await
         }
@@ -376,6 +419,7 @@ async fn handle_aginx(
     peer_addr: SocketAddr,
     requested_id: Option<String>,
     fingerprint: Option<String>,
+    public_merchant: bool,
 ) -> anyhow::Result<()> {
     // 确定使用哪个 ID
     let aginx_id = if let Some(id) = requested_id {
@@ -420,6 +464,11 @@ async fn handle_aginx(
         }
         state.aginx_senders.insert(aginx_id.clone(), tx);
         state.aginx_clients.insert(aginx_id.clone(), Vec::new());
+        if public_merchant {
+            state.public_merchants.insert(aginx_id.clone());
+        } else {
+            state.public_merchants.remove(&aginx_id);
+        }
 
         // 存储指纹映射
         if let Some(fp) = fingerprint {
@@ -631,6 +680,7 @@ async fn handle_client(
 async fn cleanup_aginx(state: &Arc<RwLock<RelayState>>, aginx_id: &str) {
     let mut state = state.write().await;
     state.aginx_senders.remove(aginx_id);
+    state.public_merchants.remove(aginx_id);
 
     // 获取并清理关联的客户端
     // 不变量：client_senders 的 map 条目是该客户端 mpsc::Sender 的唯一持有者

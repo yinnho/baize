@@ -60,5 +60,27 @@ openssl x509 -req -in ../examples/merchant-demo/tls/server.csr \
 
 ## 卡片确认回执与主动通知（ACP v1.1）
 
-1. **卡片确认**：当白泽机主在原生确认卡点击「确认下单」后，客户端通过 `session/prompt` 附带 `cardAction`；`aginx-gateway` 自动向后端注入环境变量 `BAIZE_CARD_ACTION`（JSON）、`BAIZE_PRINCIPAL`、`BAIZE_AGENT_ID`、`AGINX_DATA_DIR`。`shop.py` 读取后输出 `status_notice` 确认回执卡。
-2. **主动通知**：后端仅需向 `<AGINX_DATA_DIR>/events/<agent_id>/broadcast.jsonl`（或 `principal-<p>.jsonl`）追加一行 JSON 事件（含 `id` / `ts` / `kind` / `title` / `summary` / 可选 `card`），白泽端建木后台轮询器通过出站 `events/poll`（带游标去重）自动入库并推送提醒，手机端零监听端口。
+1. **卡片确认**：当白泽机主在原生确认卡点击「确认下单」后，客户端校验未过期且未重复提交，通过 `session/prompt` 附带 `cardAction`；`aginx-gateway` 核验 `cardId` 归属与防重放后向后端注入 `BAIZE_CARD_ACTION`（JSON）、`BAIZE_PRINCIPAL`、`BAIZE_AGENT_ID`、`AGINX_DATA_DIR`。`shop.py` 读取后输出 `status_notice` 确认回执卡。
+2. **主动通知**：后端仅需向 `<AGINX_DATA_DIR>/events/<agent_id>/broadcast.jsonl`（或 `principal-<p>.jsonl`）追加一行 JSON 事件（含 `id` / `ts` / `kind` / `title` / `summary` / 可选 `card`），白泽端建木后台并发轮询器通过出站 `events/poll`（带游标去重与防刷屏上限）自动入库并推送提醒，手机端零监听端口。
+
+## 根注册局 + 多 Alexa 策展黄页试跑（`baize-registry`）
+
+```bash
+# 1. 启动根注册局（自动生成 Ed25519 根密钥对，向所有已订阅黄页中心推送注册凭证）
+cargo run --release -p baize-registry -- root --listen 127.0.0.1:8700 --data-dir /tmp/baize-root --skip-live-probe
+
+# 2. 获取根公钥，并用它启动一个或多个独立的 Alexa 策展黄页中心（审核员无法绕过根签名乱塞未注册商号）
+ROOT_PUB=$(curl -s http://127.0.0.1:8700/api/v1/root/pubkey | jq -r .rootPubkey)
+cargo run --release -p baize-registry -- directory \
+  --listen 127.0.0.1:8701 --data-dir /tmp/baize-dir-foodie \
+  --directory-id foodie-gz --directory-name "广州探店黄页" \
+  --root-pubkey "$ROOT_PUB" --curator-token "my-curator-secret" \
+  --root-url http://127.0.0.1:8700
+```
+
+## 小商户白泽手机零域名开店（`merchant_clerk` 沙箱）
+
+一台无公网 IP 的白泽手机即可直接开外卖/社区商号：
+1. 在 `/home/shop/` 放 `SHOP.md`（营业时间/配送范围）与 `menu.json`（菜单单价与库存）；
+2. `/etc/aginx/config.toml` 的 `[relay]` 打开 `public_merchant = true`（经中继自带正规 SSL/TLS 暴露 `agent://<shop-id>.relay.aginx.net/shop`）；
+3. 商号分身指向原生内核 `uds_agent = "merchant_clerk"`——店小二仅能看菜单、出确认卡并提醒店主，完全隔离店主私人记忆、短信与相册。

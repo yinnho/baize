@@ -1,0 +1,521 @@
+//! Multi-Alexa Curated Directory (`baize-registry directory`).
+//!
+//! Acts like an early-Internet Alexa / DMOZ editorial directory:
+//! - Accepts ONLY `RootAttestation` objects validly signed by the pinned Root Registry pubkey
+//!   (pushed via `POST /api/v1/directory/ingest` or pulled via `/api/v1/root/feed`).
+//! - Curators review, categorize, tag, score, badge, approve, or hide merchants, but CANNOT
+//!   inject unregistered merchants or alter `agent_uri` (the API has no URI override and the
+//!   verbatim Root-signed `RootAttestation` is returned to clients for independent verification).
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+use baize_acp::{
+    canonical_attestation_bytes, haversine_km, root_key_id_for_pubkey, verify_attestation,
+    CuratedListing, RootAttestation,
+};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurateRequest {
+    pub merchant_id: String,
+    /// `"approved"` | `"rejected"` | `"hidden"` | `"pending"`
+    pub status: String,
+    #[serde(default)]
+    pub curated_category: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub curator_score: Option<f64>,
+    #[serde(default)]
+    pub curator_note: Option<String>,
+    #[serde(default)]
+    pub verified_badge: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DirectorySearchParams {
+    pub q: Option<String>,
+    pub category: Option<String>,
+    pub city: Option<String>,
+    pub lat: Option<f64>,
+    pub lng: Option<f64>,
+    pub max_km: Option<f64>,
+    pub only_online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DirectoryStateFile {
+    last_synced_seq: u64,
+    listings: HashMap<String, CuratedListing>,
+    revoked_ids: HashMap<String, u64>,
+}
+
+pub struct DirectoryService {
+    data_dir: PathBuf,
+    directory_id: String,
+    directory_name: String,
+    root_pubkey: String,
+    curator_token: String,
+    auto_approve: bool,
+    online_ttl_secs: i64,
+    state: std::sync::Mutex<DirectoryStateFile>,
+}
+
+fn save_json_atomic<T: Serialize>(path: &Path, v: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec_pretty(v)?;
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Verify a revocation attestation (where `att.revoked == true`) against the pinned root pubkey.
+fn verify_revocation_sig(root_pub_hex: &str, att: &RootAttestation) -> Result<()> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let expected_kid = root_key_id_for_pubkey(root_pub_hex)?;
+    if !att.root_key_id.eq_ignore_ascii_case(&expected_kid) {
+        bail!("root_key_id mismatch on revocation");
+    }
+    let pub_bytes: [u8; 32] = hex::decode(root_pub_hex.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("invalid root pubkey"))?;
+    let vk = VerifyingKey::from_bytes(&pub_bytes)?;
+    let sig_bytes: [u8; 64] = hex::decode(att.root_sig.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("invalid root sig"))?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let msg = canonical_attestation_bytes(att);
+    vk.verify(&msg, &sig)
+        .map_err(|_| anyhow!("revocation signature verification failed"))?;
+    Ok(())
+}
+
+impl DirectoryService {
+    pub fn open(
+        data_dir: &Path,
+        directory_id: String,
+        directory_name: String,
+        root_pubkey: String,
+        curator_token: String,
+        auto_approve: bool,
+    ) -> Result<Self> {
+        let _ = root_key_id_for_pubkey(&root_pubkey)?;
+        fs::create_dir_all(data_dir)?;
+        let state_path = data_dir.join("directory_state.json");
+        let state: DirectoryStateFile = if state_path.exists() {
+            serde_json::from_str(&fs::read_to_string(&state_path)?).unwrap_or_default()
+        } else {
+            DirectoryStateFile::default()
+        };
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            directory_id,
+            directory_name,
+            root_pubkey,
+            curator_token,
+            auto_approve,
+            online_ttl_secs: 180,
+            state: std::sync::Mutex::new(state),
+        })
+    }
+
+    pub fn info(&self) -> serde_json::Value {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let approved = st
+            .listings
+            .values()
+            .filter(|l| l.curation_status == "approved")
+            .count();
+        let pending = st
+            .listings
+            .values()
+            .filter(|l| l.curation_status == "pending")
+            .count();
+        serde_json::json!({
+            "ok": true,
+            "directoryId": self.directory_id,
+            "directoryName": self.directory_name,
+            "rootPubkey": self.root_pubkey,
+            "lastSyncedSeq": st.last_synced_seq,
+            "totalApproved": approved,
+            "totalPending": pending,
+        })
+    }
+
+    pub fn last_synced_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_synced_seq
+    }
+
+    /// Ingest a `RootAttestation` pushed from (or synced from) the Root Registry.
+    /// Cryptographically rejects any forged, tampered, or expired attestation!
+    pub fn ingest(&self, att: RootAttestation) -> Result<String> {
+        let now = Utc::now().timestamp();
+        if att.revoked {
+            verify_revocation_sig(&self.root_pubkey, &att)?;
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.revoked_ids.insert(att.merchant_id.clone(), att.seq);
+            st.listings.remove(&att.merchant_id);
+            if att.seq > st.last_synced_seq {
+                st.last_synced_seq = att.seq;
+            }
+            save_json_atomic(&self.data_dir.join("directory_state.json"), &*st)?;
+            return Ok("revoked".to_string());
+        }
+
+        // Strict cryptographic gate: ONLY root-registered merchants may enter!
+        verify_attestation(&self.root_pubkey, &att, now)
+            .map_err(|e| anyhow!("安全拦截：根注册凭证验签失败（禁止收录未在根注册局注册的商号）: {e}"))?;
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&rev_seq) = st.revoked_ids.get(&att.merchant_id)
+            && att.seq <= rev_seq
+        {
+            bail!("ignoring stale attestation for revoked merchant {}", att.merchant_id);
+        }
+
+        let status = if let Some(existing) = st.listings.get_mut(&att.merchant_id) {
+            if att.seq >= existing.attestation.seq {
+                existing.attestation = att.clone();
+                existing.last_heartbeat = existing.last_heartbeat.max(now);
+            }
+            existing.curation_status.clone()
+        } else {
+            let initial_status = if self.auto_approve {
+                "approved".to_string()
+            } else {
+                "pending".to_string()
+            };
+            let listing = CuratedListing {
+                curated_category: att.category.clone(),
+                directory_id: self.directory_id.clone(),
+                directory_name: self.directory_name.clone(),
+                curation_status: initial_status.clone(),
+                tags: Vec::new(),
+                curator_score: if self.auto_approve { 3.5 } else { 0.0 },
+                curator_note: String::new(),
+                verified_badge: false,
+                online: true,
+                last_heartbeat: now,
+                curated_at: now,
+                attestation: att.clone(),
+            };
+            st.listings.insert(att.merchant_id.clone(), listing);
+            initial_status
+        };
+
+        if att.seq > st.last_synced_seq {
+            st.last_synced_seq = att.seq;
+        }
+        save_json_atomic(&self.data_dir.join("directory_state.json"), &*st)?;
+        Ok(status)
+    }
+
+    pub fn verify_curator(&self, provided_token: Option<&str>) -> Result<()> {
+        if self.curator_token.is_empty() {
+            bail!("curator token not configured on directory");
+        }
+        match provided_token {
+            Some(t) if constant_time_eq(t.trim(), &self.curator_token) => Ok(()),
+            _ => bail!("invalid X-Curator-Token"),
+        }
+    }
+
+    pub fn list_pending(&self) -> Vec<CuratedListing> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<CuratedListing> = st
+            .listings
+            .values()
+            .filter(|l| l.curation_status == "pending")
+            .cloned()
+            .collect();
+        out.sort_by_key(|l| l.attestation.seq);
+        out
+    }
+
+    /// Curator editorial review: can ONLY approve/reject/categorize/score an ALREADY root-attested
+    /// merchant; CANNOT fabricate unregistered merchants or modify `attestation.agent_uri`.
+    pub fn curate(&self, req: CurateRequest) -> Result<CuratedListing> {
+        let status = req.status.trim().to_ascii_lowercase();
+        if !matches!(status.as_str(), "approved" | "rejected" | "hidden" | "pending") {
+            bail!("invalid status: must be approved | rejected | hidden | pending");
+        }
+        let now = Utc::now().timestamp();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let listing = st
+            .listings
+            .get_mut(req.merchant_id.trim())
+            .ok_or_else(|| {
+                anyhow!(
+                    "商号 {} 未在根注册局收录，栏目审核员不可凭空新增未注册商号",
+                    req.merchant_id
+                )
+            })?;
+
+        listing.curation_status = status;
+        if let Some(cat) = req.curated_category {
+            let c = cat.trim();
+            if !c.is_empty() {
+                listing.curated_category = c.to_ascii_lowercase();
+            }
+        }
+        if let Some(tags) = req.tags {
+            listing.tags = tags
+                .into_iter()
+                .map(|t| t.trim().chars().take(24).collect::<String>())
+                .filter(|t| !t.is_empty())
+                .take(12)
+                .collect();
+        }
+        if let Some(score) = req.curator_score {
+            listing.curator_score = score.clamp(0.0, 5.0);
+        }
+        if let Some(note) = req.curator_note {
+            listing.curator_note = note.trim().chars().take(200).collect();
+        }
+        if let Some(badge) = req.verified_badge {
+            listing.verified_badge = badge;
+        }
+        listing.curated_at = now;
+        let cloned = listing.clone();
+        save_json_atomic(&self.data_dir.join("directory_state.json"), &*st)?;
+        Ok(cloned)
+    }
+
+    pub fn record_heartbeat(&self, merchant_id: &str, ts: i64) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = st.listings.get_mut(merchant_id.trim()) {
+            l.last_heartbeat = l.last_heartbeat.max(ts);
+            l.online = true;
+            let _ = save_json_atomic(&self.data_dir.join("directory_state.json"), &*st);
+            return true;
+        }
+        false
+    }
+
+    pub fn search(&self, params: &DirectorySearchParams) -> Vec<CuratedListing> {
+        let now = Utc::now().timestamp();
+        let q_low = params
+            .q
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let cat_low = params
+            .category
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let city_low = params
+            .city
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<CuratedListing> = st
+            .listings
+            .values()
+            .filter(|l| l.curation_status == "approved")
+            .filter(|l| verify_attestation(&self.root_pubkey, &l.attestation, now).is_ok())
+            .filter_map(|l| {
+                let mut item = l.clone();
+                item.online = (now - item.last_heartbeat) <= self.online_ttl_secs;
+                if params.only_online && !item.online {
+                    return None;
+                }
+                if let Some(ref cat) = cat_low {
+                    let c1 = item.curated_category.to_ascii_lowercase();
+                    let c2 = item.attestation.category.to_ascii_lowercase();
+                    if !c1.starts_with(cat) && !c2.starts_with(cat) {
+                        return None;
+                    }
+                }
+                if let Some(ref city) = city_low {
+                    if !item.attestation.city.to_ascii_lowercase().contains(city) {
+                        return None;
+                    }
+                }
+                if let Some(ref q) = q_low {
+                    let hay = format!(
+                        "{} {} {} {} {} {}",
+                        item.attestation.title,
+                        item.attestation.tagline,
+                        item.curated_category,
+                        item.attestation.category,
+                        item.curator_note,
+                        item.tags.join(" ")
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(q) {
+                        return None;
+                    }
+                }
+                if let (Some(ulat), Some(ulng), Some(mlat), Some(mlng)) =
+                    (params.lat, params.lng, item.attestation.lat, item.attestation.lng)
+                {
+                    let d = haversine_km(ulat, ulng, mlat, mlng);
+                    if let Some(limit) = params.max_km
+                        && d > limit
+                    {
+                        return None;
+                    }
+                    if let Some(radius) = item.attestation.delivery_radius_km
+                        && radius > 0.0
+                        && d > radius
+                    {
+                        return None;
+                    }
+                }
+                Some(item)
+            })
+            .collect();
+
+        out.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| b.verified_badge.cmp(&a.verified_badge))
+                .then_with(|| {
+                    b.curator_score
+                        .partial_cmp(&a.curator_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.attestation.merchant_id.cmp(&b.attestation.merchant_id))
+        });
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::root::{RegisterMerchantRequest, RootService};
+
+    #[tokio::test]
+    async fn root_to_directory_curate_and_block_unregistered_forgeries() {
+        let tmp_root = tempfile::tempdir().unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+
+        let root = RootService::open(tmp_root.path(), true).unwrap();
+        let dir = DirectoryService::open(
+            tmp_dir.path(),
+            "foodie-gz".into(),
+            "广州探店黄页".into(),
+            root.root_pubkey().to_string(),
+            "curator-secret-123".into(),
+            false,
+        )
+        .unwrap();
+
+        // 1. Merchant registers at Root Registry
+        let reg = root
+            .register(RegisterMerchantRequest {
+                merchant_id: Some("m_hmj01".into()),
+                merchant_token: None,
+                agent_uri: "agent://hmj01.relay.aginx.net/shop".into(),
+                merchant_pubkey: None,
+                title: "老王黄焖鸡".into(),
+                tagline: "现炖现送 · 零平台抽成".into(),
+                category: "food".into(),
+                city: "广州".into(),
+                lat: Some(23.1291),
+                lng: Some(113.2644),
+                delivery_radius_km: Some(3.0),
+                app_manifest_url: None,
+                ttl_secs: Some(86_400),
+            })
+            .await
+            .unwrap();
+        let mtok = reg.merchant_token.unwrap();
+
+        // 2. Push to directory -> enters pending (NOT searchable before curator approval!)
+        let st = dir.ingest(reg.attestation.clone()).unwrap();
+        assert_eq!(st, "pending");
+        assert!(dir.search(&DirectorySearchParams::default()).is_empty());
+
+        // 3. NEGATIVE: Forged attestation (signed by rogue key) MUST be rejected by directory!
+        let (rogue_priv, _) = baize_acp::generate_ed25519_keypair();
+        let mut fake = reg.attestation.clone();
+        fake.merchant_id = "m_fake".into();
+        fake.agent_uri = "agent://phish.example/shop".into();
+        baize_acp::sign_attestation(&rogue_priv, &mut fake).unwrap();
+        assert!(dir.ingest(fake).is_err(), "directory must reject non-root signed attestation");
+
+        // 4. NEGATIVE: Curator CANNOT invent/approve an unregistered merchant ID!
+        assert!(
+            dir.curate(CurateRequest {
+                merchant_id: "m_unregistered".into(),
+                status: "approved".into(),
+                curated_category: Some("food".into()),
+                tags: None,
+                curator_score: Some(5.0),
+                curator_note: None,
+                verified_badge: Some(true),
+            })
+            .is_err(),
+            "curator must never be able to add unregistered merchants"
+        );
+
+        // 5. POSITIVE: Curator approves root-attested m_hmj01 -> searchable with geo filter!
+        dir.curate(CurateRequest {
+            merchant_id: "m_hmj01".into(),
+            status: "approved".into(),
+            curated_category: Some("food/waimai".into()),
+            tags: Some(vec!["黄焖鸡".into(), "现炒".into()]),
+            curator_score: Some(4.8),
+            curator_note: Some("实地探店卫生放心".into()),
+            verified_badge: Some(true),
+        })
+        .unwrap();
+
+        let hits = dir.search(&DirectorySearchParams {
+            q: Some("黄焖鸡".into()),
+            category: Some("food".into()),
+            city: Some("广州".into()),
+            lat: Some(23.1300),
+            lng: Some(113.2650),
+            max_km: Some(3.0),
+            only_online: true,
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].attestation.agent_uri, "agent://hmj01.relay.aginx.net/shop");
+        assert!(hits[0].verified_badge);
+
+        // 6. NEGATIVE: Far-away user (20km away) filtered out by merchant's 3km delivery radius!
+        let far = dir.search(&DirectorySearchParams {
+            lat: Some(23.3000),
+            lng: Some(113.4000),
+            ..Default::default()
+        });
+        assert!(far.is_empty());
+
+        // 7. Revocation pushed from Root immediately removes merchant from directory!
+        let (rev_att, _) = root.revoke("m_hmj01", &mtok).unwrap();
+        assert_eq!(dir.ingest(rev_att).unwrap(), "revoked");
+        assert!(dir.search(&DirectorySearchParams::default()).is_empty());
+    }
+}

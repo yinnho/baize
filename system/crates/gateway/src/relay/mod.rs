@@ -32,6 +32,9 @@ pub enum RelayMessage {
         /// 旧共享密钥（迁移窗兜底，随全员轮换退役）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// 是否声明为公开商号节点（允许陌生白泽手机免中继 token 透传到本机商号网关）
+        #[serde(default, skip_serializing_if = "is_false")]
+        public_merchant: bool,
     },
     #[serde(rename = "registered")]
     Registered { id: String, url: String },
@@ -88,7 +91,10 @@ pub struct RelayClient {
     access: crate::config::AccessMode,
     relay_secret: Option<String>,
     device_secret: Option<String>,
+    public_merchant: bool,
 }
+
+fn is_false(b: &bool) -> bool { !*b }
 
 impl RelayClient {
     pub fn new(config: &Config, agent_manager: AgentManager) -> Self {
@@ -120,6 +126,7 @@ impl RelayClient {
             access: config.server.access,
             relay_secret: config.relay.relay_secret.clone(),
             device_secret: config.relay.device_secret.clone(),
+            public_merchant: config.relay.public_merchant,
         }
     }
 
@@ -194,6 +201,7 @@ impl RelayClient {
             id: self.aginx_id.clone(),
             key: self.device_secret.clone(),
             token: self.relay_secret.clone(),
+            public_merchant: self.public_merchant,
         };
         let register_json = serde_json::to_string(&register)?;
         {

@@ -73,6 +73,7 @@ CORE_PKGS=(
 
 EXTRA_PKGS=(
   -p aginx-relay
+  -p baize-registry
   -p aginx-voice
   -p aginx-qr
   -p aginx-update
@@ -221,13 +222,14 @@ install_var_bin() {
 install_bin     "aginx"          "var/bin/aginx"
 install_bin     "agc"            "var/bin/agc"
 install_var_bin "aginx-agent"    "aginx-agent"    "native agent kernel daemon and CLI"                 "agent" "false"
-install_var_bin "aginx-gateway"  "aginx-gateway"  "native agent:// & agents:// protocol gateway"       "net"   "false"
+install_var_bin "aginx-gateway"  "aginx-gateway"  "native agent:// mandatory-TLS protocol gateway"     "net"   "false"
 install_var_bin "aginx-term"     "aginx-term"     "pure-Rust DRM phone shell and terminal runtime"     "sys"   "true"
 install_var_bin "aginx-channels" "aginx-channels" "outbound multi-channel hub (weixin/wecom/feishu/dingtalk)" "agent" "false"
 install_var_bin "aginx-secretd"  "aginx-secretd"  "local secret store daemon"                          "sec"   "true"
 
 if [ "${PROFILE}" = "full" ]; then
-  install_var_bin "aginx-relay"   "aginx-relay"   "optional self-hostable TLS relay server"            "net"   "true"
+  install_var_bin "aginx-relay"    "aginx-relay"    "optional self-hostable TLS relay server"            "net"   "true"
+  install_var_bin "baize-registry" "baize-registry" "root merchant registry & multi-Alexa directory"     "net"   "true"
   install_var_bin "aginx-voice"   "aginx-voice"   "voice wake, ASR and TTS daemon"                     "snd"   "false"
   install_var_bin "aginx-qr"      "aginx-qr"      "QR payload decoder and Wi-Fi/app pairing helper"    "cam"   "false"
   install_var_bin "aginx-update"  "aginx-update"  "signed A/B OTA system updater"                      "sys"   "false"

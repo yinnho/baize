@@ -572,6 +572,20 @@ pub fn add_merchant_rpc(home: &Path, raw_uri: &str, client_name: &str) -> Result
 
     let base_uri = parsed.canonical_base();
     let slug = jianmu::slug_for_agent_uri(&base_uri);
+    // 重扫已有商号时保留历史 token（除非拿到新非空 token）、已装 app_id、events_cursor 与 added_ts
+    let existing = jianmu::list_peers(home).into_iter().find(|p| p.id == slug);
+    let preserved_token = if !token.trim().is_empty() {
+        token
+    } else {
+        existing.as_ref().map(|p| p.token.clone()).unwrap_or_default()
+    };
+    let preserved_app_id = existing.as_ref().map(|p| p.app_id.clone()).unwrap_or_default();
+    let preserved_cursor = existing.as_ref().map(|p| p.events_cursor.clone()).unwrap_or_default();
+    let preserved_added = existing
+        .as_ref()
+        .map(|p| p.added_ts)
+        .filter(|&t| t > 0)
+        .unwrap_or_else(jianmu::now_unix_secs);
     let peer = jianmu::save_peer_entry(
         home,
         jianmu::PeerEntry {
@@ -580,18 +594,18 @@ pub fn add_merchant_rpc(home: &Path, raw_uri: &str, client_name: &str) -> Result
             uri: base_uri,
             mode: "direct".to_string(),
             note: card.tagline.clone(),
-            added_ts: jianmu::now_unix_secs(),
+            added_ts: preserved_added,
             kind: if card.kind == "merchant" {
                 "merchant".to_string()
             } else {
                 "friend".to_string()
             },
-            token,
-            app_id: String::new(),
+            token: preserved_token,
+            app_id: preserved_app_id,
             app_manifest_url: card.app_manifest_url.clone().unwrap_or_default(),
             tagline: card.tagline.clone(),
             category: card.category.clone(),
-            events_cursor: String::new(),
+            events_cursor: preserved_cursor,
         },
     )?;
 
@@ -640,9 +654,12 @@ pub fn install_merchant_app_rpc(home: &Path, peer_id: &str) -> Result<Value, Str
 }
 
 /// Poll proactive notifications (`events/poll`, zero inbound ports) from every registered 商号.
-/// Appends new messages/cards into `/home/jianmu/chats/agent-<id>/messages.jsonl` and advances
-/// `peer.events_cursor`. Returns the count of newly archived events.
+/// Polls in bounded parallel batches (max 4 concurrent, 5s timeout each) so one offline merchant
+/// never stalls others, and enforces a 20-event / 4KB-text cap per merchant per cycle.
 pub fn poll_merchant_events_once(home: &Path) -> usize {
+    const MAX_EVENTS_PER_POLL: usize = 20;
+    const MAX_EVENT_TEXT_CHARS: usize = 4096;
+
     let merchants: Vec<jianmu::PeerEntry> = jianmu::list_peers(home)
         .into_iter()
         .filter(|p| p.kind == "merchant")
@@ -651,72 +668,95 @@ pub fn poll_merchant_events_once(home: &Path) -> usize {
         return 0;
     }
     let mut total_new = 0usize;
-    for mut peer in merchants {
-        let Ok(parsed) = baize_acp::AgentUrl::parse(&peer.uri) else {
-            continue;
-        };
-        let tok = (!peer.token.trim().is_empty()).then_some(peer.token.as_str());
-        let cursor = (!peer.events_cursor.trim().is_empty()).then_some(peer.events_cursor.as_str());
-        let Ok(res) = baize_acp::block_on_acp(baize_acp::poll_events(
-            &parsed,
-            tok,
-            cursor,
-            0,
-            std::time::Duration::from_secs(6),
-        )) else {
-            continue;
-        };
-        if res.events.is_empty() {
-            continue;
-        }
-        let tid = format!("agent:{}", peer.id);
-        for ev in &res.events {
-            let ts = if ev.ts > 0 { ev.ts } else { jianmu::now_unix_secs() };
-            if !ev.text.trim().is_empty() {
-                let _ = jianmu::append_message(
-                    home,
-                    &JianmuMessage {
-                        id: jianmu::new_msg_id(),
-                        thread_id: tid.clone(),
-                        transport: TRANSPORT_AGENT_URI.into(),
-                        peer_uri: peer.uri.clone(),
-                        direction: "in".into(),
-                        sender: peer.name.clone(),
-                        ts,
-                        kind: "text".into(),
-                        text: ev.text.clone(),
-                        saved_path: None,
-                        filename: None,
-                        size: None,
-                    },
-                );
+    for chunk in merchants.chunks(4) {
+        let results: Vec<(jianmu::PeerEntry, Option<baize_acp::EventsPollResult>)> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .cloned()
+                    .map(|peer| {
+                        s.spawn(move || {
+                            let Ok(parsed) = baize_acp::AgentUrl::parse(&peer.uri) else {
+                                return (peer, None);
+                            };
+                            let tok = (!peer.token.trim().is_empty()).then_some(peer.token.as_str());
+                            let cursor = (!peer.events_cursor.trim().is_empty())
+                                .then_some(peer.events_cursor.as_str());
+                            let res = baize_acp::block_on_acp(baize_acp::poll_events(
+                                &parsed,
+                                tok,
+                                cursor,
+                                0,
+                                std::time::Duration::from_secs(5),
+                            ))
+                            .ok();
+                            (peer, res)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect()
+            });
+
+        for (mut peer, maybe_res) in results {
+            let Some(res) = maybe_res else {
+                continue;
+            };
+            if res.events.is_empty() {
+                continue;
             }
-            if let Some(ref card) = ev.card
-                && let Ok(card_json) = serde_json::to_string(card)
-            {
-                let _ = jianmu::append_message(
-                    home,
-                    &JianmuMessage {
-                        id: jianmu::new_msg_id(),
-                        thread_id: tid.clone(),
-                        transport: TRANSPORT_AGENT_URI.into(),
-                        peer_uri: peer.uri.clone(),
-                        direction: "in".into(),
-                        sender: peer.name.clone(),
-                        ts,
-                        kind: "card".into(),
-                        text: card_json,
-                        saved_path: None,
-                        filename: None,
-                        size: None,
-                    },
-                );
+            let tid = format!("agent:{}", peer.id);
+            for ev in res.events.iter().take(MAX_EVENTS_PER_POLL) {
+                let ts = if ev.ts > 0 { ev.ts } else { jianmu::now_unix_secs() };
+                if !ev.text.trim().is_empty() {
+                    let capped_text: String = ev.text.chars().take(MAX_EVENT_TEXT_CHARS).collect();
+                    let _ = jianmu::append_message(
+                        home,
+                        &JianmuMessage {
+                            id: jianmu::new_msg_id(),
+                            thread_id: tid.clone(),
+                            transport: TRANSPORT_AGENT_URI.into(),
+                            peer_uri: peer.uri.clone(),
+                            direction: "in".into(),
+                            sender: peer.name.clone(),
+                            ts,
+                            kind: "text".into(),
+                            text: capped_text,
+                            saved_path: None,
+                            filename: None,
+                            size: None,
+                        },
+                    );
+                }
+                if let Some(ref card) = ev.card
+                    && let Ok(card_json) = serde_json::to_string(card)
+                {
+                    let _ = jianmu::append_message(
+                        home,
+                        &JianmuMessage {
+                            id: jianmu::new_msg_id(),
+                            thread_id: tid.clone(),
+                            transport: TRANSPORT_AGENT_URI.into(),
+                            peer_uri: peer.uri.clone(),
+                            direction: "in".into(),
+                            sender: peer.name.clone(),
+                            ts,
+                            kind: "card".into(),
+                            text: card_json,
+                            saved_path: None,
+                            filename: None,
+                            size: None,
+                        },
+                    );
+                }
+                total_new += 1;
             }
-            total_new += 1;
-        }
-        if !res.cursor.trim().is_empty() && res.cursor != peer.events_cursor {
-            peer.events_cursor = res.cursor;
-            let _ = jianmu::save_peer_entry(home, peer);
+            if !res.cursor.trim().is_empty() && res.cursor != peer.events_cursor {
+                peer.events_cursor = res.cursor;
+                let _ = jianmu::save_peer_entry(home, peer);
+            }
         }
     }
     total_new
@@ -825,9 +865,11 @@ pub fn jianmu_messages_json(home: &Path, thread_id: &str, limit: usize) -> Value
             })
         })
         .collect();
+    let acted_cards = jianmu::read_acted_cards(home, thread_id);
     json!({
         "thread_id": thread_id,
         "messages": items,
+        "acted_cards": acted_cards,
     })
 }
 

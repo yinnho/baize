@@ -384,10 +384,80 @@ pub fn store_catalog(home_dir: &Path) -> Result<Value, String> {
     }))
 }
 
+fn is_forbidden_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64) // CGNAT 100.64/10
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00) // ULA fc00::/7
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80) // link-local fe80::/10
+        }
+    }
+}
+
+/// Strict SSRF-safe public HTTPS validator for untrusted 商号 URLs (`app_manifest_url` & `package_url`).
+pub fn validate_public_https_url(raw: &str) -> Result<String, String> {
+    let clean = validate_source_url(raw)?;
+    if !clean.starts_with("https://") {
+        return Err("安全拦截：外部商号应用地址必须使用 https://（禁止明文 http://）".into());
+    }
+    let rest = &clean["https://".len()..];
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .trim()
+    .to_ascii_lowercase();
+
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err(format!("安全拦截：禁止访问本地/内网域名 {host}"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_forbidden_ssrf_ip(ip)
+    {
+        return Err(format!("安全拦截：禁止访问私网/回环 IP {ip}"));
+    }
+    // DNS rebinding guard: if host resolves locally, reject any private/loopback target IP
+    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 443)) {
+        for addr in addrs {
+            if is_forbidden_ssrf_ip(addr.ip()) {
+                return Err(format!(
+                    "安全拦截：域名 {host} 解析到私网/回环 IP {}",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(clean)
+}
+
 /// Fetch and validate a 商号 companion `baize.app.v1` manifest JSON (`app_manifest_url`).
-/// Returns `(package_url, sha256_hex)` — strictly requires a 64-hex SHA-256 checksum (fail-closed).
+/// Returns `(package_url, sha256_hex)` — strictly requires public HTTPS + 64-hex SHA-256 (fail-closed).
 pub fn fetch_merchant_app_manifest(manifest_url: &str) -> Result<(String, String), String> {
-    let clean_url = validate_source_url(manifest_url)?;
+    let clean_url = validate_public_https_url(manifest_url)?;
     let bytes = fetch_bytes_capped(&clean_url, MAX_CATALOG_BYTES, 15)?;
     let doc: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("商号应用清单 JSON 解析失败: {e}"))?;
@@ -399,7 +469,7 @@ pub fn fetch_merchant_app_manifest(manifest_url: &str) -> Result<(String, String
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "商号应用清单缺少 package_url / download_url".to_string())?;
-    let clean_pkg = validate_source_url(pkg_url)?;
+    let clean_pkg = validate_public_https_url(pkg_url)?;
     let sha = doc
         .get("sha256")
         .and_then(|v| v.as_str())
@@ -524,6 +594,14 @@ mod tests {
 
         // Core `store` protected from uninstall
         assert!(store_remove(&dir, "store").is_err());
+
+        // External merchant companion app URLs must enforce public HTTPS + SSRF block
+        assert!(validate_public_https_url("http://example.com/manifest.json").is_err());
+        assert!(validate_public_https_url("https://127.0.0.1/manifest.json").is_err());
+        assert!(validate_public_https_url("https://192.168.1.10/manifest.json").is_err());
+        assert!(validate_public_https_url("https://localhost/manifest.json").is_err());
+        assert!(validate_public_https_url("https://10.0.0.5/manifest.json").is_err());
+        assert!(validate_public_https_url("https://169.254.169.254/latest/meta-data").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

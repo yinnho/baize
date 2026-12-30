@@ -465,6 +465,32 @@ pub fn jianmu_card_action_blocking(
         .into_iter()
         .find(|p| p.id == peer_id)
         .ok_or_else(|| format!("未找到商号：{peer_id}"))?;
+    let cid = card_id.trim();
+    if cid.is_empty() {
+        return Err("缺少卡片 ID".into());
+    }
+    // 防重复点击：持久化检查是否已提交过该确认卡
+    let acted = jianmu::read_acted_cards(home, thread_id);
+    if let Some(prev) = acted.get(cid) {
+        return Err(format!(
+            "该确认卡已处理（{}），不可重复提交",
+            if prev.label.is_empty() { &prev.action_id } else { &prev.label }
+        ));
+    }
+    // 防过期误点：在本地聊天记录中核对原卡片 expiresAt
+    let now = jianmu::now_unix_secs();
+    for m in jianmu::read_chat_messages(home, thread_id, 200) {
+        if m.kind == "card"
+            && let Ok(card) = serde_json::from_str::<baize_acp::BaizeCard>(&m.text)
+            && card.card_id == cid
+            && let Some(exp) = card.expires_at
+            && exp > 0
+            && now > exp
+        {
+            return Err("该确认卡已过期，请向商号重新备单".into());
+        }
+    }
+
     let parsed = baize_acp::AgentUrl::parse(&peer.uri).map_err(|e| format!("解析商号地址失败：{e}"))?;
     let tok = (!peer.token.trim().is_empty()).then_some(peer.token.as_str());
     let summary = if label.trim().is_empty() {
@@ -503,6 +529,8 @@ pub fn jianmu_card_action_blocking(
         Duration::from_secs(45),
     ))
     .map_err(|e| format!("商号确认回执发送失败：{e}"))?;
+    // 持久化已确认态，重启建木也不会重新激活确认按钮
+    let _ = jianmu::mark_card_acted(home, thread_id, cid, action_id, label);
     if !out.text.trim().is_empty() {
         let _ = jianmu::append_message(
             home,

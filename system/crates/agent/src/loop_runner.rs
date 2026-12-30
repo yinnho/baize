@@ -263,15 +263,15 @@ where
         final_reply = "（本轮执行完成但未生成正文回复，回复「继续」可让我接着处理。）".to_string();
     }
 
-    // Best-effort redacted trace for nightly reflection — strictly skipped for `guest_proxy`
-    // so external guest messages can NEVER poison owner traces or nightly knowledge evolution.
-    if !ws.is_guest_sandbox() {
+    // Best-effort redacted trace for nightly reflection — strictly skipped for external sandboxes
+    // (`guest_proxy` / `merchant_clerk`) so external messages can NEVER poison owner evolution.
+    if !ws.is_guest_sandbox() && !ws.is_merchant_clerk_sandbox() {
         let _ = append_trace(&ws.home_dir, &ws.agent_id, user_message, &final_reply);
     }
 
     // Automatic negative experience capture on circuit breaker, max_steps, or repeated tool errors (D19).
     let turn_ok = stop_reason != "circuit_breaker" && stop_reason != "max_steps";
-    if !ws.is_guest_sandbox() && (!turn_ok || tool_errors >= 2) {
+    if !ws.is_guest_sandbox() && !ws.is_merchant_clerk_sandbox() && (!turn_ok || tool_errors >= 2) {
         let task_snippet: String = user_message.chars().take(60).collect();
         let detail = if failed_tools.is_empty() {
             format!("stop_reason={stop_reason}, steps={steps}")
@@ -391,8 +391,8 @@ pub fn choose_turn_model(ws: &Workspace, user_message: &str) -> Option<String> {
     if fast.is_empty() {
         return None;
     }
-    // Guest sandbox is strictly 1-turn text reception — stay on fast model, never waste flagship tier.
-    if ws.is_guest_sandbox() {
+    // External reception & storefront clerk sandboxes stay on fast model for snappy replies.
+    if ws.is_guest_sandbox() || ws.is_merchant_clerk_sandbox() {
         return Some(fast.to_string());
     }
 

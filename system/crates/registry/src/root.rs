@@ -1,0 +1,539 @@
+//! Baize Root Merchant Registry (`baize-registry root`).
+//!
+//! Single source of truth for merchant registration, live TLS `describeAgent` verification,
+//! Ed25519 `RootAttestation` issuance, heartbeat tracking, revocation, and push/feed distribution
+//! to subscribed Alexa curated directories.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use baize_acp::{
+    describe_agent, generate_ed25519_keypair, root_key_id_for_pubkey, sign_attestation, AgentUrl,
+    RootAttestation,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorySubscriber {
+    pub directory_id: String,
+    pub name: String,
+    pub ingest_url: String,
+    #[serde(default)]
+    pub heartbeat_url: Option<String>,
+    /// Public search base URL (e.g. `https://foodie.example.com`) advertised by Root DNS.
+    #[serde(default)]
+    pub public_url: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    /// Dynamic DNS recommendation reputation (`0.0..=5.0`, starts at `1.0`).
+    #[serde(default = "default_rep_score")]
+    pub reputation_score: f64,
+    #[serde(default)]
+    pub good_feedback: u64,
+    #[serde(default)]
+    pub bad_feedback: u64,
+    pub subscribed_at: i64,
+}
+
+fn default_rep_score() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootMerchantRecord {
+    pub attestation: RootAttestation,
+    pub token_hash: String,
+    pub last_heartbeat: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RootStateFile {
+    seq: u64,
+    merchants: HashMap<String, RootMerchantRecord>,
+    subscribers: HashMap<String, DirectorySubscriber>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterMerchantRequest {
+    #[serde(default)]
+    pub merchant_id: Option<String>,
+    #[serde(default)]
+    pub merchant_token: Option<String>,
+    pub agent_uri: String,
+    #[serde(default)]
+    pub merchant_pubkey: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lng: Option<f64>,
+    #[serde(default)]
+    pub delivery_radius_km: Option<f64>,
+    #[serde(default)]
+    pub app_manifest_url: Option<String>,
+    /// Validity duration in seconds (default 90 days, clamped 1h..365d).
+    #[serde(default)]
+    pub ttl_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterMerchantOutcome {
+    pub attestation: RootAttestation,
+    /// Returned only on initial registration so the merchant can send heartbeats/updates/revoke.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merchant_token: Option<String>,
+    pub push_targets: Vec<DirectorySubscriber>,
+}
+
+pub struct RootService {
+    data_dir: PathBuf,
+    root_priv_hex: String,
+    root_pub_hex: String,
+    root_key_id: String,
+    skip_live_probe: bool,
+    state: std::sync::Mutex<RootStateFile>,
+}
+
+fn sha256_hex(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn save_json_atomic<T: Serialize>(path: &Path, v: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec_pretty(v)?;
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+impl RootService {
+    pub fn open(data_dir: &Path, skip_live_probe: bool) -> Result<Self> {
+        fs::create_dir_all(data_dir)?;
+        let priv_path = data_dir.join("root.key");
+        let pub_path = data_dir.join("root.pub");
+
+        let (root_priv_hex, root_pub_hex) = if priv_path.exists() && pub_path.exists() {
+            (
+                fs::read_to_string(&priv_path)?.trim().to_string(),
+                fs::read_to_string(&pub_path)?.trim().to_string(),
+            )
+        } else {
+            let (sk, pk) = generate_ed25519_keypair();
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&priv_path)?;
+                f.write_all(sk.as_bytes())?;
+            }
+            #[cfg(not(unix))]
+            fs::write(&priv_path, &sk)?;
+            fs::write(&pub_path, &pk)?;
+            (sk, pk)
+        };
+
+        let root_key_id = root_key_id_for_pubkey(&root_pub_hex)?;
+        let state_path = data_dir.join("root_state.json");
+        let state: RootStateFile = if state_path.exists() {
+            serde_json::from_str(&fs::read_to_string(&state_path)?).unwrap_or_default()
+        } else {
+            RootStateFile::default()
+        };
+
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            root_priv_hex,
+            root_pub_hex,
+            root_key_id,
+            skip_live_probe,
+            state: std::sync::Mutex::new(state),
+        })
+    }
+
+    pub fn root_pubkey(&self) -> &str {
+        &self.root_pub_hex
+    }
+
+    pub fn root_key_id(&self) -> &str {
+        &self.root_key_id
+    }
+
+    /// Register or update a merchant, optionally verifying live TLS `describeAgent` first.
+    pub async fn register(&self, req: RegisterMerchantRequest) -> Result<RegisterMerchantOutcome> {
+        // Strict unified `agent://` mandatory-TLS check
+        let parsed = AgentUrl::parse(&req.agent_uri)?;
+        let canonical_uri = parsed.canonical_base();
+        let title = req.title.trim();
+        if title.is_empty() {
+            bail!("商号名称 title 不能为空");
+        }
+
+        // Anti-spoofing live probe over TLS `agent://`
+        if !self.skip_live_probe {
+            let card = describe_agent(&parsed, Duration::from_secs(10))
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "活体 TLS 核验失败（无法访问 {} describeAgent）: {e}",
+                        canonical_uri
+                    )
+                })?;
+            if !card.kind.eq_ignore_ascii_case("merchant") {
+                bail!(
+                    "活体核验失败：目标 {} 声明的 kind='{}'，不是商号（merchant）",
+                    canonical_uri,
+                    card.kind
+                );
+            }
+        }
+
+        let now = Utc::now().timestamp();
+        let ttl = req.ttl_secs.unwrap_or(90 * 86_400).clamp(3600, 365 * 86_400);
+        let merchant_pubkey = match req.merchant_pubkey.as_deref().map(str::trim) {
+            Some(pk) if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                pk.to_ascii_lowercase()
+            }
+            Some(_) => bail!("merchantPubkey 必须是 64 位十六进制 Ed25519 公钥"),
+            None => generate_ed25519_keypair().1,
+        };
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (merchant_id, issued_token, token_hash) = if let Some(ref mid) = req.merchant_id {
+            let mid = mid.trim().to_string();
+            if let Some(existing) = st.merchants.get(&mid) {
+                let provided = req
+                    .merchant_token
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("更新已有商号 {mid} 必须提供 merchantToken"))?;
+                if sha256_hex(provided) != existing.token_hash {
+                    bail!("merchantToken 校验失败，拒绝修改商号 {mid}");
+                }
+                (mid, None, existing.token_hash.clone())
+            } else {
+                let tok = format!("mr_{}", random_hex(24));
+                let th = sha256_hex(&tok);
+                (mid, Some(tok), th)
+            }
+        } else {
+            let mid = format!("m_{}", random_hex(6));
+            let tok = format!("mr_{}", random_hex(24));
+            let th = sha256_hex(&tok);
+            (mid, Some(tok), th)
+        };
+
+        st.seq += 1;
+        let seq = st.seq;
+        let mut att = RootAttestation {
+            version: 1,
+            merchant_id: merchant_id.clone(),
+            agent_uri: canonical_uri,
+            merchant_pubkey,
+            title: title.chars().take(64).collect(),
+            tagline: req.tagline.trim().chars().take(160).collect(),
+            category: req.category.trim().to_ascii_lowercase(),
+            city: req.city.trim().chars().take(40).collect(),
+            lat: req.lat,
+            lng: req.lng,
+            delivery_radius_km: req.delivery_radius_km,
+            app_manifest_url: req.app_manifest_url.filter(|s| !s.trim().is_empty()),
+            issued_at: now,
+            expires_at: now + ttl,
+            seq,
+            revoked: false,
+            root_key_id: self.root_key_id.clone(),
+            root_sig: String::new(),
+        };
+        sign_attestation(&self.root_priv_hex, &mut att)?;
+
+        st.merchants.insert(
+            merchant_id,
+            RootMerchantRecord {
+                attestation: att.clone(),
+                token_hash,
+                last_heartbeat: now,
+            },
+        );
+        let push_targets: Vec<DirectorySubscriber> = st.subscribers.values().cloned().collect();
+        save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
+
+        Ok(RegisterMerchantOutcome {
+            attestation: att,
+            merchant_token: issued_token,
+            push_targets,
+        })
+    }
+
+    pub fn heartbeat(
+        &self,
+        merchant_id: &str,
+        merchant_token: &str,
+    ) -> Result<(i64, Vec<DirectorySubscriber>)> {
+        let now = Utc::now().timestamp();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = st
+            .merchants
+            .get_mut(merchant_id.trim())
+            .ok_or_else(|| anyhow!("商号不存在: {merchant_id}"))?;
+        if sha256_hex(merchant_token.trim()) != rec.token_hash {
+            bail!("merchantToken 校验失败");
+        }
+        if rec.attestation.revoked {
+            bail!("商号已被吊销");
+        }
+        rec.last_heartbeat = now;
+        let targets: Vec<DirectorySubscriber> = st.subscribers.values().cloned().collect();
+        save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
+        Ok((now, targets))
+    }
+
+    pub fn revoke(
+        &self,
+        merchant_id: &str,
+        merchant_token: &str,
+    ) -> Result<(RootAttestation, Vec<DirectorySubscriber>)> {
+        let now = Utc::now().timestamp();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut att = {
+            let rec = st
+                .merchants
+                .get(merchant_id.trim())
+                .ok_or_else(|| anyhow!("商号不存在: {merchant_id}"))?;
+            if sha256_hex(merchant_token.trim()) != rec.token_hash {
+                bail!("merchantToken 校验失败");
+            }
+            rec.attestation.clone()
+        };
+        st.seq += 1;
+        att.seq = st.seq;
+        att.revoked = true;
+        att.issued_at = now;
+        sign_attestation(&self.root_priv_hex, &mut att)?;
+        if let Some(rec) = st.merchants.get_mut(merchant_id.trim()) {
+            rec.attestation = att.clone();
+        }
+        let targets: Vec<DirectorySubscriber> = st.subscribers.values().cloned().collect();
+        save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
+        Ok((att, targets))
+    }
+
+    pub fn subscribe_directory(&self, mut sub: DirectorySubscriber) -> Result<DirectorySubscriber> {
+        if sub.directory_id.trim().is_empty() || sub.ingest_url.trim().is_empty() {
+            bail!("directoryId 和 ingestUrl 不能为空");
+        }
+        if sub.public_url.trim().is_empty() {
+            sub.public_url = sub
+                .ingest_url
+                .trim_end_matches("/api/v1/directory/ingest")
+                .trim_end_matches('/')
+                .to_string();
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Preserve earned reputation if re-subscribing
+        if let Some(prev) = st.subscribers.get(&sub.directory_id) {
+            sub.reputation_score = prev.reputation_score;
+            sub.good_feedback = prev.good_feedback;
+            sub.bad_feedback = prev.bad_feedback;
+        }
+        st.subscribers.insert(sub.directory_id.clone(), sub.clone());
+        save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
+        Ok(sub)
+    }
+
+    /// DNS-style discovery endpoint: return high-reputation Alexa curated directories so Baize
+    /// phones can cache them locally and come back to Root DNS whenever cached ones misbehave.
+    pub fn list_recommended_directories(
+        &self,
+        city: Option<&str>,
+        category: Option<&str>,
+        limit: usize,
+    ) -> Vec<DirectorySubscriber> {
+        let city_low = city.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let cat_low = category.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dirs: Vec<DirectorySubscriber> = st
+            .subscribers
+            .values()
+            .filter(|d| d.reputation_score > 0.1 && !d.public_url.trim().is_empty())
+            .filter(|d| {
+                if let Some(ref c) = city_low
+                    && !d.city.trim().is_empty()
+                    && !d.city.to_ascii_lowercase().contains(c)
+                {
+                    return false;
+                }
+                if let Some(ref cat) = cat_low
+                    && !d.categories.is_empty()
+                    && !d
+                        .categories
+                        .iter()
+                        .any(|x| x.to_ascii_lowercase().starts_with(cat))
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        dirs.sort_by(|a, b| {
+            b.reputation_score
+                .partial_cmp(&a.reputation_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.directory_id.cmp(&b.directory_id))
+        });
+        dirs.truncate(limit.clamp(1, 30));
+        dirs
+    }
+
+    /// Anonymous quality/trust feedback from Baize clients so well-curated directories rise and
+    /// stale/dishonest ones lose DNS recommendation share.
+    pub fn record_directory_feedback(&self, directory_id: &str, outcome: &str) -> Result<f64> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let sub = st
+            .subscribers
+            .get_mut(directory_id.trim())
+            .ok_or_else(|| anyhow!("黄页中心不存在: {directory_id}"))?;
+        match outcome.trim().to_ascii_lowercase().as_str() {
+            "good" => {
+                sub.good_feedback += 1;
+                sub.reputation_score = (sub.reputation_score + 0.05).min(5.0);
+            }
+            "bad" => {
+                sub.bad_feedback += 1;
+                sub.reputation_score = (sub.reputation_score - 0.15).max(0.0);
+            }
+            "untrusted" => {
+                sub.bad_feedback += 1;
+                sub.reputation_score = (sub.reputation_score - 0.50).max(0.0);
+            }
+            other => bail!("invalid outcome '{other}': expected good | bad | untrusted"),
+        }
+        let new_score = sub.reputation_score;
+        save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
+        Ok(new_score)
+    }
+
+    pub fn feed_since(&self, since_seq: u64) -> (u64, Vec<RootAttestation>) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<RootAttestation> = st
+            .merchants
+            .values()
+            .filter(|r| r.attestation.seq > since_seq)
+            .map(|r| r.attestation.clone())
+            .collect();
+        items.sort_by_key(|a| a.seq);
+        (st.seq, items)
+    }
+}
+
+/// Asynchronously push a signed `RootAttestation` to all subscribed Alexa directories.
+pub async fn push_attestation_to_subscribers(
+    att: RootAttestation,
+    subscribers: Vec<DirectorySubscriber>,
+) {
+    if subscribers.is_empty() {
+        return;
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let payload = serde_json::json!({ "attestation": att });
+    for sub in subscribers {
+        let c = client.clone();
+        let body = payload.clone();
+        let mid = att.merchant_id.clone();
+        tokio::spawn(async move {
+            match c.post(&sub.ingest_url).json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    tracing::info!(
+                        "Pushed root attestation {} -> directory '{}' ({})",
+                        mid,
+                        sub.directory_id,
+                        sub.ingest_url
+                    );
+                }
+                Ok(resp) => {
+                    tracing::warn!(
+                        "Directory '{}' rejected push ({}): HTTP {}",
+                        sub.directory_id,
+                        sub.ingest_url,
+                        resp.status()
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Push to directory '{}' ({}) failed: {e}",
+                        sub.directory_id,
+                        sub.ingest_url
+                    );
+                }
+            }
+        });
+    }
+}
+
+/// Asynchronously forward merchant heartbeat to subscribed directories.
+pub async fn push_heartbeat_to_subscribers(
+    merchant_id: String,
+    ts: i64,
+    subscribers: Vec<DirectorySubscriber>,
+) {
+    if subscribers.is_empty() {
+        return;
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let payload = serde_json::json!({ "merchantId": merchant_id, "ts": ts });
+    for sub in subscribers {
+        let Some(hb_url) = sub.heartbeat_url else {
+            continue;
+        };
+        let c = client.clone();
+        let body = payload.clone();
+        tokio::spawn(async move {
+            let _ = c.post(&hb_url).json(&body).send().await;
+        });
+    }
+}

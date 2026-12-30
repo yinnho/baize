@@ -694,3 +694,19 @@ materials 体量超限统一报内层 -32002。台账 JSONL 只记
 ```json
 {"cursor": "ev_0043", "events": [{"eventId": "ev_0043", "ts": 1798643000, "text": "您关注的商品已补货", "card": {"cardId": "notice_88", "type": "status_notice", "title": "补货提醒", "summary": "您关注的商品已补货", "requiresOwnerConfirm": false, "fields": [], "actions": []}}]}
 ```
+
+### 10.6 根注册局与多 Alexa 策展黄页（权责分立 · 客户端本地验签）
+
+为支持街边小商户一台白泽手机直接接单（零平台抽成）并兼顾类似互联网早期 Alexa / DMOZ 的高质量人工栏目策展，发现层采用**根注册局 + 多策展黄页中心**两级分权架构（单仓原生 `baize-registry`）：
+
+1. **根注册局（`baize-registry root`，唯一身份真源）**：
+   - 商户提交 `agent://` 地址、品类、坐标与配送半径；根注册局反向 TLS 拨测 `describeAgent` 核验活体商号身份，使用根 Ed25519 私钥签发不可伪造的 **`RootAttestation`**（锁定 `merchantId / agentUri / merchantPubkey / issuedAt / expiresAt / seq / revoked / rootKeyId / rootSig`）。
+   - 每次注册、更新、心跳或吊销，根注册局通过 `POST /api/v1/directory/ingest` 自动推送给所有已订阅的黄页中心，并提供 `GET /api/v1/root/feed?since_seq=N` 断点增量拉取。
+2. **多 Alexa 策展黄页中心（`baize-registry directory`，栏目审核员 + 权重）**：
+   - 社区、媒体、大学城、商圈均可独立运营黄页中心，充当栏目审核员（分类、打标签、实地探店评分、加权、隐藏低质店）。
+   - **硬锁**：黄页中心在 `ingest` 时强制校验 `rootSig`（无根签名一律 `403` 拒收）；审核接口（`POST /api/v1/directory/curate`）不接受自定义 `agentUri` 且不可修改 `attestation`——**审核员绝无法乱塞未在根注册局注册的商号**。
+3. **消费端白泽手机（DNS 获取好黄页 → 缓存本地 → 不好用回 DNS 换榜）**：
+   - 手机内置/固定根注册局 Ed25519 公钥；冷启动或主动换榜时从根注册局 DNS（`GET /api/v1/root/directories`）拉取高口碑黄页中心列表并**缓存在本地** `/home/jianmu/directories.json`，日常查店直连本地缓存的黄页（零 DNS 往返）。
+   - 收到黄页结果后**逐条在本地二次验签 `rootSig`**（任何伪造、篡改 `agentUri`、过期或已吊销条目当场硬丢弃；若某黄页夹带假店则**立即本地拉黑并向根 DNS 上报 `untrusted` 扣信誉**，若连续超时/空结果则自动回根 DNS 重拉新一批好黄页）——用真实优胜劣汰倒逼黄页中心好好干活。
+4. **小商户手机「店小二 (`merchant_clerk`)」隔离接单**：
+   - 小商户手机无公网 IP 时通过 `[relay] public_merchant = true` 经中继统一 TLS 暴露 `agent://<shop>.relay.aginx.net/shop`，后端直连内核沙箱 `merchant_clerk`（仅可读写 `/home/shop/` 菜单与订单草稿并提醒店主，物理隔离店主私人记忆、短信、邮件与文件）。
