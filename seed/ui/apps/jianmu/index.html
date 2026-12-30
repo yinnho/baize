@@ -1507,7 +1507,7 @@
         '<div class="me-av">' + baizeEmblemSvg(104) + '</div>' +
         '<div class="me-meta">' +
           '<div class="me-name">' + esc(card.nickname || "小白泽") + '</div>' +
-          '<div class="me-id">' + esc((card.uri || "").replace("agent://", "")) + '</div>' +
+          '<div class="me-id">' + esc(card.uri ? card.uri.replace("agent://", "") : "未配置固定 IP / 中继（可在设置中配置）") + '</div>' +
           '<div class="me-pills"><span class="me-pill">支持 ' + channels.length + ' 渠道 · 已连 ' + totalPeers + ' 路</span></div>' +
         '</div>' +
         '<div class="me-qr-go">' +

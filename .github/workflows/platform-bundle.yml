@@ -50,7 +50,7 @@ jobs:
 
       - name: Build universal baize-platform-aarch64.tar.gz
         run: |
-          PROFILE="${{ github.event.inputs.profile || 'core' }}"
+          PROFILE="${{ github.event.inputs.profile || 'full' }}"
           ./system/scripts/pack-platform.sh --profile "${PROFILE}"
 
       - name: Stage standalone baize-hwcheck-aarch64

@@ -203,6 +203,19 @@
           </div>
           <div class="row-right"><span class="pill" id="pill-proxy">--</span><span class="chev">›</span></div>
         </div>
+
+        <div class="row-item" id="row-relay">
+          <div class="row-left">
+            <div class="row-ico" style="background:linear-gradient(135deg,#0d9488,#0284c7)">
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            </div>
+            <div class="row-meta">
+              <div class="row-name">互联与中继 (agent://)</div>
+              <div class="row-desc" id="sum-relay">加载中…</div>
+            </div>
+          </div>
+          <div class="row-right"><span class="pill" id="pill-relay">--</span><span class="chev">›</span></div>
+        </div>
       </div>
 
       <div class="sec-label">系统与设备</div>
@@ -213,11 +226,11 @@
               <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
             </div>
             <div class="row-meta">
-              <div class="row-name">系统更新</div>
+              <div class="row-name">系统与 diting 更新</div>
               <div class="row-desc" id="sum-update">加载中…</div>
             </div>
           </div>
-          <div class="row-right"><span class="pill" id="pill-update">检查</span><span class="chev">›</span></div>
+          <div class="row-right"><span class="pill" id="pill-update">更新</span><span class="chev">›</span></div>
         </div>
 
         <div class="row-item" id="row-device">
@@ -355,36 +368,109 @@
     </div></div>
   </div>
 
+  <!-- RELAY VIEW -->
+  <div id="view-relay" class="view">
+    <div class="nav">
+      <div class="nav-left"><div class="nav-btn" data-back="home">‹ 返回</div></div>
+      <div class="nav-center"><div class="nav-title">互联与中继</div></div>
+      <div class="nav-right"></div>
+    </div>
+    <div class="vscroll" data-scroll="relay"><div class="vinner">
+      <div class="card">
+        <div class="card-title">agent:// 白泽互联方式</div>
+        <div class="presets" id="relay-modes"></div>
+        <div class="card-sub">开源系统默认不注册任何第三方中继。如果你有自己的固定公网 IP / 域名，或自建了开源 aginx-relay，可在此自由修改。配置保存在本机 <code>/etc/aginx/config.toml</code>（0600 权限）。</div>
+      </div>
+
+      <div class="card" id="card-relay-direct" style="display:none">
+        <div class="field">
+          <div class="label">我的固定公网 IP 或域名（可带端口）</div>
+          <input class="inp" id="inp-relay-direct" type="text" placeholder="例如 203.0.113.8:7788 或 baize.yourdomain.com" />
+          <div class="hint" id="hint-relay-direct-uri">生成互联地址：--</div>
+        </div>
+      </div>
+
+      <div class="card" id="card-relay-server" style="display:none">
+        <div class="field">
+          <div class="label">中继服务器域名或 IP</div>
+          <input class="inp" id="inp-relay-domain" type="text" placeholder="例如 relay.yourdomain.com 或 relay.aginx.net" />
+        </div>
+        <div class="field">
+          <div class="label">本机设备 ID</div>
+          <input class="inp" id="inp-relay-id" type="text" placeholder="例如 myphone（仅字母、数字、-、_）" />
+        </div>
+        <div class="field">
+          <div class="label">设备密钥 device_secret（可选）</div>
+          <input class="inp" id="inp-relay-secret" type="password" placeholder="留空表示保持当前密钥" />
+          <div class="hint" id="hint-relay-secret">当前状态：未配置</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="status-box" id="box-relay-status"></div>
+        <div class="btn-row">
+          <div class="btn primary" id="btn-relay-save">保存互联设置</div>
+        </div>
+      </div>
+    </div></div>
+  </div>
+
   <!-- UPDATE VIEW -->
   <div id="view-update" class="view">
     <div class="nav">
       <div class="nav-left"><div class="nav-btn" data-back="home">‹ 返回</div></div>
-      <div class="nav-center"><div class="nav-title">系统更新</div></div>
+      <div class="nav-center"><div class="nav-title">系统与引擎更新</div></div>
       <div class="nav-right"></div>
     </div>
     <div class="vscroll" data-scroll="update"><div class="vinner">
       <div class="card">
-        <div class="card-title">当前系统</div>
-        <div class="kv"><span class="kv-k">版本标记</span><span class="kv-v" id="upd-ver">--</span></div>
+        <div class="card-title">白泽系统一键热更新（保留 /home 与驱动）</div>
+        <div class="kv"><span class="kv-k">当前系统版本</span><span class="kv-v" id="upd-ver">--</span></div>
         <div class="kv"><span class="kv-k">平台 Commit</span><span class="kv-v" id="upd-commit">--</span></div>
         <div class="kv"><span class="kv-k">引导路线</span><span class="kv-v" id="upd-boot">--</span></div>
+        <div class="card-sub">从 GitHub Releases 自动下载并校验 SHA-256，原子替换白泽平台核心程序，绝不覆盖 `/home` 记忆、密钥、Wi-Fi 或机型驱动，更新完自动重载桌面。</div>
         <div class="btn-row">
-          <div class="btn primary" id="btn-upd-check">立即检查更新</div>
+          <div class="btn soft" id="btn-upd-check">检查最新</div>
+          <div class="btn primary" id="btn-upd-platform">一键热更新白泽</div>
         </div>
         <div class="status-box" id="box-upd-github"></div>
-        <div class="status-box" id="box-upd-ota"></div>
       </div>
 
       <div class="card">
-        <div class="card-title">A/B 签名 OTA 频道（升级不洗 /home）</div>
-        <div class="card-sub">日常系统升级仅写 A/B 对槽分区，保留 `/home` 人格记忆与微应用。支持 A/B 分区的机型可在此填写签名 manifest 地址。</div>
+        <div class="card-title">diting 渲染与浏览器引擎更新</div>
+        <div class="kv"><span class="kv-k">本机版本</span><span class="kv-v" id="upd-diting-ver">--</span></div>
+        <div class="kv"><span class="kv-k">运行模式</span><span class="kv-v" id="upd-diting-mode">--</span></div>
+        <div class="status-box" id="box-upd-diting"></div>
         <div class="field">
-          <div class="label">频道地址（/etc/aginx/update-channel）</div>
-          <input class="inp" id="inp-upd-channel" type="text" placeholder="https://.../manifest.json（留空禁用）" />
+          <div class="label">自定义包 URL（留空则自动拉取 GitHub Latest）</div>
+          <input class="inp" id="inp-diting-url" type="text" placeholder="可粘贴 GPU 版 tar.gz 下载链接，留空走官方 Release" />
+        </div>
+        <div class="field">
+          <div class="label">可选 SHA-256（留空则自动读取同路径 .sha256）</div>
+          <input class="inp" id="inp-diting-sha" type="text" placeholder="64 位十六进制校验和（留空自动获取）" />
         </div>
         <div class="btn-row">
+          <div class="btn green" id="btn-upd-diting">一键更新 diting</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">下载加速与 A/B 签名 OTA</div>
+        <div class="field">
+          <div class="label">GitHub 下载加速前缀（可选，仍强制校验 SHA-256）</div>
+          <input class="inp" id="inp-gh-mirror" type="text" placeholder="例如 https://gh-proxy.com（留空直连或走代理）" />
+        </div>
+        <div class="btn-row">
+          <div class="btn soft" id="btn-gh-mirror-save">保存加速前缀</div>
+        </div>
+        <div class="field">
+          <div class="label">A/B 签名 OTA 频道（/etc/aginx/update-channel）</div>
+          <input class="inp" id="inp-upd-channel" type="text" placeholder="https://.../manifest.json（留空禁用）" />
+        </div>
+        <div class="status-box" id="box-upd-ota"></div>
+        <div class="btn-row">
           <div class="btn soft" id="btn-upd-save-ch">保存频道</div>
-          <div class="btn green" id="btn-upd-apply">执行 A/B 升级</div>
+          <div class="btn soft" id="btn-upd-apply">执行 A/B 升级</div>
         </div>
       </div>
     </div></div>
@@ -457,9 +543,14 @@
     { id: "groq",        label: "Groq" },
     { id: "local",       label: "仅本地离线" }
   ];
+  var RELAY_MODES = [
+    { id: "off",    label: "关闭（默认）" },
+    { id: "direct", label: "固定 IP / 域名直连" },
+    { id: "relay",  label: "自定义中继服务器" }
+  ];
 
-  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", proxyForLlm: true, rebootArmed: false };
-  var scrollY = { home: 0, llm: 0, voice: 0, proxy: 0, update: 0, device: 0 };
+  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", curRelayMode: "off", proxyForLlm: true, rebootArmed: false };
+  var scrollY = { home: 0, llm: 0, voice: 0, proxy: 0, relay: 0, update: 0, device: 0 };
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -510,10 +601,27 @@
   }
 
   function showView(name) {
-    ["home", "llm", "voice", "proxy", "update", "device"].forEach(function (v) {
+    ["home", "llm", "voice", "proxy", "relay", "update", "device"].forEach(function (v) {
       $("view-" + v).classList.toggle("active", v === name);
     });
     setScroll(name, 0);
+  }
+
+  function renderRelayModes() {
+    var wrap = $("relay-modes");
+    wrap.innerHTML = RELAY_MODES.map(function (m) {
+      return '<div class="chip' + (state.curRelayMode === m.id ? ' active' : '') + '" data-rm="' + m.id + '">' + esc(m.label) + '</div>';
+    }).join("");
+    wrap.querySelectorAll(".chip").forEach(function (el) {
+      el.addEventListener("click", function () {
+        state.curRelayMode = el.getAttribute("data-rm");
+        renderRelayModes();
+      });
+    });
+    $("card-relay-direct").style.display = state.curRelayMode === "direct" ? "" : "none";
+    $("card-relay-server").style.display = state.curRelayMode === "relay" ? "" : "none";
+    var dh = ($("inp-relay-direct").value || "").trim().replace(/^agent:\/\//, "").split("/")[0];
+    $("hint-relay-direct-uri").textContent = dh ? ("生成互联地址：agent://" + dh + "/system") : "生成互联地址：--";
   }
 
   function renderProxyPresets() {
@@ -584,6 +692,8 @@
     var llm = d.llm || {};
     var voice = d.voice || {};
     var proxy = d.proxy || {};
+    var relay = d.relay || {};
+    var diting = d.diting || {};
     var sys = d.system || {};
     var dev = sys.device || {};
 
@@ -609,7 +719,18 @@
     ppr.textContent = proxy.enabled ? "已开启" : "直连";
     ppr.className = "pill " + (proxy.enabled ? "ok" : "");
 
-    $("sum-update").textContent = sys.version || (sys.platform_commit ? ("commit " + sys.platform_commit) : "点击检查更新");
+    var rmode = relay.mode || "off";
+    $("sum-relay").textContent = rmode === "direct"
+      ? ("固定地址：" + (relay.agent_uri || relay.direct_host || ""))
+      : (rmode === "relay" ? (relay.agent_uri || ((relay.id || "") + "." + (relay.domain || ""))) : "未启用（可填自己的固定 IP 或中继）");
+    var prl = $("pill-relay");
+    prl.textContent = rmode === "direct" ? "固定IP" : (rmode === "relay" ? "已配中继" : "未启用");
+    prl.className = "pill " + (rmode !== "off" ? "ok" : "");
+
+    var dverStr = diting.version
+      ? ("v" + diting.version + (diting.commit ? (" · " + diting.commit) : "") + (diting.gpu_mode ? " GPU" : ""))
+      : (diting.installed ? "已安装" : "未安装");
+    $("sum-update").textContent = (sys.version || (sys.platform_commit ? ("commit " + sys.platform_commit) : "白泽")) + " · diting " + dverStr;
     $("sum-device").textContent = (dev.model || dev.codename || "ARM64") + " · " + (sys.ip || "未连网");
     var pt = $("pill-tier");
     pt.textContent = String(dev.declared_tier || "tier0").toUpperCase();
@@ -643,10 +764,28 @@
     renderProxyPresets();
     syncProxyLlmToggle();
 
+    // Populate Relay view
+    state.curRelayMode = rmode;
+    $("inp-relay-direct").value = relay.direct_host || "";
+    $("inp-relay-domain").value = relay.domain || "";
+    $("inp-relay-id").value = relay.id || "";
+    $("inp-relay-secret").value = "";
+    $("hint-relay-secret").textContent = relay.secret_set
+      ? ("已配置：" + relay.secret_masked + "（留空将保持原密钥）")
+      : "当前未配置密钥（如自建中继无需鉴权可留空）";
+    renderRelayModes();
+
     // Populate Update view
     $("upd-ver").textContent = sys.version || "未知";
     $("upd-commit").textContent = sys.platform_commit || "未知";
     $("upd-boot").textContent = dev.boot_style || "-";
+    $("upd-diting-ver").textContent = diting.version
+      ? ("v" + diting.version + (diting.commit ? (" (" + diting.commit + ")") : ""))
+      : (diting.installed ? "已安装（服务未响应）" : "未安装");
+    $("upd-diting-mode").textContent = diting.gpu_mode
+      ? (diting.has_turnip ? "Turnip Vulkan GPU 零拷贝" : "Android ARM64 GPU")
+      : "Linux ARM64 musl";
+    $("inp-gh-mirror").value = sys.gh_mirror || "";
     $("inp-upd-channel").value = sys.update_channel || "";
 
     // Populate Device view
@@ -692,8 +831,34 @@
   $("row-llm").addEventListener("click", function () { showView("llm"); });
   $("row-voice").addEventListener("click", function () { showView("voice"); });
   $("row-proxy").addEventListener("click", function () { showView("proxy"); });
+  $("row-relay").addEventListener("click", function () { showView("relay"); });
   $("row-update").addEventListener("click", function () { showView("update"); });
   $("row-device").addEventListener("click", function () { showView("device"); });
+
+  $("inp-relay-direct").addEventListener("input", function () { renderRelayModes(); });
+  $("btn-relay-save").addEventListener("click", function () {
+    var box = $("box-relay-status");
+    box.className = "status-box show";
+    box.textContent = "正在保存互联与中继设置…";
+    rpc("settings_save_relay", {
+      mode: state.curRelayMode,
+      direct_host: $("inp-relay-direct").value,
+      domain: $("inp-relay-domain").value,
+      id: $("inp-relay-id").value,
+      device_secret: $("inp-relay-secret").value
+    }).then(function (r) {
+      box.className = "status-box show ok";
+      box.textContent = r.mode === "off"
+        ? "已关闭中继与对外互联"
+        : ("已生效：" + (r.agent_uri || r.mode));
+      $("inp-relay-secret").value = "";
+      toast("互联与中继设置已保存");
+      loadOverview();
+    }).catch(function (e) {
+      box.className = "status-box show err";
+      box.textContent = "保存失败：" + e;
+    });
+  });
 
   $("btn-proxy-llm-toggle").addEventListener("click", function () {
     state.proxyForLlm = !state.proxyForLlm;
@@ -794,17 +959,37 @@
 
   $("btn-upd-check").addEventListener("click", function () {
     var gb = $("box-upd-github");
+    var db = $("box-upd-diting");
     var ob = $("box-upd-ota");
-    gb.className = "status-box show"; gb.textContent = "正在检查 GitHub 最新版本与 OTA 频道…";
+    gb.className = "status-box show"; gb.textContent = "正在检查白泽与 diting 最新版本…";
+    db.className = "status-box";
     ob.className = "status-box";
     rpc("settings_update_check", {}).then(function (r) {
       var g = r.github || {};
       if (g.ok) {
+        var mb = g.bundle_bytes ? (" · " + (g.bundle_bytes / 1048576).toFixed(1) + " MB") : "";
         gb.className = "status-box show ok";
-        gb.textContent = "GitHub 最新 Release：" + g.tag + (g.name ? (" · " + g.name) : "") + (g.bundle_url ? "\n通用平台包已就绪：" + g.tag : "");
+        gb.textContent = "白泽最新 Release：" + g.tag + mb + (g.can_direct_update ? "\n可直接点击「一键热更新白泽」原地升级（保留 /home）" : "\n该版本缺少校验文件，无法直接热更");
       } else {
         gb.className = "status-box show err";
         gb.textContent = g.error || "GitHub 检查失败";
+      }
+      var dt = r.diting || {};
+      if (dt.ok) {
+        var rec = dt.recommended_kind || "none";
+        var msg = "diting 最新 Release：" + dt.tag;
+        if (rec === "gpu") {
+          msg += "\n已匹配 GPU 版包（" + dt.gpu_asset_name + "），可一键更新";
+        } else if (rec === "musl") {
+          msg += "\n已匹配 Linux ARM64 包（" + dt.musl_asset_name + "），可一键更新";
+        } else if (rec === "gpu_missing") {
+          msg += "\n本机为 Turnip GPU 模式，但 " + dt.tag + " 暂未上传 Android GPU 包（已自动防降级；可粘贴 GPU 包 URL 直接更新）";
+        }
+        db.className = "status-box show " + (rec === "gpu" || rec === "musl" ? "ok" : "");
+        db.textContent = msg;
+      } else {
+        db.className = "status-box show err";
+        db.textContent = "diting 检查失败：" + (dt.error || "未知错误");
       }
       var o = r.ota || {};
       ob.className = "status-box show " + (o.error ? "err" : (o.update_available ? "ok" : ""));
@@ -813,6 +998,48 @@
       gb.className = "status-box show err";
       gb.textContent = "检查失败：" + e;
     });
+  });
+
+  $("btn-upd-platform").addEventListener("click", function () {
+    var gb = $("box-upd-github");
+    gb.className = "status-box show";
+    gb.textContent = "正在下载白泽最新平台包、校验 SHA-256 并热替换（约 15–60 秒，请勿断电）…";
+    toast("开始热更新白泽系统…");
+    rpc("settings_update_platform_direct", {}).then(function (r) {
+      gb.className = "status-box show ok";
+      gb.textContent = "更新成功：" + (r.tag || "") + " (" + (r.commit || "") + ")，共替换 " + (r.updated_files || 0) + " 个系统文件，/home 已保留，桌面即将自动重载…";
+      toast("白泽已更新，正在重载桌面…");
+    }).catch(function (e) {
+      gb.className = "status-box show err";
+      gb.textContent = "热更新失败：" + e;
+      toast("更新失败");
+    });
+  });
+
+  $("btn-upd-diting").addEventListener("click", function () {
+    var db = $("box-upd-diting");
+    db.className = "status-box show";
+    db.textContent = "正在下载 diting 引擎包、校验 SHA-256 与 ELF 头（约 20–90 秒）…";
+    toast("开始更新 diting 引擎…");
+    rpc("settings_update_diting_direct", {
+      url: $("inp-diting-url").value,
+      sha256: $("inp-diting-sha").value
+    }).then(function (r) {
+      db.className = "status-box show ok";
+      db.textContent = "diting 更新成功（" + (r.tag || "custom") + " · " + ((r.elf_bytes || 0) / 1048576).toFixed(1) + " MB → " + (r.target_path || "") + "），引擎与桌面即将自动重启…";
+      toast("diting 已更新，即将重启生效…");
+    }).catch(function (e) {
+      db.className = "status-box show err";
+      db.textContent = "diting 更新失败：" + e;
+      toast("diting 更新失败");
+    });
+  });
+
+  $("btn-gh-mirror-save").addEventListener("click", function () {
+    rpc("settings_save_gh_mirror", { mirror: $("inp-gh-mirror").value }).then(function (r) {
+      toast(r.gh_mirror ? ("已设置下载加速前缀") : "已清除加速前缀");
+      loadOverview();
+    }).catch(function (e) { toast("保存失败：" + e); });
   });
 
   $("btn-upd-save-ch").addEventListener("click", function () {

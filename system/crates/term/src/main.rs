@@ -46,6 +46,7 @@ mod pty;
 mod recorder;
 mod research_host;
 mod settings_host;
+mod settings_update;
 mod shop_host;
 mod term;
 mod ui_config;

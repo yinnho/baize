@@ -1711,10 +1711,87 @@ impl DitingHost {
                 .to_string()
         };
         let env_path = PathBuf::from(crate::settings_host::ENV_FILE_PATH);
+        let cfg_path = PathBuf::from(crate::settings_host::CONFIG_TOML_PATH);
         let ch_path = PathBuf::from(crate::settings_host::UPDATE_CHANNEL_PATH);
         match call.method.as_str() {
             "settings_overview" => {
                 self.spawn_async_reply(&call, move || Ok(crate::settings_host::settings_overview(&home)));
+            }
+            "settings_save_relay" => {
+                let mode = pstr("mode", "off");
+                let direct_host = pstr("direct_host", "");
+                let domain = pstr("domain", "");
+                let device_id = pstr("id", "");
+                let device_secret = call
+                    .params
+                    .get("device_secret")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_host::settings_save_relay(
+                        &cfg_path,
+                        &mode,
+                        &direct_host,
+                        &domain,
+                        &device_id,
+                        device_secret.as_deref(),
+                        true,
+                    )
+                });
+            }
+            "settings_save_gh_mirror" => {
+                let mirror = pstr("mirror", "");
+                let res = crate::settings_host::settings_save_gh_mirror(&env_path, &mirror);
+                self.reply_result(&call, res);
+            }
+            "settings_update_platform_direct" => {
+                let url = call
+                    .params
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let sha256 = call
+                    .params
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_host::settings_update_platform_direct(
+                        Path::new("/"),
+                        &home,
+                        &env_path,
+                        url.as_deref(),
+                        sha256.as_deref(),
+                        true,
+                    )
+                });
+            }
+            "settings_update_diting_direct" => {
+                let url = call
+                    .params
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let sha256 = call
+                    .params
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let allow_cpu = call
+                    .params
+                    .get("allow_cpu_fallback")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_host::settings_update_diting_direct(
+                        Path::new("/"),
+                        &env_path,
+                        url.as_deref(),
+                        sha256.as_deref(),
+                        allow_cpu,
+                        true,
+                    )
+                });
             }
             "settings_save_llm" => {
                 let base_url = pstr("base_url", "");

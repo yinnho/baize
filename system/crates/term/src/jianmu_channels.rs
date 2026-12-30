@@ -268,37 +268,82 @@ pub(crate) fn read_generic_channel_peers(home: &Path, channel_id: &str, profile:
     (bots.len(), bots, out)
 }
 
-/// Fingerprint mtime changes for live push to `app-jianmu` (O(1) single `stat` on `/home/jianmu/.seq`).
-/// Intentionally does NOT watch per-chat `chat.json` or `profile.json` so `mark_read` / remark edits
-/// Resolve this device's canonical `agent://` relay URI from gateway/relay config, device profile, or hostname.
+/// Extract host/domain from a relay `domain` or `server` config value.
+fn normalize_relay_domain(raw: &str) -> Option<String> {
+    let s = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .trim_start_matches("relay://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// Resolve this device's canonical `agent://` URI from explicit `[relay]` / `relay.toml` config.
+///
+/// Precedence:
+/// 1. Explicit `mode = "off"` / `enabled = false` → returns `""` (disabled).
+/// 2. Explicit `agent_uri` / `public_uri` (`agent://...`) → returns verbatim (supports user's own static IP / domain).
+/// 3. `[relay]` with `id`/`subdomain` + custom `domain`/`server` → `agent://<id>.<domain>/system`.
+/// 4. `[relay]` with `domain`/`server` only (direct static IP/host) → `agent://<domain>/system`.
+/// 5. Legacy `[relay]` with `id` only → `agent://<id>.relay.aginx.net/system`.
+/// 6. Unconfigured fresh install → returns `""` (never pretends to be registered on a third-party relay).
 pub fn resolve_my_agent_base_uri(home: &Path) -> String {
-    // 1. Authoritative aginx-gateway config (`[relay] id = "<device>"`)
-    for cfg in [
-        home.join("aginx/config.toml"),
-        PathBuf::from("/etc/aginx/config.toml"),
-    ] {
+    resolve_my_agent_base_uri_with_sys(home, Path::new("/etc/aginx/config.toml"))
+}
+
+pub fn resolve_my_agent_base_uri_with_sys(home: &Path, sys_config: &Path) -> String {
+    // 1. Authoritative config.toml (`[relay]`)
+    for cfg in [home.join("aginx/config.toml"), sys_config.to_path_buf()] {
         if let Ok(raw) = fs::read_to_string(&cfg)
             && let Ok(val) = toml::from_str::<toml::Value>(&raw)
-                && let Some(relay) = val.get("relay").and_then(|v| v.as_table()) {
-                    if let Some(u) = relay
-                        .get("agent_uri")
-                        .or_else(|| relay.get("public_uri"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| s.starts_with("agent://"))
-                    {
-                        return u.to_string();
-                    }
-                    if let Some(id) = relay
-                        .get("id")
-                        .or_else(|| relay.get("subdomain"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.contains('/'))
-                    {
-                        return format!("agent://{id}.relay.aginx.net/system");
-                    }
-                }
+            && let Some(relay) = val.get("relay").and_then(|v| v.as_table())
+        {
+            if relay.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                || relay
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    == Some("off")
+            {
+                return String::new();
+            }
+            if let Some(u) = relay
+                .get("agent_uri")
+                .or_else(|| relay.get("public_uri"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with("agent://"))
+            {
+                return u.to_string();
+            }
+            let custom_domain = relay
+                .get("domain")
+                .or_else(|| relay.get("server"))
+                .and_then(|v| v.as_str())
+                .and_then(normalize_relay_domain);
+            let id = relay
+                .get("id")
+                .or_else(|| relay.get("subdomain"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('/'));
+            match (id, custom_domain) {
+                (Some(id), Some(dom)) => return format!("agent://{id}.{dom}/system"),
+                (None, Some(dom)) => return format!("agent://{dom}/system"),
+                (Some(id), None) => return format!("agent://{id}.relay.aginx.net/system"),
+                (None, None) => {}
+            }
+        }
     }
     // 2. Standalone relay.toml files
     for cand in [
@@ -307,42 +352,44 @@ pub fn resolve_my_agent_base_uri(home: &Path) -> String {
         home.join("relay/relay.toml"),
     ] {
         if let Ok(raw) = fs::read_to_string(&cand)
-            && let Ok(val) = toml::from_str::<toml::Value>(&raw) {
-                for key in ["agent_uri", "uri", "public_uri"] {
-                    if let Some(u) = val.get(key).and_then(|v| v.as_str()) {
-                        let t = u.trim();
-                        if t.starts_with("agent://") {
-                            return t.to_string();
-                        }
-                    }
-                }
-                if let Some(sub) = val
-                    .get("subdomain")
-                    .or_else(|| val.get("name"))
-                    .or_else(|| val.get("id"))
-                    .and_then(|v| v.as_str())
-                {
-                    let s = sub.trim();
-                    if !s.is_empty() && !s.contains('/') {
-                        return format!("agent://{s}.relay.aginx.net/system");
+            && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+        {
+            if val.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                || val.get("mode").and_then(|v| v.as_str()).map(str::trim) == Some("off")
+            {
+                return String::new();
+            }
+            for key in ["agent_uri", "uri", "public_uri"] {
+                if let Some(u) = val.get(key).and_then(|v| v.as_str()) {
+                    let t = u.trim();
+                    if t.starts_with("agent://") {
+                        return t.to_string();
                     }
                 }
             }
-    }
-    // 3. Hardware device codename from `/etc/aginx/device.toml` (`[device] name = "<codename>"`)
-    if let Ok(dev) = hwd::from_path(&hwd::default_path()) {
-        let name = dev.device.name.trim();
-        if !name.is_empty() && !name.contains('/') {
-            return format!("agent://{name}.relay.aginx.net/system");
+            let custom_domain = val
+                .get("domain")
+                .or_else(|| val.get("server"))
+                .and_then(|v| v.as_str())
+                .and_then(normalize_relay_domain);
+            let sub = val
+                .get("subdomain")
+                .or_else(|| val.get("name"))
+                .or_else(|| val.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('/'));
+            match (sub, custom_domain) {
+                (Some(s), Some(dom)) => return format!("agent://{s}.{dom}/system"),
+                (None, Some(dom)) => return format!("agent://{dom}/system"),
+                (Some(s), None) => return format!("agent://{s}.relay.aginx.net/system"),
+                (None, None) => {}
+            }
         }
     }
-    let host = fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != "localhost")
-        .unwrap_or_else(|| "baize".to_string());
-    format!("agent://{host}.relay.aginx.net/system")
+    String::new()
 }
+
 /// On-demand SVG QR business card for this device (`agent://...`).
 pub fn jianmu_my_card(home: &Path, default_nickname: &str) -> Value {
     let profile = jianmu::read_profile(home);
@@ -354,9 +401,20 @@ pub fn jianmu_my_card(home: &Path, default_nickname: &str) -> Value {
         "小白泽".to_string()
     };
     let my_base_uri = resolve_my_agent_base_uri(home);
+    if my_base_uri.is_empty() {
+        return json!({
+            "configured": false,
+            "nickname": nick,
+            "uri": "",
+            "card_uri": "",
+            "svg": "",
+            "hint": "未配置固定 IP 或中继地址，请前往「设置 → 互联与中继」配置后生成白泽互联名片",
+        });
+    }
     let my_card_uri = jianmu::build_my_agent_card_uri(&my_base_uri, &nick);
     let svg = jianmu::render_qr_svg(&my_card_uri, 480);
     json!({
+        "configured": true,
         "nickname": nick,
         "uri": my_base_uri,
         "card_uri": my_card_uri,
@@ -394,6 +452,10 @@ pub fn jianmu_channel_code(
 
     if desc.id == "agent" {
         let card = jianmu_my_card(home, default_nickname);
+        let configured = card
+            .get("configured")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         return Ok(json!({
             "ok": true,
             "channel_id": desc.id,
@@ -401,12 +463,13 @@ pub fn jianmu_channel_code(
             "short_name": desc.short_name,
             "color": desc.color,
             "join_kind": desc.join_kind,
-            "status": "qr",
+            "status": if configured { "qr" } else { "unconfigured" },
+            "configured": configured,
             "svg": card["svg"],
             "uri": card["uri"],
             "card_uri": card["card_uri"],
             "nickname": card["nickname"],
-            "hint": desc.hint,
+            "hint": if configured { desc.hint.as_str() } else { card["hint"].as_str().unwrap_or("请前往设置配置固定 IP 或中继地址") },
             "default_mode": default_mode,
         }));
     }

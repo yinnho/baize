@@ -16,12 +16,16 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 pub const ENV_FILE_PATH: &str = "/etc/aginx/env";
+pub const CONFIG_TOML_PATH: &str = "/etc/aginx/config.toml";
 pub const UPDATE_CHANNEL_PATH: &str = "/etc/aginx/update-channel";
 pub const PLATFORM_JSON_PATH: &str = "/etc/aginx/platform.json";
 pub const VERSION_FILE_PATH: &str = "/etc/aginx-version";
 const DEFAULT_BRAIN_URL: &str = "https://brain.aginx.net";
-const GITHUB_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/yinnho/baize/releases/latest";
+
+pub use crate::settings_update::{
+    probe_local_diting, settings_save_gh_mirror, settings_update_check,
+    settings_update_diting_direct, settings_update_platform_direct,
+};
 
 const RESTARTABLE_SERVICES: &[&str] = &[
     "aginx-agent",
@@ -146,7 +150,7 @@ pub fn configured_tui_proxy_env() -> Option<Vec<(String, String)>> {
     ])
 }
 
-fn build_http_client_for(
+pub(crate) fn build_http_client_for(
     env_map: &BTreeMap<String, String>,
     target_url: &str,
     timeout_secs: u64,
@@ -285,7 +289,7 @@ pub fn update_env_file(path: &Path, updates: &[(&str, Option<&str>)]) -> Result<
     Ok(())
 }
 
-fn env_pick(file_map: &BTreeMap<String, String>, keys: &[&str]) -> String {
+pub(crate) fn env_pick(file_map: &BTreeMap<String, String>, keys: &[&str]) -> String {
     for k in keys {
         if let Some(v) = file_map.get(*k) {
             let t = v.trim();
@@ -315,7 +319,7 @@ pub fn active_model_badge() -> Option<String> {
     Some(trimmed.to_ascii_uppercase())
 }
 
-fn find_bin(candidates: &[&str]) -> Option<PathBuf> {
+pub(crate) fn find_bin(candidates: &[&str]) -> Option<PathBuf> {
     for c in candidates {
         let p = Path::new(c);
         if p.is_file() {
@@ -325,7 +329,7 @@ fn find_bin(candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn run_cmd_capture(bin: &Path, args: &[&str]) -> Result<(i32, String), String> {
+pub(crate) fn run_cmd_capture(bin: &Path, args: &[&str]) -> Result<(i32, String), String> {
     let out = Command::new(bin)
         .args(args)
         .output()
@@ -502,6 +506,10 @@ pub fn settings_overview(home: &Path) -> Value {
         .unwrap_or_default();
     let (mem_total_mb, mem_avail_mb) = read_mem_summary();
 
+    let gh_mirror = env_pick(&env_map, &["BAIZE_GH_MIRROR"]);
+    let relay_info = read_relay_overview(home, Path::new(CONFIG_TOML_PATH));
+    let diting_info = probe_local_diting(Path::new("/"));
+
     json!({
         "llm": {
             "provider": provider,
@@ -527,11 +535,14 @@ pub fn settings_overview(home: &Path) -> Value {
             "for_llm": proxy_for_llm,
             "local_aginx_proxy_open": local_aginx_proxy_open,
         },
+        "relay": relay_info,
+        "diting": diting_info,
         "system": {
             "version": version_str,
             "platform_commit": platform_json.get("commit").and_then(|v| v.as_str()).unwrap_or(""),
             "platform_profile": platform_json.get("profile").and_then(|v| v.as_str()).unwrap_or(""),
             "update_channel": update_channel,
+            "gh_mirror": gh_mirror,
             "has_updater": has_updater,
             "has_hwcheck": has_hwcheck,
             "kernel": kernel,
@@ -542,6 +553,219 @@ pub fn settings_overview(home: &Path) -> Value {
             "services": read_service_states(),
         }
     })
+}
+
+fn validate_host_or_domain(label: &str, raw: &str) -> Result<String, String> {
+    let s = raw
+        .trim()
+        .trim_start_matches("agent://")
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("relay://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if s.is_empty() {
+        return Err(format!("{label} 不能为空"));
+    }
+    if s.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        return Err(format!("{label} 格式无效：{s}"));
+    }
+    Ok(s.to_string())
+}
+
+pub fn read_relay_overview(home: &Path, config_path: &Path) -> Value {
+    let agent_uri = crate::jianmu_channels::resolve_my_agent_base_uri_with_sys(home, config_path);
+    let raw = fs::read_to_string(config_path).unwrap_or_default();
+    let parsed: Option<toml::Value> = toml::from_str(&raw).ok();
+    let tbl = parsed
+        .as_ref()
+        .and_then(|v| v.get("relay"))
+        .and_then(|v| v.as_table());
+
+    let mut mode = "off".to_string();
+    let mut direct_host = String::new();
+    let mut domain = String::new();
+    let mut id = String::new();
+    let mut secret = String::new();
+
+    if let Some(r) = tbl {
+        let disabled = r.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+            || r.get("mode").and_then(|v| v.as_str()).map(str::trim) == Some("off");
+        id = r
+            .get("id")
+            .or_else(|| r.get("subdomain"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        domain = r
+            .get("domain")
+            .or_else(|| r.get("server"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        secret = r
+            .get("device_secret")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let explicit_mode = r
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if disabled {
+            mode = "off".to_string();
+        } else if explicit_mode == "direct"
+            || (id.is_empty() && !agent_uri.is_empty())
+        {
+            mode = "direct".to_string();
+            direct_host = agent_uri
+                .trim_start_matches("agent://")
+                .split('/')
+                .next()
+                .unwrap_or(&domain)
+                .to_string();
+        } else if !id.is_empty() || !domain.is_empty() || !agent_uri.is_empty() {
+            mode = "relay".to_string();
+            if domain.is_empty() && !id.is_empty() {
+                domain = "relay.aginx.net".to_string();
+            }
+        }
+    } else if !agent_uri.is_empty() {
+        mode = "direct".to_string();
+        direct_host = agent_uri
+            .trim_start_matches("agent://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+    }
+
+    json!({
+        "mode": mode,
+        "enabled": mode != "off" && !agent_uri.is_empty(),
+        "agent_uri": agent_uri,
+        "direct_host": direct_host,
+        "domain": domain,
+        "id": id,
+        "secret_set": !secret.is_empty(),
+        "secret_masked": mask_secret(&secret),
+    })
+}
+
+/// Configure `agent://` direct static IP/domain or custom `aginx-relay` server in `/etc/aginx/config.toml`
+/// while preserving all unrelated tables (`[server]`, `[auth]`, etc.) and enforcing `0600` permissions.
+pub fn settings_save_relay(
+    config_path: &Path,
+    mode: &str,
+    direct_host: &str,
+    domain: &str,
+    device_id: &str,
+    device_secret: Option<&str>,
+    restart_gateway: bool,
+) -> Result<Value, String> {
+    let mut root_tbl: toml::map::Map<String, toml::Value> = fs::read_to_string(config_path)
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
+        .and_then(|v| v.as_table().cloned())
+        .unwrap_or_default();
+
+    let existing_secret = root_tbl
+        .get("relay")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("device_secret"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let clean_mode = mode.trim();
+    let resulting_uri: String;
+
+    match clean_mode {
+        "off" | "" => {
+            root_tbl.remove("relay");
+            resulting_uri = String::new();
+        }
+        "direct" => {
+            let host = validate_host_or_domain("固定 IP 或域名", direct_host)?;
+            resulting_uri = format!("agent://{host}/system");
+            let mut r = toml::map::Map::new();
+            r.insert("mode".into(), toml::Value::String("direct".into()));
+            r.insert("domain".into(), toml::Value::String(host));
+            r.insert("agent_uri".into(), toml::Value::String(resulting_uri.clone()));
+            root_tbl.insert("relay".into(), toml::Value::Table(r));
+        }
+        "relay" => {
+            let dom = validate_host_or_domain("中继服务器域名或 IP", domain)?;
+            let id = device_id.trim();
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err("设备 ID 只能包含字母、数字、- 和 _，且不能为空".into());
+            }
+            let final_secret = match device_secret.map(str::trim) {
+                Some("__CLEAR__") => String::new(),
+                Some(s) if !s.is_empty() => {
+                    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                        return Err("中继设备密钥不能包含空格或控制字符".into());
+                    }
+                    s.to_string()
+                }
+                _ => existing_secret,
+            };
+            resulting_uri = format!("agent://{id}.{dom}/system");
+            let mut r = toml::map::Map::new();
+            r.insert("mode".into(), toml::Value::String("relay".into()));
+            r.insert("id".into(), toml::Value::String(id.to_string()));
+            r.insert("domain".into(), toml::Value::String(dom));
+            r.insert("agent_uri".into(), toml::Value::String(resulting_uri.clone()));
+            if !final_secret.is_empty() {
+                r.insert("device_secret".into(), toml::Value::String(final_secret));
+            }
+            root_tbl.insert("relay".into(), toml::Value::Table(r));
+        }
+        other => return Err(format!("不支持的互联模式：{other}")),
+    }
+
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let rendered = toml::to_string_pretty(&toml::Value::Table(root_tbl))
+        .map_err(|e| format!("序列化 config.toml 失败：{e}"))?;
+    let tmp = config_path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    fs::write(&tmp, rendered.as_bytes()).map_err(|e| format!("写入临时配置失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, config_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("原子保存 config.toml 失败：{e}")
+    })?;
+
+    if restart_gateway
+        && let Some(svc) = find_bin(&["/usr/bin/aginx-svc", "/var/bin/aginx-svc"])
+    {
+        let _ = Command::new(svc).args(["restart", "aginx-gateway"]).status();
+    }
+
+    Ok(json!({
+        "saved": true,
+        "mode": if clean_mode.is_empty() { "off" } else { clean_mode },
+        "agent_uri": resulting_uri,
+    }))
 }
 
 pub fn settings_save_llm(
@@ -757,95 +981,6 @@ pub fn settings_save_voice(
         let _ = Command::new(svc).args(["restart", "aginx-voice"]).status();
     }
     Ok(json!({ "saved": true, "asr_provider": provider }))
-}
-
-pub fn settings_update_check() -> Result<Value, String> {
-    let channel = fs::read_to_string(UPDATE_CHANNEL_PATH)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-
-    let ota_status = if let Some(upd) = find_bin(&["/var/bin/aginx-update", "/usr/bin/aginx-update"])
-    {
-        if channel.is_empty() {
-            json!({
-                "configured": false,
-                "message": "未配置签名 A/B OTA 频道（可在下方填写频道地址，或通过 GitHub Releases 升级通用平台包）"
-            })
-        } else {
-            match run_cmd_capture(&upd, &["check"]) {
-                Ok((code, out)) => json!({
-                    "configured": true,
-                    "exit_code": code,
-                    "update_available": out.contains("update-available"),
-                    "up_to_date": out.contains("up-to-date"),
-                    "message": out,
-                }),
-                Err(e) => json!({
-                    "configured": true,
-                    "error": e,
-                }),
-            }
-        }
-    } else {
-        json!({
-            "configured": !channel.is_empty(),
-            "message": "本机未安装 aginx-update（pmos-ride / 社区版可直接查看下方 GitHub 最新 Release）"
-        })
-    };
-
-    let env_map = parse_env_file(Path::new(ENV_FILE_PATH));
-    let github_latest = match build_http_client_for(&env_map, GITHUB_LATEST_RELEASE_URL, 10, false)
-        .and_then(|c| {
-            c.get(GITHUB_LATEST_RELEASE_URL)
-                .header("User-Agent", "baize-settings")
-                .send()
-                .map_err(|e| e.to_string())
-        })
-    {
-        Ok(resp) if resp.status().is_success() => {
-            let v: Value = resp.json().unwrap_or(Value::Null);
-            let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("");
-            let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            let html_url = v.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
-            let published = v.get("published_at").and_then(|x| x.as_str()).unwrap_or("");
-            let bundle_url = v
-                .get("assets")
-                .and_then(|a| a.as_array())
-                .and_then(|arr| {
-                    arr.iter().find_map(|item| {
-                        let n = item.get("name")?.as_str()?;
-                        if n == "baize-platform-aarch64.tar.gz" {
-                            item.get("browser_download_url")?.as_str().map(str::to_string)
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or_default();
-            json!({
-                "ok": true,
-                "tag": tag,
-                "name": name,
-                "url": html_url,
-                "published_at": published,
-                "bundle_url": bundle_url,
-            })
-        }
-        Ok(resp) => json!({
-            "ok": false,
-            "error": format!("GitHub API HTTP {}", resp.status().as_u16()),
-        }),
-        Err(e) => json!({
-            "ok": false,
-            "error": format!("无法连接 GitHub Releases：{e}"),
-        }),
-    };
-
-    Ok(json!({
-        "channel": channel,
-        "ota": ota_status,
-        "github": github_latest,
-    }))
 }
 
 pub fn settings_update_channel_save(channel_path: &Path, url: &str) -> Result<Value, String> {
@@ -1218,6 +1353,47 @@ mod tests {
         // Negative: invalid scheme / injection rejected
         assert!(settings_save_proxy(&env_file, "ftp://1.2.3.4:21", "", true, false).is_err());
         assert!(settings_save_proxy(&env_file, "http://1.2.3.4:8080\nEVIL=1", "", true, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_relay_direct_static_ip_custom_domain_and_off() {
+        let dir = std::env::temp_dir().join(format!("baize-settings-relay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(&cfg, "[server]\naccess = \"private\"\n\n[auth]\njwt_secret = \"keep-me\"\n").unwrap();
+
+        // 1. Direct static IP mode preserves [server] and [auth]
+        let r1 = settings_save_relay(&cfg, "direct", "203.0.113.8:7788", "", "", None, false).unwrap();
+        assert_eq!(r1["agent_uri"], "agent://203.0.113.8:7788/system");
+        let ov1 = read_relay_overview(&home, &cfg);
+        assert_eq!(ov1["mode"], "direct");
+        assert_eq!(ov1["direct_host"], "203.0.113.8:7788");
+        assert!(fs::read_to_string(&cfg).unwrap().contains("keep-me"));
+
+        // 2. Self-hosted custom relay mode with secret preservation on blank update
+        let r2 = settings_save_relay(&cfg, "relay", "", "relay.mycorp.io", "mybox", Some("sec-123456"), false).unwrap();
+        assert_eq!(r2["agent_uri"], "agent://mybox.relay.mycorp.io/system");
+        settings_save_relay(&cfg, "relay", "", "relay.mycorp.io", "mybox", Some(""), false).unwrap();
+        let ov2 = read_relay_overview(&home, &cfg);
+        assert_eq!(ov2["mode"], "relay");
+        assert_eq!(ov2["domain"], "relay.mycorp.io");
+        assert_eq!(ov2["secret_set"], true);
+
+        // 3. Turn off removes [relay] cleanly while keeping [server] & [auth]
+        settings_save_relay(&cfg, "off", "", "", "", None, false).unwrap();
+        let ov3 = read_relay_overview(&home, &cfg);
+        assert_eq!(ov3["mode"], "off");
+        assert_eq!(ov3["agent_uri"], "");
+        assert!(fs::read_to_string(&cfg).unwrap().contains("keep-me"));
+
+        // Negative: bad host / bad id rejected
+        assert!(settings_save_relay(&cfg, "direct", "bad host\nEVIL=1", "", "", None, false).is_err());
+        assert!(settings_save_relay(&cfg, "relay", "", "relay.ok.io", "bad/id", None, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

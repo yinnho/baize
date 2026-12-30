@@ -142,9 +142,6 @@ L0_SVC_COUNT="$(find "${TREE}/etc/aginx/svc.d" -maxdepth 1 -type f | wc -l | tr 
   || { echo "FATAL: etc/aginx/svc.d must have 1 unit (found ${L0_SVC_COUNT})" >&2; exit 1; }
 
 # Clean open-source /home seed (HOME-PHASE Seed — zero private memory/keys)
-if [ -d "${ROOT}/home" ]; then
-  cp -R "${ROOT}/home/." "${TREE}/home/"
-fi
 if [ -d "${REPO_ROOT}/seed" ]; then
   mkdir -p "${TREE}/usr/share/baize/seed"
   cp -R "${REPO_ROOT}/seed/." "${TREE}/usr/share/baize/seed/"

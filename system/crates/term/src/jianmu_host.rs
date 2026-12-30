@@ -770,9 +770,21 @@ mod tests {
         assert_eq!(threads[0]["id"], THREAD_SELF_BAIZE);
         assert_eq!(ov["my_card"]["nickname"], "小白泽");
         assert!(ov["my_card"].get("svg").is_none(), "overview must stay slim without inline SVG");
+        let card_unconf = jianmu_my_card(&h, "小白泽");
+        assert_eq!(card_unconf["configured"], false);
+        assert_eq!(card_unconf["svg"], "");
+        // Once user configures their own static IP or relay, card emits a valid SVG QR
+        fs::create_dir_all(h.join("aginx")).unwrap();
+        fs::write(
+            h.join("aginx/config.toml"),
+            "[relay]\nmode = \"direct\"\nagent_uri = \"agent://203.0.113.10:7788/system\"\n",
+        )
+        .unwrap();
         let card = jianmu_my_card(&h, "小白泽");
+        assert_eq!(card["configured"], true);
         assert!(card["svg"].as_str().unwrap().starts_with("<svg "));
         assert!(is_agent_peer_qr(card["card_uri"].as_str().unwrap()));
+        let _ = fs::remove_file(h.join("aginx/config.toml"));
         let added = add_peer_from_qr(&h, "agent://lisi.relay.aginx.net/system?name=%E6%9D%8E%E5%9B%9B").unwrap();
         assert_eq!(added.name, "李四");
         assert_eq!(added.uri, "agent://lisi.relay.aginx.net/system");
@@ -813,8 +825,33 @@ mod tests {
             .iter()
             .any(|t| t["id"] == "feishu:ou_alice" && t["mode"] == "direct" && t["title"] == "Alice 飞书"));
 
-        // Relay URI resolution prefers `[relay] id` from aginx/config.toml
+        // Relay URI resolution: unconfigured -> empty (zero hardcoded third-party relay),
+        // custom static IP -> agent://<ip>/system, custom domain -> agent://<id>.<domain>/system,
+        // legacy id-only -> agent://<id>.relay.aginx.net/system.
+        let missing_sys = h.join("nonexistent-sys-config.toml");
+        assert_eq!(
+            crate::jianmu_channels::resolve_my_agent_base_uri_with_sys(&h, &missing_sys),
+            ""
+        );
         fs::create_dir_all(h.join("aginx")).unwrap();
+        fs::write(
+            h.join("aginx/config.toml"),
+            "[relay]\nmode = \"direct\"\nagent_uri = \"agent://203.0.113.10:7788/system\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::jianmu_channels::resolve_my_agent_base_uri_with_sys(&h, &missing_sys),
+            "agent://203.0.113.10:7788/system"
+        );
+        fs::write(
+            h.join("aginx/config.toml"),
+            "[relay]\nmode = \"relay\"\nid = \"phone1\"\ndomain = \"relay.example.com\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::jianmu_channels::resolve_my_agent_base_uri_with_sys(&h, &missing_sys),
+            "agent://phone1.relay.example.com/system"
+        );
         fs::write(h.join("aginx/config.toml"), "[relay]\nid = \"phone1\"\n").unwrap();
         assert_eq!(
             resolve_my_agent_base_uri(&h),
