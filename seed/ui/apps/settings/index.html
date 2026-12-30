@@ -424,11 +424,11 @@
     </div>
     <div class="vscroll" data-scroll="update"><div class="vinner">
       <div class="card">
-        <div class="card-title">白泽系统一键热更新（保留 /home 与驱动）</div>
+        <div class="card-title">白泽系统一键热更新（国内直连 DupHub，保留 /home 与驱动）</div>
         <div class="kv"><span class="kv-k">当前系统版本</span><span class="kv-v" id="upd-ver">--</span></div>
         <div class="kv"><span class="kv-k">平台 Commit</span><span class="kv-v" id="upd-commit">--</span></div>
         <div class="kv"><span class="kv-k">引导路线</span><span class="kv-v" id="upd-boot">--</span></div>
-        <div class="card-sub">从 GitHub Releases 自动下载并校验 SHA-256，原子替换白泽平台核心程序，绝不覆盖 `/home` 记忆、密钥、Wi-Fi 或机型驱动，更新完自动重载桌面。</div>
+        <div class="card-sub">优先直连国内 duphub.com 镜像源（无需代理），不可达时自动回退 GitHub Releases；强制校验 SHA-256，原子替换平台核心程序，绝不覆盖 `/home` 记忆、密钥、Wi-Fi 或机型驱动。</div>
         <div class="btn-row">
           <div class="btn soft" id="btn-upd-check">检查最新</div>
           <div class="btn primary" id="btn-upd-platform">一键热更新白泽</div>
@@ -442,8 +442,8 @@
         <div class="kv"><span class="kv-k">运行模式</span><span class="kv-v" id="upd-diting-mode">--</span></div>
         <div class="status-box" id="box-upd-diting"></div>
         <div class="field">
-          <div class="label">自定义包 URL（留空则自动拉取 GitHub Latest）</div>
-          <input class="inp" id="inp-diting-url" type="text" placeholder="可粘贴 GPU 版 tar.gz 下载链接，留空走官方 Release" />
+          <div class="label">自定义包 URL（留空则自动拉取 DupHub / GitHub 最新版）</div>
+          <input class="inp" id="inp-diting-url" type="text" placeholder="留空自动国内直连拉取，也可粘贴自定义 tar.gz 链接" />
         </div>
         <div class="field">
           <div class="label">可选 SHA-256（留空则自动读取同路径 .sha256）</div>
@@ -968,18 +968,20 @@
       var g = r.github || {};
       if (g.ok) {
         var mb = g.bundle_bytes ? (" · " + (g.bundle_bytes / 1048576).toFixed(1) + " MB") : "";
+        var src = g.source === "duphub" ? "duphub.com 国内直连" : "GitHub Releases";
         gb.className = "status-box show ok";
-        gb.textContent = "白泽最新 Release：" + g.tag + mb + (g.can_direct_update ? "\n可直接点击「一键热更新白泽」原地升级（保留 /home）" : "\n该版本缺少校验文件，无法直接热更");
+        gb.textContent = "白泽最新：" + g.tag + mb + "（" + src + "）" + (g.can_direct_update ? "\n可直接点击「一键热更新白泽」原地升级（保留 /home）" : "\n该版本缺少校验文件，无法直接热更");
       } else {
         gb.className = "status-box show err";
-        gb.textContent = g.error || "GitHub 检查失败";
+        gb.textContent = g.error || "版本检查失败";
       }
       var dt = r.diting || {};
       if (dt.ok) {
         var rec = dt.recommended_kind || "none";
-        var msg = "diting 最新 Release：" + dt.tag;
+        var dsrc = dt.source === "duphub" ? "duphub.com 国内直连" : "GitHub Releases";
+        var msg = "diting 最新：" + dt.tag + "（" + dsrc + "）";
         if (rec === "gpu") {
-          msg += "\n已匹配 GPU 版包（" + dt.gpu_asset_name + "），可一键更新";
+          msg += "\n已匹配 Turnip GPU 包（" + dt.gpu_asset_name + "），可一键更新";
         } else if (rec === "musl") {
           msg += "\n已匹配 Linux ARM64 包（" + dt.musl_asset_name + "），可一键更新";
         } else if (rec === "gpu_missing") {

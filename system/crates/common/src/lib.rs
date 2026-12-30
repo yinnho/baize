@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 pub const DEFAULT_AGENT_SOCKET: &str = "/run/aginx-agent.sock";
 pub const DEFAULT_SOCKS_PROXY_ADDR: &str = "127.0.0.1:8800";
 pub const DEFAULT_SOCKS_PROXY_URL: &str = "socks5h://127.0.0.1:8800";
-pub const DEFAULT_NO_PROXY: &str = "127.0.0.1,localhost,10.0.0.0/8,192.168.0.0/16,brain.aginx.net,api.deepseek.com,api.moonshot.cn,api.minimaxi.com,api.xiaomimimo.com,api.siliconflow.cn,dashscope.aliyuncs.com,*.cn";
+pub const DEFAULT_NO_PROXY: &str = "127.0.0.1,localhost,10.0.0.0/8,192.168.0.0/16,duphub.com,brain.aginx.net,api.deepseek.com,api.moonshot.cn,api.minimaxi.com,api.xiaomimimo.com,api.siliconflow.cn,dashscope.aliyuncs.com,*.cn";
 
 /// Resolve the single canonical baize home root: `AGINX_HOME` > `BAIZE_HOME` > `/home`.
 pub fn home_dir() -> PathBuf {

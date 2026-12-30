@@ -58,11 +58,15 @@ command -v adb      >/dev/null 2>&1 && echo "--- adb ---"      && adb devices -l
 
 > 包含 Pixel 5 完整驱动、Mesa Turnip Adreno 620 Vulkan GPU、`diting` 引擎、纯 Rust DRM 手机桌面、内置「设置」BYOK 与原厂恢复镜像 `boot/vendor_boot.stock.img`。
 
-1. **下载与校验**（若 GitHub 下载慢，可给 URL 加上用户自选的代理或镜像前缀，但**必须坚持 SHA-256 校验**）：
+1. **下载与校验**（国内直连优先走 `duphub.com` 镜像，或走 GitHub Releases，均强制校验同一份 SHA-256）：
    ```sh
    mkdir -p ~/baize-install && cd ~/baize-install
-   curl -fL -O https://github.com/yinnho/baize/releases/download/redfin-v0.2.0/baize-redfin-0.2.0.zip
-   curl -fL -O https://github.com/yinnho/baize/releases/download/redfin-v0.2.0/baize-redfin-0.2.0.zip.sha256
+   # 国内直连（推荐，免代理）：
+   curl -fL -O https://duphub.com/releases/baize/redfin-v0.2.0/baize-redfin-0.2.0.zip
+   curl -fL -O https://duphub.com/releases/baize/redfin-v0.2.0/baize-redfin-0.2.0.zip.sha256
+   # 海外 / GitHub 源（同 SHA-256）：
+   # curl -fL -O https://github.com/yinnho/baize/releases/download/redfin-v0.2.0/baize-redfin-0.2.0.zip
+   # curl -fL -O https://github.com/yinnho/baize/releases/download/redfin-v0.2.0/baize-redfin-0.2.0.zip.sha256
    # 校验压缩包（macOS 用 shasum -a 256 -c；Linux 用 sha256sum -c）
    (command -v sha256sum >/dev/null && sha256sum -c baize-redfin-0.2.0.zip.sha256) \
      || shasum -a 256 -c baize-redfin-0.2.0.zip.sha256
@@ -144,13 +148,15 @@ command -v adb      >/dev/null 2>&1 && echo "--- adb ---"      && adb devices -l
    ```sh
    uname -m   # 必须为 aarch64
    ```
-2. 下载最新通用 ARM64 平台包与硬件体检工具并校验 SHA-256：
+2. 下载最新通用 ARM64 平台包与硬件体检工具并校验 SHA-256（国内直连 `duphub.com/releases/baize/latest.json` 或 GitHub Releases）：
    ```sh
    mkdir -p /tmp/baize-dl && cd /tmp/baize-dl
-   curl -fL -O https://github.com/yinnho/baize/releases/latest/download/baize-platform-aarch64.tar.gz
-   curl -fL -O https://github.com/yinnho/baize/releases/latest/download/baize-platform-aarch64.tar.gz.sha256
-   curl -fL -O https://github.com/yinnho/baize/releases/latest/download/baize-hwcheck-aarch64
-   curl -fL -O https://github.com/yinnho/baize/releases/latest/download/baize-hwcheck-aarch64.sha256
+   # 国内直连镜像（同 SHA-256）：
+   curl -fL -O https://duphub.com/releases/baize/v0.1.4/baize-platform-aarch64.tar.gz
+   curl -fL -O https://duphub.com/releases/baize/v0.1.4/baize-platform-aarch64.tar.gz.sha256
+   curl -fL -O https://duphub.com/releases/baize/v0.1.4/baize-hwcheck-aarch64
+   curl -fL -O https://duphub.com/releases/baize/v0.1.4/baize-hwcheck-aarch64.sha256
+   # 海外 / GitHub 源：https://github.com/yinnho/baize/releases/latest/download/baize-platform-aarch64.tar.gz
    sha256sum -c baize-platform-aarch64.tar.gz.sha256 baize-hwcheck-aarch64.sha256
    chmod +x baize-hwcheck-aarch64
    ```

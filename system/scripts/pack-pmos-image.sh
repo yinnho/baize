@@ -174,20 +174,33 @@ if command -v sha256sum >/dev/null 2>&1; then SHA_CMD="sha256sum"; else SHA_CMD=
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/baize-pmos-${DEVICE}.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 
+fetch_platform_bundle() {
+  local dst="$1"
+  local dup_url=""
+  dup_url="$(curl -fsSL --max-time 8 https://duphub.com/releases/baize/latest.json 2>/dev/null \
+    | grep -oE 'https://duphub\.com/releases/baize/[^"]+baize-platform-aarch64\.tar\.gz' | head -n1 || true)"
+  if [ -n "${dup_url}" ]; then
+    echo "==> Downloading latest universal baize platform bundle from duphub.com (${dup_url})"
+    if curl -fsSL --max-time 180 -o "${dst}" "${dup_url}"; then
+      curl -fsSL --max-time 30 -o "${dst}.sha256" "${dup_url}.sha256" || true
+      return 0
+    fi
+  fi
+  echo "==> Downloading latest universal baize platform bundle from GitHub Releases"
+  curl -fsSL --max-time 180 -o "${dst}" "${RELEASE_PLATFORM_URL}"
+  curl -fsSL --max-time 30 -o "${dst}.sha256" "${RELEASE_PLATFORM_URL}.sha256" || true
+}
+
 if [ "${PLATFORM}" = "auto" ]; then
   if [ -s "${ROOT}/out/baize-platform-aarch64.tar.gz" ]; then
     PLATFORM="${ROOT}/out/baize-platform-aarch64.tar.gz"
   else
     PLATFORM="${WORK}/baize-platform-aarch64.tar.gz"
-    echo "==> Downloading latest universal baize platform bundle from GitHub Releases"
-    curl -fsSL --max-time 180 -o "${PLATFORM}" "${RELEASE_PLATFORM_URL}"
-    curl -fsSL --max-time 30 -o "${PLATFORM}.sha256" "${RELEASE_PLATFORM_URL}.sha256" || true
+    fetch_platform_bundle "${PLATFORM}"
   fi
 elif [ "${PLATFORM}" = "release" ]; then
   PLATFORM="${WORK}/baize-platform-aarch64.tar.gz"
-  echo "==> Downloading latest universal baize platform bundle from GitHub Releases"
-  curl -fsSL --max-time 180 -o "${PLATFORM}" "${RELEASE_PLATFORM_URL}"
-  curl -fsSL --max-time 30 -o "${PLATFORM}.sha256" "${RELEASE_PLATFORM_URL}.sha256" || true
+  fetch_platform_bundle "${PLATFORM}"
 fi
 [ -s "${PLATFORM}" ] || { echo "FATAL: missing platform bundle ${PLATFORM}" >&2; exit 1; }
 

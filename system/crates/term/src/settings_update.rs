@@ -25,12 +25,27 @@ use crate::settings_host::{
     ENV_FILE_PATH, UPDATE_CHANNEL_PATH,
 };
 
+const DEFAULT_RELEASE_HUB_URL: &str = "https://duphub.com/releases";
 const BAIZE_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/yinnho/baize/releases/latest";
 const DITING_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/yinnho/diting/releases/latest";
 const LOCAL_DITING_HEALTH_URL: &str = "http://127.0.0.1:8089/health";
 const MAX_UPDATE_BYTES: usize = 160 * 1024 * 1024;
+
+fn effective_release_hub(env_map: &std::collections::BTreeMap<String, String>) -> String {
+    let custom = env_pick(env_map, &["BAIZE_RELEASE_HUB"]);
+    if !custom.is_empty() {
+        custom.trim_end_matches('/').to_string()
+    } else {
+        DEFAULT_RELEASE_HUB_URL.to_string()
+    }
+}
+
+fn is_direct_domestic_hub(url: &str, hub_base: &str) -> bool {
+    url.starts_with("https://duphub.com/")
+        || (!hub_base.is_empty() && url.starts_with(hub_base))
+}
 
 fn parse_sha256_text(raw: &str) -> Result<String, String> {
     let token = raw
@@ -132,11 +147,31 @@ pub fn probe_local_diting(root_dir: &Path) -> Value {
     })
 }
 
+fn fetch_json_direct(url: &str, timeout_secs: u64) -> Result<Value, String> {
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|e| format!("初始化直连客户端失败：{e}"))?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", "baize-settings")
+        .header("Accept", "application/json")
+        .send()
+        .map_err(|e| format!("无法连接 {url}：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{url} 返回 HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<Value>()
+        .map_err(|e| format!("解析 Release JSON 失败（{url}）：{e}"))
+}
+
 fn fetch_github_release_json(
     env_map: &std::collections::BTreeMap<String, String>,
     api_url: &str,
 ) -> Result<Value, String> {
-    let client = build_http_client_for(env_map, api_url, 12, false)?;
+    let client = build_http_client_for(env_map, api_url, 10, false)?;
     let resp = client
         .get(api_url)
         .header("User-Agent", "baize-settings")
@@ -148,6 +183,24 @@ fn fetch_github_release_json(
     }
     resp.json::<Value>()
         .map_err(|e| format!("解析 GitHub Release JSON 失败：{e}"))
+}
+
+/// Primary: DupHub domestic release hub (`https://duphub.com/releases/<project>/latest.json`, direct no-proxy).
+/// Fallback: GitHub Releases API (with configured proxy if any).
+fn fetch_latest_release(
+    env_map: &std::collections::BTreeMap<String, String>,
+    project: &str,
+    github_api_url: &str,
+) -> Result<(String, Value), String> {
+    let hub = effective_release_hub(env_map);
+    let hub_url = format!("{hub}/{project}/latest.json");
+    match fetch_json_direct(&hub_url, 8) {
+        Ok(v) => Ok(("duphub".to_string(), v)),
+        Err(hub_err) => match fetch_github_release_json(env_map, github_api_url) {
+            Ok(v) => Ok(("github".to_string(), v)),
+            Err(gh_err) => Err(format!("DupHub（{hub_err}）与 GitHub（{gh_err}）均连接失败")),
+        },
+    }
 }
 
 fn find_asset<'a>(release: &'a Value, pred: impl Fn(&str) -> bool) -> Option<(String, String, u64)> {
@@ -211,9 +264,10 @@ pub fn settings_update_check() -> Result<Value, String> {
 
     let env_map = parse_env_file(Path::new(ENV_FILE_PATH));
     let gh_mirror = env_pick(&env_map, &["BAIZE_GH_MIRROR"]);
+    let release_hub = effective_release_hub(&env_map);
 
-    let github_baize = match fetch_github_release_json(&env_map, BAIZE_LATEST_RELEASE_API) {
-        Ok(v) => {
+    let github_baize = match fetch_latest_release(&env_map, "baize", BAIZE_LATEST_RELEASE_API) {
+        Ok((source, v)) => {
             let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("");
             let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
             let html_url = v.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
@@ -222,6 +276,7 @@ pub fn settings_update_check() -> Result<Value, String> {
             let sha = find_asset(&v, |n| n == "baize-platform-aarch64.tar.gz.sha256");
             json!({
                 "ok": true,
+                "source": source,
                 "tag": tag,
                 "name": name,
                 "url": html_url,
@@ -244,8 +299,8 @@ pub fn settings_update_check() -> Result<Value, String> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let github_diting = match fetch_github_release_json(&env_map, DITING_LATEST_RELEASE_API) {
-        Ok(v) => {
+    let github_diting = match fetch_latest_release(&env_map, "diting", DITING_LATEST_RELEASE_API) {
+        Ok((source, v)) => {
             let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("");
             let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
             let published = v.get("published_at").and_then(|x| x.as_str()).unwrap_or("");
@@ -270,6 +325,7 @@ pub fn settings_update_check() -> Result<Value, String> {
             };
             json!({
                 "ok": true,
+                "source": source,
                 "tag": tag,
                 "name": name,
                 "published_at": published,
@@ -294,6 +350,7 @@ pub fn settings_update_check() -> Result<Value, String> {
 
     Ok(json!({
         "channel": channel,
+        "release_hub": release_hub,
         "gh_mirror": gh_mirror,
         "ota": ota_status,
         "github": github_baize,
@@ -307,9 +364,19 @@ fn download_bytes(
     timeout_secs: u64,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    let hub_base = effective_release_hub(env_map);
     let gh_mirror = env_pick(env_map, &["BAIZE_GH_MIRROR"]);
     let eff_url = apply_gh_mirror(raw_url, &gh_mirror);
-    let client = build_http_client_for(env_map, &eff_url, timeout_secs, false)?;
+    let client = if is_direct_domestic_hub(&eff_url, &hub_base) {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(timeout_secs))
+            .connect_timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| format!("初始化直连下载客户端失败：{e}"))?
+    } else {
+        build_http_client_for(env_map, &eff_url, timeout_secs, false)?
+    };
     let mut resp = client
         .get(&eff_url)
         .header("User-Agent", "baize-settings")
@@ -589,17 +656,17 @@ pub fn settings_update_platform_direct(
             (clean.clone(), format!("{clean}.sha256"), "custom".to_string())
         }
         None => {
-            let rel = fetch_github_release_json(&env_map, BAIZE_LATEST_RELEASE_API)?;
+            let (_, rel) = fetch_latest_release(&env_map, "baize", BAIZE_LATEST_RELEASE_API)?;
             let tag = rel
                 .get("tag_name")
                 .and_then(|x| x.as_str())
                 .unwrap_or("latest")
                 .to_string();
             let (_, bu, _) = find_asset(&rel, |n| n == "baize-platform-aarch64.tar.gz")
-                .ok_or_else(|| format!("GitHub Release {tag} 未包含 baize-platform-aarch64.tar.gz"))?;
+                .ok_or_else(|| format!("Release {tag} 未包含 baize-platform-aarch64.tar.gz"))?;
             let (_, su, _) = find_asset(&rel, |n| n == "baize-platform-aarch64.tar.gz.sha256")
                 .ok_or_else(|| {
-                    format!("GitHub Release {tag} 缺少 baize-platform-aarch64.tar.gz.sha256（拒绝无校验安装）")
+                    format!("Release {tag} 缺少 baize-platform-aarch64.tar.gz.sha256（拒绝无校验安装）")
                 })?;
             (bu, su, tag)
         }
@@ -736,7 +803,7 @@ pub fn settings_update_diting_direct(
             (clean.clone(), format!("{clean}.sha256"), "custom".to_string())
         }
         None => {
-            let rel = fetch_github_release_json(&env_map, DITING_LATEST_RELEASE_API)?;
+            let (_, rel) = fetch_latest_release(&env_map, "diting", DITING_LATEST_RELEASE_API)?;
             let tag = rel
                 .get("tag_name")
                 .and_then(|x| x.as_str())
@@ -755,7 +822,7 @@ pub fn settings_update_diting_direct(
                     musl_asset.ok_or_else(|| format!("diting {tag} 未包含任何 ARM64 Linux/Android 资产"))?
                 } else {
                     return Err(format!(
-                        "保护拦截：本机正运行 Turnip GPU 版 diting，但 GitHub Release {tag} 暂未上传 aarch64-linux-android-gpu 包（拒绝降级为 CPU 版）。可在下方粘贴 GPU 版 tar.gz 下载链接直接更新。"
+                        "保护拦截：本机正运行 Turnip GPU 版 diting，但 Release {tag} 暂未上传 aarch64-linux-android-gpu 包（拒绝降级为 CPU 版）。可在下方粘贴 GPU 版 tar.gz 下载链接直接更新。"
                     ));
                 }
             } else {
