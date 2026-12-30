@@ -110,6 +110,10 @@ impl RelayClient {
                     config.server.auto_approve_agents.clone(),
                     config.server.max_auto_clients,
                     config.server.request_access_rpm_per_ip,
+                )
+                .with_directory_gate(
+                    config.server.blocked_directories.clone(),
+                    config.server.recommended_directories.clone(),
                 ),
         );
 

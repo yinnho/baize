@@ -469,7 +469,7 @@ fn add_peer_from_qr_inner(
 ) -> Result<jianmu::PeerEntry, String> {
     let (uri, name, parsed_mode) = jianmu::parse_agent_peer_qr(raw)
         .ok_or_else(|| "二维码不是有效的 agent:// 白泽名片或商号码".to_string())?;
-    let mut is_merchant_qr = raw.contains("kind=merchant");
+    let mut is_merchant_qr = raw.contains("kind=merchant") || raw.contains("kind=directory");
     if !is_merchant_qr
         && probe_if_unspecified
         && !raw.contains("kind=personal")
@@ -478,7 +478,8 @@ fn add_peer_from_qr_inner(
             &parsed,
             std::time::Duration::from_secs(5),
         ))
-        && card.kind.eq_ignore_ascii_case("merchant")
+        && (card.kind.eq_ignore_ascii_case("merchant")
+            || card.kind.eq_ignore_ascii_case("directory"))
     {
         is_merchant_qr = true;
     }
@@ -595,7 +596,9 @@ pub fn add_merchant_rpc(home: &Path, raw_uri: &str, client_name: &str) -> Result
             mode: "direct".to_string(),
             note: card.tagline.clone(),
             added_ts: preserved_added,
-            kind: if card.kind == "merchant" {
+            kind: if card.kind.eq_ignore_ascii_case("directory") {
+                "directory".to_string()
+            } else if card.kind == "merchant" {
                 "merchant".to_string()
             } else {
                 "friend".to_string()

@@ -699,11 +699,14 @@ materials 体量超限统一报内层 -32002。台账 JSONL 只记
 
 为支持街边小商户一台白泽手机直接接单（零平台抽成）并兼顾类似互联网早期 Alexa / DMOZ 的高质量人工栏目策展，发现层采用**根注册局 + 多策展黄页中心**两级分权架构（单仓原生 `baize-registry`）：
 
-1. **根注册局（`baize-registry root`，唯一身份真源）**：
+1. **根注册局（`baize-registry root`，唯一身份真源 + 择优推流 + 门卫拦截）**：
    - 商户提交 `agent://` 地址、品类、坐标与配送半径；根注册局反向 TLS 拨测 `describeAgent` 核验活体商号身份，使用根 Ed25519 私钥签发不可伪造的 **`RootAttestation`**（锁定 `merchantId / agentUri / merchantPubkey / issuedAt / expiresAt / seq / revoked / rootKeyId / rootSig`）。
-   - 每次注册、更新、心跳或吊销，根注册局通过 `POST /api/v1/directory/ingest` 自动推送给所有已订阅的黄页中心，并提供 `GET /api/v1/root/feed?since_seq=N` 断点增量拉取。
-2. **多 Alexa 策展黄页中心（`baize-registry directory`，栏目审核员 + 权重）**：
-   - 社区、媒体、大学城、商圈均可独立运营黄页中心，充当栏目审核员（分类、打标签、实地探店评分、加权、隐藏低质店）。
+   - **择优推流**：每次注册/更新，根注册局优先推送给高 PageRank 权重的优质健康黄页（屏蔽低质与被拉黑黄页），并提供 `GET /api/v1/root/feed?since_seq=N` 增量拉取。
+   - **带 `directoryId` 门卫拦截 + 同类替代推荐（`GET /api/v1/root/directories/check?id=...`）**：消费端 Agent 访问某黄页前（或商号网关收到带 `referrerDirectory` 的接入请求时）携带 `directoryId` 校验——若该黄页不行（已拉黑、夹带假店、口碑跌破红线），**直接挡住不让访问，并当场返回同城同品类的优质替代黄页列表**，由白泽无缝自动切换。
+2. **多 Alexa 策展黄页中心（`baize-registry directory`，公开 `kind = "directory"` 商号形态）**：
+   - 黄页本身即公开数据服务（类似商号，支持 `agent://` 扫码接入与只读公开查询，仅审核写入需鉴权）。
+   - **自动实测探店 + 跨黄页互逛**：收到根注册局推送后自动拨测新店 `agent://`（`POST /api/v1/directory/probe`，只读探店不打扰店主）；平时定时巡检盟友黄页（`--peer-directories` / `POST /api/v1/directory/crawl`），验签后将好店纳入待审。
+   - **动态席位上限 + 末位淘汰**：新黄页初始限额 `50` 家，仅随真实活跃使用人数与 PageRank 动态扩容（`recommendedQuota`）；席位满时仅评分高于末位弱店的新商号可淘汰末位入榜，强迫黄页留优去劣；私自超配额大水漫灌的黄页在消费端会被自动施加稀释折价。
    - **硬锁**：黄页中心在 `ingest` 时强制校验 `rootSig`（无根签名一律 `403` 拒收）；审核接口（`POST /api/v1/directory/curate`）不接受自定义 `agentUri` 且不可修改 `attestation`——**审核员绝无法乱塞未在根注册局注册的商号**。
 3. **消费端白泽手机（DNS 获取好黄页 → 缓存本地 → 不好用回 DNS 换榜）**：
    - 手机内置/固定根注册局 Ed25519 公钥；冷启动或主动换榜时从根注册局 DNS（`GET /api/v1/root/directories`）拉取按 **Trust-Seeded 友链 PageRank**（`POST /api/v1/root/directories/endorse` 友链背书 + 欺诈连坐惩罚）排序的高口碑黄页列表并**缓存在本地** `/home/jianmu/directories.json`，日常查店直连本地缓存黄页（零 DNS 往返）。

@@ -81,6 +81,9 @@ pub struct Handler {
     issued_cards: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), i64>>>,
     /// 已消费的确认卡 ID / nonce 防重放账本
     consumed_cards: Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
+    /// 商户侧拉黑的坏黄页 ID（带这些 referrerDirectory 的请求直接挡住并推荐同类优质黄页）
+    blocked_directories: Vec<String>,
+    recommended_directories: Vec<String>,
 }
 
 /// Admin methods: Bound (owner device) only. Visitors holding Authorized
@@ -111,7 +114,19 @@ impl Handler {
             local_clients: std::collections::HashMap::new(),
             issued_cards: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             consumed_cards: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            blocked_directories: Vec::new(),
+            recommended_directories: Vec::new(),
         }
+    }
+
+    pub fn with_directory_gate(
+        mut self,
+        blocked_directories: Vec<String>,
+        recommended_directories: Vec<String>,
+    ) -> Self {
+        self.blocked_directories = blocked_directories;
+        self.recommended_directories = recommended_directories;
+        self
     }
 
     pub fn with_merchant_limits(
@@ -689,6 +704,9 @@ impl Handler {
             capabilities: card.capabilities,
             cards: card.cards,
             auth_mode: auth_mode.to_string(),
+            directory_id: None,
+            quota_used: None,
+            quota_max: None,
         };
         AcpResponse::success(request.id, view)
     }
@@ -768,7 +786,7 @@ impl Handler {
             client_name: String,
             #[serde(default)]
             agent: Option<String>,
-            #[serde(default)]
+            #[serde(default, alias = "directoryId")]
             referrer_directory: Option<String>,
         }
         let p: P = match request.params {
@@ -787,6 +805,30 @@ impl Handler {
             .referrer_directory
             .map(|r| r.trim().chars().take(64).collect::<String>())
             .filter(|r| !r.is_empty());
+
+        // 黄页把关：若客户端携带的 referrerDirectory 已被拉黑/不行，直接挡住不让访问并推荐同类优质黄页！
+        if let Some(ref rdir) = referrer_dir {
+            if self
+                .blocked_directories
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(rdir))
+            {
+                let recs = if self.recommended_directories.is_empty() {
+                    "请回根注册局 DNS 重新拉取高口碑黄页".to_string()
+                } else {
+                    format!(
+                        "推荐改用同类优质黄页：{}",
+                        self.recommended_directories.join(", ")
+                    )
+                };
+                tracing::warn!(referrer = %rdir, "requestAccess blocked by directory gate");
+                return AcpResponse::error(
+                    request.id,
+                    -32600,
+                    &format!("安全拦截：黄页 '{rdir}' 已被停用/拉黑，拒绝放行；{recs}"),
+                );
+            }
+        }
 
         if self.auto_approve {
             let Some(ref target_agent) = agent else {

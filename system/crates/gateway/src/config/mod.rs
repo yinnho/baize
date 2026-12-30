@@ -161,6 +161,13 @@ pub struct ServerConfig {
     /// Rolling per-source requests-per-minute limit for `requestAccess`.
     #[serde(default = "default_request_access_rpm")]
     pub request_access_rpm_per_ip: u32,
+    /// Blocked Alexa directory IDs: any `requestAccess` carrying a blocked `referrerDirectory`
+    /// is hard-rejected and deflected to `recommended_directories`.
+    #[serde(default)]
+    pub blocked_directories: Vec<String>,
+    /// Similar healthy directory IDs recommended back to clients when deflecting a blocked directory.
+    #[serde(default)]
+    pub recommended_directories: Vec<String>,
     /// Direct TLS certificate PEM path (mandatory whenever Direct mode binds non-loopback).
     #[serde(default)]
     pub tls_cert: Option<PathBuf>,
@@ -198,6 +205,8 @@ impl Default for ServerConfig {
             auto_approve_agents: Vec::new(),
             max_auto_clients: default_max_auto_clients(),
             request_access_rpm_per_ip: default_request_access_rpm(),
+            blocked_directories: Vec::new(),
+            recommended_directories: Vec::new(),
             tls_cert: None,
             tls_key: None,
             max_connections: default_max_connections(),

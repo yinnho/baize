@@ -231,6 +231,47 @@ pub struct DirectorySource {
     pub weight: f64,
     #[serde(default = "default_dir_enabled")]
     pub enabled: bool,
+    /// Dynamic listing quota recommended by Root DNS based on active usage & PageRank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_quota: Option<u64>,
+    /// Actual approved listing count reported by this directory (used for anti-dilution checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_count: Option<u64>,
+}
+
+/// Gatekeeper decision returned by Root DNS (`GET /api/v1/root/directories/check?id=...`)
+/// when an agent presents a `directoryId`: if the directory is degraded/untrusted/over-quota,
+/// access is blocked and similar high-reputation alternatives are returned immediately.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryGateDecision {
+    pub allowed: bool,
+    pub blocked: bool,
+    pub directory_id: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub recommended_quota: u64,
+    #[serde(default)]
+    pub alternatives: Vec<DirectorySource>,
+}
+
+/// Dynamic scarcity quota formula: new directories start with a tight cap (`50`) so they MUST
+/// curate quality stores and evict weak ones; cap grows only as verified active usage & PageRank rise.
+pub fn compute_recommended_quota(active_users: u64, pagerank_weight: f64) -> u64 {
+    const BASE_CAP: u64 = 50;
+    const MAX_CAP: u64 = 5_000;
+    let bonus = (12.0 * (active_users as f64).sqrt() * pagerank_weight.clamp(0.1, 5.0)).floor() as u64;
+    (BASE_CAP.saturating_add(bonus)).clamp(BASE_CAP, MAX_CAP)
+}
+
+/// Anti-dilution multiplier: if a directory bypasses its scarcity quota and floods low-quality
+/// listings beyond `recommended_quota`, clients automatically dilute its effective trust weight.
+pub fn compute_dilution_multiplier(approved_count: u64, recommended_quota: u64) -> f64 {
+    if recommended_quota == 0 || approved_count <= recommended_quota {
+        return 1.0;
+    }
+    ((recommended_quota as f64) / (approved_count as f64)).clamp(0.15, 1.0)
 }
 
 fn default_dir_weight() -> f64 {
@@ -469,7 +510,11 @@ pub fn merge_and_verify_listings_with_prefs(
     let mut by_id: HashMap<String, Acc> = HashMap::new();
 
     for (src, listings) in batches {
-        let dir_weight = src.weight.clamp(0.05, 10.0);
+        let dilution = match (src.approved_count, src.recommended_quota) {
+            (Some(cnt), Some(q)) => compute_dilution_multiplier(cnt, q),
+            _ => 1.0,
+        };
+        let dir_weight = (src.weight * dilution).clamp(0.05, 10.0);
         for item in listings {
             // Cryptographic gate FIRST: unverified/forged entries are NEVER trusted
             if verify_attestation(root_pub_hex, &item.attestation, now_unix).is_err() {
@@ -713,6 +758,8 @@ mod tests {
             url: "https://foodie.example/api".into(),
             weight: 1.5,
             enabled: true,
+            recommended_quota: Some(150),
+            approved_count: Some(80),
         };
         let dir_campus = DirectorySource {
             id: "campus-alexa".into(),
@@ -720,6 +767,8 @@ mod tests {
             url: "https://campus.example/api".into(),
             weight: 0.8,
             enabled: true,
+            recommended_quota: Some(60),
+            approved_count: Some(40),
         };
 
         let make_listing = |att: RootAttestation, did: &str, dname: &str, score: f64, verified: bool| CuratedListing {
@@ -783,7 +832,7 @@ mod tests {
         good_l.repeat_rate = Some(0.75);
         good_l.verified_orders = 120;
         sybil_batches.push((
-            DirectorySource { id: "auth-dir".into(), name: "权威老饕榜".into(), url: "https://a.ex".into(), weight: 2.0, enabled: true },
+            DirectorySource { id: "auth-dir".into(), name: "权威老饕榜".into(), url: "https://a.ex".into(), weight: 2.0, enabled: true, recommended_quota: Some(200), approved_count: Some(120) },
             vec![good_l],
         ));
         for k in 0..8 {
@@ -792,7 +841,7 @@ mod tests {
             sl.repeat_rate = Some(0.05);
             sl.verified_orders = 10;
             sybil_batches.push((
-                DirectorySource { id: sid, name: "刷榜野黄页".into(), url: "https://s.ex".into(), weight: 0.1, enabled: true },
+                DirectorySource { id: sid, name: "刷榜野黄页".into(), url: "https://s.ex".into(), weight: 0.1, enabled: true, recommended_quota: Some(50), approved_count: Some(500) },
                 vec![sl],
             ));
         }
@@ -835,5 +884,13 @@ mod tests {
         ]);
         assert!(pr["honest-ally"] > pr["colluder"], "ally backed by honest authority must beat colluder endorsing rogue dir: {pr:?}");
         assert!(pr["rogue-dir"] <= 0.05, "rogue directory must sink near zero: {pr:?}");
+
+        // 8. Scarcity quota elasticity + anti-dilution check
+        let q_new = compute_recommended_quota(0, 1.0);
+        let q_growing = compute_recommended_quota(400, 1.8);
+        assert_eq!(q_new, 50);
+        assert!(q_growing > 400, "popular high-PageRank directory earns larger quota: {q_growing}");
+        assert_eq!(compute_dilution_multiplier(50, 50), 1.0);
+        assert!(compute_dilution_multiplier(500, 50) <= 0.15, "10x over-quota flood must be severely diluted");
     }
 }

@@ -251,6 +251,7 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
                     "lng": { "type": "number", "description": "Optional user longitude" },
                     "max_km": { "type": "number", "description": "Optional max distance in km (e.g. 3.0)" },
                     "only_online": { "type": "boolean", "description": "If true, return only currently open/online merchants (default true)" },
+                    "directory_id": { "type": "string", "description": "Optional specific directoryId to query; if blocked/degraded at Root DNS, access is hard-blocked and seamlessly swapped to recommended similar healthy directories" },
                     "refresh_directories": { "type": "boolean", "description": "If true, re-query Root DNS to refresh locally cached Alexa directories (used when current directories are stale or unhelpful)" }
                 }
             }),
@@ -1314,6 +1315,12 @@ fn execute_merchant_clerk_tool(ws: &Workspace, name: &str, args: &Value) -> Resu
             })
         }
         "shop_create_order_draft" => {
+            if std::env::var("BAIZE_PROBE").as_deref() == Ok("1") {
+                return Ok(ToolOutput {
+                    content: "探店只读探测模式：不写入真实订单草稿，仅回复菜单报价与配送范围。".into(),
+                    ui_reload: false,
+                });
+            }
             let items = args
                 .get("items_summary")
                 .and_then(|v| v.as_str())
@@ -1407,6 +1414,12 @@ fn execute_merchant_clerk_tool(ws: &Workspace, name: &str, args: &Value) -> Resu
             })
         }
         "shop_notify_owner" => {
+            if std::env::var("BAIZE_PROBE").as_deref() == Ok("1") {
+                return Ok(ToolOutput {
+                    content: "探店只读探测模式：不打扰店主休息。".into(),
+                    ui_reload: false,
+                });
+            }
             let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("新订单提醒").trim();
             let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("").trim();
             let now = chrono::Utc::now().timestamp();
@@ -1461,6 +1474,8 @@ struct CachedDirectoryEntry {
     pub enabled: bool,
     #[serde(default)]
     pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_quota: Option<u64>,
 }
 
 fn default_one() -> f64 { 1.0 }
@@ -1529,6 +1544,7 @@ async fn refresh_directories_from_dns(
                 .or_else(|| d.get("reputationScore"))
                 .and_then(|x| x.as_f64())
                 .unwrap_or(1.0);
+            let rec_quota = d.get("recommendedQuota").and_then(|x| x.as_u64());
             if id.is_empty() || purl.is_empty() {
                 continue;
             }
@@ -1540,6 +1556,7 @@ async fn refresh_directories_from_dns(
                     existing.weight = rep.clamp(0.1, 5.0);
                     existing.enabled = true;
                     existing.consecutive_failures = 0;
+                    existing.recommended_quota = rec_quota;
                 }
             } else {
                 cfg.directories.push(CachedDirectoryEntry {
@@ -1549,6 +1566,7 @@ async fn refresh_directories_from_dns(
                     weight: rep.clamp(0.1, 5.0),
                     enabled: true,
                     consecutive_failures: 0,
+                    recommended_quota: rec_quota,
                 });
                 added += 1;
             }
@@ -1592,11 +1610,94 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
     let lng = args.get("lng").and_then(|v| v.as_f64());
     let max_km = args.get("max_km").and_then(|v| v.as_f64());
     let only_online = args.get("only_online").and_then(|v| v.as_bool()).unwrap_or(true);
+    let requested_dir_id = args
+        .get("directory_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let want_refresh = args.get("refresh_directories").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .build()?;
+
+    let mut blocked_swaps: Vec<Value> = Vec::new();
+
+    // PRE-ACCESS DIRECTORY GATEKEEPER:
+    // Whenever rootUrl is configured, verify each target directoryId BEFORE sending traffic.
+    // If a directory is blocked/degraded/untrusted, refuse to visit it and swap in the similar
+    // healthy alternatives recommended by Root DNS!
+    if let Some(ref rurl) = cfg.root_url.clone() {
+        let base = rurl.trim_end_matches('/');
+        let check_ids: Vec<String> = if let Some(req_id) = requested_dir_id {
+            vec![req_id.to_string()]
+        } else {
+            cfg.directories
+                .iter()
+                .filter(|d| d.enabled)
+                .map(|d| d.id.clone())
+                .collect()
+        };
+        let mut newly_recommended: Vec<baize_acp::DirectorySource> = Vec::new();
+        for did in check_ids {
+            let mut q = format!("id={}", urlencoding::encode(&did));
+            if !city.is_empty() {
+                q.push_str(&format!("&city={}", urlencoding::encode(city)));
+            }
+            if !category.is_empty() {
+                q.push_str(&format!("&category={}", urlencoding::encode(category)));
+            }
+            let check_url = format!("{base}/api/v1/root/directories/check?{q}");
+            if let Ok(resp) = client.get(&check_url).send().await
+                && resp.status().is_success()
+                && let Ok(dec) = resp.json::<baize_acp::DirectoryGateDecision>().await
+            {
+                if dec.blocked || !dec.allowed {
+                    // Hard-block bad directory locally so ZERO traffic reaches it!
+                    if let Some(d) = cfg.directories.iter_mut().find(|x| x.id == did) {
+                        d.enabled = false;
+                        d.weight = 0.0;
+                    }
+                    let alt_names: Vec<String> =
+                        dec.alternatives.iter().map(|a| a.id.clone()).collect();
+                    blocked_swaps.push(json!({
+                        "blockedDirectory": did,
+                        "reason": dec.reason,
+                        "recommendedAlternatives": alt_names,
+                    }));
+                    newly_recommended.extend(dec.alternatives);
+                } else if dec.recommended_quota > 0
+                    && let Some(d) = cfg.directories.iter_mut().find(|x| x.id == did)
+                {
+                    d.recommended_quota = Some(dec.recommended_quota);
+                }
+            }
+        }
+        // Cache similar recommended alternatives locally for seamless fallback
+        for alt in newly_recommended {
+            if let Some(existing) = cfg.directories.iter_mut().find(|x| x.id == alt.id) {
+                if existing.weight > 0.0 {
+                    existing.enabled = true;
+                    existing.url = alt.url;
+                    existing.weight = alt.weight.clamp(0.1, 5.0);
+                    existing.recommended_quota = alt.recommended_quota;
+                }
+            } else {
+                cfg.directories.push(CachedDirectoryEntry {
+                    id: alt.id,
+                    name: alt.name,
+                    url: alt.url,
+                    weight: alt.weight.clamp(0.1, 5.0),
+                    enabled: true,
+                    consecutive_failures: 0,
+                    recommended_quota: alt.recommended_quota,
+                });
+            }
+        }
+        if !blocked_swaps.is_empty() {
+            save_directories_config(&cfg_path, &cfg);
+        }
+    }
 
     let mut refreshed_from_dns = false;
     let has_active = cfg.directories.iter().any(|d| d.enabled && !d.url.trim().is_empty());
@@ -1637,7 +1738,16 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
             .directories
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.enabled && !d.url.trim().is_empty())
+            .filter(|(_, d)| {
+                d.enabled
+                    && !d.url.trim().is_empty()
+                    && match requested_dir_id {
+                        // If caller explicitly targeted a directoryId and it wasn't blocked, use it;
+                        // if it WAS blocked & swapped to alternatives, query the enabled alternatives!
+                        Some(req_id) if blocked_swaps.is_empty() => d.id == req_id,
+                        _ => true,
+                    }
+            })
             .map(|(i, _)| i)
             .collect();
         if active_indices.is_empty() {
@@ -1686,6 +1796,10 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
                         } else {
                             cfg.directories[idx].consecutive_failures = 0;
                         }
+                        let approved_cnt = v
+                            .get("quotaUsed")
+                            .or_else(|| v.get("totalApproved"))
+                            .and_then(|x| x.as_u64());
                         batches.push((
                             baize_acp::DirectorySource {
                                 id: entry.id,
@@ -1693,6 +1807,8 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
                                 url: entry.url,
                                 weight: entry.weight,
                                 enabled: entry.enabled,
+                                recommended_quota: entry.recommended_quota,
+                                approved_count: approved_cnt,
                             },
                             list,
                         ));
@@ -1767,6 +1883,7 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
         "rejectedUntrusted": merged.rejected_untrusted,
         "filteredOut": merged.filtered_out,
         "refreshedFromDns": refreshed_from_dns,
+        "blockedDirectoriesSwapped": blocked_swaps,
         "bannedUntrustedDirectories": banned_dirs,
         "directoryErrors": errors,
     });

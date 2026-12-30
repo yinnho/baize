@@ -222,6 +222,14 @@ impl AgentUrl {
             .unwrap_or(false)
     }
 
+    /// True if `?kind=directory` was embedded in the QR / URL (public curated Alexa directory).
+    pub fn is_directory_hint(&self) -> bool {
+        self.query
+            .get("kind")
+            .map(|k| k.eq_ignore_ascii_case("directory"))
+            .unwrap_or(false)
+    }
+
     /// Optional display name hint from `?name=` / `?title=` / `?nick=`.
     pub fn name_hint(&self) -> Option<&str> {
         self.query

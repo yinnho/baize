@@ -49,11 +49,27 @@ pub struct DirectorySubscriber {
     pub good_feedback: u64,
     #[serde(default)]
     pub bad_feedback: u64,
+    /// Estimated verified active consumer devices retaining this directory (grows quota cap).
+    #[serde(default)]
+    pub active_users: u64,
+    /// Dynamic scarcity listing cap computed from `active_users` & `pagerank_weight` (starts at 50).
+    #[serde(default = "default_quota")]
+    pub recommended_quota: u64,
+    /// Hard gatekeeper flag: if true, Root DNS blocks clients from visiting this directory and
+    /// redirects them to similar healthy alternatives.
+    #[serde(default)]
+    pub blocked: bool,
+    #[serde(default)]
+    pub block_reason: String,
     pub subscribed_at: i64,
 }
 
 fn default_rep_score() -> f64 {
     1.0
+}
+
+fn default_quota() -> u64 {
+    50
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,7 +311,18 @@ impl RootService {
                 last_heartbeat: now,
             },
         );
-        let push_targets: Vec<DirectorySubscriber> = st.subscribers.values().cloned().collect();
+        // Quality-gated push: prioritize healthy, non-blocked directories sorted by PageRank!
+        let mut push_targets: Vec<DirectorySubscriber> = st
+            .subscribers
+            .values()
+            .filter(|d| !d.blocked && d.untrusted_incidents == 0 && d.pagerank_weight >= 0.35)
+            .cloned()
+            .collect();
+        push_targets.sort_by(|a, b| {
+            b.pagerank_weight
+                .partial_cmp(&a.pagerank_weight)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
 
         Ok(RegisterMerchantOutcome {
@@ -370,13 +397,17 @@ impl RootService {
                 .to_string();
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // Preserve earned reputation, friend-links, and PageRank if re-subscribing
+        // Preserve earned reputation, friend-links, active usage, and PageRank if re-subscribing
         if let Some(prev) = st.subscribers.get(&sub.directory_id) {
             sub.reputation_score = prev.reputation_score;
             sub.pagerank_weight = prev.pagerank_weight;
             sub.untrusted_incidents = prev.untrusted_incidents;
             sub.good_feedback = prev.good_feedback;
             sub.bad_feedback = prev.bad_feedback;
+            sub.active_users = prev.active_users;
+            sub.recommended_quota = prev.recommended_quota;
+            sub.blocked = prev.blocked;
+            sub.block_reason = prev.block_reason.clone();
             if sub.endorsed_directories.is_empty() {
                 sub.endorsed_directories = prev.endorsed_directories.clone();
             }
@@ -386,6 +417,132 @@ impl RootService {
         let saved = st.subscribers.get(&sub.directory_id).cloned().unwrap_or(sub);
         save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
         Ok(saved)
+    }
+
+    /// Gatekeeper check (`GET /api/v1/root/directories/check?id=...`):
+    /// Agents present the target `directoryId` before accessing it. If the directory is blocked,
+    /// untrusted, or degraded, Root DNS hard-blocks access and returns top similar healthy alternatives.
+    pub fn check_directory(
+        &self,
+        directory_id: &str,
+        city: Option<&str>,
+        category: Option<&str>,
+    ) -> baize_acp::DirectoryGateDecision {
+        let did = directory_id.trim();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let target = st.subscribers.get(did);
+        let effective_city = city
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| target.map(|t| t.city.as_str()).filter(|s| !s.is_empty()));
+        let effective_cat = category
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| target.and_then(|t| t.categories.first().map(String::as_str)));
+
+        let (allowed, reason, quota) = match target {
+            None => (
+                false,
+                format!("黄页 '{did}' 未在根注册局登记或已下线"),
+                0,
+            ),
+            Some(d) if d.blocked => (
+                false,
+                if d.block_reason.is_empty() {
+                    format!("黄页 '{}' 已被根注册局拦截停用", d.name)
+                } else {
+                    d.block_reason.clone()
+                },
+                0,
+            ),
+            Some(d) if d.untrusted_incidents > 0 => (
+                false,
+                format!("黄页 '{}' 曾夹带未验签假商号，已被拦截", d.name),
+                0,
+            ),
+            Some(d) if d.reputation_score < 0.40 || d.pagerank_weight < 0.25 => (
+                false,
+                format!(
+                    "黄页 '{}' 近期口碑/可用性跌破红线（score={:.2}, pr={:.2}），已自动切换推荐",
+                    d.name, d.reputation_score, d.pagerank_weight
+                ),
+                0,
+            ),
+            Some(d) => (true, "ok".to_string(), d.recommended_quota),
+        };
+
+        if allowed {
+            return baize_acp::DirectoryGateDecision {
+                allowed: true,
+                blocked: false,
+                directory_id: did.to_string(),
+                reason,
+                recommended_quota: quota,
+                alternatives: Vec::new(),
+            };
+        }
+
+        // Build similar healthy alternatives (prefer same city & overlapping category)
+        let city_low = effective_city.map(|s| s.to_ascii_lowercase());
+        let cat_low = effective_cat.map(|s| s.to_ascii_lowercase());
+        let mut alts: Vec<&DirectorySubscriber> = st
+            .subscribers
+            .values()
+            .filter(|d| {
+                d.directory_id != did
+                    && !d.blocked
+                    && d.untrusted_incidents == 0
+                    && d.reputation_score >= 0.40
+                    && !d.public_url.trim().is_empty()
+            })
+            .collect();
+        alts.sort_by(|a, b| {
+            let match_score = |d: &&DirectorySubscriber| -> i32 {
+                let mut m = 0;
+                if let Some(ref c) = city_low
+                    && !d.city.is_empty()
+                    && d.city.to_ascii_lowercase().contains(c)
+                {
+                    m += 2;
+                }
+                if let Some(ref cat) = cat_low
+                    && d.categories.iter().any(|x| x.to_ascii_lowercase().starts_with(cat))
+                {
+                    m += 2;
+                }
+                m
+            };
+            match_score(b)
+                .cmp(&match_score(a))
+                .then_with(|| {
+                    b.pagerank_weight
+                        .partial_cmp(&a.pagerank_weight)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        let alternatives = alts
+            .into_iter()
+            .take(3)
+            .map(|d| baize_acp::DirectorySource {
+                id: d.directory_id.clone(),
+                name: d.name.clone(),
+                url: d.public_url.clone(),
+                weight: d.pagerank_weight.clamp(0.1, 5.0),
+                enabled: true,
+                recommended_quota: Some(d.recommended_quota),
+                approved_count: None,
+            })
+            .collect();
+
+        baize_acp::DirectoryGateDecision {
+            allowed: false,
+            blocked: true,
+            directory_id: did.to_string(),
+            reason,
+            recommended_quota: 0,
+            alternatives,
+        }
     }
 
     /// Update a directory's friend-link endorsements (`endorsed_directories`) and recompute
@@ -433,7 +590,7 @@ impl RootService {
         let mut dirs: Vec<DirectorySubscriber> = st
             .subscribers
             .values()
-            .filter(|d| d.reputation_score > 0.1 && !d.public_url.trim().is_empty())
+            .filter(|d| !d.blocked && d.untrusted_incidents == 0 && d.reputation_score >= 0.40 && !d.public_url.trim().is_empty())
             .filter(|d| {
                 if let Some(ref c) = city_low
                     && !d.city.trim().is_empty()
@@ -485,10 +642,12 @@ impl RootService {
             match outcome.trim().to_ascii_lowercase().as_str() {
                 "repeat_order" => {
                     sub.good_feedback += 1;
+                    sub.active_users = sub.active_users.saturating_add(1);
                     sub.reputation_score = (sub.reputation_score + 0.12).min(5.0);
                 }
                 "good" => {
                     sub.good_feedback += 1;
+                    sub.active_users = sub.active_users.saturating_add(1);
                     sub.reputation_score = (sub.reputation_score + 0.05).min(5.0);
                 }
                 "silent_drop" => {
@@ -498,11 +657,17 @@ impl RootService {
                 "bad" => {
                     sub.bad_feedback += 1;
                     sub.reputation_score = (sub.reputation_score - 0.15).max(0.0);
+                    if sub.reputation_score < 0.35 {
+                        sub.blocked = true;
+                        sub.block_reason = "连续可用性/口碑评分跌破红线，自动停用".to_string();
+                    }
                 }
                 "untrusted" => {
                     sub.bad_feedback += 1;
                     sub.untrusted_incidents += 1;
                     sub.reputation_score = (sub.reputation_score - 0.50).max(0.0);
+                    sub.blocked = true;
+                    sub.block_reason = "夹带未验签/篡改商号，已自动拉黑拦截".to_string();
                 }
                 other => bail!("invalid outcome '{other}': expected repeat_order | good | silent_drop | bad | untrusted"),
             }
@@ -533,6 +698,7 @@ fn recompute_subscribers_pagerank(st: &mut RootStateFile) {
     for (id, sub) in st.subscribers.iter_mut() {
         if let Some(&w) = pr.get(id) {
             sub.pagerank_weight = w;
+            sub.recommended_quota = baize_acp::compute_recommended_quota(sub.active_users, w);
         }
     }
 }

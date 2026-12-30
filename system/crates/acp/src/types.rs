@@ -168,6 +168,15 @@ pub struct AgentCardView {
     pub cards: Vec<String>,
     /// `"auto_approve"` | `"consent"` | `"private"`
     pub auth_mode: String,
+    /// Optional public directory identifier when `kind == "directory"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_id: Option<String>,
+    /// Optional current approved listing count when `kind == "directory"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_used: Option<u64>,
+    /// Optional active listing capacity cap when `kind == "directory"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_max: Option<u64>,
 }
 
 /// Structured interactive business card emitted by merchant agents (`method: "card"`).

@@ -49,12 +49,25 @@ pub struct DirectorySearchParams {
     pub only_online: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeReport {
+    pub merchant_id: String,
+    pub status: String, // "passed" | "failed"
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub summary: String,
+    pub checked_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct DirectoryStateFile {
     last_synced_seq: u64,
     listings: HashMap<String, CuratedListing>,
     revoked_ids: HashMap<String, u64>,
+    #[serde(default)]
+    probe_reports: HashMap<String, ProbeReport>,
 }
 
 pub struct DirectoryService {
@@ -64,6 +77,7 @@ pub struct DirectoryService {
     root_pubkey: String,
     curator_token: String,
     auto_approve: bool,
+    max_listings: std::sync::atomic::AtomicUsize,
     online_ttl_secs: i64,
     state: std::sync::Mutex<DirectoryStateFile>,
 }
@@ -137,9 +151,19 @@ impl DirectoryService {
             root_pubkey,
             curator_token,
             auto_approve,
+            max_listings: std::sync::atomic::AtomicUsize::new(50),
             online_ttl_secs: 180,
             state: std::sync::Mutex::new(state),
         })
+    }
+
+    pub fn set_max_listings(&self, cap: usize) {
+        self.max_listings
+            .store(cap.clamp(1, 5000), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn max_listings(&self) -> usize {
+        self.max_listings.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn info(&self) -> serde_json::Value {
@@ -154,14 +178,18 @@ impl DirectoryService {
             .values()
             .filter(|l| l.curation_status == "pending")
             .count();
+        let qmax = self.max_listings();
         serde_json::json!({
             "ok": true,
+            "kind": "directory",
             "directoryId": self.directory_id,
             "directoryName": self.directory_name,
             "rootPubkey": self.root_pubkey,
             "lastSyncedSeq": st.last_synced_seq,
             "totalApproved": approved,
             "totalPending": pending,
+            "quotaUsed": approved,
+            "quotaMax": qmax,
         })
     }
 
@@ -260,24 +288,99 @@ impl DirectoryService {
         out
     }
 
-    /// Curator editorial review: can ONLY approve/reject/categorize/score an ALREADY root-attested
-    /// merchant; CANNOT fabricate unregistered merchants or modify `attestation.agent_uri`.
+    /// Curator editorial review with **scarcity quota enforcement & weakest-performer eviction**:
+    /// - Can ONLY approve/reject/categorize/score an ALREADY root-attested merchant.
+    /// - When approving into a full directory (`approved >= quotaMax`), automatically evicts the
+    ///   weakest approved merchant ONLY if the incoming merchant scores strictly higher; otherwise
+    ///   rejects approval so directories keep the best stores and drop weak ones.
     pub fn curate(&self, req: CurateRequest) -> Result<CuratedListing> {
         let status = req.status.trim().to_ascii_lowercase();
         if !matches!(status.as_str(), "approved" | "rejected" | "hidden" | "pending") {
             bail!("invalid status: must be approved | rejected | hidden | pending");
         }
         let now = Utc::now().timestamp();
+        let target_id = req.merchant_id.trim().to_string();
+        let cap = self.max_listings();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let listing = st
+        if !st.listings.contains_key(&target_id) {
+            bail!(
+                "商号 {} 未在根注册局收录，栏目审核员不可凭空新增未注册商号",
+                target_id
+            );
+        }
+
+        // Enforce scarcity quota when newly approving a merchant
+        let already_approved = st
             .listings
-            .get_mut(req.merchant_id.trim())
-            .ok_or_else(|| {
-                anyhow!(
-                    "商号 {} 未在根注册局收录，栏目审核员不可凭空新增未注册商号",
-                    req.merchant_id
-                )
-            })?;
+            .get(&target_id)
+            .map(|l| l.curation_status == "approved")
+            .unwrap_or(false);
+        if status == "approved" && !already_approved {
+            let approved_count = st
+                .listings
+                .values()
+                .filter(|l| l.curation_status == "approved")
+                .count();
+            if approved_count >= cap {
+                let incoming_score = req
+                    .curator_score
+                    .unwrap_or_else(|| {
+                        st.listings
+                            .get(&target_id)
+                            .map(|l| l.curator_score)
+                            .unwrap_or(0.0)
+                    })
+                    .clamp(0.0, 5.0);
+                // Find weakest currently approved store (offline first, then lowest score)
+                let weakest_id = st
+                    .listings
+                    .iter()
+                    .filter(|(id, l)| *id != &target_id && l.curation_status == "approved")
+                    .min_by(|(_, a), (_, b)| {
+                        let a_on = (now - a.last_heartbeat) <= self.online_ttl_secs;
+                        let b_on = (now - b.last_heartbeat) <= self.online_ttl_secs;
+                        a_on.cmp(&b_on)
+                            .then_with(|| a.verified_badge.cmp(&b.verified_badge))
+                            .then_with(|| {
+                                a.curator_score
+                                    .partial_cmp(&b.curator_score)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .then_with(|| a.last_heartbeat.cmp(&b.last_heartbeat))
+                    })
+                    .map(|(id, l)| (id.clone(), l.curator_score));
+
+                if let Some((wid, wscore)) = weakest_id {
+                    if incoming_score > wscore {
+                        if let Some(weak) = st.listings.get_mut(&wid) {
+                            weak.curation_status = "evicted".to_string();
+                            weak.curated_at = now;
+                        }
+                        tracing::info!(
+                            "Directory '{}' quota full ({}/{}): evicted '{}' ({:.2}) in favor of '{}' ({:.2})",
+                            self.directory_id,
+                            approved_count,
+                            cap,
+                            wid,
+                            wscore,
+                            target_id,
+                            incoming_score
+                        );
+                    } else {
+                        bail!(
+                            "黄页席位已满（{}/{}），新商号评分（{:.2}）未超过当前末位商号 '{}'（{:.2}），拒绝收录（请淘汰弱店或提升活跃度扩容）",
+                            approved_count,
+                            cap,
+                            incoming_score,
+                            wid,
+                            wscore
+                        );
+                    }
+                }
+            }
+        }
+
+        let listing = st.listings.get_mut(&target_id).unwrap();
 
         listing.curation_status = status;
         if let Some(cat) = req.curated_category {
@@ -307,6 +410,77 @@ impl DirectoryService {
         let cloned = listing.clone();
         save_json_atomic(&self.data_dir.join("directory_state.json"), &*st)?;
         Ok(cloned)
+    }
+
+    /// Automated live mystery-shopper probe: connects over mandatory TLS `agent://` to run
+    /// read-only `describeAgent`, recording latency & quality before curator admission.
+    pub async fn probe_merchant(&self, merchant_id: &str) -> Result<ProbeReport> {
+        let uri = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.listings
+                .get(merchant_id.trim())
+                .map(|l| l.attestation.agent_uri.clone())
+                .ok_or_else(|| anyhow!("商号未在本黄页待审/名册中: {merchant_id}"))?
+        };
+        let parsed = baize_acp::AgentUrl::parse(&uri)?;
+        let started = std::time::Instant::now();
+        let now = Utc::now().timestamp();
+        let report = match baize_acp::describe_agent(&parsed, std::time::Duration::from_secs(8)).await {
+            Ok(card) => {
+                let ms = started.elapsed().as_millis() as u64;
+                let ok = card.kind.eq_ignore_ascii_case("merchant") && !card.title.trim().is_empty();
+                ProbeReport {
+                    merchant_id: merchant_id.trim().to_string(),
+                    status: if ok { "passed".into() } else { "failed".into() },
+                    latency_ms: ms,
+                    summary: format!(
+                        "kind={} title='{}' auth={} ({}ms)",
+                        card.kind, card.title, card.auth_mode, ms
+                    ),
+                    checked_at: now,
+                }
+            }
+            Err(e) => ProbeReport {
+                merchant_id: merchant_id.trim().to_string(),
+                status: "failed".into(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                summary: format!("probe error: {e}"),
+                checked_at: now,
+            },
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.probe_reports
+            .insert(report.merchant_id.clone(), report.clone());
+        let _ = save_json_atomic(&self.data_dir.join("directory_state.json"), &*st);
+        Ok(report)
+    }
+
+    /// Crawl a peer Alexa directory's public search endpoint, verifying every embedded
+    /// `RootAttestation` locally before admitting discovered stores into our `pending` queue.
+    pub async fn crawl_peer_directory(&self, peer_base_url: &str) -> Result<usize> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()?;
+        let url = format!(
+            "{}/api/v1/directory/search",
+            peer_base_url.trim_end_matches('/')
+        );
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            bail!("peer directory HTTP {}", resp.status());
+        }
+        let v: serde_json::Value = resp.json().await?;
+        let mut ingested = 0usize;
+        if let Some(arr) = v.get("listings").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Ok(listing) = serde_json::from_value::<CuratedListing>(item.clone())
+                    && self.ingest(listing.attestation).is_ok()
+                {
+                    ingested += 1;
+                }
+            }
+        }
+        Ok(ingested)
     }
 
     pub fn record_heartbeat(&self, merchant_id: &str, ts: i64) -> bool {
@@ -519,5 +693,82 @@ mod tests {
         let (rev_att, _) = root.revoke("m_hmj01", &mtok).unwrap();
         assert_eq!(dir.ingest(rev_att).unwrap(), "revoked");
         assert!(dir.search(&DirectorySearchParams::default()).is_empty());
+
+        // 8. Scarcity quota + weakest-performer eviction test (cap = 1)
+        dir.set_max_listings(1);
+        let r_a = root
+            .register(RegisterMerchantRequest {
+                merchant_id: Some("m_a".into()),
+                merchant_token: None,
+                agent_uri: "agent://a.relay.aginx.net/shop".into(),
+                merchant_pubkey: None,
+                title: "普通店A".into(),
+                tagline: "".into(),
+                category: "food".into(),
+                city: "广州".into(),
+                lat: None,
+                lng: None,
+                delivery_radius_km: None,
+                app_manifest_url: None,
+                ttl_secs: Some(86_400),
+            })
+            .await
+            .unwrap();
+        let r_b = root
+            .register(RegisterMerchantRequest {
+                merchant_id: Some("m_b".into()),
+                merchant_token: None,
+                agent_uri: "agent://b.relay.aginx.net/shop".into(),
+                merchant_pubkey: None,
+                title: "王牌店B".into(),
+                tagline: "".into(),
+                category: "food".into(),
+                city: "广州".into(),
+                lat: None,
+                lng: None,
+                delivery_radius_km: None,
+                app_manifest_url: None,
+                ttl_secs: Some(86_400),
+            })
+            .await
+            .unwrap();
+        dir.ingest(r_a.attestation).unwrap();
+        dir.ingest(r_b.attestation).unwrap();
+        dir.curate(CurateRequest {
+            merchant_id: "m_a".into(),
+            status: "approved".into(),
+            curated_category: None,
+            tags: None,
+            curator_score: Some(3.8),
+            curator_note: None,
+            verified_badge: None,
+        })
+        .unwrap();
+        // Lower score cannot evict m_a (3.8)
+        assert!(dir
+            .curate(CurateRequest {
+                merchant_id: "m_b".into(),
+                status: "approved".into(),
+                curated_category: None,
+                tags: None,
+                curator_score: Some(3.5),
+                curator_note: None,
+                verified_badge: None,
+            })
+            .is_err());
+        // Higher score (4.9) automatically evicts weaker m_a and takes the single scarce slot!
+        dir.curate(CurateRequest {
+            merchant_id: "m_b".into(),
+            status: "approved".into(),
+            curated_category: None,
+            tags: None,
+            curator_score: Some(4.9),
+            curator_note: None,
+            verified_badge: Some(true),
+        })
+        .unwrap();
+        let final_hits = dir.search(&DirectorySearchParams::default());
+        assert_eq!(final_hits.len(), 1);
+        assert_eq!(final_hits[0].attestation.merchant_id, "m_b");
     }
 }

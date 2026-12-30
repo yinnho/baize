@@ -1549,6 +1549,9 @@ fn main() {
                         std::thread::spawn(move || {
                             let toast =
                                 match jianmu_host::add_peer_from_qr_live(&home_clone, &agent_qr) {
+                                Ok(peer) if peer.kind == "directory" => {
+                                    format!("已扫码接入公开黄页「{}」", peer.name)
+                                }
                                 Ok(peer) if peer.kind == "merchant" => {
                                     if !peer.app_manifest_url.is_empty() {
                                         format!("已扫码接入商号「{}」（可固定桌面应用）", peer.name)

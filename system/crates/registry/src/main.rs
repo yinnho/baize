@@ -59,9 +59,15 @@ enum Cmd {
         /// 栏目审核员管理令牌（通过 X-Curator-Token 请求头校验）
         #[arg(long)]
         curator_token: String,
-        /// 可选：根注册局地址（定时增量同步 /api/v1/root/feed 兜底断网漏推）
+        /// 可选：根注册局地址（定时增量同步 /api/v1/root/feed 与动态席位配额）
         #[arg(long)]
         root_url: Option<String>,
+        /// 可选：平时主动巡检的盟友黄页地址列表（逗号分隔），发现好店后验签入待审队列
+        #[arg(long, value_delimiter = ',')]
+        peer_directories: Vec<String>,
+        /// 初始最大收录席位（默认 50，用的人越多随根 DNS recommendedQuota 弹性扩容）
+        #[arg(long, default_value_t = 50)]
+        max_listings: usize,
         /// 是否自动通过收录（仅用于全量总榜，专业策展黄页默认 false 须审核员审批）
         #[arg(long)]
         auto_approve: bool,
@@ -194,6 +200,10 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
                 untrusted_incidents: 0,
                 good_feedback: 0,
                 bad_feedback: 0,
+                active_users: 0,
+                recommended_quota: 50,
+                blocked: false,
+                block_reason: String::new(),
                 subscribed_at: chrono::Utc::now().timestamp(),
             };
             match svc.subscribe_directory(sub) {
@@ -210,6 +220,16 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
                 Ok(saved) => HttpResponse::ok(serde_json::json!({ "ok": true, "subscriber": saved })),
                 Err(e) => HttpResponse::err(404, &e.to_string()),
             }
+        }
+        ("GET", "/api/v1/root/directories/check") => {
+            let id = req.query.get("id").map(String::as_str).unwrap_or("");
+            if id.trim().is_empty() {
+                return HttpResponse::err(400, "query param 'id' (directoryId) is required");
+            }
+            let city = req.query.get("city").map(String::as_str);
+            let category = req.query.get("category").map(String::as_str);
+            let decision = svc.check_directory(id, city, category);
+            HttpResponse::ok(serde_json::to_value(decision).unwrap_or_default())
         }
         ("GET", "/api/v1/root/directories") => {
             let city = req.query.get("city").map(String::as_str);
@@ -300,6 +320,38 @@ async fn handle_dir_req(svc: Arc<DirectoryService>, req: HttpRequest) -> HttpRes
                 Err(e) => HttpResponse::err(404, &e.to_string()),
             }
         }
+        ("POST", "/api/v1/directory/probe") => {
+            if let Err(e) = svc.verify_curator(req.headers.get("x-curator-token").map(String::as_str)) {
+                return HttpResponse::err(401, &e.to_string());
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { merchant_id: String }
+            let body: P = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::err(400, &format!("invalid JSON: {e}")),
+            };
+            match svc.probe_merchant(&body.merchant_id).await {
+                Ok(report) => HttpResponse::ok(serde_json::json!({ "ok": true, "report": report })),
+                Err(e) => HttpResponse::err(400, &e.to_string()),
+            }
+        }
+        ("POST", "/api/v1/directory/crawl") => {
+            if let Err(e) = svc.verify_curator(req.headers.get("x-curator-token").map(String::as_str)) {
+                return HttpResponse::err(401, &e.to_string());
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P { peer_url: String }
+            let body: P = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::err(400, &format!("invalid JSON: {e}")),
+            };
+            match svc.crawl_peer_directory(&body.peer_url).await {
+                Ok(n) => HttpResponse::ok(serde_json::json!({ "ok": true, "ingested": n })),
+                Err(e) => HttpResponse::err(400, &e.to_string()),
+            }
+        }
         ("GET", "/api/v1/directory/search") => {
             let params = DirectorySearchParams {
                 q: req.query.get("q").cloned(),
@@ -318,9 +370,12 @@ async fn handle_dir_req(svc: Arc<DirectoryService>, req: HttpRequest) -> HttpRes
             let info = svc.info();
             HttpResponse::ok(serde_json::json!({
                 "ok": true,
+                "kind": "directory",
                 "directoryId": info["directoryId"],
                 "directoryName": info["directoryName"],
                 "rootPubkey": info["rootPubkey"],
+                "quotaUsed": info["quotaUsed"],
+                "quotaMax": info["quotaMax"],
                 "listings": listings,
             }))
         }
@@ -365,10 +420,13 @@ async fn main() -> anyhow::Result<()> {
             root_pubkey,
             curator_token,
             root_url,
+            peer_directories,
+            max_listings,
             auto_approve,
             tls_cert,
             tls_key,
         } => {
+            let dir_id_for_sync = directory_id.clone();
             let svc = Arc::new(DirectoryService::open(
                 &data_dir,
                 directory_id,
@@ -377,8 +435,9 @@ async fn main() -> anyhow::Result<()> {
                 curator_token,
                 auto_approve,
             )?);
+            svc.set_max_listings(max_listings);
 
-            // Optional background incremental feed sync from Root Registry
+            // Background incremental feed sync + dynamic quota sync from Root Registry
             if let Some(rurl) = root_url {
                 let sync_svc = svc.clone();
                 let base = rurl.trim_end_matches('/').to_string();
@@ -405,8 +464,35 @@ async fn main() -> anyhow::Result<()> {
                                     }
                                 }
                             }
+                            // Sync dynamic quota granted by Root DNS based on active usage & PageRank
+                            let qurl = format!(
+                                "{base}/api/v1/root/directories/check?id={}",
+                                urlencoding::encode(&dir_id_for_sync)
+                            );
+                            if let Ok(resp) = c.get(&qurl).send().await
+                                && let Ok(dec) = resp.json::<baize_acp::DirectoryGateDecision>().await
+                                && dec.allowed
+                                && dec.recommended_quota > 0
+                            {
+                                sync_svc.set_max_listings(dec.recommended_quota as usize);
+                            }
                         }
                         tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+            }
+
+            // Periodic peer-directory crawling: discover good root-attested stores from peer Alexa dirs
+            if !peer_directories.is_empty() {
+                let crawl_svc = svc.clone();
+                tokio::spawn(async move {
+                    loop {
+                        for peer in &peer_directories {
+                            if !peer.trim().is_empty() {
+                                let _ = crawl_svc.crawl_peer_directory(peer.trim()).await;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(120)).await;
                     }
                 });
             }
