@@ -560,6 +560,10 @@
   }
   function paletteFor(app) {
     var key = (app.icon || app.id || "").toLowerCase();
+    if (key.indexOf("store") >= 0) return ["#10b981", "#047857", "#ffffff"];
+    if (key.indexOf("waimai") >= 0) return ["#fb923c", "#ea580c", "#ffffff"];
+    if (key.indexOf("sysmon") >= 0) return ["#22d3ee", "#0891b2", "#ffffff"];
+    if (key.indexOf("pomodoro") >= 0) return ["#f87171", "#dc2626", "#ffffff"];
     if (key.indexOf("settings") >= 0) return ["#64748b", "#334155", "#ffffff"];
     if (key.indexOf("mail") >= 0) return ["#38bdf8", "#007aff", "#ffffff"];
     if (key.indexOf("gzh") >= 0 || key.indexOf("wechat") >= 0) return ["#34d399", "#07c160", "#ffffff"];
@@ -580,6 +584,28 @@
   function iconSvgFor(app, stroke, sz) {
     var id = (app.icon || app.id || "").toLowerCase();
     var title = app.title || "";
+    if (id.indexOf("store") >= 0 || title.indexOf("应用商店") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="13" y="21" width="38" height="33" rx="9" fill="#ffffff"/>' +
+        '<path d="M23 21 V17 C23 12.6 27 9 32 9 C37 9 41 12.6 41 17 V21" stroke="#ffffff" stroke-width="4.4" stroke-linecap="round"/>' +
+        '<path d="M25 36 L30 41 L40 31" stroke="#059669" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (id.indexOf("waimai") >= 0 || title.indexOf("外卖") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M14 36 C14 25 22 18 32 18 C42 18 50 25 50 36 Z" fill="#ffffff"/>' +
+        '<rect x="10" y="40" width="44" height="7" rx="3.5" fill="#fed7aa"/>' +
+        '<circle cx="32" cy="13" r="4" fill="#ffffff"/></svg>';
+    }
+    if (id.indexOf("sysmon") >= 0 || title.indexOf("硬件") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="10" y="14" width="44" height="36" rx="8" stroke="#ffffff" stroke-width="4.4"/>' +
+        '<path d="M16 36 L25 36 L30 24 L36 42 L41 32 L48 32" stroke="#ffffff" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (id.indexOf("pomodoro") >= 0 || title.indexOf("番茄") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="35" r="19" stroke="#ffffff" stroke-width="4.4"/>' +
+        '<path d="M32 23 V35 L40 40 M26 10 H38" stroke="#ffffff" stroke-width="4.4" stroke-linecap="round"/></svg>';
+    }
     if (id.indexOf("settings") >= 0 || title.indexOf("设置") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
         '<circle cx="32" cy="32" r="10" stroke="#ffffff" stroke-width="5"/>' +
@@ -888,6 +914,7 @@
   function refreshFromHost() {
     if (!window.baize) {
       apps = [
+        { id: "store", title: "应用商店", icon: "store", kind: "web" },
         { id: "settings", title: "设置", icon: "settings", kind: "web" },
         { id: "morning-report", title: "晨报", icon: "morning-report", kind: "flow" },
         { id: "grok", title: "Grok", icon: "grok", kind: "tui" },

@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>应用商店</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --card: #141923;
+    --card2: #1a2130;
+    --border: rgba(255, 255, 255, 0.10);
+    --ink: #f8fafc;
+    --sub: #94a3b8;
+    --muted: #64748b;
+    --ok: #18d478;
+    --blue: #38bdf8;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .page { width: 100%; height: 100%; display: flex; flex-direction: column; }
+
+  .topbar {
+    height: 118px; padding: 44px 36px 14px 128px;
+    display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .tb-title { font-size: 40px; font-weight: 800; letter-spacing: -0.5px; }
+  .tb-sub { font-size: 22px; color: var(--ok); font-weight: 600; margin-top: 2px; }
+  .tb-btn {
+    padding: 14px 26px; border-radius: 999px; border: 1.5px solid var(--border);
+    background: var(--card); color: var(--ink); font-size: 26px; font-weight: 700;
+  }
+
+  .tabs {
+    display: flex; gap: 14px; padding: 20px 32px 12px; flex-shrink: 0;
+  }
+  .tab {
+    flex: 1; text-align: center; padding: 18px 0; border-radius: 18px;
+    background: var(--card); border: 1.5px solid var(--border);
+    font-size: 28px; font-weight: 700; color: var(--sub);
+  }
+  .tab.active {
+    background: rgba(24, 212, 120, 0.14); border-color: var(--ok); color: var(--ok);
+  }
+
+  .search-wrap {
+    padding: 8px 32px 16px; display: flex; gap: 14px; flex-shrink: 0;
+  }
+  .search-inp {
+    flex: 1; height: 74px; border-radius: 18px; border: 1.5px solid var(--border);
+    background: var(--card); color: var(--ink); font-size: 28px; padding: 0 24px;
+    outline: none;
+  }
+
+  .content {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 6px 32px 680px;
+  }
+
+  .banner {
+    background: rgba(24, 212, 120, 0.10); border: 1.5px solid rgba(24, 212, 120, 0.35);
+    border-radius: 20px; padding: 20px 24px; margin-bottom: 20px;
+    font-size: 24px; color: #cbd5e1; line-height: 1.45;
+  }
+  .banner strong { color: var(--ok); }
+  .err-box {
+    background: rgba(239, 68, 68, 0.12); border: 1.5px solid rgba(239, 68, 68, 0.45);
+    border-radius: 18px; padding: 18px 22px; margin-bottom: 18px;
+    font-size: 24px; color: #fca5a5; line-height: 1.4;
+  }
+
+  .app-card {
+    background: var(--card); border: 1.5px solid var(--border);
+    border-radius: 24px; padding: 26px; margin-bottom: 20px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .app-top { display: flex; align-items: center; gap: 22px; }
+  .app-ico {
+    width: 96px; height: 96px; border-radius: 24px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 38px; font-weight: 800; color: #ffffff;
+  }
+  .app-meta { flex: 1; min-width: 0; }
+  .app-name-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .app-name { font-size: 34px; font-weight: 800; color: var(--ink); }
+  .badge {
+    font-size: 20px; font-weight: 700; padding: 4px 12px; border-radius: 8px;
+    background: rgba(56, 189, 248, 0.14); color: var(--blue);
+  }
+  .badge.hybrid { background: rgba(24, 212, 120, 0.14); color: var(--ok); }
+  .badge.tui { background: rgba(245, 158, 11, 0.16); color: var(--warn); }
+  .app-ver { font-size: 22px; color: var(--muted); margin-top: 6px; }
+  .app-desc { font-size: 26px; color: var(--sub); line-height: 1.45; }
+  .app-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .app-src { font-size: 21px; color: var(--muted); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .btn-row { display: flex; gap: 12px; flex-shrink: 0; }
+  .btn {
+    padding: 16px 30px; border-radius: 16px; border: none;
+    font-size: 26px; font-weight: 800; color: #ffffff;
+  }
+  .btn-install { background: #16a34a; }
+  .btn-update { background: #d97706; }
+  .btn-open { background: #2563eb; }
+  .btn-del { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1.5px solid rgba(239, 68, 68, 0.4); }
+  .btn-busy { background: #334155; color: #cbd5e1; }
+
+  .src-card {
+    background: var(--card); border: 1.5px solid var(--border);
+    border-radius: 22px; padding: 24px; margin-bottom: 18px;
+  }
+  .src-title { font-size: 30px; font-weight: 800; margin-bottom: 6px; }
+  .src-url { font-size: 22px; color: var(--sub); word-break: break-all; margin-bottom: 14px; }
+  .form-box {
+    background: var(--card2); border: 1.5px solid var(--border);
+    border-radius: 22px; padding: 24px; margin-top: 12px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .form-lbl { font-size: 24px; color: var(--sub); font-weight: 700; }
+  .inp {
+    height: 74px; border-radius: 16px; border: 1.5px solid var(--border);
+    background: var(--bg); color: var(--ink); font-size: 26px; padding: 0 20px; outline: none;
+  }
+
+  .empty {
+    text-align: center; padding: 90px 30px; font-size: 28px; color: var(--muted); line-height: 1.6;
+  }
+  .toast {
+    position: fixed; left: 48px; right: 48px; top: 136px;
+    background: rgba(15, 23, 42, 0.96); border: 1.5px solid var(--ok);
+    color: var(--ink); font-size: 26px; font-weight: 700; text-align: center;
+    padding: 20px 26px; border-radius: 18px; display: none; z-index: 99;
+  }
+  .toast.err { border-color: var(--danger); color: #fecaca; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="topbar">
+    <div>
+      <div class="tb-title">应用商店</div>
+      <div class="tb-sub" id="tb-sub">DupHub 国内直连 · SHA-256 强校验</div>
+    </div>
+    <button class="tb-btn" id="btn-refresh">刷新</button>
+  </div>
+
+  <div class="tabs">
+    <div class="tab active" id="tab-market" data-tab="market">推荐市场</div>
+    <div class="tab" id="tab-installed" data-tab="installed">已安装</div>
+    <div class="tab" id="tab-sources" data-tab="sources">市场源</div>
+  </div>
+
+  <div class="search-wrap" id="search-wrap">
+    <input class="search-inp" id="search-inp" type="text" placeholder="搜索应用名称、功能或标签..." />
+  </div>
+
+  <div class="content" id="content">
+    <div class="empty">正在从 DupHub 拉取应用市场目录...</div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  var state = {
+    tab: "market",
+    query: "",
+    loading: false,
+    busyId: "",
+    catalog: [],
+    installed: [],
+    sources: [],
+    sourceErrors: []
+  };
+
+  function call(method, params) {
+    if (!window.__ditingHost || !window.__ditingHost.call) {
+      return Promise.resolve({ catalog: [], installed: [], sources: [], source_errors: [] });
+    }
+    return window.__ditingHost.call(method, params || {});
+  }
+  function esc(s) {
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  var toastTimer = null;
+  function showToast(msg, isErr) {
+    var el = document.getElementById("toast");
+    el.textContent = msg;
+    el.className = isErr ? "toast err" : "toast";
+    el.style.display = "block";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.style.display = "none"; }, 3200);
+  }
+
+  function colorFor(id) {
+    var k = String(id || "").toLowerCase();
+    if (k.indexOf("waimai") >= 0) return "#ea580c";
+    if (k.indexOf("sysmon") >= 0) return "#0891b2";
+    if (k.indexOf("pomodoro") >= 0) return "#dc2626";
+    if (k.indexOf("shop") >= 0) return "#e11d48";
+    return "#2563eb";
+  }
+
+  function iconGlyph(id, name) {
+    var k = String(id || "").toLowerCase();
+    if (k.indexOf("waimai") >= 0) {
+      return '<svg width="48" height="48" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M14 34 C14 23 22 16 32 16 C42 16 50 23 50 34 Z" fill="#ffffff"/>' +
+        '<rect x="10" y="38" width="44" height="7" rx="3.5" fill="#fed7aa"/>' +
+        '<circle cx="32" cy="12" r="4" fill="#ffffff"/></svg>';
+    }
+    if (k.indexOf("sysmon") >= 0) {
+      return '<svg width="48" height="48" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="10" y="14" width="44" height="36" rx="8" stroke="#ffffff" stroke-width="4.5"/>' +
+        '<path d="M16 36 L25 36 L30 24 L36 42 L41 32 L48 32" stroke="#67e8f9" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (k.indexOf("pomodoro") >= 0) {
+      return '<svg width="48" height="48" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="35" r="19" stroke="#ffffff" stroke-width="4.5"/>' +
+        '<path d="M32 23 V35 L40 40 M26 10 H38" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round"/></svg>';
+    }
+    return esc((name || id || "A").slice(0, 1));
+  }
+
+  function kindLabel(k) {
+    if (k === "hybrid") return "Rust Hybrid";
+    if (k === "tui") return "原生终端";
+    return "Web 微应用";
+  }
+
+  function formatSize(bytes) {
+    var b = Number(bytes || 0);
+    if (!b) return "";
+    if (b >= 1048576) return (b / 1048576).toFixed(2) + " MB";
+    return Math.max(1, Math.round(b / 1024)) + " KB";
+  }
+
+  function render() {
+    var tabs = ["market", "installed", "sources"];
+    for (var i = 0; i < tabs.length; i++) {
+      var t = document.getElementById("tab-" + tabs[i]);
+      if (t) t.className = (state.tab === tabs[i]) ? "tab active" : "tab";
+    }
+    document.getElementById("search-wrap").style.display = (state.tab === "market") ? "flex" : "none";
+
+    var sub = document.getElementById("tb-sub");
+    sub.textContent = "已收录 " + state.catalog.length + " 款 · 已装三方 " + state.installed.length + " 款";
+
+    var box = document.getElementById("content");
+    if (state.loading && state.catalog.length === 0 && state.installed.length === 0) {
+      box.innerHTML = '<div class="empty">正在连接 DupHub 应用市场...</div>';
+      return;
+    }
+
+    if (state.tab === "market") {
+      var html = '';
+      html += '<div class="banner"><strong>baize.app.v1 开放市场</strong>：系统本体保持十几 MB，所需应用按需安装、升级不丢数据，支持纯 HTML 与 Rust 原生后端。</div>';
+      for (var e = 0; e < state.sourceErrors.length; e++) {
+        var se = state.sourceErrors[e];
+        html += '<div class="err-box">源加载失败（' + esc(se.source) + '）：' + esc(se.error) + '</div>';
+      }
+      var q = state.query.trim().toLowerCase();
+      var list = [];
+      for (var j = 0; j < state.catalog.length; j++) {
+        var it = state.catalog[j];
+        var hay = ((it.id || "") + " " + (it.name || "") + " " + (it.description || "") + " " + ((it.tags || []).join(" "))).toLowerCase();
+        if (!q || hay.indexOf(q) >= 0) list.push(it);
+      }
+      if (list.length === 0) {
+        html += '<div class="empty">暂无匹配应用，点右上角「刷新」重试</div>';
+      } else {
+        for (var k = 0; k < list.length; k++) {
+          var a = list[k];
+          var isBusy = (state.busyId === a.id);
+          var badgeCls = "badge " + (a.kind || "web");
+          var sz = formatSize(a.size_bytes);
+          var verLine = "v" + esc(a.version || "0.1.0") + (sz ? " · " + sz : "") + (a.author ? " · " + esc(a.author) : "");
+          if (a.status === "update_available" && a.installed_version) {
+            verLine = "当前 v" + esc(a.installed_version) + " → 新版 v" + esc(a.version) + (sz ? " · " + sz : "");
+          }
+          var actions = "";
+          if (isBusy) {
+            actions = '<button class="btn btn-busy">处理中...</button>';
+          } else if (a.status === "update_available") {
+            actions = '<button class="btn btn-update" data-act="install" data-id="' + esc(a.id) + '">升级</button>' +
+                      '<button class="btn btn-open" data-act="open" data-id="' + esc(a.id) + '">打开</button>';
+          } else if (a.status === "installed") {
+            actions = '<button class="btn btn-open" data-act="open" data-id="' + esc(a.id) + '">打开</button>' +
+                      '<button class="btn btn-del" data-act="remove" data-id="' + esc(a.id) + '">卸载</button>';
+          } else {
+            actions = '<button class="btn btn-install" data-act="install" data-id="' + esc(a.id) + '">安装</button>';
+          }
+          html += '<div class="app-card">' +
+            '<div class="app-top">' +
+              '<div class="app-ico" style="background:' + colorFor(a.id) + '">' + iconGlyph(a.id, a.name) + '</div>' +
+              '<div class="app-meta">' +
+                '<div class="app-name-row"><span class="app-name">' + esc(a.name || a.id) + '</span><span class="' + badgeCls + '">' + kindLabel(a.kind) + '</span></div>' +
+                '<div class="app-ver">' + verLine + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="app-desc">' + esc(a.description || "暂无简介") + '</div>' +
+            '<div class="app-foot"><div class="app-src">' + esc(a.source_name || "DupHub") + '</div><div class="btn-row">' + actions + '</div></div>' +
+          '</div>';
+        }
+      }
+      box.innerHTML = html;
+      return;
+    }
+
+    if (state.tab === "installed") {
+      var ih = '';
+      if (state.installed.length === 0) {
+        ih = '<div class="empty">还没有安装第三方应用<br/>去「推荐市场」点一下就能安装</div>';
+      } else {
+        for (var m = 0; m < state.installed.length; m++) {
+          var app = state.installed[m];
+          var busy2 = (state.busyId === app.id);
+          ih += '<div class="app-card">' +
+            '<div class="app-top">' +
+              '<div class="app-ico" style="background:' + colorFor(app.id) + '">' + iconGlyph(app.id, app.title) + '</div>' +
+              '<div class="app-meta">' +
+                '<div class="app-name-row"><span class="app-name">' + esc(app.title || app.id) + '</span><span class="badge ' + esc(app.kind || "web") + '">' + kindLabel(app.kind) + '</span></div>' +
+                '<div class="app-ver">ID: ' + esc(app.id) + (app.version ? ' · v' + esc(app.version) : '') + '</div>' +
+              '</div>' +
+            '</div>' +
+            (app.description ? '<div class="app-desc">' + esc(app.description) + '</div>' : '') +
+            '<div class="app-foot"><div class="app-src">/home/ui/apps/' + esc(app.id) + '</div><div class="btn-row">' +
+              (busy2
+                ? '<button class="btn btn-busy">处理中...</button>'
+                : '<button class="btn btn-open" data-act="open" data-id="' + esc(app.id) + '">打开</button><button class="btn btn-del" data-act="remove" data-id="' + esc(app.id) + '">卸载</button>') +
+            '</div></div>' +
+          '</div>';
+        }
+      }
+      box.innerHTML = ih;
+      return;
+    }
+
+    // Sources tab
+    var sh = '<div class="banner">白泽应用市场完全去中心化：默认内置 <strong>DupHub 官方国内源</strong>，你也可以随时添加社区或个人私有 <code>index.json</code> 市场源。</div>';
+    for (var s = 0; s < state.sources.length; s++) {
+      var src = state.sources[s];
+      sh += '<div class="src-card">' +
+        '<div class="src-title">' + esc(src.name) + (src.builtin ? ' <span class="badge hybrid">官方默认</span>' : '') + '</div>' +
+        '<div class="src-url">' + esc(src.url) + '</div>' +
+        (src.builtin ? '' : '<button class="btn btn-del" data-act="del-source" data-url="' + esc(src.url) + '">移除此源</button>') +
+      '</div>';
+    }
+    sh += '<div class="form-box">' +
+      '<div class="form-lbl">添加自定义第三方市场源</div>' +
+      '<input class="inp" id="new-src-name" type="text" placeholder="名称（如：社区源 / 我的私有源）" />' +
+      '<input class="inp" id="new-src-url" type="text" placeholder="https://example.com/apps/index.json" />' +
+      '<button class="btn btn-install" id="btn-add-source">添加并刷新</button>' +
+    '</div>';
+    box.innerHTML = sh;
+  }
+
+  function loadCatalog() {
+    state.loading = true;
+    render();
+    call("store_catalog", {}).then(function (res) {
+      state.loading = false;
+      state.catalog = res.catalog || [];
+      state.installed = res.installed || [];
+      state.sources = res.sources || [];
+      state.sourceErrors = res.source_errors || [];
+      render();
+    }).catch(function (err) {
+      state.loading = false;
+      showToast("拉取市场目录失败：" + err, true);
+      render();
+    });
+  }
+
+  function findCatalogApp(id) {
+    for (var i = 0; i < state.catalog.length; i++) {
+      if (state.catalog[i].id === id) return state.catalog[i];
+    }
+    return null;
+  }
+
+  document.getElementById("btn-refresh").addEventListener("click", function () {
+    loadCatalog();
+  });
+
+  var tabIds = ["tab-market", "tab-installed", "tab-sources"];
+  for (var i = 0; i < tabIds.length; i++) {
+    document.getElementById(tabIds[i]).addEventListener("click", function (ev) {
+      var t = ev.currentTarget.getAttribute("data-tab");
+      if (t) { state.tab = t; render(); }
+    });
+  }
+
+  document.getElementById("search-inp").addEventListener("input", function (ev) {
+    state.query = ev.target.value || "";
+    render();
+  });
+
+  document.getElementById("content").addEventListener("click", function (ev) {
+    var el = ev.target;
+    while (el && el !== document.body && !el.getAttribute("data-act") && el.id !== "btn-add-source") {
+      el = el.parentElement;
+    }
+    if (!el || el === document.body) return;
+
+    if (el.id === "btn-add-source") {
+      var nm = (document.getElementById("new-src-name").value || "").trim();
+      var ur = (document.getElementById("new-src-url").value || "").trim();
+      if (!ur) { showToast("请输入市场源 URL", true); return; }
+      var next = state.sources.slice();
+      next.push({ name: nm, url: ur, builtin: false });
+      call("store_sources_save", { sources: next }).then(function () {
+        showToast("已添加市场源，正在刷新...");
+        loadCatalog();
+      }).catch(function (e) { showToast("添加失败：" + e, true); });
+      return;
+    }
+
+    var act = el.getAttribute("data-act");
+    var id = el.getAttribute("data-id") || "";
+    if (act === "open" && id) {
+      call("open_app", { id: id }).catch(function (e) { showToast("打开失败：" + e, true); });
+      return;
+    }
+    if (act === "install" && id) {
+      if (state.busyId) return;
+      var app = findCatalogApp(id);
+      if (!app || !app.url || !app.sha256) {
+        showToast("应用包元数据不完整（缺少 URL 或 SHA-256）", true);
+        return;
+      }
+      state.busyId = id;
+      render();
+      showToast("正在下载并校验「" + (app.name || id) + "」...");
+      call("store_install", { url: app.url, sha256: app.sha256 }).then(function (r) {
+        state.busyId = "";
+        showToast("已安装「" + (r.title || id) + "」，已添加到桌面");
+        loadCatalog();
+      }).catch(function (e) {
+        state.busyId = "";
+        showToast("安装失败：" + e, true);
+        render();
+      });
+      return;
+    }
+    if (act === "remove" && id) {
+      if (state.busyId) return;
+      state.busyId = id;
+      render();
+      call("store_remove", { id: id }).then(function () {
+        state.busyId = "";
+        showToast("已卸载「" + id + "」（用户数据已保留）");
+        loadCatalog();
+      }).catch(function (e) {
+        state.busyId = "";
+        showToast("卸载失败：" + e, true);
+        render();
+      });
+      return;
+    }
+    if (act === "del-source") {
+      var u = el.getAttribute("data-url") || "";
+      var kept = [];
+      for (var k = 0; k < state.sources.length; k++) {
+        if (state.sources[k].url !== u) kept.push(state.sources[k]);
+      }
+      call("store_sources_save", { sources: kept }).then(function () {
+        showToast("已移除市场源");
+        loadCatalog();
+      }).catch(function (e) { showToast("保存失败：" + e, true); });
+    }
+  });
+
+  loadCatalog();
+})();
+</script>
+</body>
+</html>

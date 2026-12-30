@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>外卖助手</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0b0e14; color: #f8fafc;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .page { width: 100%; height: 100%; display: flex; flex-direction: column; }
+  .topbar {
+    height: 120px; padding: 44px 34px 12px 128px;
+    display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid rgba(255,255,255,0.10); flex-shrink: 0;
+  }
+  .title { font-size: 38px; font-weight: 800; }
+  .sub { font-size: 22px; color: #fb923c; font-weight: 700; margin-top: 2px; max-width: 640px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .btn-top {
+    padding: 14px 24px; border-radius: 999px; border: 1.5px solid rgba(255,255,255,0.14);
+    background: #141923; color: #f8fafc; font-size: 24px; font-weight: 700;
+  }
+  .tabs { display: flex; gap: 12px; padding: 18px 32px 12px; flex-shrink: 0; }
+  .tab {
+    flex: 1; text-align: center; padding: 16px 0; border-radius: 16px;
+    background: #141923; border: 1.5px solid rgba(255,255,255,0.08);
+    font-size: 26px; font-weight: 700; color: #94a3b8;
+  }
+  .tab.on { background: rgba(251,146,60,0.16); border-color: #fb923c; color: #fb923c; }
+  .body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 32px 680px; }
+
+  .search-row { display: flex; gap: 12px; margin-bottom: 16px; }
+  .inp {
+    flex: 1; height: 74px; border-radius: 18px; border: 1.5px solid rgba(255,255,255,0.12);
+    background: #141923; color: #f8fafc; font-size: 26px; padding: 0 22px; outline: none;
+  }
+  .btn {
+    padding: 18px 30px; border-radius: 18px; border: none;
+    background: #ea580c; color: #ffffff; font-size: 26px; font-weight: 800;
+  }
+  .btn.sec { background: #1e293b; color: #e2e8f0; }
+  .btn.ok { background: #16a34a; }
+  .pills { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 20px; }
+  .pill {
+    padding: 12px 22px; border-radius: 999px; background: #141923;
+    border: 1.5px solid rgba(255,255,255,0.10); color: #cbd5e1; font-size: 24px; font-weight: 700;
+  }
+
+  .card {
+    background: #141923; border: 1.5px solid rgba(255,255,255,0.10);
+    border-radius: 22px; padding: 24px; margin-bottom: 18px;
+  }
+  .card.active { border-color: #18d478; }
+  .card.warn { border-color: rgba(245,158,11,0.55); background: rgba(245,158,11,0.08); }
+  .c-title { font-size: 30px; font-weight: 800; margin-bottom: 8px; }
+  .c-desc { font-size: 24px; color: #94a3b8; line-height: 1.5; }
+  .c-code {
+    margin-top: 12px; padding: 14px 18px; border-radius: 12px; background: #0b0e14;
+    font-family: "JetBrains Mono", monospace; font-size: 22px; color: #38bdf8; word-break: break-all;
+  }
+  .status-line {
+    display: flex; justify-content: space-between; align-items: center;
+    background: #141923; border: 1.5px solid rgba(255,255,255,0.08);
+    border-radius: 18px; padding: 18px 22px; margin-bottom: 18px; font-size: 24px;
+  }
+  .ok-dot { color: #18d478; font-weight: 800; }
+  .empty { text-align: center; padding: 64px 24px; font-size: 26px; color: #64748b; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="topbar">
+    <div>
+      <div class="title">外卖助手</div>
+      <div class="sub" id="addr-sub">正在检测本机谛听与饿了么登录态...</div>
+    </div>
+    <button class="btn-top" id="btn-sync">同步地址</button>
+  </div>
+
+  <div class="tabs">
+    <div class="tab on" id="t-stores" data-tab="stores">点外卖</div>
+    <div class="tab" id="t-addr" data-tab="addr">收货地址</div>
+    <div class="tab" id="t-orders" data-tab="orders">订单与速购</div>
+  </div>
+
+  <div class="body" id="body">
+    <div class="empty">加载中...</div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var st = {
+    tab: "stores",
+    status: null,
+    stores: [],
+    challenge: false,
+    liveUrl: "",
+    hint: "",
+    busy: false,
+    kw: "",
+    ordersText: ""
+  };
+
+  function esc(s) {
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function exec(args) {
+    if (!window.__ditingHost || !window.__ditingHost.call) {
+      return Promise.resolve({ ok: true, diting_ready: false, eleme_linked: false, city: "南京市", active_address: "离线预览", addresses: [], stores: [] });
+    }
+    return window.__ditingHost.call("app_exec", { args: args, timeout_secs: 40 }).then(function (r) {
+      if (r && r.json) return r.json;
+      throw new Error((r && r.stderr) || "后端返回空结果");
+    });
+  }
+
+  function render() {
+    var tabs = ["stores", "addr", "orders"];
+    for (var i = 0; i < tabs.length; i++) {
+      var el = document.getElementById("t-" + tabs[i]);
+      if (el) el.className = (st.tab === tabs[i]) ? "tab on" : "tab";
+    }
+    var sub = document.getElementById("addr-sub");
+    if (st.status) {
+      sub.textContent = (st.status.city || "南京市") + " · " + (st.status.active_address || "未选地址");
+    }
+
+    var box = document.getElementById("body");
+    if (st.tab === "stores") {
+      var h = "";
+      if (st.status) {
+        h += '<div class="status-line"><span>饿了么账号：' +
+          (st.status.eleme_linked ? '<span class="ok-dot">已登录 (' + st.status.eleme_cookies + ' cookies)</span>' : '未登录') +
+          '</span><span>' + (st.status.diting_ready ? '<span class="ok-dot">谛听在线</span>' : '谛听离线') + '</span></div>';
+      }
+      h += '<div class="search-row"><input class="inp" id="kw-inp" type="text" value="' + esc(st.kw) + '" placeholder="搜咖啡、奶茶、快餐、汉堡..." />' +
+           '<button class="btn" id="btn-go">' + (st.busy ? '查询中' : '搜附近') + '</button></div>';
+      h += '<div class="pills">' +
+           '<span class="pill" data-kw="咖啡">瑞幸 / 咖啡</span>' +
+           '<span class="pill" data-kw="奶茶">霸王茶姬 / 奶茶</span>' +
+           '<span class="pill" data-kw="简餐">盖浇饭 / 简餐</span>' +
+           '<span class="pill" data-kw="汉堡">肯德基 / 汉堡</span>' +
+           '</div>';
+
+      if (st.challenge) {
+        h += '<div class="card warn">' +
+          '<div class="c-title">饿了么商家页触发安全滑块验证</div>' +
+          '<div class="c-desc">' + esc(st.hint) + '</div>' +
+          (st.liveUrl ? '<div class="c-code">' + esc(st.liveUrl) + '</div>' : '') +
+          '</div>';
+      } else if (st.stores.length > 0) {
+        for (var j = 0; j < st.stores.length; j++) {
+          h += '<div class="card"><div class="c-title">' + esc(st.stores[j]) + '</div></div>';
+        }
+      } else {
+        h += '<div class="empty">点上方「搜附近」实时拉取周边外卖商家<br/>或先在「收货地址」确认你的南京收货定位</div>';
+      }
+      box.innerHTML = h;
+      return;
+    }
+
+    if (st.tab === "addr") {
+      var ah = '<div class="card"><div class="c-title">饿了么真实收货地址同步</div>' +
+        '<div class="c-desc">通过本机谛听直连已登录的 <code>waimai_eleme</code> 会话拉取真实地址与南京逆地理定位，数据仅保存在 <code>/home/data/waimai/</code>。</div>' +
+        '<div style="margin-top:16px"><button class="btn ok" id="btn-sync-in">' + (st.busy ? '同步中...' : '立即同步饿了么地址') + '</button></div></div>';
+      var addrs = (st.status && st.status.addresses) ? st.status.addresses : [];
+      var curIdx = st.status ? Number(st.status.selected_idx || 0) : 0;
+      if (st.status && st.status.current_poi) {
+        ah += '<div class="status-line"><span>当前 GPS 定位点</span><span class="ok-dot">' + esc(st.status.current_poi) + '</span></div>';
+      }
+      if (addrs.length === 0) {
+        ah += '<div class="empty">尚未拉取地址列表，点上方绿色按钮立即同步</div>';
+      } else {
+        for (var k = 0; k < addrs.length; k++) {
+          var ad = addrs[k];
+          var isCur = (k === curIdx);
+          ah += '<div class="card ' + (isCur ? 'active' : '') + '" data-pick="' + k + '">' +
+            '<div class="c-title">' + (isCur ? '✓ ' : '') + esc(ad.address) + '</div>' +
+            '<div class="c-desc">' + esc(ad.contact) + ' · ' + esc(ad.phone) + '</div>' +
+          '</div>';
+        }
+      }
+      box.innerHTML = ah;
+      return;
+    }
+
+    // Orders + JD supermarket quick buy
+    var oh = '<div class="card"><div class="c-title">饿了么近期订单</div>' +
+      '<div class="c-desc">' + (st.ordersText ? esc(st.ordersText) : '点击下方按钮查询近期外卖订单状态') + '</div>' +
+      '<div style="margin-top:16px"><button class="btn sec" id="btn-orders">' + (st.busy ? '查询中...' : '刷新饿了么订单') + '</button></div></div>';
+    oh += '<div class="card"><div class="c-title">水饮 / 零食速购（京东已通）</div>' +
+      '<div class="c-desc">买整箱矿泉水、零食日用可直接打开已实测跑通的「智能购物」（复用你的京东地址与微信扫码付）。</div>' +
+      '<div style="margin-top:16px"><button class="btn ok" id="btn-open-shop">打开智能购物</button></div></div>';
+    box.innerHTML = oh;
+  }
+
+  function loadStatus() {
+    exec(["status"]).then(function (d) {
+      st.status = d;
+      render();
+    }).catch(function (e) {
+      document.getElementById("addr-sub").textContent = "状态异常：" + e;
+    });
+  }
+
+  function syncAddresses() {
+    if (st.busy) return;
+    st.busy = true;
+    render();
+    exec(["addresses"]).then(function () {
+      st.busy = false;
+      loadStatus();
+    }).catch(function (e) {
+      st.busy = false;
+      document.getElementById("addr-sub").textContent = "同步失败：" + e;
+      render();
+    });
+  }
+
+  function searchStores(kw) {
+    if (st.busy) return;
+    st.kw = kw || "";
+    st.busy = true;
+    st.challenge = false;
+    render();
+    exec(["stores", st.kw]).then(function (d) {
+      st.busy = false;
+      st.stores = d.stores || [];
+      st.challenge = !!d.challenge;
+      st.liveUrl = d.live_url || "";
+      st.hint = d.hint || "";
+      render();
+    }).catch(function (e) {
+      st.busy = false;
+      st.hint = String(e);
+      st.challenge = true;
+      render();
+    });
+  }
+
+  document.getElementById("btn-sync").addEventListener("click", syncAddresses);
+  var tIds = ["t-stores", "t-addr", "t-orders"];
+  for (var i = 0; i < tIds.length; i++) {
+    document.getElementById(tIds[i]).addEventListener("click", function (ev) {
+      st.tab = ev.currentTarget.getAttribute("data-tab") || "stores";
+      render();
+    });
+  }
+
+  document.getElementById("body").addEventListener("click", function (ev) {
+    var el = ev.target;
+    while (el && el !== document.body && !el.id && !el.getAttribute("data-kw") && !el.getAttribute("data-pick")) {
+      el = el.parentElement;
+    }
+    if (!el || el === document.body) return;
+    if (el.id === "btn-go") {
+      var inp = document.getElementById("kw-inp");
+      searchStores(inp ? inp.value : "");
+      return;
+    }
+    if (el.getAttribute("data-kw")) {
+      searchStores(el.getAttribute("data-kw"));
+      return;
+    }
+    if (el.id === "btn-sync-in") {
+      syncAddresses();
+      return;
+    }
+    if (el.getAttribute("data-pick") !== null) {
+      var idx = el.getAttribute("data-pick");
+      exec(["select-address", idx]).then(loadStatus).catch(function () {});
+      return;
+    }
+    if (el.id === "btn-orders") {
+      st.busy = true; render();
+      exec(["orders"]).then(function (d) {
+        st.busy = false;
+        st.ordersText = (d && d.text) ? d.text.slice(0, 400) : "暂无订单信息";
+        render();
+      }).catch(function (e) {
+        st.busy = false; st.ordersText = "查询失败：" + e; render();
+      });
+      return;
+    }
+    if (el.id === "btn-open-shop") {
+      window.__ditingHost.call("open_app", { id: "shop" }).catch(function () {});
+    }
+  });
+
+  loadStatus();
+})();
+</script>
+</body>
+</html>

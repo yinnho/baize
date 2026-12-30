@@ -1,0 +1,10 @@
+{
+  "schema": "baize.app.v1",
+  "id": "pomodoro",
+  "name": "番茄钟",
+  "version": "0.1.0",
+  "kind": "web",
+  "icon": "pomodoro",
+  "author": "baize",
+  "description": "极简专注计时器，本地保存每日专注记录，支持让白泽一键做复盘"
+}

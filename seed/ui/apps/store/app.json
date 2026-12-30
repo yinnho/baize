@@ -1,0 +1,10 @@
+{
+  "schema": "baize.app.v1",
+  "id": "store",
+  "name": "应用商店",
+  "version": "1.0.0",
+  "kind": "web",
+  "icon": "store",
+  "author": "baize",
+  "description": "DupHub 国内直连白泽应用市场，一键安装、升级与卸载 Web / Hybrid Rust / TUI 应用"
+}

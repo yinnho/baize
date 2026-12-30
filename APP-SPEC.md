@@ -244,6 +244,16 @@ baize-app pack ./my-notes
 3. **桌面长按卸载**：
    长按第三方应用图标即可卸载应用本体（`/home/ui/apps/<id>`），系统核心应用受内核保护不可误删。
 
+4. **DupHub 国内直连应用市场 & 手机「应用商店」**：
+   - 白泽内置去中心化静态应用市场索引协议（`schema: "baize.store.v1"`），默认直连官方国内源 **`https://duphub.com/releases/apps/index.json`**，并支持用户在手机「应用商店 → 市场源」里自由添加任意社区或私有 `index.json` 源。
+   - **桌面点选安装**：打开桌面「应用商店」图标即可浏览、一键安装、升级（自动对比 SemVer）与卸载，下载前强制校验 64 位 SHA-256 并经 `diting ui-check` 沙箱预检。
+   - **命令行按名安装**：
+     ```sh
+     baize-app search             # 查看 DupHub 官方市场目录（或 $BAIZE_APP_REGISTRY）
+     baize-app install waimai     # 按应用 ID 自动拉取并核验 SHA-256 安装
+     ```
+   - **发布上架**：使用 `DUPHUB_SSH=<host> ./system/scripts/publish-duphub-app.sh <app-dir> --tags "..."` 一键打包、上传 `.baizeapp.tar.gz` + `.sha256` 并原子刷新 `index.json`。
+
 ---
 
 ## 7. 原生 CLI / TUI 软件生态：Codex / Claude Code / Grok 怎么装的？

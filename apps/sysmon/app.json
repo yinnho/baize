@@ -1,0 +1,15 @@
+{
+  "schema": "baize.app.v1",
+  "id": "sysmon",
+  "name": "硬件监控",
+  "version": "0.1.0",
+  "kind": "hybrid",
+  "icon": "sysmon",
+  "author": "baize",
+  "description": "纯 Rust 静态后端直读 Linux 内核内存、电池功耗、CPU 温度与负载（Hybrid 标杆应用）",
+  "backend": {
+    "bin": "bin/sysmon-cli",
+    "timeout_secs": 10,
+    "network": false
+  }
+}

@@ -1,0 +1,432 @@
+//! Jailed App Market (`app-store`) host backend for `baize`.
+//!
+//! Connects the Phone Shell 「应用商店」 (`seed/ui/apps/store/`) to one or more
+//! static JSON app registries — defaulting to the domestic DupHub official market
+//! (`https://duphub.com/releases/apps/index.json`, direct `NO_PROXY`) while
+//! allowing users to add custom third-party or self-hosted sources.
+//!
+//! Security guarantees:
+//! - Only `session == "app-store"` may invoke `store_*` RPCs (enforced in `diting_rpc.rs`).
+//! - `store_install` strictly requires a 64-hex SHA-256 checksum (fail-closed) before
+//!   delegating to `apps_host::install_baizeapp_bundle_bytes` (tar traversal / symlink /
+//!   core-app / `diting ui-check` gates).
+//! - `store_remove` delegates to `apps_host::delete_app_jailed` (protects core apps incl. `store`).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::apps_host::{delete_app_jailed, discover_apps, install_baizeapp_bundle_bytes};
+use crate::settings_host::{build_http_client_for, parse_env_file, ENV_FILE_PATH};
+
+pub const DEFAULT_STORE_SOURCE_URL: &str = "https://duphub.com/releases/apps/index.json";
+pub const DEFAULT_STORE_SOURCE_NAME: &str = "DupHub 官方市场（国内直连）";
+const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SOURCES: usize = 10;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoreSource {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+fn sources_config_path(home_dir: &Path) -> PathBuf {
+    home_dir.join(".config/baize/store_sources.json")
+}
+
+pub fn validate_source_url(raw: &str) -> Result<String, String> {
+    let u = raw.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return Err("市场源地址必须以 https:// 或 http:// 开头".into());
+    }
+    if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("市场源地址不能包含空格或控制字符".into());
+    }
+    if u.len() > 512 {
+        return Err("市场源地址过长".into());
+    }
+    Ok(u.to_string())
+}
+
+pub fn load_store_sources(home_dir: &Path) -> Vec<StoreSource> {
+    let builtin = StoreSource {
+        name: DEFAULT_STORE_SOURCE_NAME.to_string(),
+        url: DEFAULT_STORE_SOURCE_URL.to_string(),
+        builtin: true,
+    };
+    let path = sources_config_path(home_dir);
+    let mut list: Vec<StoreSource> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    // Ensure official DupHub domestic market is always present first (unless already listed)
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    out.push(builtin.clone());
+    seen.insert(builtin.url.clone());
+
+    for mut src in list.drain(..) {
+        let Ok(clean_url) = validate_source_url(&src.url) else {
+            continue;
+        };
+        if seen.contains(&clean_url) {
+            continue;
+        }
+        if src.name.trim().is_empty() {
+            src.name = derive_source_name(&clean_url);
+        }
+        src.url = clean_url.clone();
+        src.builtin = false;
+        seen.insert(clean_url);
+        out.push(src);
+        if out.len() >= MAX_SOURCES {
+            break;
+        }
+    }
+    out
+}
+
+fn derive_source_name(url: &str) -> String {
+    let host = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("自定义源");
+    format!("第三方源 ({host})")
+}
+
+pub fn store_sources_save(home_dir: &Path, incoming: &[StoreSource]) -> Result<Value, String> {
+    let mut custom = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(DEFAULT_STORE_SOURCE_URL.to_string());
+
+    for src in incoming {
+        let url = validate_source_url(&src.url)?;
+        if seen.contains(&url) {
+            continue;
+        }
+        let name = if src.name.trim().is_empty() {
+            derive_source_name(&url)
+        } else {
+            src.name.trim().chars().take(40).collect()
+        };
+        seen.insert(url.clone());
+        custom.push(StoreSource {
+            name,
+            url,
+            builtin: false,
+        });
+        if custom.len() >= MAX_SOURCES - 1 {
+            break;
+        }
+    }
+
+    let path = sources_config_path(home_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let raw = serde_json::to_vec_pretty(&custom).map_err(|e| format!("序列化失败: {e}"))?;
+    fs::write(&tmp, raw).map_err(|e| format!("写入市场源配置失败: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("保存市场源配置失败: {e}"))?;
+
+    let all = load_store_sources(home_dir);
+    Ok(json!({ "ok": true, "sources": all }))
+}
+
+/// Compare two dotted SemVer strings (e.g. `"0.2.0"` vs `"0.1.5"`).
+/// Returns true iff `remote` is strictly newer than `local`.
+pub fn is_newer_version(remote: &str, local: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim()
+            .trim_start_matches('v')
+            .split(['.', '-', '+'])
+            .take(3)
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let r = parse(remote);
+    let l = parse(local);
+    if r.is_empty() {
+        return false;
+    }
+    if l.is_empty() {
+        return true;
+    }
+    for i in 0..3 {
+        let rv = *r.get(i).unwrap_or(&0);
+        let lv = *l.get(i).unwrap_or(&0);
+        if rv != lv {
+            return rv > lv;
+        }
+    }
+    false
+}
+
+fn fetch_bytes_capped(url: &str, max_bytes: usize, timeout_secs: u64) -> Result<Vec<u8>, String> {
+    let env_map = parse_env_file(Path::new(ENV_FILE_PATH));
+    let client = build_http_client_for(&env_map, url, timeout_secs, false)?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", "baize-store/0.1")
+        .send()
+        .map_err(|e| format!("请求 {url} 失败: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("服务器返回 HTTP {}", status.as_u16()));
+    }
+    let mut buf = Vec::new();
+    let mut limited = resp.take((max_bytes + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("文件体积超过上限（{} MB）", max_bytes / (1024 * 1024)));
+    }
+    Ok(buf)
+}
+
+/// Merge remote catalog entries from one or more registries with locally installed apps.
+pub fn merge_catalog_with_installed(
+    remote_entries: Vec<Value>,
+    installed_apps: &[Value],
+) -> (Vec<Value>, Vec<Value>) {
+    let mut installed_map: BTreeMap<String, Value> = BTreeMap::new();
+    for app in installed_apps {
+        if let Some(id) = app.get("id").and_then(|v| v.as_str()) {
+            installed_map.insert(id.to_string(), app.clone());
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut catalog = Vec::new();
+
+    for mut item in remote_entries {
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        if crate::jianmu_host::is_protected_core_app(&id) {
+            continue;
+        }
+        let remote_ver = item
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0.1.0")
+            .to_string();
+        let (status, installed_ver) = match installed_map.get(&id) {
+            Some(local) => {
+                let lv = local
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let st = if !lv.is_empty() && is_newer_version(&remote_ver, &lv) {
+                    "update_available"
+                } else {
+                    "installed"
+                };
+                (st, lv)
+            }
+            None => ("not_installed", String::new()),
+        };
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("status".into(), json!(status));
+            obj.insert("installed_version".into(), json!(installed_ver));
+        }
+        catalog.push(item);
+    }
+
+    // List all locally installed non-system apps (including sideloaded/QR/AI-generated apps)
+    let installed_third_party: Vec<Value> = installed_apps
+        .iter()
+        .filter(|a| {
+            let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            !id.is_empty() && !crate::jianmu_host::is_protected_core_app(id)
+        })
+        .cloned()
+        .collect();
+
+    (catalog, installed_third_party)
+}
+
+/// Fetch all configured market registries and join against installed apps.
+pub fn store_catalog(home_dir: &Path) -> Result<Value, String> {
+    let sources = load_store_sources(home_dir);
+    let installed = discover_apps(home_dir);
+
+    let mut remote_entries = Vec::new();
+    let mut source_errors = Vec::new();
+
+    for src in &sources {
+        match fetch_bytes_capped(&src.url, MAX_CATALOG_BYTES, 15) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(doc) => {
+                    let arr = doc
+                        .get("apps")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    for mut entry in arr {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.insert("source_name".into(), json!(src.name));
+                            obj.insert("source_url".into(), json!(src.url));
+                        }
+                        remote_entries.push(entry);
+                    }
+                }
+                Err(e) => {
+                    source_errors.push(json!({
+                        "source": src.name,
+                        "url": src.url,
+                        "error": format!("索引 JSON 解析失败: {e}"),
+                    }));
+                }
+            },
+            Err(e) => {
+                source_errors.push(json!({
+                    "source": src.name,
+                    "url": src.url,
+                    "error": e,
+                }));
+            }
+        }
+    }
+
+    let (catalog, installed_third_party) =
+        merge_catalog_with_installed(remote_entries, &installed);
+
+    Ok(json!({
+        "ok": true,
+        "catalog": catalog,
+        "installed": installed_third_party,
+        "sources": sources,
+        "source_errors": source_errors,
+    }))
+}
+
+/// Download, SHA-256 verify, sandbox-check, and install a `.baizeapp.tar.gz` from the market.
+pub fn store_install(home_dir: &Path, url: &str, sha256: &str) -> Result<Value, String> {
+    let clean_url = validate_source_url(url)?;
+    let clean_sha = sha256.trim().to_ascii_lowercase();
+    if clean_sha.len() != 64 || !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("安全拦截：市场安装必须提供 64 位 SHA-256 校验值".into());
+    }
+
+    let bytes = fetch_bytes_capped(&clean_url, MAX_PACKAGE_BYTES, 90)?;
+    let (id, title, kind) =
+        install_baizeapp_bundle_bytes(home_dir, &bytes, Some(&clean_sha), &clean_url)?;
+    let apps = discover_apps(home_dir);
+
+    Ok(json!({
+        "ok": true,
+        "id": id,
+        "title": title,
+        "kind": kind,
+        "apps": apps,
+    }))
+}
+
+/// Safely uninstall a third-party app from the Phone Store (protects core apps incl. `store`).
+pub fn store_remove(home_dir: &Path, id: &str) -> Result<Value, String> {
+    let apps = delete_app_jailed(home_dir, id)?;
+    Ok(json!({
+        "ok": true,
+        "id": id.trim(),
+        "apps": apps,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_and_url_validation_work_positive_and_negative() {
+        assert!(is_newer_version("0.2.0", "0.1.5"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(is_newer_version("v0.1.6", "0.1.5"));
+        assert!(!is_newer_version("0.1.5", "0.1.5"));
+        assert!(!is_newer_version("0.1.4", "0.1.5"));
+
+        assert!(validate_source_url("https://duphub.com/releases/apps/index.json").is_ok());
+        assert!(validate_source_url("http://192.168.1.5:8080/apps/index.json").is_ok());
+        assert!(validate_source_url("file:///etc/passwd").is_err());
+        assert!(validate_source_url("https://example.com/bad url").is_err());
+    }
+
+    #[test]
+    fn catalog_merge_detects_install_update_and_filters_core_apps() {
+        let remote = vec![
+            json!({"id": "waimai", "name": "外卖助手", "version": "0.2.0", "kind": "hybrid"}),
+            json!({"id": "sysmon", "name": "硬件监控", "version": "0.1.0", "kind": "hybrid"}),
+            json!({"id": "pomodoro", "name": "番茄钟", "version": "0.1.0", "kind": "web"}),
+            // Core app spoof must be stripped from market catalog
+            json!({"id": "store", "name": "假商店", "version": "9.9.9", "kind": "web"}),
+            json!({"id": "settings", "name": "假设置", "version": "9.9.9", "kind": "web"}),
+        ];
+        let installed = vec![
+            json!({"id": "waimai", "title": "外卖助手", "version": "0.1.0", "kind": "hybrid"}),
+            json!({"id": "sysmon", "title": "硬件监控", "version": "0.1.0", "kind": "hybrid"}),
+            json!({"id": "store", "title": "应用商店", "version": "1.0.0", "kind": "web"}),
+            json!({"id": "sudoku", "title": "数独", "version": "", "kind": "web"}),
+        ];
+
+        let (cat, third_party) = merge_catalog_with_installed(remote, &installed);
+        assert_eq!(cat.len(), 3);
+        assert_eq!(cat[0]["id"], "waimai");
+        assert_eq!(cat[0]["status"], "update_available");
+        assert_eq!(cat[0]["installed_version"], "0.1.0");
+        assert_eq!(cat[1]["id"], "sysmon");
+        assert_eq!(cat[1]["status"], "installed");
+        assert_eq!(cat[2]["id"], "pomodoro");
+        assert_eq!(cat[2]["status"], "not_installed");
+
+        // Core `store` must not appear in third-party removable list, `sudoku` must appear
+        assert!(!third_party.iter().any(|a| a["id"] == "store"));
+        assert!(third_party.iter().any(|a| a["id"] == "sudoku"));
+    }
+
+    #[test]
+    fn store_install_rejects_missing_or_short_sha256_and_sources_persist() {
+        let dir = std::env::temp_dir().join(format!("baize-store-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Fail-closed on missing or invalid sha256
+        assert!(store_install(&dir, "https://duphub.com/releases/apps/a.baizeapp.tar.gz", "").is_err());
+        assert!(store_install(&dir, "https://duphub.com/releases/apps/a.baizeapp.tar.gz", "deadbeef").is_err());
+
+        // Built-in DupHub source always present even after saving custom sources
+        let custom = vec![StoreSource {
+            name: "社区源".into(),
+            url: "https://apps.example.org/index.json".into(),
+            builtin: false,
+        }];
+        store_sources_save(&dir, &custom).unwrap();
+        let loaded = load_store_sources(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].url, DEFAULT_STORE_SOURCE_URL);
+        assert!(loaded[0].builtin);
+        assert_eq!(loaded[1].url, "https://apps.example.org/index.json");
+
+        // Core `store` protected from uninstall
+        assert!(store_remove(&dir, "store").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

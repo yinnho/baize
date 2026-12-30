@@ -226,6 +226,14 @@ grep -q 'pub fn app_exec_jailed' "${ROOT}/crates/term/src/apps_host.rs" \
   || { echo "APP-SPEC: missing app_exec_jailed contract in apps_host.rs" >&2; exit 1; }
 grep -q '"app_exec"' "${ROOT}/crates/term/src/diting_rpc.rs" \
   || { echo "APP-SPEC: missing app_exec RPC wiring in diting_rpc.rs" >&2; exit 1; }
+test -f "${ROOT}/../seed/ui/apps/store/index.html" \
+  || { echo "APP-SPEC: missing built-in seed/ui/apps/store/index.html" >&2; exit 1; }
+grep -q 'pub fn store_install' "${ROOT}/crates/term/src/store_host.rs" \
+  || { echo "APP-SPEC: missing store_install in store_host.rs" >&2; exit 1; }
+grep -q 'rpc_store' "${ROOT}/crates/term/src/diting_rpc.rs" \
+  || { echo "APP-SPEC: missing rpc_store dispatch in diting_rpc.rs" >&2; exit 1; }
+bash -n "${ROOT}/scripts/publish-duphub-app.sh" \
+  || { echo "APP-SPEC: syntax error in publish-duphub-app.sh" >&2; exit 1; }
 
 # ---- 4. registry lint (CLI file-is-registry + aginx: metadata) -------------
 # Faces live in rootfs/usr/bin (scripts + .aginxmd sidecars). Host gate

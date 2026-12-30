@@ -8,7 +8,8 @@ set -eu
 HOME_ROOT="${AGINX_HOME:-${BAIZE_HOME:-/home}}"
 APPS_DIR="${HOME_ROOT}/ui/apps"
 DATA_DIR="${HOME_ROOT}/data"
-CORE_APPS=" jianmu camera photos files mail gzh douyin settings "
+CORE_APPS=" jianmu camera photos files mail gzh douyin settings store "
+DEFAULT_REGISTRY="${BAIZE_APP_REGISTRY:-https://duphub.com/releases/apps/index.json}"
 
 die() {
   echo "baize-app: $*" >&2
@@ -36,17 +37,17 @@ is_valid_id() {
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print tolower($1)}'
+    sha256sum "$1" | cut -d' ' -f1 | tr 'A-Z' 'a-z'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print tolower($1)}'
+    shasum -a 256 "$1" | cut -d' ' -f1 | tr 'A-Z' 'a-z'
   elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
+    openssl dgst -sha256 "$1" | sed 's/^.*= //' | tr 'A-Z' 'a-z'
   else
     die "缺少 sha256sum / shasum / openssl，无法校验 SHA-256"
   fi
 }
 
-# Extract a string value from a JSON file (uses jq if available, POSIX awk fallback for BusyBox).
+# Extract a string value from a JSON file (uses jq if available; BusyBox-safe sed fallback, zero awk).
 json_get_str() {
   file="$1"
   key="$2"
@@ -62,40 +63,13 @@ json_get_str() {
   fi
   case "${key}" in
     backend.bin)
-      awk '
-        match($0, /"bin"[[:space:]]*:[[:space:]]*"[^"]*"/) {
-          s = substr($0, RSTART, RLENGTH)
-          sub(/^"bin"[[:space:]]*:[[:space:]]*"/, "", s)
-          sub(/"$/, "", s)
-          print s
-          exit
-        }
-      ' "${file}"
+      sed -n 's/.*"bin"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${file}" | head -n 1
       ;;
     exec.0)
-      awk '
-        match($0, /"exec"[[:space:]]*:[[:space:]]*\[[[:space:]]*"[^"]*"/) {
-          s = substr($0, RSTART, RLENGTH)
-          sub(/^"exec"[[:space:]]*:[[:space:]]*\[[[:space:]]*"/, "", s)
-          sub(/"$/, "", s)
-          print s
-          exit
-        }
-      ' "${file}"
+      sed -n 's/.*"exec"[[:space:]]*:[[:space:]]*\[[[:space:]]*"\([^"]*\)".*/\1/p' "${file}" | head -n 1
       ;;
     *)
-      awk -v k="${key}" '
-        {
-          pat = "\"" k "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
-          if (match($0, pat)) {
-            s = substr($0, RSTART, RLENGTH)
-            sub("^\\\"" k "\\\"[[:space:]]*:[[:space:]]*\\\"", "", s)
-            sub(/"$/, "", s)
-            print s
-            exit
-          }
-        }
-      ' "${file}"
+      sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "${file}" | head -n 1
       ;;
   esac
 }
@@ -212,14 +186,12 @@ download_to() {
 inspect_tar_safety() {
   archive="$1"
   # 1. Check verbose listing for symlinks ('l'), hardlinks ('h'), device nodes ('b'/'c'/'p')
-  bad_type="$(tar -tvzf "${archive}" 2>/dev/null | awk '/^[lhbcp]/ {print; exit}')"
+  bad_type="$(tar -tvzf "${archive}" 2>/dev/null | grep -E '^[lhbcp]' | head -n 1 || true)"
   if [ -n "${bad_type}" ]; then
     die "安全拦截：应用包包含禁止的链接或设备节点：${bad_type}"
   fi
   # 2. Check paths for leading '/' or '..' traversal
-  bad_path="$(tar -tzf "${archive}" 2>/dev/null | awk '
-    /^\// || /(^|\/)\.\.($|\/)/ { print; exit }
-  ')"
+  bad_path="$(tar -tzf "${archive}" 2>/dev/null | grep -E '(^/|(^|/)\.\.($|/))' | head -n 1 || true)"
   if [ -n "${bad_path}" ]; then
     die "安全拦截：应用包包含绝对路径或目录穿越：${bad_path}"
   fi
@@ -264,8 +236,25 @@ cmd_install() {
       download_to "${src}" "${pkg_file}"
       ;;
     *)
-      [ -f "${src}" ] || die "文件不存在：${src}"
-      cp "${src}" "${pkg_file}"
+      if [ -f "${src}" ]; then
+        cp "${src}" "${pkg_file}"
+      elif is_valid_id "${src}"; then
+        # Shorthand install by app ID from DupHub official registry (or $BAIZE_APP_REGISTRY)
+        idx_file="${work}/index.json"
+        download_to "${DEFAULT_REGISTRY}" "${idx_file}"
+        resolved="$(resolve_registry_app "${idx_file}" "${src}")"
+        [ -n "${resolved}" ] || die "市场源（${DEFAULT_REGISTRY}）中未找到应用「${src}」"
+        r_url="$(printf '%s' "${resolved}" | cut -f1)"
+        r_sha="$(printf '%s' "${resolved}" | cut -f2)"
+        [ -n "${r_url}" ] || die "市场索引中「${src}」缺少下载链接"
+        if [ -z "${want_sha}" ] && [ -n "${r_sha}" ]; then
+          want_sha="$(printf '%s' "${r_sha}" | tr 'A-Z' 'a-z')"
+        fi
+        src="${r_url}"
+        download_to "${r_url}" "${pkg_file}"
+      else
+        die "文件不存在且不是合法市场应用 ID：${src}"
+      fi
       ;;
   esac
 
@@ -487,20 +476,91 @@ EOF
   echo "tip: 运行 baize-app pack ${APPS_DIR}/${id} 可一键导出 .baizeapp.tar.gz 分享包"
 }
 
+resolve_registry_app() {
+  idx_file="$1"
+  want_id="$2"
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg id "${want_id}" '(.apps // [])[] | select(.id == $id) | [(.url // ""), (.sha256 // "")] | @tsv' "${idx_file}" 2>/dev/null | head -n 1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); hits=[a for a in d.get("apps",[]) if a.get("id")==sys.argv[2]]; print((hits[0].get("url","")+"\t"+hits[0].get("sha256","")) if hits else "")' "${idx_file}" "${want_id}"
+  else
+    # Pure POSIX shell line parser (zero BusyBox awk segfaults)
+    cur_id=""
+    cur_url=""
+    cur_sha=""
+    while IFS= read -r line; do
+      case "${line}" in
+        *'"id"'*:*)
+          if [ "${cur_id}" = "${want_id}" ] && [ -n "${cur_url}" ]; then
+            printf '%s\t%s\n' "${cur_url}" "${cur_sha}"
+            return 0
+          fi
+          cur_id="$(printf '%s' "${line}" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+          cur_url=""
+          cur_sha=""
+          ;;
+        *'"url"'*:*)
+          cur_url="$(printf '%s' "${line}" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+          ;;
+        *'"sha256"'*:*)
+          cur_sha="$(printf '%s' "${line}" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+          ;;
+      esac
+    done < "${idx_file}"
+    if [ "${cur_id}" = "${want_id}" ] && [ -n "${cur_url}" ]; then
+      printf '%s\t%s\n' "${cur_url}" "${cur_sha}"
+    fi
+  fi
+}
+
+cmd_search() {
+  q="${1:-}"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/baize-app-search.XXXXXX")"
+  trap 'rm -rf "${work}"' EXIT
+  idx_file="${work}/index.json"
+  download_to "${DEFAULT_REGISTRY}" "${idx_file}"
+  if command -v jq >/dev/null 2>&1; then
+    printf '%-16s %-8s %-8s %-14s %s\n' "ID" "KIND" "VERSION" "NAME" "DESCRIPTION"
+    jq -r --arg q "$(printf '%s' "${q}" | tr 'A-Z' 'a-z')" '
+      (.apps // [])[]
+      | select($q == "" or (((.id // "") + " " + (.name // "") + " " + (.description // "")) | ascii_downcase | contains($q)))
+      | [(.id // ""), (.kind // "web"), (.version // ""), (.name // ""), (.description // "")]
+      | @tsv
+    ' "${idx_file}" | while IFS="$(printf '\t')" read -r id kind ver name desc; do
+      printf '%-16s %-8s %-8s %-14s %s\n' "${id}" "${kind}" "${ver}" "${name}" "${desc}"
+    done
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+q = sys.argv[2].lower()
+print(f"{\"ID\":<16} {\"KIND\":<8} {\"VERSION\":<8} {\"NAME\":<14} DESCRIPTION")
+for a in d.get("apps", []):
+    hay = f"{a.get(\"id\",\"\")} {a.get(\"name\",\"\")} {a.get(\"description\",\"\")}".lower()
+    if not q or q in hay:
+        print(f"{a.get(\"id\",\"\"):<16} {a.get(\"kind\",\"web\"):<8} {a.get(\"version\",\"\"):<8} {a.get(\"name\",\"\"):<14} {a.get(\"description\",\"\")}")
+' "${idx_file}" "${q}"
+  else
+    cat "${idx_file}"
+  fi
+}
+
 case "${1:-}" in
   ""|-h|--help)
     cat <<'USAGE'
 baize-app — 白泽应用标准（baize.app.v1）打包与安装器
 
 用法：
+  baize-app search       [keyword]                              搜索 DupHub 应用市场（或 $BAIZE_APP_REGISTRY）
+  baize-app install      <id|url|file> [--sha256 <hex>]         按市场 ID / URL / 本地文件安装应用
   baize-app pack         <app-dir> [out.baizeapp.tar.gz]        校验并打包为可分发应用包 + .sha256
-  baize-app install      <url|file> [--sha256 <hex>] [--id ID]  安装 .baizeapp.tar.gz 或单文件 .html
   baize-app register-tui <id> <name> <bin|url> [--cwd /home]    把任意 ARM64 musl 二进制一键注册为桌面 TUI 应用
   baize-app list         [--json]                               查看已安装应用（web / hybrid / tui）
   baize-app info         <id>                                   查看应用清单与数据目录
   baize-app remove       <id> [--purge-data]                    卸载应用（默认保留 /home/data/<id>）
 USAGE
     ;;
+  search)       shift; cmd_search "$@" ;;
   pack)         shift; cmd_pack "$@" ;;
   install)      shift; cmd_install "$@" ;;
   register-tui) shift; cmd_register_tui "$@" ;;

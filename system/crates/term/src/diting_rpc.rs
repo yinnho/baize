@@ -114,6 +114,9 @@ impl DitingHost {
         if m.starts_with("settings_") {
             return self.rpc_settings(call, home_dir);
         }
+        if m.starts_with("store_") {
+            return self.rpc_store(call, home_dir);
+        }
         if m == "flow_snapshot" || m.starts_with("research_") {
             return self.rpc_flow(call, home_dir);
         }
@@ -1882,6 +1885,59 @@ impl DitingHost {
                 self.reply_result(&call, res);
             }
             _ => {}
+        }
+        NOOP
+    }
+
+    fn rpc_store(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        if call.session != "app-store" {
+            self.reply_result(
+                &call,
+                Err("权限拒绝：仅系统应用商店可调用 store_* 接口".into()),
+            );
+            return NOOP;
+        }
+        let home = home_dir.to_path_buf();
+        let pstr = |k: &str, d: &str| -> String {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or(d)
+                .to_string()
+        };
+        match call.method.as_str() {
+            "store_catalog" => {
+                self.spawn_async_reply(&call, move || crate::store_host::store_catalog(&home));
+            }
+            "store_install" => {
+                let url = pstr("url", "");
+                let sha256 = pstr("sha256", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::store_host::store_install(&home, &url, &sha256)
+                });
+            }
+            "store_remove" => {
+                let id = pstr("id", "");
+                let res = crate::store_host::store_remove(&home, &id);
+                if let Ok(ref v) = res
+                    && let Some(apps) = v.get("apps").and_then(|a| a.as_array())
+                {
+                    self.last_pushed_apps = Some(apps.clone());
+                }
+                self.reply_result(&call, res);
+            }
+            "store_sources_save" => {
+                let sources: Vec<crate::store_host::StoreSource> = call
+                    .params
+                    .get("sources")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let res = crate::store_host::store_sources_save(&home, &sources);
+                self.reply_result(&call, res);
+            }
+            _ => {
+                self.reply_result(&call, Err(format!("未知商店接口：{}", call.method)));
+            }
         }
         NOOP
     }

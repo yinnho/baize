@@ -5,3 +5,5 @@ home/sessions/
 system/target/
 system/out/
 system/dist/
+apps/*/backend/target/
+apps/*/bin/
