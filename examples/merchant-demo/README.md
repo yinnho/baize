@@ -17,22 +17,45 @@ examples/merchant-demo/
     └── index.html            # 配套可视化选购微应用（复用原生 baize.jianmuOpenChat）
 ```
 
-## 快速试跑（本机）
+## 快速试跑（本机 · 真 SSL/TLS）
+
+`agent://` 协议统一强制 SSL/TLS（默认端口 `8443`）。生产公网直接放标准 CA / Let's Encrypt 证书；本机试跑可先签一张带 `SAN=DNS:localhost,IP:127.0.0.1` 的自签证书：
 
 ```bash
 # 1. 在 baize/system 下编译原生网关与客户端
 cd system && cargo build --release -p aginx-gateway -p aginx-cli
 
-# 2. 启动示例商号网关（生产公网请配置 tls_cert + tls_key 并用 agents:// 协议）
-AGINX_DATA_DIR="$(pwd)/../examples/merchant-demo" \
-  ./target/release/aginx-gateway -c ../examples/merchant-demo/gateway.toml
+# 2. 为本机联调生成本地 CA + 服务端证书（生产请直接用 Let's Encrypt / 正式 CA 证书并将 host 改为 0.0.0.0）
+mkdir -p ../examples/merchant-demo/tls
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout ../examples/merchant-demo/tls/ca-key.pem \
+  -out ../examples/merchant-demo/tls/ca.pem \
+  -days 30 -subj "/CN=Baize Local Dev CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+openssl req -newkey rsa:2048 -nodes \
+  -keyout ../examples/merchant-demo/tls/key.pem \
+  -out ../examples/merchant-demo/tls/server.csr \
+  -subj "/CN=localhost"
+openssl x509 -req -in ../examples/merchant-demo/tls/server.csr \
+  -CA ../examples/merchant-demo/tls/ca.pem \
+  -CAkey ../examples/merchant-demo/tls/ca-key.pem -CAcreateserial \
+  -out ../examples/merchant-demo/tls/cert.pem -days 30 \
+  -extfile <(printf "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
 
-# 3. 用 agc 查公开商号名片（免鉴权只读）
-./target/release/agc --describe agent://127.0.0.1:8866/shop
+# 3. 启动示例商号网关（强制 TLS :8443）
+(cd ../examples/merchant-demo && AGINX_DATA_DIR="$(pwd)" \
+  ../../system/target/release/aginx-gateway -c ./gateway.toml)
 
-# 4. 自动领单户 scoped token 并测试对话 + 下单确认卡
-./target/release/agc agent://127.0.0.1:8866/shop --request-access baize-phone
-./target/release/agc agent://127.0.0.1:8866/shop "帮我准备一箱牛奶的极速达订单"
+# 4. 用 agc 查公开商号名片（免鉴权只读，严格校验 TLS 证书链）
+./target/release/agc --ca-cert ../examples/merchant-demo/tls/ca.pem \
+  --describe agent://localhost/shop
+
+# 5. 自动领单户 scoped token 并测试对话 + 下单确认卡
+./target/release/agc --ca-cert ../examples/merchant-demo/tls/ca.pem \
+  agent://localhost/shop --request-access baize-phone
+./target/release/agc --ca-cert ../examples/merchant-demo/tls/ca.pem \
+  agent://localhost/shop "帮我准备一箱牛奶的极速达订单"
 ```
 
 ## 卡片确认回执与主动通知（ACP v1.1）

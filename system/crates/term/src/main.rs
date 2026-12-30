@@ -1539,16 +1539,16 @@ fn main() {
                         .find(|p| jianmu_host::is_agent_peer_qr(p))
                         .cloned()
                     {
-                        let is_merchant_hint = agent_qr.contains("kind=merchant")
-                            || agent_qr.trim().starts_with("agents://");
+                        let is_merchant_hint = agent_qr.contains("kind=merchant");
                         diting.show_toast(if is_merchant_hint {
                             "正在查验商号名片并接入…"
                         } else {
-                            "正在扫码接入白泽号…"
+                            "正在扫码查验并接入…"
                         });
                         let home_clone = phone_shell.home_dir.clone();
                         std::thread::spawn(move || {
-                            let toast = match jianmu_host::add_peer_from_qr(&home_clone, &agent_qr) {
+                            let toast =
+                                match jianmu_host::add_peer_from_qr_live(&home_clone, &agent_qr) {
                                 Ok(peer) if peer.kind == "merchant" => {
                                     if !peer.app_manifest_url.is_empty() {
                                         format!("已扫码接入商号「{}」（可固定桌面应用）", peer.name)

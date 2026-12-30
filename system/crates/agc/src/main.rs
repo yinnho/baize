@@ -161,6 +161,14 @@ struct Cli {
     #[arg(long)]
     describe: bool,
 
+    /// 额外信任的 CA 根证书 PEM 路径（自签/内网 TLS 场景；也可设 AGC_CA_CERT / BAIZE_ACP_CA_CERT，绝不跳过校验）
+    #[arg(long)]
+    ca_cert: Option<std::path::PathBuf>,
+
+    /// 仅限本机回环（127.0.0.1 / ::1 / localhost）调试时允许明文；非回环地址一律拒绝
+    #[arg(long)]
+    insecure_loopback: bool,
+
     /// Verbose output
     #[arg(short, long)]
     verbose: bool,
@@ -206,15 +214,8 @@ impl Connection {
         .map_err(|_| anyhow::anyhow!("Connection timeout to {}:{}", parsed.tls_domain, parsed.port))??;
 
         let mut conn = if parsed.use_tls {
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = rustls::ClientConfig::builder_with_provider(
-                Arc::new(rustls::crypto::ring::default_provider()),
-            )
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(config));
+            let config = baize_acp::build_tls_client_config(parsed.ca_cert.as_deref())?;
+            let connector = TlsConnector::from(config);
             let domain = rustls_pki_types::ServerName::try_from(parsed.tls_domain.clone())
                 .map_err(|e| anyhow::anyhow!("Invalid TLS domain: {}", e))?;
             let tls_stream = connector.connect(domain, stream).await?;
@@ -224,6 +225,12 @@ impl Connection {
                 writer: w,
             }
         } else {
+            if !parsed.is_loopback() {
+                anyhow::bail!(
+                    "安全拦截：{} 非本机回环地址，agent:// 强制要求 SSL/TLS",
+                    parsed.relay_host
+                );
+            }
             let (r, w) = tokio::io::split(stream);
             Connection::Tcp {
                 reader: BufReader::new(r),
@@ -1009,6 +1016,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let mut parsed = AgentUrl::parse(&cli.url)?;
+    parsed.ca_cert = cli.ca_cert.clone();
+    if cli.insecure_loopback {
+        parsed.allow_insecure_loopback()?;
+    }
 
     // Resolve relay secret: AGC_RELAY_SECRET env > --relay-secret > config 文件 [relay] relay_secret
     if std::env::var("AGC_RELAY_SECRET").map(|s| !s.is_empty()).unwrap_or(false) {
@@ -1056,7 +1067,7 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("[agc] Connecting to {}", parsed);
     }
 
-    // ── ACP v1.1 名片发现：agc --describe agents://host/shop ──
+    // ── ACP v1.1 名片发现：agc --describe agent://host/shop ──
     if cli.describe {
         let card = baize_acp::describe_agent(&parsed, CONNECT_TIMEOUT).await?;
         println!("{}", serde_json::to_string_pretty(&card)?);
@@ -1502,8 +1513,9 @@ mod store_tests {
         assert_eq!(gateway_key(&r), "selvkwjv");
         let r2 = AgentUrl::parse("agent://selvkwjv.relay.aginx.net/claude").unwrap();
         assert_eq!(gateway_key(&r2), "selvkwjv", "显式端口与默认端口同一身份");
-        let d = AgentUrl::parse("agent://192.168.1.100:86").unwrap();
-        assert_eq!(gateway_key(&d), "192.168.1.100:86");
+        let d = AgentUrl::parse("agent://192.168.1.100:8443").unwrap();
+        assert_eq!(gateway_key(&d), "192.168.1.100:8443");
+        assert!(d.use_tls, "直连 agent:// 强制启用 TLS");
     }
 
     /// 往返：insert → JSON → load 回来字段齐（pending 态与取票态两种）。

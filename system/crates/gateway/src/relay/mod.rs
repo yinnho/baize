@@ -138,6 +138,12 @@ impl RelayClient {
     }
 
     async fn connect_once(&self) -> anyhow::Result<()> {
+        if !self.use_tls && !baize_acp::is_loopback_host(&self.tls_domain) {
+            anyhow::bail!(
+                "安全拦截：非回环中继 {} 强制要求 SSL/TLS（relay.use_tls 不可关闭）",
+                self.tls_domain
+            );
+        }
         let tcp_stream = TcpStream::connect(&self.relay_url).await?;
         tracing::info!("TCP connected: {}", self.relay_url);
 

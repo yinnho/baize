@@ -49,7 +49,7 @@
 |---|---|---|
 | **机主主号** | 本机 Phone Shell 或显式绑定的 `owner_weixin_uid` | 全权限 `system` 内核；废除字母序猜主号，非主号强制降级 |
 | **外部好友**（微信 / 企微 / 飞书 / 钉钉 / 白泽号） | 纯出站扫码长连，零公网入站 | `本人直聊` 或 **`guest_proxy` 零工具/零私有记忆内核沙箱**（0 工具调用、0 私有记忆加载、禁止 `[FILE:...]` 外泄、不写入 `/home/traces/`） |
-| **商号**（`agent://` & `agents://` 服务，如零售/外卖/门店） | 一码双态：扫商号码经 `describeAgent` 验明名片 + `requestAccess` 领单户 `ac-` token | **一码双态**：0 秒接入建木对话/主动通知（`events/poll`），可由机主白泽（`jianmu_merchant_call`）脱敏代办备单，高危 `order_confirm` / `action_confirm` 卡片强制机主本机点击确认；若附带 `baize.app.v1` 清单可一键固定为桌面图形 App |
+| **商号**（`agent://` 强制 SSL/TLS 服务，如零售/外卖/门店） | 统一扫码一码双态：扫商号码经 TLS `describeAgent` 验明名片 + `requestAccess` 领单户 `ac-` token | **一码双态**：0 秒接入建木对话/主动通知（`events/poll`），可由机主白泽（`jianmu_merchant_call`）脱敏代办备单，高危 `order_confirm` / `action_confirm` 卡片强制机主本机点击确认；若附带 `baize.app.v1` 清单可一键固定为桌面图形 App |
 
 > 完整协议规范见 [**`ACP.md`**](ACP.md)（v1.1 金样本互锁），5 分钟自建商号参考模板见 [**`examples/merchant-demo/`**](examples/merchant-demo/README.md)。
 
@@ -69,7 +69,7 @@
 | [`PORTING.md`](PORTING.md) | **白泽支持机型清单与开放移植指南**：postmarketOS 主线推荐手机表、自动拉驱动合包（`pack-pmos-image.sh`）、4 步 `pmos-ride` 上机与 `baize-hwcheck` 收据规范 |
 | [`PORT-WITH-AI.md`](PORT-WITH-AI.md) | **零基础用 AI 移植指南**：5 段可复制提示词，让 Claude Code / Codex / Cursor / Antigravity 带你把旧手机刷成白泽 |
 | [`APP-SPEC.md`](APP-SPEC.md) | **白泽应用标准 (`baize.app.v1`)**：支持纯 HTML (`web`)、**HTML + 原生 Rust/Go/C 后端 (`hybrid`)** 与全屏终端 (`tui`)，通过 `.baizeapp.tar.gz` 独立打包、命令行或扫码安装 |
-| [`ACP.md`](ACP.md) | **Agent 通信与「商号」协议 (`agent://` & `agents://` v1.1)**：三层 wire 规范、Direct TLS、`describeAgent` 名片、`auto_approve_agents` 安全锁、`BaizeCard` 确认卡与 `events/poll`（与 Rust 金样本互锁） |
+| [`ACP.md`](ACP.md) | **Agent 通信与「商号」协议 (`agent://` v1.1 · 强制 SSL/TLS)**：三层 wire 规范、统一 `agent://` 强制 TLS、`describeAgent` 名片、`auto_approve_agents` 安全锁、`BaizeCard` 确认卡与 `events/poll`（与 Rust 金样本互锁） |
 | [`examples/merchant-demo/`](examples/merchant-demo/README.md) | **5 分钟开商号完整模板**：含 `aginx-gateway` 配置、处理 `BAIZE_CARD_ACTION` 与主动推送的业务脚本、以及配套 `baize.app.v1` 桌面微应用 |
 | `bin/baize*` | 人格核与工具命令：`baize <day\|night\|harvest\|gate\|adopt\|k\|app>`（纯 `sh` + `jq`） |
 | `seed/` | 新机出生底模（基础人格件与通用正典，不含任何个人隐私或密钥） |

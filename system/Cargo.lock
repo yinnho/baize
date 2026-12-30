@@ -523,6 +523,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rustls",
+ "rustls-pemfile",
  "rustls-pki-types",
  "serde",
  "serde_json",

@@ -1,46 +1,63 @@
-//! Unified `agent://` & `agents://` URL parser (ACP v1.1).
+//! Unified `agent://` URL parser (ACP v1.1 · mandatory TLS/SSL).
 //!
-//! Formats:
+//! Canonical scheme is ALWAYS `agent://` (never `agents://`), and TLS is mandatory by default:
 //! - `agent://<id>.relay.<domain>[:8443][/<agent>][?query]` → Relay TLS (default port 8443)
-//! - `agents://<host>[:8443][/<agent>][?query]`             → Direct TLS (default port 8443)
-//! - `agent://<host>[:86][/<agent>][?query]`                → Direct plaintext TCP (default port 86, LAN/loopback)
+//! - `agent://<host>[:8443][/<agent>][?query]`              → Direct TLS (default port 8443)
+//!
+//! Plaintext TCP is NEVER enabled automatically; only explicit loopback-only debug helpers
+//! (`allow_insecure_loopback()`) may disable TLS when targeting `127.0.0.1` / `::1` / `localhost`.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::IpAddr;
+
+/// Default TCP port for `agent://` (both Direct TLS and Relay TLS).
+pub const DEFAULT_AGENT_PORT: u16 = 8443;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentUrl {
-    /// Original URL scheme (`"agent"` or `"agents"`).
+    /// Canonical URL scheme (always `"agent"`).
     pub scheme: String,
     /// Relay gateway target ID (e.g. `"qi7o6bj5"`), if routing through a relay.
     pub relay_target: Option<String>,
     /// Host to dial (or logical relay host; for relay TLS, dial `tls_domain:port`).
     pub relay_host: String,
-    /// TCP port (default: 8443 for TLS/relay, 86 for direct plaintext).
+    /// TCP port (default: 8443).
     pub port: u16,
-    /// TLS SNI / server name (for relay: `relay.<domain>`; for `agents://`: `<host>`).
+    /// TLS SNI / server name (for relay: `relay.<domain>`; for direct: `<host>`).
     pub tls_domain: String,
-    /// Whether TLS is required on the TCP connection.
+    /// Whether TLS is required on the TCP connection (always `true` from `parse()`).
     pub use_tls: bool,
     /// Target agent path segment (e.g. `"shop"`, `"guest"`, `"system"`).
     pub agent: Option<String>,
     /// Optional relay auth token (`AGC_RELAY_SECRET`, `--relay-secret`, or config).
     pub relay_token: Option<String>,
+    /// Optional trusted CA PEM path for private/dev TLS verification (never skips verification).
+    pub ca_cert: Option<std::path::PathBuf>,
     /// Decoded query parameters (e.g. `kind=merchant`, `name=...`).
     pub query: BTreeMap<String, String>,
+}
+
+/// Returns true iff `host` is strictly local loopback (`127.0.0.1`, `::1`, `localhost`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }
 
 impl AgentUrl {
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let trimmed = raw.trim();
-        let (scheme, explicit_tls, rest_with_q) = if let Some(r) = trimmed.strip_prefix("agents://")
-        {
-            ("agents".to_string(), true, r)
-        } else if let Some(r) = trimmed.strip_prefix("agent://") {
-            ("agent".to_string(), false, r)
-        } else {
-            anyhow::bail!("URL must start with agent:// or agents://");
-        };
+        if trimmed.starts_with("agents://") {
+            anyhow::bail!(
+                "仅使用 agent:// 协议（默认强制 SSL/TLS），不使用 agents://"
+            );
+        }
+        let rest_with_q = trimmed
+            .strip_prefix("agent://")
+            .ok_or_else(|| anyhow::anyhow!("URL 必须以 agent:// 开头"))?;
 
         let (rest, query_str) = match rest_with_q.split_once('?') {
             Some((a, q)) => (a, Some(q)),
@@ -110,28 +127,47 @@ impl AgentUrl {
         }
 
         let is_relay = host.contains(".relay.");
-        let (relay_target, relay_host, use_tls, tls_domain) = if is_relay {
+        let (relay_target, relay_host, tls_domain) = if is_relay {
             let parts: Vec<&str> = host.split(".relay.").collect();
             let target = parts[0].to_string();
             let tls_domain = format!("relay.{}", parts[1..].join("."));
-            (Some(target), host.clone(), true, tls_domain)
+            (Some(target), host.clone(), tls_domain)
         } else {
-            (None, host.clone(), explicit_tls, host.clone())
+            (None, host.clone(), host.clone())
         };
 
-        let port = explicit_port.unwrap_or(if use_tls { 8443 } else { 86 });
+        let port = explicit_port.unwrap_or(DEFAULT_AGENT_PORT);
 
         Ok(Self {
-            scheme,
+            scheme: "agent".to_string(),
             relay_target,
             relay_host,
             port,
             tls_domain,
-            use_tls,
+            use_tls: true,
             agent,
             relay_token: None,
+            ca_cert: None,
             query,
         })
+    }
+
+    /// True iff this URL targets local loopback directly (not via relay).
+    pub fn is_loopback(&self) -> bool {
+        self.relay_target.is_none() && is_loopback_host(&self.relay_host)
+    }
+
+    /// Explicitly opt into plaintext TCP ONLY for local same-machine loopback debugging
+    /// (`127.0.0.1` / `::1` / `localhost`). Any non-loopback host is hard-rejected.
+    pub fn allow_insecure_loopback(&mut self) -> anyhow::Result<()> {
+        if !self.is_loopback() {
+            anyhow::bail!(
+                "安全拦截：{} 非本机回环地址，agent:// 强制要求 SSL/TLS，禁止明文连接",
+                self.relay_host
+            );
+        }
+        self.use_tls = false;
+        Ok(())
     }
 
     /// TCP connect target `host:port` (for relay URLs, always dials bare `tls_domain:port`,
@@ -156,8 +192,7 @@ impl AgentUrl {
         } else {
             self.relay_host.clone()
         };
-        let default_port = if self.use_tls { 8443 } else { 86 };
-        let port_part = if self.port != default_port {
+        let port_part = if self.port != DEFAULT_AGENT_PORT {
             format!(":{}", self.port)
         } else {
             String::new()
@@ -167,7 +202,7 @@ impl AgentUrl {
             .as_deref()
             .map(|a| format!("/{a}"))
             .unwrap_or_default();
-        format!("{}://{host_part}{port_part}{agent_part}", self.scheme)
+        format!("agent://{host_part}{port_part}{agent_part}")
     }
 
     /// Stable gateway identity key for client token storage.
@@ -200,7 +235,7 @@ impl AgentUrl {
 
 impl fmt::Display for AgentUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}://{}:{}", self.scheme, self.relay_host, self.port)?;
+        write!(f, "agent://{}:{}", self.relay_host, self.port)?;
         if let Some(ref agent) = self.agent {
             write!(f, "/{agent}")?;
         }
@@ -210,6 +245,8 @@ impl fmt::Display for AgentUrl {
                 write!(f, ", relay={target}")?;
             }
             write!(f, "]")?;
+        } else {
+            write!(f, " [loopback-plain]")?;
         }
         Ok(())
     }
@@ -244,37 +281,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_relay_direct_tls_and_merchant_query() {
+    fn parses_relay_and_direct_tls_under_single_agent_scheme() {
         let r = AgentUrl::parse("agent://qi7o6bj5.relay.aginx.net/shop").unwrap();
+        assert_eq!(r.scheme, "agent");
         assert_eq!(r.relay_target.as_deref(), Some("qi7o6bj5"));
         assert_eq!(r.tls_domain, "relay.aginx.net");
         assert_eq!(r.port, 8443);
         assert!(r.use_tls);
+        assert!(!r.is_loopback());
         assert_eq!(r.dial_addr(), "relay.aginx.net:8443");
         assert_eq!(r.agent.as_deref(), Some("shop"));
 
-        // Direct TLS (`agents://`) defaults to port 8443 + TLS enabled
-        let tls = AgentUrl::parse(
-            "agents://sam.example.com/shop?kind=merchant&name=%E5%B1%B1%E5%A7%86",
+        // Direct merchant `agent://` ALWAYS enables TLS and defaults to port 8443
+        let direct = AgentUrl::parse(
+            "agent://sam.example.com/shop?kind=merchant&name=%E5%B1%B1%E5%A7%86",
         )
         .unwrap();
-        assert!(tls.relay_target.is_none());
-        assert!(tls.use_tls);
-        assert_eq!(tls.port, 8443);
-        assert_eq!(tls.tls_domain, "sam.example.com");
-        assert_eq!(tls.dial_addr(), "sam.example.com:8443");
-        assert_eq!(tls.agent.as_deref(), Some("shop"));
-        assert!(tls.is_merchant_hint());
-        assert_eq!(tls.name_hint(), Some("山姆"));
-        assert_eq!(tls.canonical_base(), "agents://sam.example.com/shop");
+        assert_eq!(direct.scheme, "agent");
+        assert!(direct.relay_target.is_none());
+        assert!(direct.use_tls);
+        assert_eq!(direct.port, 8443);
+        assert_eq!(direct.tls_domain, "sam.example.com");
+        assert_eq!(direct.dial_addr(), "sam.example.com:8443");
+        assert_eq!(direct.agent.as_deref(), Some("shop"));
+        assert!(direct.is_merchant_hint());
+        assert_eq!(direct.name_hint(), Some("山姆"));
+        assert_eq!(direct.canonical_base(), "agent://sam.example.com/shop");
 
-        // Direct plaintext LAN TCP (`agent://`)
-        let lan = AgentUrl::parse("agent://192.168.1.100:86/guest").unwrap();
-        assert!(!lan.use_tls);
-        assert_eq!(lan.port, 86);
-        assert_eq!(lan.dial_addr(), "192.168.1.100:86");
+        // Even LAN IP defaults to mandatory TLS!
+        let mut lan = AgentUrl::parse("agent://192.168.1.100:8443/guest").unwrap();
+        assert!(lan.use_tls);
+        assert!(!lan.is_loopback());
+        assert!(
+            lan.allow_insecure_loopback().is_err(),
+            "non-loopback host must NEVER allow plaintext"
+        );
 
-        // Negative: non-agent scheme rejected
+        // Loopback still defaults to TLS, only opting out explicitly
+        let mut lo = AgentUrl::parse("agent://127.0.0.1:8686/guest").unwrap();
+        assert!(lo.use_tls);
+        assert!(lo.is_loopback());
+        lo.allow_insecure_loopback().unwrap();
+        assert!(!lo.use_tls);
+
+        // Negative: deprecated `agents://` and non-agent schemes MUST be rejected
+        assert!(AgentUrl::parse("agents://sam.example.com/shop").is_err());
         assert!(AgentUrl::parse("https://example.com/shop").is_err());
     }
 }

@@ -313,7 +313,7 @@ pub fn jianmu_send_blocking(
                 size: fsize,
             },
         );
-        // 1. Native `baize-acp` transport (Direct TLS `agents://`, Relay TLS, or LAN TCP — zero fork,
+        // 1. Native `baize-acp` transport (mandatory TLS — Direct TLS or Relay TLS, zero fork,
         // carries scoped per-peer `token` and receives structured `BaizeCard`s!).
         if !text.is_empty() {
             if let Ok(parsed) = baize_acp::AgentUrl::parse(&peer.uri) {

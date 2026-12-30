@@ -161,10 +161,10 @@ pub struct ServerConfig {
     /// Rolling per-source requests-per-minute limit for `requestAccess`.
     #[serde(default = "default_request_access_rpm")]
     pub request_access_rpm_per_ip: u32,
-    /// Optional Direct TLS certificate PEM path (enables `agents://` TLS accept on Direct mode).
+    /// Direct TLS certificate PEM path (mandatory whenever Direct mode binds non-loopback).
     #[serde(default)]
     pub tls_cert: Option<PathBuf>,
-    /// Optional Direct TLS private key PEM path.
+    /// Direct TLS private key PEM path (mandatory whenever Direct mode binds non-loopback).
     #[serde(default)]
     pub tls_key: Option<PathBuf>,
     #[serde(default = "default_max_connections")]
@@ -177,7 +177,7 @@ pub struct ServerConfig {
 
 fn default_server_name() -> String { "aginx".to_string() }
 fn default_server_version() -> String { "0.1.0".to_string() }
-fn default_port() -> u16 { 86 }
+fn default_port() -> u16 { 8443 }
 fn default_host() -> String { "0.0.0.0".to_string() }
 fn default_max_connections() -> usize { 100 }
 fn default_max_auto_clients() -> usize { 10_000 }

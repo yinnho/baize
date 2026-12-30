@@ -239,7 +239,7 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
     }
 }
 
-/// External `agent://` / `agents://` peer or 商号 (merchant) contact stored at
+/// External `agent://` (mandatory TLS) peer or 商号 (merchant) contact stored at
 /// `/home/peers/<id>/peer.toml` (`DESIGN.md` & `ACP.md` §10).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerEntry {

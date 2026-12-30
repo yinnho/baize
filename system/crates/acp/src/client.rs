@@ -1,9 +1,9 @@
-//! Reusable native Rust ACP v1.1 client over Direct TCP, Direct TLS (`agents://`),
-//! and Relay TLS (`agent://<id>.relay.<domain>`).
+//! Reusable native Rust ACP v1.1 client over `agent://` (mandatory TLS — Direct TLS & Relay TLS).
 //!
 //! Used directly by Jianmu (`aginx-term`), `aginx-agent` (`jianmu_merchant_call`), and CLI tools
 //! without forking external subprocesses.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +15,45 @@ use tokio_rustls::TlsConnector;
 
 use crate::types::{AgentCardView, BaizeCard, CardActionReceipt, EventsPollResult};
 use crate::url::AgentUrl;
+
+/// Build a strict `rustls::ClientConfig` using standard WebPKI CA roots plus an optional
+/// trusted CA PEM file (`extra_ca`, or `BAIZE_ACP_CA_CERT` / `AGC_CA_CERT` env vars).
+/// Certificate chain and hostname/IP verification are ALWAYS enforced.
+pub fn build_tls_client_config(extra_ca: Option<&Path>) -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    let env_ca = std::env::var("BAIZE_ACP_CA_CERT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AGC_CA_CERT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(PathBuf::from);
+    let ca_path = extra_ca.map(Path::to_path_buf).or(env_ca);
+    if let Some(path) = ca_path {
+        let f = std::fs::File::open(&path)
+            .with_context(|| format!("打开自定义 CA 证书失败: {}", path.display()))?;
+        let mut reader = std::io::BufReader::new(f);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| format!("解析 CA PEM 证书失败: {}", path.display()))?;
+        let (added, _) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            bail!("CA 证书文件中未找到有效证书: {}", path.display());
+        }
+    }
+
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -53,14 +92,10 @@ impl AcpConn {
             Box<dyn AsyncRead + Unpin + Send>,
             Box<dyn AsyncWrite + Unpin + Send>,
         ) = if url.use_tls {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let cfg = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(cfg));
+            let cfg = build_tls_client_config(url.ca_cert.as_deref())?;
+            let connector = TlsConnector::from(cfg);
             let sni = rustls_pki_types::ServerName::try_from(url.tls_domain.clone())
-                .map_err(|e| anyhow!("无效 TLS 域名 {}: {e}", url.tls_domain))?;
+                .map_err(|e| anyhow!("无效 TLS 域名/IP {}: {e}", url.tls_domain))?;
             let tls = tokio::time::timeout(timeout, connector.connect(sni, tcp))
                 .await
                 .map_err(|_| anyhow!("TLS 握手超时"))?
@@ -68,6 +103,12 @@ impl AcpConn {
             let (r, w) = tokio::io::split(tls);
             (Box::new(r), Box::new(w))
         } else {
+            if !url.is_loopback() {
+                bail!(
+                    "安全拦截：{} 非本机回环地址，agent:// 强制要求 SSL/TLS",
+                    url.relay_host
+                );
+            }
             let (r, w) = tcp.into_split();
             (Box::new(r), Box::new(w))
         };

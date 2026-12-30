@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = Config::default();
-        assert_eq!(config.server.port, 86);
+        assert_eq!(config.server.port, 8443);
         assert_eq!(config.server.host, "0.0.0.0");
         assert_eq!(config.server.mode, ServerMode::Relay); // 默认是 relay 模式
     }

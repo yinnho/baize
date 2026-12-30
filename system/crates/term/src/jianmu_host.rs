@@ -269,7 +269,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         }
     }
 
-    // 3. External `agent://` / `agents://` peers & 商号 (`/home/peers/*/peer.toml`)
+    // 3. External `agent://` (mandatory TLS) peers & 商号 (`/home/peers/*/peer.toml`)
     let peers = jianmu::list_peers(home);
     for p in &peers {
         let tid = format!("agent:{}", p.id);
@@ -450,11 +450,38 @@ pub fn is_agent_peer_qr(raw: &str) -> bool {
     jianmu::parse_agent_peer_qr(raw).is_some()
 }
 
-/// Add an `agent://` friend or `agents://` / `?kind=merchant` 商号 directly from a scanned QR payload.
+/// Add an `agent://` friend or `?kind=merchant` 商号 from a scanned QR payload (offline-safe).
+#[cfg(test)]
 pub fn add_peer_from_qr(home: &Path, raw: &str) -> Result<jianmu::PeerEntry, String> {
+    add_peer_from_qr_inner(home, raw, false)
+}
+
+/// Live camera QR scan entry: auto-probes `describeAgent` over mandatory TLS when `kind=` is
+/// omitted so any `agent://merchant/shop` QR is seamlessly recognized as a 商号.
+pub fn add_peer_from_qr_live(home: &Path, raw: &str) -> Result<jianmu::PeerEntry, String> {
+    add_peer_from_qr_inner(home, raw, true)
+}
+
+fn add_peer_from_qr_inner(
+    home: &Path,
+    raw: &str,
+    probe_if_unspecified: bool,
+) -> Result<jianmu::PeerEntry, String> {
     let (uri, name, parsed_mode) = jianmu::parse_agent_peer_qr(raw)
         .ok_or_else(|| "二维码不是有效的 agent:// 白泽名片或商号码".to_string())?;
-    let is_merchant_qr = raw.contains("kind=merchant") || raw.trim().starts_with("agents://");
+    let mut is_merchant_qr = raw.contains("kind=merchant");
+    if !is_merchant_qr
+        && probe_if_unspecified
+        && !raw.contains("kind=personal")
+        && let Ok(parsed) = baize_acp::AgentUrl::parse(raw)
+        && let Ok(card) = baize_acp::block_on_acp(baize_acp::describe_agent(
+            &parsed,
+            std::time::Duration::from_secs(5),
+        ))
+        && card.kind.eq_ignore_ascii_case("merchant")
+    {
+        is_merchant_qr = true;
+    }
     if is_merchant_qr {
         if let Ok(res) = add_merchant_rpc(home, raw, "baize-phone")
             && let Some(peer_v) = res.get("peer")
@@ -497,7 +524,7 @@ pub fn set_peer_mode_rpc(home: &Path, id: &str, mode: &str) -> Result<Value, Str
     Ok(json!({ "ok": true, "peer": entry }))
 }
 
-/// Probe an `agent://` or `agents://` URI via unauthenticated `describeAgent` (ACP v1.1 §10.2)
+/// Probe an `agent://` URI over mandatory TLS via unauthenticated `describeAgent` (ACP v1.1 §10.2)
 /// so the user can inspect a 商号 card (and optional `baize.app.v1` app link) BEFORE adding it.
 pub fn probe_agent_rpc(raw_uri: &str) -> Result<Value, String> {
     let parsed = baize_acp::AgentUrl::parse(raw_uri).map_err(|e| format!("无效 agent:// 地址：{e}"))?;

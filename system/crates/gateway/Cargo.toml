@@ -4,7 +4,7 @@ version = "0.4.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
-description = "Baize native agent:// & agents:// protocol gateway (Direct TLS, Relay, UDS aginx-agent, and 商号 gatekeeper)"
+description = "Baize native agent:// protocol gateway (mandatory Direct TLS, Relay TLS, UDS aginx-agent, and 商号 gatekeeper)"
 
 [[bin]]
 name = "aginx-gateway"

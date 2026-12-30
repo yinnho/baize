@@ -4,7 +4,7 @@ version = "0.4.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
-description = "Official agent:// & agents:// protocol client CLI (curl + ssh + describe for Baize)"
+description = "Official agent:// protocol client CLI (mandatory TLS — curl + ssh + describe for Baize)"
 
 [[bin]]
 name = "agc"

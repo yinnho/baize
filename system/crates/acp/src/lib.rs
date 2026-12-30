@@ -1,4 +1,4 @@
-//! Shared ACP v1.1 (`agent://` & `agents://`) protocol primitives for the `baize` monorepo.
+//! Shared ACP v1.1 (`agent://`, mandatory TLS) protocol primitives for the `baize` monorepo.
 //!
 //! Consumed directly by `aginx-gateway`, `agc`, `aginx-term` (建木), and `aginx-agent`.
 

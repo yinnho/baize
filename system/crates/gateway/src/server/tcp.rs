@@ -1,4 +1,4 @@
-//! TCP & Direct TLS (`agents://`) Server for aginx-gateway (ACP v1.1 §10.1).
+//! Direct TLS (`agent://`) Server for aginx-gateway (ACP v1.1 §10.1 · mandatory SSL/TLS).
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -32,10 +32,14 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<Tl
         .map_err(|e| anyhow::anyhow!("parse TLS key {}: {e}", key_path.display()))?
         .ok_or_else(|| anyhow::anyhow!("no private key found in {}", key_path.display()))?;
 
-    let tls_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| anyhow::anyhow!("invalid TLS cert/key pair: {e}"))?;
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| anyhow::anyhow!("invalid TLS protocol versions: {e}"))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| anyhow::anyhow!("invalid TLS cert/key pair: {e}"))?;
     Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
 }
 
@@ -52,7 +56,15 @@ impl Server {
         let conn_semaphore = Arc::new(Semaphore::new(config.server.max_connections));
         let tls_acceptor = match (&config.server.tls_cert, &config.server.tls_key) {
             (Some(c), Some(k)) => Some(load_tls_acceptor(c, k)?),
-            (None, None) => None,
+            (None, None) => {
+                if !baize_acp::is_loopback_host(&config.server.host) {
+                    anyhow::bail!(
+                        "安全拦截：direct 模式绑定非回环地址 {} 时，agent:// 强制要求配置 server.tls_cert 与 server.tls_key（SSL/TLS）",
+                        config.server.host
+                    );
+                }
+                None
+            }
             _ => anyhow::bail!("server.tls_cert and server.tls_key must be configured together"),
         };
         Ok(Self {
@@ -149,5 +161,24 @@ mod tls_tests {
         drop(raw);
         let res = srv.await.unwrap();
         assert!(res.is_err(), "Direct TLS server must reject plaintext TCP traffic");
+    }
+
+    #[test]
+    fn direct_mode_non_loopback_without_tls_is_rejected() {
+        let mut cfg = Config::default();
+        cfg.server.mode = crate::config::ServerMode::Direct;
+        cfg.server.host = "0.0.0.0".to_string();
+        cfg.server.tls_cert = None;
+        cfg.server.tls_key = None;
+        let am = AgentManager::from_config(&cfg);
+        let err = Server::new(Arc::new(cfg), am).err().expect("non-loopback direct server without TLS must fail");
+        assert!(err.to_string().contains("SSL/TLS"));
+
+        // Loopback-only internal IPC (`127.0.0.1`) remains permitted without TLS
+        let mut local_cfg = Config::default();
+        local_cfg.server.mode = crate::config::ServerMode::Direct;
+        local_cfg.server.host = "127.0.0.1".to_string();
+        let local_am = AgentManager::from_config(&local_cfg);
+        assert!(Server::new(Arc::new(local_cfg), local_am).is_ok());
     }
 }

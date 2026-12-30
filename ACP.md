@@ -641,11 +641,14 @@ materials 体量超限统一报内层 -32002。台账 JSONL 只记
 
 本节遵循 §8 版本纪律，**纯加法扩展**，对既有 §1–§6 零破坏；现役 `agc` / `aginx-gateway` 与金样本 100% 向后兼容。
 
-### 10.1 Direct TLS 寻址（`agents://`）
+### 10.1 唯一 `agent://` 寻址与强制 SSL/TLS（2026-12-31 终裁统一）
 
-- 公网直连商号使用 `agents://<host>[:port]/<agent>`（默认端口 `8443`，强制 TLS + CA 校验，SNI = `<host>`）。
-- 既有 `agent://<id>.relay.<domain>[:port]/<agent>`（Relay TLS `:8443`）与 `agent://<host>:<port>/<agent>`（局域网明文 TCP `:86`）保持不变。
-- 二维码可附查询参数 `?kind=merchant&name=<percent-encoded>`，仅作扫码首帧提示；权威元数据一律以 `describeAgent` 响应为准。
+- **唯一协议头**：全生态统一使用 **`agent://`**（不存在也不接受 `agents://`）。
+- **强制 SSL/TLS**：所有对外/跨机 `agent://` 连接**一律强制 TLS（默认端口 `8443`，标准 WebPKI CA 校验 + SNI）**：
+  - 直连商号/节点：`agent://<host>[:8443]/<agent>`（SNI = `<host>`；网关绑定非回环地址时必须配置 `tls_cert` + `tls_key`，否则拒绝启动）；
+  - 经中继穿透：`agent://<id>.relay.<domain>[:8443]/<agent>`（SNI = `relay.<domain>`，强制 TLS）。
+- 非回环地址禁止明文降级；仅同机回环（`127.0.0.1` / `::1` / `localhost`）允许用于机内 IPC 或开发自测（CLI 须显式 `--insecure-loopback`），本地自签 CA 联调可通过 `--ca-cert` / `BAIZE_ACP_CA_CERT` 追加受信任根证书（绝不跳过证书校验）。
+- 二维码一律统一走扫码接入，仅附轻量查询参数 `?kind=merchant&name=<percent-encoded>` 作首帧提示；权威元数据一律以 `describeAgent` 响应为准。
 
 ### 10.2 `describeAgent`（未鉴权只读名片发现）
 

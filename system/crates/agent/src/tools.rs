@@ -188,7 +188,7 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
     if ws.agent_id == "system" {
         defs.push(fn_schema(
             "jianmu_merchant_call",
-            "Send a scoped request on behalf of the owner to a registered Jianmu 商号 (merchant agent:// / agents:// peer). Only transmits minimal task details; never auto-confirms order_confirm or action_confirm cards.",
+            "Send a scoped request on behalf of the owner to a registered Jianmu 商号 (merchant agent:// peer over mandatory TLS). Only transmits minimal task details; never auto-confirms order_confirm or action_confirm cards.",
             json!({
                 "type": "object",
                 "properties": {
