@@ -1,5 +1,7 @@
 # Baize App Standard (`baize.app.v1`) · 白泽应用开发与分发标准
 
+> **面向 AI Agent（推荐直接喂链接）**：[`https://aginx.net/apps/SKILL.md`](https://aginx.net/apps/SKILL.md)（含完整执行步骤、`diting` 避坑与 `baize.store.v1` 市场协议；模板见 [`https://aginx.net/apps/examples.md`](https://aginx.net/apps/examples.md)；仓内真源 [`skills/baize-app-dev/SKILL.md`](skills/baize-app-dev/SKILL.md)）。
+>
 > **白泽让「一句话生成的 HTML 轻应用」和「用 Rust / Go / C / Zig 编写的重型原生应用」共用同一套标准、同一张桌面、同一个下载安装流程。**  
 > 第三方应用、个人私有业务应用完全独立于操作系统仓库之外，无需修改一行 OS 源码，也不必随开源系统一起打包。
 
