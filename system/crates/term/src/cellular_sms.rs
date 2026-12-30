@@ -287,6 +287,229 @@ pub fn delete_sms_thread(inbox_path: &Path, from: &str) -> Result<usize, String>
     Ok(removed)
 }
 
+// ---------------- User-owned SMS auto-forward rules (`/home/sms/rules.json`) ----------------
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SmsForwardRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub sender_contains: Vec<String>,
+    #[serde(default)]
+    pub require_otp: bool,
+    pub target_thread: String,
+    #[serde(default)]
+    pub target_name: String,
+    #[serde(default = "default_true")]
+    pub include_body: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SmsRulesFile {
+    #[serde(default)]
+    rules: Vec<SmsForwardRule>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SmsForwardedLog {
+    #[serde(default)]
+    keys: Vec<String>,
+}
+
+const MAX_FORWARDED_KEYS: usize = 300;
+
+fn forward_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn sms_rules_path(home_dir: &Path) -> PathBuf {
+    home_dir.join("sms/rules.json")
+}
+
+pub fn sms_forwarded_path(home_dir: &Path) -> PathBuf {
+    home_dir.join("sms/forwarded.json")
+}
+
+pub fn load_sms_forward_rules(path: &Path) -> Vec<SmsForwardRule> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    if let Ok(wrapped) = serde_json::from_str::<SmsRulesFile>(&raw) {
+        return wrapped.rules;
+    }
+    serde_json::from_str::<Vec<SmsForwardRule>>(&raw).unwrap_or_default()
+}
+
+pub fn format_forwarded_sms(rule: &SmsForwardRule, msg: &SmsMessage, otp: Option<&str>) -> String {
+    let body = msg.text.trim();
+    match (otp, rule.include_body) {
+        (Some(code), true) => format!("验证码：{code}\n{body}"),
+        (Some(code), false) => format!("验证码：{code}"),
+        (None, _) => body.to_string(),
+    }
+}
+
+pub fn match_sms_forward_rules(
+    rules: &[SmsForwardRule],
+    msg: &SmsMessage,
+) -> Vec<(SmsForwardRule, String)> {
+    let otp = msg
+        .otp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_otp_code(&msg.text));
+    let hay_text = msg.text.to_lowercase();
+    let hay_from = msg.from.to_lowercase();
+    let mut out = Vec::new();
+
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        let target = rule.target_thread.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let kws: Vec<String> = rule
+            .keywords
+            .iter()
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let senders: Vec<String> = rule
+            .sender_contains
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        // Guard against empty catch-all rules that would accidentally forward every SMS.
+        if kws.is_empty() && senders.is_empty() && !rule.require_otp {
+            continue;
+        }
+        if rule.require_otp && otp.is_none() {
+            continue;
+        }
+        if !kws.is_empty() && !kws.iter().any(|k| hay_text.contains(k) || hay_from.contains(k)) {
+            continue;
+        }
+        if !senders.is_empty() && !senders.iter().any(|s| hay_from.contains(s)) {
+            continue;
+        }
+        let formatted = format_forwarded_sms(rule, msg, otp.as_deref());
+        if !formatted.trim().is_empty() {
+            out.push((rule.clone(), formatted));
+        }
+    }
+    out
+}
+
+/// Evaluate `<home_dir>/sms/rules.json` for `msg`, dispatch matching forwards through `send_fn`,
+/// and persist dedup keys to `<home_dir>/sms/forwarded.json` only after successful delivery.
+pub fn dispatch_sms_forward_rules_with<F>(
+    home_dir: &Path,
+    msg: &SmsMessage,
+    mut send_fn: F,
+) -> usize
+where
+    F: FnMut(&str, &str) -> Result<(), String>,
+{
+    let rules = load_sms_forward_rules(&sms_rules_path(home_dir));
+    if rules.is_empty() {
+        return 0;
+    }
+    let matches = match_sms_forward_rules(&rules, msg);
+    if matches.is_empty() {
+        return 0;
+    }
+    let fwd_path = sms_forwarded_path(home_dir);
+    let mut sent_count = 0usize;
+
+    for (rule, text) in matches {
+        let dedup_key = format!("{}::{}", rule.id.trim(), msg.id.trim());
+        let already = {
+            let _g = forward_lock().lock().unwrap_or_else(|e| e.into_inner());
+            fs::read_to_string(&fwd_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<SmsForwardedLog>(&s).ok())
+                .map(|log| log.keys.iter().any(|k| k == &dedup_key))
+                .unwrap_or(false)
+        };
+        if already {
+            continue;
+        }
+        match send_fn(rule.target_thread.trim(), &text) {
+            Ok(()) => {
+                sent_count += 1;
+                let _g = forward_lock().lock().unwrap_or_else(|e| e.into_inner());
+                let mut log = fs::read_to_string(&fwd_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<SmsForwardedLog>(&s).ok())
+                    .unwrap_or_default();
+                if !log.keys.iter().any(|k| k == &dedup_key) {
+                    log.keys.push(dedup_key);
+                    if log.keys.len() > MAX_FORWARDED_KEYS {
+                        let drop_n = log.keys.len() - MAX_FORWARDED_KEYS;
+                        log.keys.drain(0..drop_n);
+                    }
+                    if let Ok(body) = serde_json::to_string_pretty(&log) {
+                        let _ = write_file_0600(&fwd_path, &body);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "aginx-term: sms forward rule '{}' -> '{}' failed: {e}",
+                    rule.id, rule.target_thread
+                );
+            }
+        }
+    }
+    sent_count
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_sms_forward_check(msg: SmsMessage) {
+    std::thread::spawn(move || {
+        let home = baize_common::home_dir();
+        let agent_sock = PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET);
+        let n = dispatch_sms_forward_rules_with(&home, &msg, |target_thread, text| {
+            let mut res = crate::jianmu_send::jianmu_send_blocking(
+                &home,
+                &agent_sock,
+                target_thread,
+                text,
+                None,
+                None,
+            );
+            if res.is_err() {
+                std::thread::sleep(Duration::from_secs(3));
+                res = crate::jianmu_send::jianmu_send_blocking(
+                    &home,
+                    &agent_sock,
+                    target_thread,
+                    text,
+                    None,
+                    None,
+                );
+            }
+            res.map(|_| ())
+        });
+        if n > 0 {
+            eprintln!("aginx-term: cellular-sms auto-forwarded msg={} ({n} rule(s))", msg.id);
+        }
+    });
+}
+
 pub fn clear_sms_inbox(path: &Path) -> Result<(), String> {
     let _g = inbox_lock().lock().unwrap_or_else(|e| e.into_inner());
     if path.exists() {
@@ -1051,7 +1274,9 @@ mod mmcli_sms {
             };
             let raw = String::from_utf8_lossy(&out.stdout);
             if let Some(msg) = parse_mmcli_sms_kv(&raw, &sid) {
-                let _ = append_sms_inbox(Path::new(SMS_INBOX_PATH), &msg);
+                if append_sms_inbox(Path::new(SMS_INBOX_PATH), &msg).unwrap_or(false) {
+                    spawn_sms_forward_check(msg);
+                }
                 let _ = Command::new("mmcli")
                     .args(["-m", &m_idx, &format!("--messaging-delete-sms={sid}")])
                     .status();
@@ -1691,7 +1916,10 @@ mod qmi_ims_sms {
                     if fmt == 6 && 4 + dlen <= rv.len() {
                         if let Ok(dec) = decode_3gpp_deliver_pdu(&rv[4..4 + dlen]) {
                             if let Some(msg) = assembler.push(dec, false) {
-                                let _ = append_sms_inbox(Path::new(SMS_INBOX_PATH), &msg);
+                                if append_sms_inbox(Path::new(SMS_INBOX_PATH), &msg).unwrap_or(false)
+                                {
+                                    spawn_sms_forward_check(msg);
+                                }
                                 update_status(|_| {});
                             }
                         }
@@ -2047,7 +2275,11 @@ mod qmi_ims_sms {
                                                 msg.otp.is_some(),
                                                 msg.text.chars().count()
                                             );
-                                            let _ = append_sms_inbox(Path::new(SMS_INBOX_PATH), &msg);
+                                            if append_sms_inbox(Path::new(SMS_INBOX_PATH), &msg)
+                                                .unwrap_or(false)
+                                            {
+                                                spawn_sms_forward_check(msg);
+                                            }
                                             update_status(|_| {});
                                         }
                                     }
@@ -2364,6 +2596,150 @@ mod tests {
         assert_eq!(delete_sms_thread(&path, "10001").unwrap(), 2);
         assert_eq!(load_sms_inbox(&path, 10).len(), 0);
         assert_eq!(sms_unread_count(&path), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sms_forward_rules_match_dedup_and_reject_negatives() {
+        let dir = std::env::temp_dir().join(format!("baize-sms-fwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sms")).unwrap();
+
+        let rules_json = r#"{
+          "rules": [
+            {
+              "id": "tax-otp",
+              "enabled": true,
+              "keywords": ["示例税务", "示例电子税务局"],
+              "require_otp": true,
+              "target_thread": "weixin:peer_demo",
+              "target_name": "测试联系人",
+              "include_body": true
+            },
+            {
+              "id": "disabled-rule",
+              "enabled": false,
+              "keywords": ["示例税务"],
+              "require_otp": true,
+              "target_thread": "weixin:peer_disabled",
+              "include_body": true
+            },
+            {
+              "id": "empty-matcher",
+              "enabled": true,
+              "keywords": [],
+              "sender_contains": [],
+              "require_otp": false,
+              "target_thread": "weixin:peer_empty",
+              "include_body": true
+            },
+            {
+              "id": "code-only",
+              "enabled": true,
+              "keywords": ["仅验证码"],
+              "require_otp": true,
+              "target_thread": "weixin:peer_short",
+              "include_body": false
+            }
+          ]
+        }"#;
+        fs::write(sms_rules_path(&dir), rules_json).unwrap();
+
+        let now = now_epoch_secs().max(1_700_000_000);
+        let tax_otp = SmsMessage {
+            id: "sms-tax-1".into(),
+            from: "10690001".into(),
+            timestamp: "2026-12-30 22:40:00".into(),
+            received_at: now,
+            text: "【示例税务】您的验证码为839201，5分钟内有效。".into(),
+            otp: Some("839201".into()),
+            via_ims: true,
+        };
+        let tax_notice_no_otp = SmsMessage {
+            id: "sms-tax-2".into(),
+            from: "10690001".into(),
+            timestamp: "2026-12-30 22:41:00".into(),
+            received_at: now + 10,
+            text: "【示例税务】温馨提示：请按期办理申报。".into(),
+            otp: None,
+            via_ims: true,
+        };
+        let other_otp = SmsMessage {
+            id: "sms-other-3".into(),
+            from: "10690002".into(),
+            timestamp: "2026-12-30 22:42:00".into(),
+            received_at: now + 20,
+            text: "【其他服务】您的登录验证码为112233。".into(),
+            otp: Some("112233".into()),
+            via_ims: true,
+        };
+        let short_otp = SmsMessage {
+            id: "sms-short-4".into(),
+            from: "10690003".into(),
+            timestamp: "2026-12-30 22:43:00".into(),
+            received_at: now + 30,
+            text: "【仅验证码】动态码445566".into(),
+            otp: None, // verify fallback OTP extraction works too
+            via_ims: true,
+        };
+
+        // Negative cases: non-OTP notice and unrelated OTP must NOT forward
+        let mut sent: Vec<(String, String)> = Vec::new();
+        assert_eq!(
+            dispatch_sms_forward_rules_with(&dir, &tax_notice_no_otp, |t, m| {
+                sent.push((t.to_string(), m.to_string()));
+                Ok(())
+            }),
+            0
+        );
+        assert_eq!(
+            dispatch_sms_forward_rules_with(&dir, &other_otp, |t, m| {
+                sent.push((t.to_string(), m.to_string()));
+                Ok(())
+            }),
+            0
+        );
+        assert!(sent.is_empty());
+
+        // Transient failure must NOT mark message as forwarded (allows retry)
+        assert_eq!(
+            dispatch_sms_forward_rules_with(&dir, &tax_otp, |_, _| Err("net err".into())),
+            0
+        );
+
+        // Positive match forwards once with code + original body
+        assert_eq!(
+            dispatch_sms_forward_rules_with(&dir, &tax_otp, |t, m| {
+                sent.push((t.to_string(), m.to_string()));
+                Ok(())
+            }),
+            1
+        );
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "weixin:peer_demo");
+        assert!(sent[0].1.starts_with("验证码：839201\n"));
+        assert!(sent[0].1.contains("【示例税务】"));
+
+        // Re-dispatching same message is deduplicated (0 sends)
+        assert_eq!(
+            dispatch_sms_forward_rules_with(&dir, &tax_otp, |t, m| {
+                sent.push((t.to_string(), m.to_string()));
+                Ok(())
+            }),
+            0
+        );
+        assert_eq!(sent.len(), 1);
+
+        // include_body=false + fallback extract_otp_code
+        assert_eq!(
+            dispatch_sms_forward_rules_with(&dir, &short_otp, |t, m| {
+                sent.push((t.to_string(), m.to_string()));
+                Ok(())
+            }),
+            1
+        );
+        assert_eq!(sent[1], ("weixin:peer_short".into(), "验证码：445566".into()));
 
         let _ = fs::remove_dir_all(&dir);
     }

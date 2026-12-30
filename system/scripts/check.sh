@@ -243,6 +243,8 @@ grep -q 'data-dock-id="phone"' "${ROOT}/../seed/ui/home/index.html" \
   || { echo "APP-SPEC: home dock must pin phone/sms/jianmu/mail" >&2; exit 1; }
 grep -q 'fn rpc_sms' "${ROOT}/crates/term/src/diting_rpc.rs" \
   || { echo "APP-SPEC: missing rpc_sms dispatch in diting_rpc.rs" >&2; exit 1; }
+grep -q 'pub fn dispatch_sms_forward_rules_with' "${ROOT}/crates/term/src/cellular_sms.rs" \
+  || { echo "APP-SPEC: missing SMS auto-forward rule engine in cellular_sms.rs" >&2; exit 1; }
 grep -q 'pub fn store_install' "${ROOT}/crates/term/src/store_host.rs" \
   || { echo "APP-SPEC: missing store_install in store_host.rs" >&2; exit 1; }
 grep -q 'rpc_store' "${ROOT}/crates/term/src/diting_rpc.rs" \
