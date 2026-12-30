@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -167,17 +167,133 @@ pub fn append_sms_inbox(path: &Path, msg: &SmsMessage) -> Result<bool, String> {
     Ok(true)
 }
 
+pub fn sms_inbox_path(home_dir: &Path) -> PathBuf {
+    home_dir.join("sms/inbox.jsonl")
+}
+
+pub fn sms_read_at_path(inbox_path: &Path) -> PathBuf {
+    inbox_path.with_file_name("read_at")
+}
+
+pub fn sms_inbox_watch_stamp(inbox_path: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
+    let inbox_mt = fs::metadata(inbox_path).and_then(|m| m.modified()).ok();
+    let read_mt = fs::metadata(sms_read_at_path(inbox_path))
+        .and_then(|m| m.modified())
+        .ok();
+    (inbox_mt, read_mt)
+}
+
+pub fn read_sms_read_at(inbox_path: &Path) -> u64 {
+    fs::read_to_string(sms_read_at_path(inbox_path))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+pub fn sms_unread_count(inbox_path: &Path) -> usize {
+    let read_at = read_sms_read_at(inbox_path);
+    let msgs = load_sms_inbox(inbox_path, 0);
+    msgs.iter().filter(|m| m.received_at > read_at).count()
+}
+
+pub fn mark_sms_read(inbox_path: &Path) -> Result<u64, String> {
+    let msgs = load_sms_inbox(inbox_path, 0);
+    let latest_ts = msgs.iter().map(|m| m.received_at).max().unwrap_or(0);
+    let stamp = now_epoch_secs().max(latest_ts);
+    write_file_0600(&sms_read_at_path(inbox_path), &format!("{stamp}\n"))?;
+    Ok(stamp)
+}
+
+fn sync_ims_status_from_items(items: &[SmsMessage]) {
+    if let Ok(mut st) = ims_status_lock().lock() {
+        st.sms_count = items.len();
+        st.latest_otp = items
+            .iter()
+            .rev()
+            .find_map(|m| m.otp.clone())
+            .unwrap_or_default();
+        let snap = st.clone();
+        drop(st);
+        persist_ims_status(&snap);
+    }
+}
+
+pub fn delete_sms_message(inbox_path: &Path, id: &str) -> Result<bool, String> {
+    let needle = id.trim();
+    if needle.is_empty() {
+        return Err("短信 ID 不能为空".into());
+    }
+    let _g = inbox_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut items: Vec<SmsMessage> = fs::read_to_string(inbox_path)
+        .ok()
+        .map(|raw| {
+            raw.lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<SmsMessage>(l).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let before = items.len();
+    items.retain(|m| m.id != needle);
+    if items.len() == before {
+        return Ok(false);
+    }
+    let mut out = String::new();
+    for m in &items {
+        if let Ok(line) = serde_json::to_string(m) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    write_file_0600(inbox_path, &out)?;
+    if inbox_path == Path::new(SMS_INBOX_PATH) {
+        sync_ims_status_from_items(&items);
+    }
+    Ok(true)
+}
+
+pub fn delete_sms_thread(inbox_path: &Path, from: &str) -> Result<usize, String> {
+    let needle = from.trim();
+    if needle.is_empty() {
+        return Err("发件号码不能为空".into());
+    }
+    let _g = inbox_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut items: Vec<SmsMessage> = fs::read_to_string(inbox_path)
+        .ok()
+        .map(|raw| {
+            raw.lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<SmsMessage>(l).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let before = items.len();
+    items.retain(|m| m.from.trim() != needle);
+    let removed = before.saturating_sub(items.len());
+    if removed == 0 {
+        return Ok(0);
+    }
+    let mut out = String::new();
+    for m in &items {
+        if let Ok(line) = serde_json::to_string(m) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    write_file_0600(inbox_path, &out)?;
+    if inbox_path == Path::new(SMS_INBOX_PATH) {
+        sync_ims_status_from_items(&items);
+    }
+    Ok(removed)
+}
+
 pub fn clear_sms_inbox(path: &Path) -> Result<(), String> {
     let _g = inbox_lock().lock().unwrap_or_else(|e| e.into_inner());
     if path.exists() {
         write_file_0600(path, "")?;
     }
-    if let Ok(mut st) = ims_status_lock().lock() {
-        st.sms_count = 0;
-        st.latest_otp.clear();
-        let snap = st.clone();
-        drop(st);
-        persist_ims_status(&snap);
+    if path == Path::new(SMS_INBOX_PATH) {
+        sync_ims_status_from_items(&[]);
     }
     Ok(())
 }
@@ -206,7 +322,7 @@ pub fn read_ims_sms_status() -> ImsSmsStatus {
             }
         }
     }
-    let inbox = load_sms_inbox(Path::new(SMS_INBOX_PATH), 20);
+    let inbox = load_sms_inbox(Path::new(SMS_INBOX_PATH), 0);
     st.sms_count = inbox.len();
     if let Some(code) = inbox.iter().find_map(|m| m.otp.clone()) {
         st.latest_otp = code;
@@ -218,14 +334,27 @@ pub fn read_ims_sms_status() -> ImsSmsStatus {
 
 pub fn sms_list_json(inbox_path: &Path, limit: usize) -> Value {
     let st = read_ims_sms_status();
-    let messages = load_sms_inbox(inbox_path, limit);
+    let read_at = read_sms_read_at(inbox_path);
+    let all = load_sms_inbox(inbox_path, 0);
+    let total_count = all.len();
+    let unread_count = all.iter().filter(|m| m.received_at > read_at).count();
+    let latest_otp = all
+        .iter()
+        .find_map(|m| m.otp.clone())
+        .unwrap_or_default();
+    let mut messages = all;
+    if limit > 0 && messages.len() > limit {
+        messages.truncate(limit);
+    }
     json!({
         "ims_registered": st.ims_registered,
         "ims_sms": st.ims_sms,
         "ims_volte": st.ims_volte,
         "ims_ip": st.ims_ip,
-        "sms_count": messages.len(),
-        "latest_otp": st.latest_otp,
+        "sms_count": total_count,
+        "unread_count": unread_count,
+        "read_at": read_at,
+        "latest_otp": latest_otp,
         "note": st.note,
         "messages": messages,
     })
@@ -233,7 +362,7 @@ pub fn sms_list_json(inbox_path: &Path, limit: usize) -> Value {
 
 pub fn settings_cellular_sms_clear(inbox_path: &Path) -> Result<Value, String> {
     clear_sms_inbox(inbox_path)?;
-    Ok(sms_list_json(inbox_path, 30))
+    Ok(sms_list_json(inbox_path, 50))
 }
 
 // ---------------- 3GPP SMS-DELIVER PDU Decoder & Multipart UDH ----------------
@@ -2171,6 +2300,71 @@ mod tests {
         assert_eq!(load_sms_inbox(&path, 10).len(), 1);
         clear_sms_inbox(&path).unwrap();
         assert_eq!(load_sms_inbox(&path, 10).len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sms_unread_mark_read_and_delete() {
+        let dir = std::env::temp_dir().join(format!("baize-sms-ops-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("inbox.jsonl");
+        let now = now_epoch_secs().max(1_700_000_000);
+        let m1 = SmsMessage {
+            id: "m1".into(),
+            from: "10001".into(),
+            timestamp: "2026-12-30 21:00:00".into(),
+            received_at: now - 120,
+            text: "欢迎使用移动网络".into(),
+            otp: None,
+            via_ims: true,
+        };
+        let m2 = SmsMessage {
+            id: "m2".into(),
+            from: "10690001".into(),
+            timestamp: "2026-12-30 21:01:00".into(),
+            received_at: now - 60,
+            text: "验证码：246810，5分钟内有效".into(),
+            otp: Some("246810".into()),
+            via_ims: true,
+        };
+        append_sms_inbox(&path, &m1).unwrap();
+        append_sms_inbox(&path, &m2).unwrap();
+        assert_eq!(sms_unread_count(&path), 2);
+        let listed = sms_list_json(&path, 10);
+        assert_eq!(listed["sms_count"], 2);
+        assert_eq!(listed["unread_count"], 2);
+        assert_eq!(listed["latest_otp"], "246810");
+
+        // Marking read clears unread badge
+        let stamp = mark_sms_read(&path).unwrap();
+        assert!(stamp >= now - 60);
+        assert_eq!(sms_unread_count(&path), 0);
+
+        // New incoming SMS arriving after read_at bumps unread back to 1
+        let m3 = SmsMessage {
+            id: "m3".into(),
+            from: "10001".into(),
+            timestamp: "2026-12-30 21:05:00".into(),
+            received_at: stamp + 5,
+            text: "流量提醒".into(),
+            otp: None,
+            via_ims: true,
+        };
+        append_sms_inbox(&path, &m3).unwrap();
+        assert_eq!(sms_unread_count(&path), 1);
+
+        // Delete single message (positive + negative)
+        assert!(delete_sms_message(&path, "").is_err());
+        assert_eq!(delete_sms_message(&path, "nonexistent").unwrap(), false);
+        assert_eq!(delete_sms_message(&path, "m2").unwrap(), true);
+        assert_eq!(load_sms_inbox(&path, 10).len(), 2);
+
+        // Delete entire sender thread (positive + negative)
+        assert!(delete_sms_thread(&path, "   ").is_err());
+        assert_eq!(delete_sms_thread(&path, "10001").unwrap(), 2);
+        assert_eq!(load_sms_inbox(&path, 10).len(), 0);
+        assert_eq!(sms_unread_count(&path), 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

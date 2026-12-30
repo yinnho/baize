@@ -228,6 +228,12 @@ grep -q '"app_exec"' "${ROOT}/crates/term/src/diting_rpc.rs" \
   || { echo "APP-SPEC: missing app_exec RPC wiring in diting_rpc.rs" >&2; exit 1; }
 test -f "${ROOT}/../seed/ui/apps/store/index.html" \
   || { echo "APP-SPEC: missing built-in seed/ui/apps/store/index.html" >&2; exit 1; }
+test -f "${ROOT}/../seed/ui/apps/sms/index.html" \
+  || { echo "APP-SPEC: missing built-in seed/ui/apps/sms/index.html" >&2; exit 1; }
+test -f "${ROOT}/../seed/ui/apps/sms/app.json" \
+  || { echo "APP-SPEC: missing built-in seed/ui/apps/sms/app.json" >&2; exit 1; }
+grep -q 'fn rpc_sms' "${ROOT}/crates/term/src/diting_rpc.rs" \
+  || { echo "APP-SPEC: missing rpc_sms dispatch in diting_rpc.rs" >&2; exit 1; }
 grep -q 'pub fn store_install' "${ROOT}/crates/term/src/store_host.rs" \
   || { echo "APP-SPEC: missing store_install in store_host.rs" >&2; exit 1; }
 grep -q 'rpc_store' "${ROOT}/crates/term/src/diting_rpc.rs" \

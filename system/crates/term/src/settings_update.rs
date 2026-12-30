@@ -586,15 +586,17 @@ pub fn apply_platform_tarball_to_root(
                     updated_bins.push(name.to_string());
                 }
             }
-            // Refresh built-in Settings app UI so users immediately receive new Settings features
-            // while never touching user memory, knowledge, Jianmu, photos, files, or custom apps.
-            if rel == "usr/share/baize/seed/ui/apps/settings/index.html"
-                || rel == "usr/share/baize/seed/ui/apps/settings/app.json"
-            {
-                let fname = rel.rsplit('/').next().unwrap_or("index.html");
-                let ui_dst = home_dir.join("ui/apps/settings").join(fname);
-                if atomic_write_file(&ui_dst, &data, 0o644).is_ok() {
-                    settings_ui_synced = true;
+            // Refresh built-in Settings & SMS app UIs so users immediately receive new system features
+            // while never touching user memory, knowledge, Jianmu, photos, files, SMS inbox, or custom apps.
+            for app_id in ["settings", "sms"] {
+                let prefix = format!("usr/share/baize/seed/ui/apps/{app_id}/");
+                if let Some(fname) = rel.strip_prefix(&prefix) {
+                    if fname == "index.html" || fname == "app.json" {
+                        let ui_dst = home_dir.join("ui/apps").join(app_id).join(fname);
+                        if atomic_write_file(&ui_dst, &data, 0o644).is_ok() && app_id == "settings" {
+                            settings_ui_synced = true;
+                        }
+                    }
                 }
             }
         }
@@ -917,6 +919,8 @@ mod tests {
             ("usr/bin/aginx-cam-shot", b"SHOULD_BE_IGNORED", 0o755),
             ("usr/bin/baize-hwcheck", b"\x7fELF_NEW_HWCHECK", 0o755),
             ("usr/share/baize/seed/ui/apps/settings/index.html", b"<h1>NEW SETTINGS</h1>", 0o644),
+            ("usr/share/baize/seed/ui/apps/sms/index.html", b"<h1>NEW SMS</h1>", 0o644),
+            ("usr/share/baize/seed/ui/apps/sms/app.json", r#"{"name":"短信"}"#.as_bytes(), 0o644),
             ("home/AGENTS.md", b"SHOULD_NOT_OVERWRITE_HOME", 0o644),
             ("etc/aginx/env", b"SHOULD_NOT_OVERWRITE_ENV", 0o600),
         ]);
@@ -936,6 +940,8 @@ mod tests {
         assert_eq!(fs::read(root.join("var/bin/aginx-agent")).unwrap(), b"\x7fELF_NEW_AGENT");
         assert_eq!(fs::read(root.join("usr/bin/baize-hwcheck")).unwrap(), b"\x7fELF_NEW_HWCHECK");
         assert_eq!(fs::read(home.join("ui/apps/settings/index.html")).unwrap(), b"<h1>NEW SETTINGS</h1>");
+        assert_eq!(fs::read(home.join("ui/apps/sms/index.html")).unwrap(), b"<h1>NEW SMS</h1>");
+        assert_eq!(fs::read(home.join("ui/apps/sms/app.json")).unwrap(), r#"{"name":"短信"}"#.as_bytes());
         // Protected paths untouched!
         assert_eq!(fs::read_to_string(home.join("AGENTS.md")).unwrap(), "MY_PERSONAL_SOUL");
         assert_eq!(fs::read_to_string(root.join("etc/aginx/env")).unwrap(), "BAIZE_LLM_API_KEY=secret\n");

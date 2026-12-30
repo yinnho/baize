@@ -208,7 +208,12 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     shopBuyExecute: function(draftId, cartOnly){ return h.call("shop_buy_execute", { draft_id: String(draftId || ""), cart_only: !!cartOnly }); },
     shopBuyCancel: function(draftId){ return h.call("shop_buy_cancel", { draft_id: String(draftId || "") }); },
     shopWatchAdd: function(opts){ return h.call("shop_watch_add", opts || {}); },
-    shopWatchRemove: function(id){ return h.call("shop_watch_remove", { id: String(id || "") }); }
+    shopWatchRemove: function(id){ return h.call("shop_watch_remove", { id: String(id || "") }); },
+    smsList: function(limit){ return h.call("sms_list", { limit: Number(limit || 100) }); },
+    smsMarkRead: function(){ return h.call("sms_mark_read", {}); },
+    smsDelete: function(id){ return h.call("sms_delete", { id: String(id || "") }); },
+    smsDeleteThread: function(from){ return h.call("sms_delete_thread", { from: String(from || "") }); },
+    smsClear: function(){ return h.call("sms_clear", {}); }
   };
 })();"#;
 

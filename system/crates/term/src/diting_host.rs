@@ -97,6 +97,9 @@ pub struct DitingHost {
     pub(crate) last_unread_stamp: (Option<SystemTime>, Option<SystemTime>),
     pub(crate) cached_unread: usize,
     last_alerted_msg_id: Option<String>,
+    last_sms_stamp: (Option<SystemTime>, Option<SystemTime>),
+    pub(crate) cached_sms_unread: usize,
+    last_alerted_sms_id: Option<String>,
     pending_alert: Option<InboundAlert>,
     imported_dmabufs: Vec<ImportedDmaBuf>,
     dmabuf_session: String,
@@ -138,6 +141,9 @@ impl DitingHost {
             last_unread_stamp: (None, None),
             cached_unread: 0,
             last_alerted_msg_id: None,
+            last_sms_stamp: (None, None),
+            cached_sms_unread: 0,
+            last_alerted_sms_id: None,
             pending_alert: None,
             imported_dmabufs: Vec::new(),
             dmabuf_session: String::new(),
@@ -627,6 +633,44 @@ impl DitingHost {
                     }
                 }
             }
+
+            let sms_inbox = crate::cellular_sms::sms_inbox_path(home_dir);
+            let cur_sms_stamp = crate::cellular_sms::sms_inbox_watch_stamp(&sms_inbox);
+            if cur_sms_stamp != self.last_sms_stamp {
+                let first_sms_init =
+                    self.last_sms_stamp == (None, None) && self.last_alerted_sms_id.is_none();
+                self.last_sms_stamp = cur_sms_stamp;
+                self.cached_sms_unread = crate::cellular_sms::sms_unread_count(&sms_inbox);
+                if let Some(m) = crate::cellular_sms::load_sms_inbox(&sms_inbox, 1).pop() {
+                    if first_sms_init {
+                        self.last_alerted_sms_id = Some(m.id);
+                    } else if self.last_alerted_sms_id.as_deref() != Some(m.id.as_str()) {
+                        self.last_alerted_sms_id = Some(m.id.clone());
+                        let prof = baize_common::jianmu::read_profile(home_dir);
+                        let preview = match m.otp.as_deref() {
+                            Some(code) if !code.is_empty() => {
+                                let snip: String = m.text.chars().take(18).collect();
+                                format!("验证码 {code} · {snip}")
+                            }
+                            _ => m.text.chars().take(28).collect(),
+                        };
+                        self.pending_alert = Some(InboundAlert {
+                            sender: format!("短信 · {}", m.from),
+                            preview,
+                            play_sound: prof.notify_sound,
+                            show_toast: cur_session != "app-sms",
+                        });
+                    }
+                }
+                if active_now && cur_session == "app-sms" {
+                    self.send_host_event(
+                        "app-sms",
+                        "sms_updated",
+                        &json!({ "ts": baize_common::jianmu::now_unix_secs() }),
+                    );
+                    changed = true;
+                }
+            }
         }
 
         // Zero-idle-CPU state push to fullscreen Web Desktop (`session == "home"`)
@@ -635,6 +679,7 @@ impl DitingHost {
                 let mut snap = ps.web_sys_snapshot(time, date, boot_net_ok);
                 if let Some(obj) = snap.as_object_mut() {
                     obj.insert("jianmu_unread".into(), json!(self.cached_unread));
+                    obj.insert("sms_unread".into(), json!(self.cached_sms_unread));
                 }
                 if self.last_pushed_sys.as_ref() != Some(&snap) {
                     self.send_host_event("home", "sys_update", &snap);

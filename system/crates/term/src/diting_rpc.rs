@@ -114,6 +114,9 @@ impl DitingHost {
         if m.starts_with("settings_") {
             return self.rpc_settings(call, home_dir);
         }
+        if m.starts_with("sms_") {
+            return self.rpc_sms(call, home_dir);
+        }
         if m.starts_with("store_") {
             return self.rpc_store(call, home_dir);
         }
@@ -163,6 +166,7 @@ impl DitingHost {
                 };
                 if let Some(obj) = snap.as_object_mut() {
                     obj.insert("jianmu_unread".into(), json!(self.cached_unread));
+                    obj.insert("sms_unread".into(), json!(self.cached_sms_unread));
                 }
                 self.last_pushed_sys = Some(snap.clone());
                 let _ = self.send_host_reply(&call.session, &call.id, true, snap);
@@ -2048,6 +2052,86 @@ impl DitingHost {
             }
             _ => {
                 self.reply_result(&call, Err(format!("未知商店接口：{}", call.method)));
+            }
+        }
+        NOOP
+    }
+
+    /// Jailed host RPCs for the built-in 短信 (`app-sms`) and 设置 (`app-settings`) apps.
+    fn rpc_sms(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        if !matches!(call.session.as_str(), "app-sms" | "app-settings") {
+            let _ = self.send_host_reply(
+                &call.session,
+                &call.id,
+                false,
+                json!("PermissionDenied: sms_* RPCs are restricted to built-in 短信/设置 apps"),
+            );
+            return NOOP;
+        }
+        let inbox = crate::cellular_sms::sms_inbox_path(home_dir);
+        let pstr = |k: &str| -> String {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        match call.method.as_str() {
+            "sms_list" => {
+                let limit = call
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(1, 200))
+                    .unwrap_or(100);
+                self.spawn_async_reply(&call, move || {
+                    Ok(crate::cellular_sms::sms_list_json(&inbox, limit))
+                });
+            }
+            "sms_mark_read" => {
+                let res = crate::cellular_sms::mark_sms_read(&inbox).map(|read_at| {
+                    self.cached_sms_unread = crate::cellular_sms::sms_unread_count(&inbox);
+                    self.last_pushed_sys = None;
+                    json!({ "ok": true, "read_at": read_at, "unread_count": self.cached_sms_unread })
+                });
+                self.reply_result(&call, res);
+            }
+            "sms_delete" => {
+                let id = pstr("id");
+                let res = crate::cellular_sms::delete_sms_message(&inbox, &id).map(|removed| {
+                    self.cached_sms_unread = crate::cellular_sms::sms_unread_count(&inbox);
+                    self.last_pushed_sys = None;
+                    let mut out = crate::cellular_sms::sms_list_json(&inbox, 100);
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("removed".into(), json!(removed));
+                    }
+                    out
+                });
+                self.reply_result(&call, res);
+            }
+            "sms_delete_thread" => {
+                let from = pstr("from");
+                let res = crate::cellular_sms::delete_sms_thread(&inbox, &from).map(|removed| {
+                    self.cached_sms_unread = crate::cellular_sms::sms_unread_count(&inbox);
+                    self.last_pushed_sys = None;
+                    let mut out = crate::cellular_sms::sms_list_json(&inbox, 100);
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("removed".into(), json!(removed));
+                    }
+                    out
+                });
+                self.reply_result(&call, res);
+            }
+            "sms_clear" => {
+                let res = crate::cellular_sms::settings_cellular_sms_clear(&inbox).map(|out| {
+                    self.cached_sms_unread = 0;
+                    self.last_pushed_sys = None;
+                    out
+                });
+                self.reply_result(&call, res);
+            }
+            _ => {
+                self.reply_result(&call, Err(format!("未知短信接口：{}", call.method)));
             }
         }
         NOOP

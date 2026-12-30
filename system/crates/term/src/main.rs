@@ -419,6 +419,7 @@ fn main() {
 
     settings_cellular::spawn_boot_autoconnect();
     cellular_sms::spawn_ims_sms_daemon();
+    ensure_seed_app_present(std::path::Path::new("/home"), "sms");
 
     let font = font::font_init();
     release_panel_off_holder();
@@ -2146,6 +2147,29 @@ fn main() {
         recorder.poll_control(w, h, pitch);
         if recorder.is_active() && !blanked {
             recorder.push_frame(&canvas, 180);
+        }
+    }
+}
+
+/// Ensure built-in system web app seed files exist in `/home/ui/apps/<id>/` on boot
+/// without ever overwriting user-customized files or touching user data.
+fn ensure_seed_app_present(home_dir: &std::path::Path, app_id: &str) {
+    let dst_dir = home_dir.join("ui/apps").join(app_id);
+    if dst_dir.join("index.html").is_file() {
+        return;
+    }
+    let src_dir = std::path::Path::new("/usr/share/baize/seed/ui/apps").join(app_id);
+    if !src_dir.join("index.html").is_file() {
+        return;
+    }
+    if std::fs::create_dir_all(&dst_dir).is_err() {
+        return;
+    }
+    for fname in ["app.json", "index.html"] {
+        let src = src_dir.join(fname);
+        let dst = dst_dir.join(fname);
+        if src.is_file() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
         }
     }
 }

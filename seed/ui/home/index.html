@@ -274,6 +274,38 @@
     justify-content: center;
   }
   .app-tile.editing .del-badge { display: flex; }
+  .tile-badge {
+    display: none;
+    position: absolute;
+    top: -14px;
+    right: -14px;
+    min-width: 54px;
+    height: 54px;
+    padding: 0 13px;
+    border-radius: 999px;
+    background: var(--hm-red);
+    border: 3px solid rgba(255, 255, 255, 0.90);
+    color: #ffffff;
+    font-size: 29px;
+    font-weight: 700;
+    align-items: center;
+    justify-content: center;
+  }
+  .tile-badge.show { display: flex; }
+  .pill-badge {
+    display: none;
+    min-width: 34px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--hm-red);
+    color: #ffffff;
+    font-size: 21px;
+    font-weight: 700;
+    align-items: center;
+    justify-content: center;
+  }
+  .pill-badge.show { display: inline-flex; }
   .app-name {
     width: 100%;
     text-align: center;
@@ -485,6 +517,7 @@
   <div class="mid-controls">
     <div class="shelf-pill" id="shelfPill">
       <span id="shelfPillTxt">小程序 · 左滑查看</span>
+      <span class="pill-badge" id="shelfSmsBadge">0</span>
     </div>
     <div class="pager" id="pager"></div>
   </div>
@@ -562,7 +595,8 @@
     knowledge_count: 0,
     today_turns: 0,
     model_tag: "OPUS",
-    jianmu_unread: 0
+    jianmu_unread: 0,
+    sms_unread: 0
   };
 
   var PALETTES = [
@@ -589,6 +623,7 @@
     if (key.indexOf("sysmon") >= 0) return ["#22d3ee", "#0891b2", "#ffffff"];
     if (key.indexOf("pomodoro") >= 0) return ["#f87171", "#dc2626", "#ffffff"];
     if (key.indexOf("settings") >= 0) return ["#64748b", "#334155", "#ffffff"];
+    if (key === "sms" || key.indexOf("sms") >= 0) return ["#5bf076", "#16b83e", "#ffffff"];
     if (key.indexOf("mail") >= 0) return ["#38bdf8", "#007aff", "#ffffff"];
     if (key.indexOf("gzh") >= 0 || key.indexOf("wechat") >= 0) return ["#34d399", "#07c160", "#ffffff"];
     if (key.indexOf("douyin") >= 0 || key === "dy") return ["#262635", "#111118", "#ffffff"];
@@ -634,6 +669,12 @@
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
         '<circle cx="32" cy="32" r="10" stroke="#ffffff" stroke-width="5"/>' +
         '<path d="M32 10 V17 M32 47 V54 M10 32 H17 M47 32 H54 M16.4 16.4 L21.4 21.4 M42.6 42.6 L47.6 47.6 M47.6 16.4 L42.6 21.4 M21.4 42.6 L16.4 47.6" stroke="#ffffff" stroke-width="5.2" stroke-linecap="round"/></svg>';
+    }
+    if (id === "sms" || id.indexOf("sms") >= 0 || title.indexOf("短信") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M12 27 C12 17.5 21 11 32 11 C43 11 52 17.5 52 27 C52 36.5 43 43 32 43 C29.2 43 26.6 42.5 24.2 41.6 L14 47.5 L17.4 38.6 C14 35.6 12 31.6 12 27 Z" fill="#ffffff"/>' +
+        '<rect x="21" y="21.5" width="22" height="4.4" rx="2.2" fill="#16b83e"/>' +
+        '<rect x="21" y="29.2" width="14" height="4.4" rx="2.2" fill="#16b83e"/></svg>';
     }
     if (id.indexOf("mail") >= 0 || title.indexOf("邮箱") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
@@ -727,9 +768,14 @@
     var pal = paletteFor(app);
     var isSys = !!app.system || app.kind === "flow";
     var delTag = !isSys ? '<div class="del-badge">−</div>' : '';
+    var badgeTag = '';
+    if ((app.id || "").toLowerCase() === "sms") {
+      var su = Number(sysState.sms_unread || 0);
+      badgeTag = '<span class="tile-badge' + (su > 0 ? ' show' : '') + '" id="smsTileBadge">' + (su > 99 ? '99+' : su) + '</span>';
+    }
     return '<div class="app-tile' + ((editMode && !isSys) ? ' editing' : '') + '" data-app-id="' + esc(app.id) + '" data-app-title="' + esc(app.title || app.id) + '"' + (isSys ? ' data-system="1"' : '') + '>' +
       '<div class="app-icon" style="background:linear-gradient(180deg,' + pal[0] + ' 0%,' + pal[1] + ' 100%)">' +
-        iconSvgFor(app, pal[2], 90) + delTag +
+        iconSvgFor(app, pal[2], 90) + delTag + badgeTag +
       '</div>' +
       '<div class="app-name">' + esc(app.title || app.id) + '</div>' +
     '</div>';
@@ -818,6 +864,26 @@
         jmB.className = "dock-badge";
       }
     }
+
+    var smsU = Number(sysState.sms_unread || 0);
+    var smsB = document.getElementById("smsTileBadge");
+    if (smsB) {
+      if (smsU > 0) {
+        smsB.textContent = smsU > 99 ? "99+" : String(smsU);
+        smsB.className = "tile-badge show";
+      } else {
+        smsB.className = "tile-badge";
+      }
+    }
+    var shelfSmsB = document.getElementById("shelfSmsBadge");
+    if (shelfSmsB) {
+      if (curPage === 0 && smsU > 0) {
+        shelfSmsB.textContent = "短信 " + (smsU > 99 ? "99+" : smsU);
+        shelfSmsB.className = "pill-badge show";
+      } else {
+        shelfSmsB.className = "pill-badge";
+      }
+    }
   }
 
   function renderPages() {
@@ -831,6 +897,16 @@
     document.getElementById("shelfPillTxt").textContent = curPage === 0
       ? ("小程序 · " + cnt + " ›")
       : "‹ 返回首屏";
+    var shelfSmsB = document.getElementById("shelfSmsBadge");
+    if (shelfSmsB) {
+      var smsU = Number(sysState.sms_unread || 0);
+      if (curPage === 0 && smsU > 0) {
+        shelfSmsB.textContent = "短信 " + (smsU > 99 ? "99+" : smsU);
+        shelfSmsB.className = "pill-badge show";
+      } else {
+        shelfSmsB.className = "pill-badge";
+      }
+    }
 
     var pager = document.getElementById("pager");
     var pparts = [];
@@ -955,8 +1031,9 @@
   function refreshFromHost() {
     if (!window.baize) {
       apps = [
-        { id: "store", title: "应用商店", icon: "store", kind: "web" },
-        { id: "settings", title: "设置", icon: "settings", kind: "web" },
+        { id: "store", title: "应用商店", icon: "store", kind: "web", system: true },
+        { id: "sms", title: "短信", icon: "sms", kind: "web", system: true },
+        { id: "settings", title: "设置", icon: "settings", kind: "web", system: true },
         { id: "morning-report", title: "晨报", icon: "morning-report", kind: "flow" },
         { id: "grok", title: "Grok", icon: "grok", kind: "tui" },
         { id: "claude", title: "Claude Code", icon: "claude", kind: "tui" },

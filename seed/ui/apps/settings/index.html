@@ -400,11 +400,12 @@
 
       <div class="card">
         <div class="card-title">收到的短信 / 验证码</div>
-        <div class="card-sub" id="cell-sms-sub">实时接收 4G IMS / 移动网络短信并自动提取验证码，仅保存在本机 <code>/home/sms/inbox.jsonl</code>（0600 权限）。</div>
+        <div class="card-sub" id="cell-sms-sub">实时接收 4G IMS / 移动网络短信并自动提取验证码，仅保存在本机 <code>/home/sms/inbox.jsonl</code>（0600 权限）。完整会话请打开桌面「短信」应用。</div>
         <div id="cell-sms-list" style="margin-top:10px"></div>
         <div class="btn-row" style="margin-top:12px">
-          <div class="btn soft" id="btn-cell-sms-refresh">刷新短信</div>
-          <div class="btn soft" id="btn-cell-sms-clear">清空收件箱</div>
+          <div class="btn green" id="btn-cell-sms-open">打开短信应用</div>
+          <div class="btn soft" id="btn-cell-sms-refresh">刷新</div>
+          <div class="btn soft" id="btn-cell-sms-clear">清空</div>
         </div>
       </div>
 
@@ -1188,15 +1189,15 @@
     }
     wrap.innerHTML = msgs.slice(0, 15).map(function (m) {
       var otpBadge = m.otp
-        ? ' <span class="pill ok" style="margin-left:8px;font-size:13px">验证码 ' + esc(m.otp) + '</span>'
+        ? ' <span class="pill ok" style="margin-left:8px;font-size:22px">验证码 ' + esc(m.otp) + '</span>'
         : '';
       var imsTag = m.via_ims ? ' · IMS' : '';
-      return '<div style="padding:12px 0;border-bottom:1px solid rgba(255,255,255,0.08)">' +
-        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">' +
-          '<span style="font-size:15px;font-weight:600;color:#eef4ff">' + esc(m.from || "未知号码") + otpBadge + '</span>' +
-          '<span style="font-size:13px;color:#8ba0bc">' + esc(m.timestamp || "") + imsTag + '</span>' +
+      return '<div style="padding:16px 0;border-bottom:1px solid var(--line)">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">' +
+          '<span style="font-size:29px;font-weight:600;color:var(--ink)">' + esc(m.from || "未知号码") + otpBadge + '</span>' +
+          '<span style="font-size:23px;color:var(--dim)">' + esc(m.timestamp || "") + imsTag + '</span>' +
         '</div>' +
-        '<div style="font-size:15px;line-height:1.5;color:#d6e2f3;word-break:break-word">' + esc(m.text || "") + '</div>' +
+        '<div style="font-size:28px;line-height:1.5;color:var(--ink2);word-break:break-word">' + esc(m.text || "") + '</div>' +
       '</div>';
     }).join("");
   }
@@ -1389,6 +1390,13 @@
     refreshCellularNow();
   });
   $("btn-cell-refresh").addEventListener("click", refreshCellularNow);
+  $("btn-cell-sms-open").addEventListener("click", function () {
+    if (window.baize && window.baize.openApp) {
+      window.baize.openApp("sms", "短信");
+    } else {
+      rpc("open_app", { id: "sms", title: "短信" }).catch(function () {});
+    }
+  });
   $("btn-cell-sms-refresh").addEventListener("click", function () {
     toast("刷新短信收件箱…");
     refreshSmsNow();
