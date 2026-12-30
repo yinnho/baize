@@ -2,11 +2,11 @@
   "schema": "baize.app.v1",
   "id": "waimai",
   "name": "外卖助手",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "kind": "hybrid",
   "icon": "waimai",
   "author": "baize",
-  "description": "基于本机谛听的独立外卖 Hybrid 应用：支持同步京东真实收货地址、手动编辑地址与饿了么地址管理",
+  "description": "基于本机谛听的独立外卖 Hybrid 应用：支持屏幕内嵌手滑安全验证、同步京东真实收货地址与饿了么点单",
   "backend": {
     "bin": "bin/waimai-cli",
     "timeout_secs": 45,

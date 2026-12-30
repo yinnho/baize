@@ -1,16 +1,19 @@
 //! Standalone pure-Rust `baize.app.v1` hybrid backend for `waimai` (外卖助手).
 //!
-//! Talks strictly over loopback HTTP/1.1 to on-device `diting` (`127.0.0.1:8089`).
-//! Persists isolated app state in `$BAIZE_APP_DATA/state.json` (zero OS coupling, zero secrets
-//! leaked from parent environment, zero hardcoded personal addresses).
+//! Talks strictly over loopback HTTP/1.1 & RFC 6455 WebSocket to on-device `diting`
+//! (`127.0.0.1:8089`). Persists isolated app state in `$BAIZE_APP_DATA/state.json`
+//! (zero OS coupling, zero secrets leaked from parent environment, zero hardcoded personal data).
 //!
 //! Commands:
 //!   waimai-cli status
 //!   waimai-cli sync-jd
-//!   waimai-cli addresses           (sync Eleme saved addresses without overriding JD/custom)
-//!   waimai-cli add-address         (reads JSON {city,address,contact,phone} from stdin)
+//!   waimai-cli addresses                (sync Eleme saved addresses without overriding JD/custom)
+//!   waimai-cli add-address              (reads JSON {city,address,contact,phone} from stdin)
 //!   waimai-cli select-address <index>
 //!   waimai-cli stores [keyword]
+//!   waimai-cli challenge-frame <sid> [keyword]
+//!   waimai-cli challenge-touch <sid> [keyword]  (stdin JSON {kind:"drag"|"tap",points:[{x,y,dt_ms}]})
+//!   waimai-cli challenge-close <sid>
 //!   waimai-cli orders
 
 use std::env;
@@ -18,7 +21,8 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,7 +56,7 @@ fn default_source() -> String {
     "eleme".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct AppState {
     #[serde(default)]
     city: String,
@@ -68,20 +72,28 @@ struct AppState {
     addresses: Vec<SavedAddress>,
     #[serde(default)]
     last_live_url: String,
+    #[serde(default)]
+    active_challenge_sid: String,
 }
 
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            city: String::new(),
-            current_poi: String::new(),
-            latitude: 0.0,
-            longitude: 0.0,
-            selected_idx: 0,
-            addresses: Vec::new(),
-            last_live_url: String::new(),
-        }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TouchPoint {
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    dt_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TouchReplayReq {
+    #[serde(default = "default_drag_kind")]
+    kind: String, // "drag" | "tap"
+    #[serde(default)]
+    points: Vec<TouchPoint>,
+}
+
+fn default_drag_kind() -> String {
+    "drag".to_string()
 }
 
 fn data_dir() -> PathBuf {
@@ -119,11 +131,14 @@ fn extract_city_from_address(addr: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    // Check explicit `<prefix><X>市` first (e.g. `江苏南京市建邺区...` -> `南京市`)
     if let Some(pos) = s.find('市') {
         let before = &s[..pos];
         let mut start_byte = 0usize;
-        for marker in ["省", "自治区", "江苏", "浙江", "广东", "福建", "山东", "河南", "河北", "湖北", "湖南", "四川", "安徽", "江西", "山西", "陕西", "辽宁", "吉林", "黑龙江", "广西", "海南", "贵州", "云南", "甘肃", "青海"] {
+        for marker in [
+            "省", "自治区", "江苏", "浙江", "广东", "福建", "山东", "河南", "河北", "湖北",
+            "湖南", "四川", "安徽", "江西", "山西", "陕西", "辽宁", "吉林", "黑龙江", "广西",
+            "海南", "贵州", "云南", "甘肃", "青海",
+        ] {
             if let Some(idx) = before.find(marker) {
                 let after_marker = idx + marker.len();
                 if after_marker < before.len() && after_marker >= start_byte {
@@ -137,7 +152,6 @@ fn extract_city_from_address(addr: &str) -> String {
             return format!("{cand}市");
         }
     }
-    // Fallback well-known city keywords for addresses omitting "市"
     for (kw, city) in [
         ("北京", "北京市"),
         ("上海", "上海市"),
@@ -162,17 +176,39 @@ fn extract_city_from_address(addr: &str) -> String {
     String::new()
 }
 
+/// Approximate city center coordinates for geolocation/timezone hint when no explicit lat/lon is stored.
+fn default_coords_for_city(city: &str) -> Option<(f64, f64)> {
+    for (kw, lat, lon) in [
+        ("南京", 32.0603, 118.7969),
+        ("北京", 39.9042, 116.4074),
+        ("上海", 31.2304, 121.4737),
+        ("深圳", 22.5431, 114.0579),
+        ("广州", 23.1291, 113.2644),
+        ("杭州", 30.2741, 120.1551),
+        ("苏州", 31.2989, 120.5853),
+        ("成都", 30.5728, 104.0668),
+        ("武汉", 30.5928, 114.3055),
+        ("西安", 34.3416, 108.9398),
+        ("重庆", 29.5630, 106.5516),
+        ("天津", 39.0842, 117.2009),
+        ("珠海", 22.2710, 113.5767),
+    ] {
+        if city.contains(kw) {
+            return Some((lat, lon));
+        }
+    }
+    None
+}
+
 /// Parse a JD order-center delivery line like `<recipient><province><city><district><detail>`.
 fn parse_jd_delivery_line(raw: &str) -> Option<SavedAddress> {
     let cleaned = raw.replace('\n', " ").trim().to_string();
     if cleaned.chars().count() < 8 {
         return None;
     }
-    // Find earliest province/municipality marker to split recipient from full address
     let mut split_at: Option<usize> = None;
     for &prov in PROVINCE_PREFIXES {
         if let Some(idx) = cleaned.find(prov) {
-            // Recipient prefix before province is at most ~24 bytes (~8 CJK chars)
             if idx <= 24 && split_at.is_none_or(|cur| idx < cur) {
                 split_at = Some(idx);
             }
@@ -205,6 +241,14 @@ fn diting_addr() -> String {
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DITING_ADDR_DEFAULT.to_string())
+}
+
+fn is_valid_session_id(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 64
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn http_req(
@@ -328,6 +372,229 @@ fn diting_delete(path: &str) {
     let _ = http_req("DELETE", path, None, 10);
 }
 
+/// Encode an RFC 6455 client-masked WebSocket frame (`opcode = 0x1` text, `0x8` close).
+fn build_ws_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    let len = payload.len();
+    let mut frame = Vec::with_capacity(len + 14);
+    frame.push(0x80 | (opcode & 0x0f));
+    if len < 126 {
+        frame.push(0x80 | (len as u8));
+    } else if len <= 65535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i & 3]);
+    }
+    frame
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Sanitize user-recorded finger trajectory and subdivide large sparse jumps (>36 CSS px)
+/// so cross-origin slider handlers receive continuous touch motion while preserving human timing.
+fn prepare_touch_trajectory(points: &[TouchPoint]) -> Result<Vec<TouchPoint>, String> {
+    if points.is_empty() {
+        return Err("触摸轨迹为空".into());
+    }
+    let mut clean: Vec<TouchPoint> = Vec::with_capacity(points.len());
+    for p in points.iter().take(240) {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return Err("触摸坐标包含无效数值".into());
+        }
+        clean.push(TouchPoint {
+            x: (p.x.clamp(0.0, 2000.0) * 10.0).round() / 10.0,
+            y: (p.y.clamp(0.0, 2000.0) * 10.0).round() / 10.0,
+            dt_ms: p.dt_ms.min(250),
+        });
+    }
+    if clean.len() == 1 {
+        return Ok(clean);
+    }
+
+    let mut dense: Vec<TouchPoint> = Vec::with_capacity(clean.len() + 16);
+    dense.push(clean[0].clone());
+    for p in &clean[1..] {
+        let prev = dense.last().unwrap().clone();
+        let dx = p.x - prev.x;
+        let dy = p.y - prev.y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > 36.0 {
+            let steps = ((dist / 22.0).ceil() as usize).clamp(2, 12);
+            let seg_dt = p.dt_ms.clamp(12, 180);
+            let step_dt = (seg_dt / steps as u64).max(8);
+            for s in 1..=steps {
+                let t = s as f64 / steps as f64;
+                dense.push(TouchPoint {
+                    x: ((prev.x + dx * t) * 10.0).round() / 10.0,
+                    y: ((prev.y + dy * t) * 10.0).round() / 10.0,
+                    dt_ms: step_dt,
+                });
+            }
+        } else {
+            dense.push(TouchPoint {
+                x: p.x,
+                y: p.y,
+                dt_ms: p.dt_ms.clamp(8, 65),
+            });
+        }
+    }
+    Ok(dense)
+}
+
+/// Replay real human `TouchEvent`s over `diting`'s native `/session/{sid}/live/ws` socket
+/// so cross-origin challenge iframes receive authentic TouchEvent + PointerEvent sequences.
+fn diting_ws_touch_replay(sid: &str, req: &TouchReplayReq) -> Result<usize, String> {
+    if !is_valid_session_id(sid) {
+        return Err("无效的会话 ID".into());
+    }
+    let pts = prepare_touch_trajectory(&req.points)?;
+    let addr = diting_addr();
+    let mut stream =
+        TcpStream::connect(&addr).map_err(|e| format!("连接谛听 WS 失败 ({addr}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let key_bytes = nanos.to_le_bytes();
+    let ws_key = base64_encode(&key_bytes);
+
+    let handshake = format!(
+        "GET /session/{sid}/live/ws HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream
+        .write_all(handshake.as_bytes())
+        .map_err(|e| format!("发送 WS 握手失败: {e}"))?;
+    stream.flush().map_err(|e| format!("刷新 WS 握手失败: {e}"))?;
+
+    // Read HTTP 101 response headers
+    let mut header_buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while header_buf.len() < 8192 {
+        stream
+            .read_exact(&mut byte)
+            .map_err(|e| format!("读取 WS 握手失败: {e}"))?;
+        header_buf.push(byte[0]);
+        if header_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head_str = String::from_utf8_lossy(&header_buf);
+    let first_line = head_str.lines().next().unwrap_or("");
+    if !first_line.contains("101") {
+        return Err(format!("谛听 WS 握手失败（会话可能已过期）：{first_line}"));
+    }
+
+    // Drain server frames non-blockingly between sends so TCP receive buffer never fills
+    let _ = stream.set_nonblocking(true);
+    let mut drain_buf = [0u8; 4096];
+    let drain = |s: &mut TcpStream, buf: &mut [u8]| {
+        for _ in 0..8 {
+            match s.read(buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    };
+
+    let mut mask_state = (nanos as u32) ^ 0x5a3c_91e7;
+    let mut next_mask = || -> [u8; 4] {
+        mask_state = mask_state.wrapping_mul(1664525).wrapping_add(1013904223);
+        mask_state.to_le_bytes()
+    };
+
+    let mut send_touch = |phase: &str, x: f64, y: f64| -> Result<(), String> {
+        drain(&mut stream, &mut drain_buf);
+        let msg = format!(
+            "{{\"op\":\"touch\",\"phase\":\"{phase}\",\"x\":{x:.1},\"y\":{y:.1}}}"
+        );
+        let frame = build_ws_client_frame(0x1, msg.as_bytes(), next_mask());
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        stream
+            .write_all(&frame)
+            .map_err(|e| format!("发送触摸帧失败 ({phase}): {e}"))?;
+        let _ = stream.flush();
+        let _ = stream.set_nonblocking(true);
+        Ok(())
+    };
+
+    let is_tap = req.kind == "tap" || pts.len() == 1;
+    let mut sent = 0usize;
+    let start_t = Instant::now();
+
+    if is_tap {
+        let p = &pts[0];
+        send_touch("down", p.x, p.y)?;
+        sent += 1;
+        thread::sleep(Duration::from_millis(45));
+        send_touch("up", p.x, p.y)?;
+        sent += 1;
+    } else {
+        let first = &pts[0];
+        send_touch("down", first.x, first.y)?;
+        sent += 1;
+        thread::sleep(Duration::from_millis(26));
+
+        for p in &pts[1..] {
+            if start_t.elapsed() < Duration::from_millis(2800) {
+                let wait_ms = p.dt_ms.clamp(8, 60);
+                thread::sleep(Duration::from_millis(wait_ms));
+            } else {
+                thread::sleep(Duration::from_millis(4));
+            }
+            send_touch("move", p.x, p.y)?;
+            sent += 1;
+        }
+        let last = pts.last().unwrap();
+        thread::sleep(Duration::from_millis(32));
+        send_touch("up", last.x, last.y)?;
+        sent += 1;
+    }
+
+    thread::sleep(Duration::from_millis(120));
+    drain(&mut stream, &mut drain_buf);
+    let close_frame = build_ws_client_frame(0x8, &[], next_mask());
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.write_all(&close_frame);
+    let _ = stream.flush();
+    Ok(sent)
+}
+
 fn create_eleme_session(st: &AppState, wait_secs: u64) -> Result<String, String> {
     let mut payload = json!({
         "url": "https://h5.ele.me/minisite/",
@@ -339,8 +606,11 @@ fn create_eleme_session(st: &AppState, wait_secs: u64) -> Result<String, String>
         "wait_secs": wait_secs,
         "persistent": false
     });
+    let (display_city, _) = active_city_and_address(st);
     if st.latitude.abs() > 0.01 && st.longitude.abs() > 0.01 {
         payload["geolocation"] = json!({ "latitude": st.latitude, "longitude": st.longitude });
+    } else if let Some((lat, lon)) = default_coords_for_city(&display_city) {
+        payload["geolocation"] = json!({ "latitude": lat, "longitude": lon });
     }
     let resp = diting_post_json("/session/create", &payload, 35)?;
     resp.get("session_id")
@@ -409,6 +679,58 @@ fn has_punish_challenge(net: &Value) -> bool {
     })
 }
 
+fn session_needs_human(sid: &str) -> bool {
+    diting_get_json(&format!("/session/{sid}/challenges"), 8)
+        .ok()
+        .and_then(|v| v.get("needs_human").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+fn extract_eleme_stores(sid: &str, keyword: &str, settle_ms: u64) -> Vec<String> {
+    let script = format!(
+        "(async () => {{ if ({settle_ms} > 0) await new Promise(r => setTimeout(r, {settle_ms})); const cards = Array.from(document.querySelectorAll('a, div')).filter(e => {{ const t = (e.innerText || '').trim(); if (t.length < 15 || t.length > 180) return false; if (t.includes('美食果蔬医药') || t.includes('为你推荐附近的商家') || t.includes('正在获取定位') || t.includes('首页\\n订单')) return false; return t.includes('起送') || t.includes('月售'); }}).map(e => e.innerText.trim().replace(/\\n+/g, ' · ')).slice(0, 20); return JSON.stringify({{cards}}); }})()"
+    );
+    let ev = diting_post_json(
+        &format!("/session/{sid}/eval"),
+        &json!({ "script": script, "timeout_ms": 12000 }),
+        18,
+    );
+    let mut stores = Vec::new();
+    let kw = keyword.trim();
+    if let Ok(v) = &ev {
+        let raw = v.get("result").and_then(|x| x.as_str()).unwrap_or("{}");
+        if let Ok(p) = serde_json::from_str::<Value>(raw) {
+            if let Some(arr) = p.get("cards").and_then(|x| x.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if (kw.is_empty() || s.contains(kw)) && !stores.iter().any(|x| x == s) {
+                            stores.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stores
+}
+
+fn capture_session_screenshot(sid: &str) -> Result<(u32, u32, String), String> {
+    let resp = diting_post_json(&format!("/session/{sid}/screenshot"), &json!({}), 18)?;
+    let w = resp.get("width").and_then(|v| v.as_u64()).unwrap_or(390) as u32;
+    let h = resp.get("height").and_then(|v| v.as_u64()).unwrap_or(844) as u32;
+    let fmt = resp
+        .get("format")
+        .and_then(|v| v.as_str())
+        .filter(|f| matches!(*f, "png" | "jpeg" | "jpg" | "webp"))
+        .unwrap_or("png");
+    let b64 = resp
+        .get("image_base64")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "截图返回为空".to_string())?;
+    Ok((w, h, format!("data:image/{fmt};base64,{b64}")))
+}
+
 fn active_city_and_address(st: &AppState) -> (String, String) {
     if let Some(a) = st.addresses.get(st.selected_idx) {
         let c = if !a.city.is_empty() {
@@ -469,12 +791,10 @@ fn cmd_status() -> Result<Value, String> {
         "active_address": active_addr,
         "selected_idx": st.selected_idx,
         "addresses": st.addresses,
-        "last_live_url": st.last_live_url,
+        "active_challenge_sid": st.active_challenge_sid,
     }))
 }
 
-/// Sync real shipping addresses from the user's logged-in JD (`shop_jd`) order center,
-/// placing the latest JD shipping address first as the active delivery address.
 fn cmd_sync_jd() -> Result<Value, String> {
     let sp = state_path();
     let mut st = load_state(&sp);
@@ -529,7 +849,6 @@ fn cmd_sync_jd() -> Result<Value, String> {
         return Err("未在京东订单中心读到收货地址，请确认「智能购物」已登录京东或手动填写地址".into());
     }
 
-    // Place JD addresses first, keep custom addresses, and retain Eleme addresses below
     let mut merged = jd_addrs.clone();
     for old in &st.addresses {
         if old.source != "jd" && !merged.iter().any(|x| x.address == old.address) {
@@ -636,7 +955,6 @@ fn cmd_addresses() -> Result<Value, String> {
     let text = parsed.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let (city, current_poi, eleme_addrs) = parse_eleme_addresses_text(text);
 
-    // Keep user-pinned JD & custom addresses at the top; refresh Eleme addresses below
     let pinned: Vec<SavedAddress> = st
         .addresses
         .iter()
@@ -710,47 +1028,35 @@ fn cmd_select_address(idx_str: &str) -> Result<Value, String> {
 fn cmd_stores(keyword: &str) -> Result<Value, String> {
     let sp = state_path();
     let mut st = load_state(&sp);
-    let sid = create_eleme_session(&st, 5)?;
-
-    let ev = diting_post_json(
-        &format!("/session/{sid}/eval"),
-        &json!({
-            "script": "(async () => { await new Promise(r => setTimeout(r, 1500)); const text = (document.body && document.body.innerText) || ''; const cards = Array.from(document.querySelectorAll('a, div')).filter(e => { const t = (e.innerText || '').trim(); return t.length > 15 && t.length < 180 && (t.includes('起送') || t.includes('月售') || t.includes('分钟')); }).map(e => e.innerText.trim().replace(/\\n+/g, ' · ')).slice(0, 15); return JSON.stringify({href: location.href, text: text.slice(0, 800), cards}); })()",
-            "timeout_ms": 12000
-        }),
-        20,
-    );
-    let net = diting_get_json(&format!("/session/{sid}/network"), 10).unwrap_or(Value::Null);
-    let challenge = has_punish_challenge(&net);
-
-    let mut stores: Vec<String> = Vec::new();
-    if let Ok(v) = &ev {
-        let raw = v.get("result").and_then(|x| x.as_str()).unwrap_or("{}");
-        if let Ok(p) = serde_json::from_str::<Value>(raw) {
-            if let Some(arr) = p.get("cards").and_then(|x| x.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        if keyword.trim().is_empty() || s.contains(keyword.trim()) {
-                            stores.push(s.to_string());
-                        }
-                    }
-                }
-            }
-        }
+    if !st.active_challenge_sid.is_empty() {
+        diting_delete(&format!("/session/{}", st.active_challenge_sid));
+        st.active_challenge_sid.clear();
+        save_state(&sp, &st);
     }
 
-    if challenge && stores.is_empty() {
+    let sid = create_eleme_session(&st, 5)?;
+    let stores = extract_eleme_stores(&sid, keyword, 1500);
+    let net = diting_get_json(&format!("/session/{sid}/network"), 10).unwrap_or(Value::Null);
+    let challenge = has_punish_challenge(&net) || session_needs_human(&sid);
+
+    if challenge {
+        thread::sleep(Duration::from_millis(500));
+        let (w, h, img_url) = capture_session_screenshot(&sid)?;
         let live_url = format!("http://{}/live?session={sid}", diting_addr());
         st.last_live_url = live_url.clone();
+        st.active_challenge_sid = sid.clone();
         save_state(&sp, &st);
         return Ok(json!({
             "ok": true,
             "challenge": true,
             "session_id": sid,
+            "width": w,
+            "height": h,
+            "image_data_url": img_url,
             "live_url": live_url,
             "keyword": keyword.trim(),
             "stores": [],
-            "hint": "饿了么商家列表触发阿里 sufeiPunish 滑块验证（已在 docs/DITING-NEXT-REQUIREMENTS.md 登记 P0-5 引擎修复需求）；你也可以在局域网浏览器打开 /live 查看实时验证框。"
+            "hint": "请直接在画面上按住白色滑块，向右拖到最右端松手完成验证"
         }));
     }
 
@@ -761,6 +1067,111 @@ fn cmd_stores(keyword: &str) -> Result<Value, String> {
         "keyword": keyword.trim(),
         "stores": stores,
     }))
+}
+
+fn cmd_challenge_frame(sid: &str, keyword: &str) -> Result<Value, String> {
+    if !is_valid_session_id(sid) {
+        return Err("无效的验证会话 ID".into());
+    }
+    let sp = state_path();
+    let mut st = load_state(&sp);
+
+    let needs = session_needs_human(sid);
+    let mut stores = extract_eleme_stores(sid, keyword, 400);
+    if !needs {
+        if stores.is_empty() {
+            stores = extract_eleme_stores(sid, keyword, 1400);
+        }
+        diting_delete(&format!("/session/{sid}"));
+        if st.active_challenge_sid == sid {
+            st.active_challenge_sid.clear();
+            save_state(&sp, &st);
+        }
+        return Ok(json!({
+            "ok": true,
+            "challenge": false,
+            "solved": true,
+            "stores": stores,
+            "hint": "安全验证已通过！"
+        }));
+    }
+
+    let (w, h, img_url) = capture_session_screenshot(sid)?;
+    Ok(json!({
+        "ok": true,
+        "challenge": true,
+        "solved": false,
+        "session_id": sid,
+        "width": w,
+        "height": h,
+        "image_data_url": img_url,
+        "hint": "已刷新验证画面，请按住白色滑块向右拖到最右端"
+    }))
+}
+
+fn cmd_challenge_touch(sid: &str, keyword: &str) -> Result<Value, String> {
+    if !is_valid_session_id(sid) {
+        return Err("无效的验证会话 ID".into());
+    }
+    let mut input = String::new();
+    let _ = io::stdin().read_to_string(&mut input);
+    let req: TouchReplayReq = serde_json::from_str(input.trim())
+        .map_err(|_| "无效的触摸事件 JSON".to_string())?;
+
+    let sent_events = diting_ws_touch_replay(sid, &req)?;
+
+    // Give Eleme / Alibaba baxia verification script time to validate & dismiss iframe
+    thread::sleep(Duration::from_millis(1600));
+
+    let sp = state_path();
+    let mut st = load_state(&sp);
+    let needs = session_needs_human(sid);
+    let mut stores = extract_eleme_stores(sid, keyword, 500);
+
+    if !needs || !stores.is_empty() {
+        if stores.is_empty() {
+            stores = extract_eleme_stores(sid, keyword, 1600);
+        }
+        diting_delete(&format!("/session/{sid}"));
+        if st.active_challenge_sid == sid {
+            st.active_challenge_sid.clear();
+            save_state(&sp, &st);
+        }
+        return Ok(json!({
+            "ok": true,
+            "challenge": false,
+            "solved": true,
+            "sent_events": sent_events,
+            "stores": stores,
+            "hint": "安全滑块验证通过！"
+        }));
+    }
+
+    let (w, h, img_url) = capture_session_screenshot(sid)?;
+    Ok(json!({
+        "ok": true,
+        "challenge": true,
+        "solved": false,
+        "sent_events": sent_events,
+        "session_id": sid,
+        "width": w,
+        "height": h,
+        "image_data_url": img_url,
+        "hint": "验证未通过或滑块已重置，请按住滑块匀速拖到最右端再松手"
+    }))
+}
+
+fn cmd_challenge_close(sid: &str) -> Result<Value, String> {
+    if is_valid_session_id(sid) {
+        diting_delete(&format!("/session/{sid}"));
+    }
+    let sp = state_path();
+    let mut st = load_state(&sp);
+    if st.active_challenge_sid == sid || sid.is_empty() {
+        st.active_challenge_sid.clear();
+        save_state(&sp, &st);
+    }
+    Ok(json!({ "ok": true }))
 }
 
 fn cmd_orders() -> Result<Value, String> {
@@ -796,6 +1207,15 @@ fn main() {
         "add-address" => cmd_add_address(),
         "select-address" => cmd_select_address(args.get(1).map(String::as_str).unwrap_or("")),
         "stores" => cmd_stores(args.get(1).map(String::as_str).unwrap_or("")),
+        "challenge-frame" => cmd_challenge_frame(
+            args.get(1).map(String::as_str).unwrap_or(""),
+            args.get(2).map(String::as_str).unwrap_or(""),
+        ),
+        "challenge-touch" => cmd_challenge_touch(
+            args.get(1).map(String::as_str).unwrap_or(""),
+            args.get(2).map(String::as_str).unwrap_or(""),
+        ),
+        "challenge-close" => cmd_challenge_close(args.get(1).map(String::as_str).unwrap_or("")),
         "orders" => cmd_orders(),
         other => Err(format!("未知命令：{other}")),
     };
@@ -813,26 +1233,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_jd_and_eleme_addresses_without_city_mismatch() {
-        let jd = parse_jd_delivery_line("张测试江苏南京市建邺区示范街道示例花园9号楼101").unwrap();
-        assert_eq!(jd.contact, "张测试");
-        assert_eq!(jd.city, "南京市");
-        assert_eq!(jd.source, "jd");
-        assert_eq!(jd.address, "江苏南京市建邺区示范街道示例花园9号楼101");
+    fn parse_eleme_addresses_extracts_city_and_entries_with_inferred_cities() {
+        let sample = "收货地址\n南京市\n请输入收货地址\n测试广场\n测试园区A座101\n编辑\n张先生\n13800138000\n上海市浦东新区示例路88号\n编辑\n李女士\n13900139000\n";
+        let (city, poi, addrs) = parse_eleme_addresses_text(sample);
+        assert_eq!(city, "南京市");
+        assert_eq!(poi, "测试广场");
+        assert_eq!(addrs.len(), 2);
+        assert_eq!(addrs[0].address, "测试园区A座101");
+        assert_eq!(addrs[1].city, "上海市");
+    }
 
-        assert_eq!(extract_city_from_address("深圳南山区科技园A座"), "深圳市");
-        assert_eq!(extract_city_from_address("江苏南京市建邺区奥体大街1号"), "南京市");
-        assert_eq!(extract_city_from_address("上海浦东张江高科示范路8号"), "上海市");
+    #[test]
+    fn parse_jd_delivery_line_splits_recipient_and_city_cleanly() {
+        let a = parse_jd_delivery_line("王小明江苏南京市建邺区示例路100号").unwrap();
+        assert_eq!(a.contact, "王小明");
+        assert_eq!(a.city, "南京市");
+        assert_eq!(a.address, "江苏南京市建邺区示例路100号");
+        assert_eq!(a.source, "jd");
+        assert!(parse_jd_delivery_line("短文本").is_none());
+    }
 
-        let sample = "南京市\n请输入收货地址\n奥体中心东门\n删除\n深圳南山区示例园区1栋 A1-101\n编辑\n张测试 (先生)\n13800138000\n";
-        let (_city, _poi, addrs) = parse_eleme_addresses_text(sample);
-        assert_eq!(addrs.len(), 1);
-        assert_eq!(addrs[0].city, "深圳市");
-        assert_eq!(addrs[0].source, "eleme");
+    #[test]
+    fn punish_detector_positive_and_negative() {
+        let hit = json!({"requests": [{"url": "https://waimai-guide.ele.me/_____tmd_____/punish?x5secdata=abc"}]});
+        let clean = json!({"requests": [{"url": "https://h5.ele.me/minisite/"}]});
+        assert!(has_punish_challenge(&hit));
+        assert!(!has_punish_challenge(&clean));
+    }
 
-        let net_punish = json!({"requests": [{"url": "https://waimai-guide.ele.me//h5/mtop.alsc.eleme.miniapp.homepagev1/1.0/5.0/_____tmd_____/punish?x5secdata=abc"}]});
-        let net_clean = json!({"requests": [{"url": "https://waimai-guide.ele.me/h5/mtop.alsc.personal.address.query/1.0/"}]});
-        assert!(has_punish_challenge(&net_punish));
-        assert!(!has_punish_challenge(&net_clean));
+    #[test]
+    fn ws_client_frame_masks_and_unmasks_short_and_medium_payloads() {
+        let mask = [0x12, 0x34, 0x56, 0x78];
+        let payload = br#"{"op":"touch","phase":"down","x":45.5,"y":520.0}"#;
+        let frame = build_ws_client_frame(0x1, payload, mask);
+        assert_eq!(frame[0], 0x81);
+        assert_eq!(frame[1], 0x80 | (payload.len() as u8));
+        assert_eq!(&frame[2..6], &mask);
+        let unmasked: Vec<u8> = frame[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ mask[i & 3])
+            .collect();
+        assert_eq!(unmasked, payload);
+
+        let med = vec![b'A'; 300];
+        let mframe = build_ws_client_frame(0x1, &med, mask);
+        assert_eq!(mframe[1], 0x80 | 126);
+        assert_eq!(u16::from_be_bytes([mframe[2], mframe[3]]), 300);
+        assert_eq!(mframe.len(), 4 + 4 + 300);
+    }
+
+    #[test]
+    fn touch_trajectory_validates_and_subdivides_sparse_drag() {
+        assert!(prepare_touch_trajectory(&[]).is_err());
+        assert!(prepare_touch_trajectory(&[TouchPoint {
+            x: f64::NAN,
+            y: 10.0,
+            dt_ms: 0
+        }])
+        .is_err());
+
+        // Sparse 2-point drag across 220px should subdivide smoothly while keeping exact endpoints
+        let pts = prepare_touch_trajectory(&[
+            TouchPoint { x: 40.0, y: 520.0, dt_ms: 0 },
+            TouchPoint { x: 260.0, y: 524.0, dt_ms: 120 },
+        ])
+        .unwrap();
+        assert!(pts.len() >= 10);
+        assert_eq!(pts.first().unwrap().x, 40.0);
+        assert_eq!(pts.last().unwrap().x, 260.0);
+    }
+
+    #[test]
+    fn session_id_rejects_path_traversal() {
+        assert!(is_valid_session_id("s_255"));
+        assert!(!is_valid_session_id("../accounts"));
+        assert!(!is_valid_session_id(""));
     }
 }

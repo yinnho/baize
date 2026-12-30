@@ -72,13 +72,8 @@
   }
   .card.active { border: 2px solid #16a34a; background: #f0fdf4; }
   .card.warn { border-color: #f59e0b; background: #fffbeb; }
-  .c-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
   .c-title { font-size: 30px; font-weight: 800; color: var(--wm-ink); line-height: 1.35; }
   .c-desc { font-size: 24px; color: var(--wm-sub); line-height: 1.5; margin-top: 4px; }
-  .c-code {
-    margin-top: 12px; padding: 14px 18px; border-radius: 12px; background: #f8fafc;
-    border: 1px solid #e2e8f0; font-family: monospace; font-size: 22px; color: #0369a1; word-break: break-all;
-  }
   .tag {
     display: inline-block; padding: 4px 12px; border-radius: 8px;
     font-size: 21px; font-weight: 700; margin-right: 8px;
@@ -101,6 +96,119 @@
   }
   .msg-box.err { background: #fef2f2; color: #991b1b; border-color: #fca5a5; }
   .empty { text-align: center; padding: 64px 24px; font-size: 26px; color: var(--wm-muted); line-height: 1.6; }
+
+  /* === Interactive On-Screen Captcha Slider Modal (Zero-Scroll Fullscreen) === */
+  .ch-modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: #f2f2f7;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .ch-modal.open { display: flex; }
+  .ch-head {
+    height: 112px;
+    padding: 28px 26px 10px;
+    background: #ffffff;
+    border-bottom: 1px solid var(--wm-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .ch-title { font-size: 34px; font-weight: 800; color: var(--wm-ink); }
+  .ch-badge {
+    display: inline-block; margin-left: 10px; padding: 4px 14px; border-radius: 999px;
+    background: #fff7ed; color: var(--wm-accent); font-size: 21px; font-weight: 700;
+  }
+  .ch-badge.busy { background: #dbeafe; color: #1d4ed8; }
+  .ch-hint {
+    padding: 14px 26px;
+    background: #fffbeb;
+    border-bottom: 1px solid #fde68a;
+    color: #92400e;
+    font-size: 24px;
+    font-weight: 700;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  .ch-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    overflow: hidden;
+  }
+  .ch-stage {
+    position: relative;
+    background: #ffffff;
+    border-radius: 26px;
+    border: 2px solid #d4d4d8;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.12);
+    overflow: hidden;
+    touch-action: none;
+  }
+  .ch-img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  .ch-trail {
+    display: none;
+    position: absolute;
+    height: 14px;
+    border-radius: 999px;
+    background: rgba(234, 88, 12, 0.55);
+    transform-origin: 0 50%;
+    pointer-events: none;
+    z-index: 6;
+  }
+  .ch-dot {
+    display: none;
+    position: absolute;
+    width: 72px;
+    height: 72px;
+    margin-left: -36px;
+    margin-top: -36px;
+    border-radius: 999px;
+    border: 5px solid #ea580c;
+    background: rgba(234, 88, 12, 0.22);
+    pointer-events: none;
+    z-index: 7;
+  }
+  .ch-busy {
+    display: none;
+    position: absolute;
+    inset: 0;
+    background: rgba(255, 255, 255, 0.72);
+    align-items: center;
+    justify-content: center;
+    z-index: 10;
+  }
+  .ch-busy.show { display: flex; }
+  .ch-busy-pill {
+    padding: 20px 34px;
+    border-radius: 999px;
+    background: #1c1c1e;
+    color: #ffffff;
+    font-size: 28px;
+    font-weight: 700;
+  }
+  .ch-foot {
+    padding: 16px 26px 28px;
+    background: #ffffff;
+    border-top: 1px solid var(--wm-border);
+    display: flex;
+    gap: 14px;
+    flex-shrink: 0;
+  }
+  .ch-foot .btn { flex: 1; text-align: center; padding: 18px 16px; }
 </style>
 </head>
 <body>
@@ -124,6 +232,30 @@
   </div>
 </div>
 
+<!-- Persistent Fullscreen Interactive Slider Modal (Directly Draggable on Phone Screen) -->
+<div class="ch-modal" id="ch-modal">
+  <div class="ch-head">
+    <div>
+      <span class="ch-title">安全滑块验证</span>
+      <span class="ch-badge" id="ch-badge">待滑动</span>
+    </div>
+    <button class="btn-top" id="ch-close-top">关闭</button>
+  </div>
+  <div class="ch-hint" id="ch-hint">请按住下方画面中的白色滑块，向右拖到最右端松手</div>
+  <div class="ch-body" id="ch-body">
+    <div class="ch-stage" id="ch-stage" style="width:760px;height:1644px">
+      <img class="ch-img" id="ch-img" alt="安全验证" />
+      <div class="ch-trail" id="ch-trail"></div>
+      <div class="ch-dot" id="ch-dot"></div>
+      <div class="ch-busy" id="ch-busy"><div class="ch-busy-pill" id="ch-busy-txt">正在提交验证...</div></div>
+    </div>
+  </div>
+  <div class="ch-foot">
+    <button class="btn sec" id="ch-refresh">刷新画面</button>
+    <button class="btn ok" id="ch-check">验证完了 · 拉商家</button>
+  </div>
+</div>
+
 <script>
 (function () {
   var st = {
@@ -131,7 +263,11 @@
     status: null,
     stores: [],
     challenge: false,
-    liveUrl: "",
+    chSid: "",
+    chW: 390,
+    chH: 844,
+    chImage: "",
+    chBusy: false,
     hint: "",
     busy: false,
     kw: "",
@@ -147,7 +283,7 @@
     if (!window.__ditingHost || !window.__ditingHost.call) {
       return Promise.resolve({ ok: true, diting_ready: false, eleme_linked: false, jd_linked: false, city: "", active_address: "离线预览", addresses: [], stores: [] });
     }
-    return window.__ditingHost.call("app_exec", { args: args, stdin: stdin || "", timeout_secs: 40 }).then(function (r) {
+    return window.__ditingHost.call("app_exec", { args: args, stdin: stdin || "", timeout_secs: 45 }).then(function (r) {
       if (r && r.json) {
         if (r.json.ok === false && r.json.error) throw new Error(r.json.error);
         return r.json;
@@ -160,6 +296,40 @@
     if (src === "jd") return '<span class="tag jd">京东地址</span>';
     if (src === "custom") return '<span class="tag custom">手动填写</span>';
     return '<span class="tag eleme">饿了么</span>';
+  }
+
+  function syncChallengeModal() {
+    var modal = document.getElementById("ch-modal");
+    if (!st.challenge || !st.chSid || !st.chImage) {
+      modal.className = "ch-modal";
+      return;
+    }
+    modal.className = "ch-modal open";
+
+    // Fit 390x844 (or any viewport aspect) cleanly inside available modal body with zero scrolling
+    var bodyEl = document.getElementById("ch-body");
+    var availW = Math.max(300, ((bodyEl && bodyEl.clientWidth) ? bodyEl.clientWidth : 1040) - 36);
+    var availH = Math.max(400, ((bodyEl && bodyEl.clientHeight) ? bodyEl.clientHeight : 1760) - 32);
+    var aspect = (st.chW > 0 && st.chH > 0) ? (st.chW / st.chH) : (390 / 844);
+    var boxH = Math.min(availH, Math.round(availW / aspect));
+    var boxW = Math.round(boxH * aspect);
+    if (boxW > availW) {
+      boxW = availW;
+      boxH = Math.round(boxW / aspect);
+    }
+    var stage = document.getElementById("ch-stage");
+    stage.style.width = boxW + "px";
+    stage.style.height = boxH + "px";
+
+    var img = document.getElementById("ch-img");
+    if (img.getAttribute("src") !== st.chImage) {
+      img.setAttribute("src", st.chImage);
+    }
+    document.getElementById("ch-hint").textContent = st.hint || "请按住下方画面中的白色滑块，向右拖到最右端松手";
+    var badge = document.getElementById("ch-badge");
+    badge.textContent = st.chBusy ? "校验中..." : "可直接手滑";
+    badge.className = st.chBusy ? "ch-badge busy" : "ch-badge";
+    document.getElementById("ch-busy").className = st.chBusy ? "ch-busy show" : "ch-busy";
   }
 
   function render() {
@@ -195,20 +365,21 @@
            '<span class="pill" data-kw="汉堡">肯德基 / 汉堡</span>' +
            '</div>';
 
-      if (st.challenge) {
+      if (st.challenge && st.chSid) {
         h += '<div class="card warn">' +
-          '<div class="c-title">饿了么商家页触发安全滑块验证</div>' +
-          '<div class="c-desc">' + esc(st.hint) + '</div>' +
-          (st.liveUrl ? '<div class="c-code">' + esc(st.liveUrl) + '</div>' : '') +
+          '<div class="c-title">饿了么触发安全滑块验证</div>' +
+          '<div class="c-desc">' + esc(st.hint || "点击下方按钮直接在屏幕上手动滑动解锁") + '</div>' +
+          '<div class="btn-row"><button class="btn" id="btn-open-slider">打开手滑验证界面</button></div>' +
           '</div>';
       } else if (st.stores.length > 0) {
         for (var j = 0; j < st.stores.length; j++) {
           h += '<div class="card"><div class="c-title">' + esc(st.stores[j]) + '</div></div>';
         }
       } else {
-        h += '<div class="empty">点上方「搜附近」拉取周边商家<br/>或先到「收货地址」一键同步京东收货地址</div>';
+        h += '<div class="empty">点上方「搜附近」拉取周边商家<br/>若触发安全滑块，会直接弹出屏幕滑块供你手动滑过</div>';
       }
       box.innerHTML = h;
+      syncChallengeModal();
       return;
     }
 
@@ -248,6 +419,7 @@
         '</div></div>';
 
       box.innerHTML = ah;
+      syncChallengeModal();
       return;
     }
 
@@ -258,6 +430,7 @@
       '<div class="c-desc">买整箱矿泉水、零食日用可直接打开已实测跑通的「智能购物」（复用你的京东地址与微信扫码付）。</div>' +
       '<div class="btn-row"><button class="btn ok" id="btn-open-shop">打开智能购物</button></div></div>';
     box.innerHTML = oh;
+    syncChallengeModal();
   }
 
   function loadStatus() {
@@ -308,22 +481,211 @@
   function searchStores(kw) {
     if (st.busy) return;
     st.kw = kw || "";
-    st.busy = true; st.challenge = false; st.msg = "";
+    st.busy = true; st.challenge = false; st.chSid = ""; st.chImage = ""; st.msg = "";
     render();
     exec(["stores", st.kw]).then(function (d) {
       st.busy = false;
       st.stores = d.stores || [];
       st.challenge = !!d.challenge;
-      st.liveUrl = d.live_url || "";
+      st.chSid = d.session_id || "";
+      st.chW = Number(d.width || 390);
+      st.chH = Number(d.height || 844);
+      st.chImage = d.image_data_url || "";
       st.hint = d.hint || "";
       render();
     }).catch(function (e) {
       st.busy = false;
-      st.hint = String(e.message || e);
-      st.challenge = true;
+      st.msg = "查询商家失败：" + String(e.message || e);
+      st.msgErr = true;
       render();
     });
   }
+
+  function refreshChallenge(checkDone) {
+    if (!st.chSid || st.chBusy) return;
+    st.chBusy = true;
+    document.getElementById("ch-busy-txt").textContent = checkDone ? "正在检测验证结果..." : "正在刷新滑块画面...";
+    syncChallengeModal();
+    exec(["challenge-frame", st.chSid, st.kw]).then(function (d) {
+      st.chBusy = false;
+      if (d.solved || !d.challenge) {
+        st.challenge = false;
+        st.chSid = "";
+        st.chImage = "";
+        st.stores = d.stores || [];
+        st.msg = st.stores.length > 0 ? ("验证通过，已加载 " + st.stores.length + " 家附近商家") : "验证通过，点「搜附近」查看周边商家";
+        st.msgErr = false;
+        render();
+        return;
+      }
+      st.chW = Number(d.width || st.chW);
+      st.chH = Number(d.height || st.chH);
+      st.chImage = d.image_data_url || st.chImage;
+      st.hint = d.hint || st.hint;
+      syncChallengeModal();
+    }).catch(function (e) {
+      st.chBusy = false;
+      st.hint = "刷新失败：" + String(e.message || e);
+      syncChallengeModal();
+    });
+  }
+
+  function closeChallengeModal() {
+    var sid = st.chSid;
+    st.challenge = false;
+    st.chSid = "";
+    st.chImage = "";
+    st.chBusy = false;
+    render();
+    if (sid) {
+      exec(["challenge-close", sid]).catch(function () {});
+    }
+  }
+
+  /* === Native Direct Finger Drag Capture on #ch-stage === */
+  var chStage = document.getElementById("ch-stage");
+  var chTrail = document.getElementById("ch-trail");
+  var chDot = document.getElementById("ch-dot");
+  var drag = null;
+  var seenTouch = false;
+
+  function mapClientToViewport(clientX, clientY) {
+    var r = chStage.getBoundingClientRect();
+    if (!r || !r.width || !r.height) return { lx: 0, ly: 0, vx: 0, vy: 0 };
+    var lx = Math.max(0, Math.min(r.width, clientX - r.left));
+    var ly = Math.max(0, Math.min(r.height, clientY - r.top));
+    var vx = Math.round((lx / r.width) * st.chW * 10) / 10;
+    var vy = Math.round((ly / r.height) * st.chH * 10) / 10;
+    return { lx: lx, ly: ly, vx: vx, vy: vy };
+  }
+
+  function hideVisuals() {
+    chTrail.style.display = "none";
+    chDot.style.display = "none";
+  }
+
+  function updateVisuals(sx, sy, cx, cy) {
+    chDot.style.display = "block";
+    chDot.style.left = cx + "px";
+    chDot.style.top = cy + "px";
+    var dx = cx - sx, dy = cy - sy;
+    var len = Math.sqrt(dx * dx + dy * dy);
+    if (len >= 10) {
+      var ang = Math.atan2(dy, dx);
+      chTrail.style.display = "block";
+      chTrail.style.left = sx + "px";
+      chTrail.style.top = (sy - 7) + "px";
+      chTrail.style.width = len + "px";
+      chTrail.style.transform = "rotate(" + ang + "rad)";
+    } else {
+      chTrail.style.display = "none";
+    }
+  }
+
+  function onStageDown(clientX, clientY) {
+    if (!st.challenge || !st.chSid || st.chBusy) return;
+    var p = mapClientToViewport(clientX, clientY);
+    var now = Date.now();
+    drag = {
+      sx: p.lx, sy: p.ly,
+      svx: p.vx, svy: p.vy,
+      lastTs: now,
+      points: [{ x: p.vx, y: p.vy, dt_ms: 0 }]
+    };
+    updateVisuals(p.lx, p.ly, p.lx, p.ly);
+    document.getElementById("ch-hint").textContent = "继续按住向右滑到最右端，松手即提交验证...";
+  }
+
+  function onStageMove(clientX, clientY) {
+    if (!drag || st.chBusy) return;
+    var p = mapClientToViewport(clientX, clientY);
+    updateVisuals(drag.sx, drag.sy, p.lx, p.ly);
+    var now = Date.now();
+    var dt = Math.max(0, now - drag.lastTs);
+    if (dt >= 12 && drag.points.length < 180) {
+      drag.points.push({ x: p.vx, y: p.vy, dt_ms: Math.min(dt, 250) });
+      drag.lastTs = now;
+    }
+  }
+
+  function onStageUp(clientX, clientY) {
+    if (!drag) return;
+    var d = drag;
+    drag = null;
+    hideVisuals();
+    var p = mapClientToViewport(clientX, clientY);
+    var dt = Math.max(0, Math.min(250, Date.now() - d.lastTs));
+    var last = d.points[d.points.length - 1];
+    if (!last || Math.abs(last.x - p.vx) >= 0.5 || Math.abs(last.y - p.vy) >= 0.5) {
+      d.points.push({ x: p.vx, y: p.vy, dt_ms: dt });
+    }
+    var vdx = p.vx - d.svx;
+    var vdy = p.vy - d.svy;
+    var dist = Math.sqrt(vdx * vdx + vdy * vdy);
+    var kind = dist < 8 ? "tap" : "drag";
+
+    st.chBusy = true;
+    document.getElementById("ch-busy-txt").textContent = kind === "tap" ? "正在点击画面..." : "正在提交滑块验证...";
+    syncChallengeModal();
+
+    var payload = JSON.stringify({ kind: kind, points: kind === "tap" ? [{ x: p.vx, y: p.vy, dt_ms: 0 }] : d.points });
+    exec(["challenge-touch", st.chSid, st.kw], payload).then(function (res) {
+      st.chBusy = false;
+      if (res.solved || !res.challenge) {
+        st.challenge = false;
+        st.chSid = "";
+        st.chImage = "";
+        st.stores = res.stores || [];
+        st.msg = st.stores.length > 0 ? ("滑块验证通过，已加载 " + st.stores.length + " 家附近商家") : "滑块验证通过！点「搜附近」查看附近商家";
+        st.msgErr = false;
+        render();
+        return;
+      }
+      st.chW = Number(res.width || st.chW);
+      st.chH = Number(res.height || st.chH);
+      st.chImage = res.image_data_url || st.chImage;
+      st.hint = res.hint || "验证未通过，请按住滑块一直拖到最右端再松手";
+      syncChallengeModal();
+    }).catch(function (e) {
+      st.chBusy = false;
+      st.hint = "提交失败：" + String(e.message || e);
+      syncChallengeModal();
+    });
+  }
+
+  chStage.addEventListener("touchstart", function (e) {
+    seenTouch = true;
+    if (e.cancelable) e.preventDefault();
+    e.stopPropagation();
+    var t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+    if (t) onStageDown(t.clientX, t.clientY);
+  }, { passive: false });
+  chStage.addEventListener("touchmove", function (e) {
+    if (!seenTouch) return;
+    if (e.cancelable) e.preventDefault();
+    e.stopPropagation();
+    var t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+    if (t) onStageMove(t.clientX, t.clientY);
+  }, { passive: false });
+  chStage.addEventListener("touchend", function (e) {
+    if (!seenTouch) return;
+    if (e.cancelable) e.preventDefault();
+    e.stopPropagation();
+    var t = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]);
+    if (t) onStageUp(t.clientX, t.clientY);
+  }, { passive: false });
+  chStage.addEventListener("touchcancel", function () { drag = null; hideVisuals(); });
+
+  chStage.addEventListener("pointerdown", function (e) { if (seenTouch) return; onStageDown(e.clientX, e.clientY); });
+  chStage.addEventListener("pointermove", function (e) { if (seenTouch) return; onStageMove(e.clientX, e.clientY); });
+  chStage.addEventListener("pointerup", function (e) { if (seenTouch) return; onStageUp(e.clientX, e.clientY); });
+  chStage.addEventListener("mousedown", function (e) { if (seenTouch) return; onStageDown(e.clientX, e.clientY); });
+  chStage.addEventListener("mousemove", function (e) { if (seenTouch) return; onStageMove(e.clientX, e.clientY); });
+  chStage.addEventListener("mouseup", function (e) { if (seenTouch) return; onStageUp(e.clientX, e.clientY); });
+
+  document.getElementById("ch-close-top").addEventListener("click", closeChallengeModal);
+  document.getElementById("ch-refresh").addEventListener("click", function () { refreshChallenge(false); });
+  document.getElementById("ch-check").addEventListener("click", function () { refreshChallenge(true); });
 
   document.getElementById("btn-sync-jd").addEventListener("click", syncJd);
   var tIds = ["t-stores", "t-addr", "t-orders"];
@@ -343,6 +705,10 @@
     if (el.id === "btn-go") {
       var inp = document.getElementById("kw-inp");
       searchStores(inp ? inp.value : "");
+      return;
+    }
+    if (el.id === "btn-open-slider") {
+      syncChallengeModal();
       return;
     }
     if (el.getAttribute("data-kw")) {
