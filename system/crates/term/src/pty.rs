@@ -105,6 +105,27 @@ pub fn spawn_shell_in(
                 .iter()
                 .any(|(ek, ev)| ek == k && !ev.trim().is_empty())
         });
+    let unset_proxy_c: Vec<std::ffi::CString> = if has_explicit_proxy {
+        Vec::new()
+    } else {
+        [
+            "BAIZE_PROXY_URL",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ]
+        .iter()
+        .filter(|k| {
+            std::env::var(k)
+                .ok()
+                .is_some_and(|v| baize_common::should_bypass_lan_proxy(&v))
+        })
+        .filter_map(|k| std::ffi::CString::new(*k).ok())
+        .collect()
+    };
     let mut child_env = if has_explicit_proxy {
         Vec::new()
     } else if let Some(saved_proxy) = crate::settings_host::configured_tui_proxy_env() {
@@ -112,7 +133,11 @@ pub fn spawn_shell_in(
     } else {
         let env_has_proxy = ["HTTPS_PROXY", "ALL_PROXY", "https_proxy", "all_proxy"]
             .iter()
-            .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+            .any(|k| {
+                std::env::var(k).ok().is_some_and(|v| {
+                    !v.trim().is_empty() && !baize_common::should_bypass_lan_proxy(&v)
+                })
+            });
         default_tui_proxy_env(local_socks_proxy_open(DEFAULT_SOCKS_PROXY_ADDR), env_has_proxy)
     };
     child_env.extend(extra_env.iter().cloned());
@@ -183,6 +208,9 @@ pub fn spawn_shell_in(
                 c"/home/apps/bin:/var/bin:/usr/bin:/bin".as_ptr(),
                 1,
             );
+            for k in &unset_proxy_c {
+                libc::unsetenv(k.as_ptr());
+            }
             for (k, v) in &child_env_c {
                 libc::setenv(k.as_ptr(), v.as_ptr(), 1);
             }

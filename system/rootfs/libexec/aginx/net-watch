@@ -472,6 +472,18 @@ while :; do
   batt_check
   cpu_check
   usb_check
+  # 用户在「设置 → Wi-Fi」显式关闭 Wi-Fi 时（/etc/aginx/wifi.disabled），
+  # 严禁 net-watch 自动拉回 wlan0；若有 4G 移动数据则静默维护 4G DNS 并撤红警。
+  if [ -f /etc/aginx/wifi.disabled ] && ! wired_if >/dev/null; then
+    fail=0; wanfail=0
+    if cell_wan_ok; then
+      warn_net ''
+    else
+      warn_net 'Wi-Fi 已关闭 · 无移动网络'
+    fi
+    sleep "$INTERVAL"
+    continue
+  fi
   # 有线兜底腿（X2 W2）：idle 门从「无 wifi.conf」放宽到「无 conf 且无
   # 有线载波」——纯有线服务器板（无 wifi 面或未配网）也有守门人：探测/
   # 红警/时钟自愈照跑，断链走 heal 的 udhcpc 分支。载波在而 conf 无=
@@ -522,7 +534,7 @@ while :; do
     if cell_wan_ok; then
       warn_net ''
       fail=$((fail+1))
-      if [ $fail -ge $FAILS_TRIP ] && [ -f /etc/wifi.conf ]; then
+      if [ $fail -ge $FAILS_TRIP ] && [ -f /etc/wifi.conf ] && [ ! -f /etc/aginx/wifi.disabled ]; then
         log "wifi down while cellular active — quietly attempting wifi rejoin"
         heal
         fail=0

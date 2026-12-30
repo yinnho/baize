@@ -367,6 +367,30 @@ fn main() {
             }
         }
     }
+    if args.len() > 1 && args[1] == "--wifi-status" {
+        println!(
+            "{}",
+            settings_wifi::wifi_status(std::path::Path::new(settings_wifi::WIFI_CONF_PATH))
+        );
+        return;
+    }
+    if args.len() > 1 && (args[1] == "--wifi-on" || args[1] == "--wifi-off") {
+        let on = args[1] == "--wifi-on";
+        match settings_wifi::settings_wifi_toggle(
+            std::path::Path::new(settings_wifi::WIFI_CONF_PATH),
+            std::path::Path::new(settings_wifi::WIFI_DISABLED_PATH),
+            on,
+        ) {
+            Ok(v) => {
+                println!("{v}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("wifi-toggle({on}) failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.len() > 1 && args[1] == "--ppm" {
         host_ppm(args.get(2).map(String::as_str).unwrap_or("/tmp/aginx-term.ppm"));
         return;

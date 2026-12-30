@@ -39,6 +39,7 @@ SYS_NET_ROOT=${SYS_NET_ROOT:-/sys/class/net}
 REJOIN_LOCK=${REJOIN_LOCK:-/run/net-rejoin.lock}
 MAXALT=4
 
+[ ! -f /etc/aginx/wifi.disabled ] || { echo "net-rejoin: wifi disabled (/etc/aginx/wifi.disabled)" >&2; exit 3; }
 [ -f "$CONF" ] || { echo "net-rejoin: no $CONF" >&2; exit 2; }
 SSID=; PSK=
 while IFS='=' read -r k v; do

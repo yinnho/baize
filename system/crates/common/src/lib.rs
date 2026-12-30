@@ -64,14 +64,15 @@ pub fn validate_proxy_url(url: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Extract lowercase hostname from an HTTP(S) URL.
+/// Extract lowercase hostname from an HTTP(S)/SOCKS5 URL.
 fn extract_url_host(url: &str) -> String {
-    let s = url
-        .trim()
-        .to_ascii_lowercase()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .to_string();
+    let trimmed = url.trim().to_ascii_lowercase();
+    let s = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("socks5h://"))
+        .or_else(|| trimmed.strip_prefix("socks5://"))
+        .unwrap_or(&trimmed);
     let authority = s.split('/').next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     if let Some(rest) = host_port.strip_prefix('[') {
@@ -79,6 +80,99 @@ fn extract_url_host(url: &str) -> String {
     } else {
         host_port.split(':').next().unwrap_or("").to_string()
     }
+}
+
+/// True when `proxy_url` points to a private LAN host (`192.168.0.0/16`, `10.0.0.0/8`,
+/// `172.16.0.0/12`, or `*.local`). Loopback proxies (`127.0.0.1`, `localhost`, `::1`)
+/// and public proxies return `false` because they remain reachable over cellular 4G/5G.
+pub fn is_lan_proxy_url(proxy_url: &str) -> bool {
+    let host = extract_url_host(proxy_url);
+    if host.is_empty() || host == "localhost" || host == "::1" || host.starts_with("127.") {
+        return false;
+    }
+    if host.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        return o[0] == 10
+            || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 172 && (16..=31).contains(&o[1]));
+    }
+    false
+}
+
+fn is_cellular_iface_name(iface: &str) -> bool {
+    iface.starts_with("rmnet") || iface.starts_with("wwan") || iface.starts_with("ccmni")
+}
+
+/// Pure, host-testable check against `/proc/net/route` content:
+/// returns `true` when `proxy_url` targets a private LAN host, a cellular default route is
+/// active, AND no non-cellular interface (Wi-Fi/Ethernet) holds either a default route or an
+/// on-link subnet route covering that LAN proxy.
+pub fn should_bypass_lan_proxy_for_proc(proxy_url: &str, proc_route: &str) -> bool {
+    if !is_lan_proxy_url(proxy_url) {
+        return false;
+    }
+    let proxy_ip_ne = extract_url_host(proxy_url)
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .map(|ip| u32::from_ne_bytes(ip.octets()));
+
+    let mut has_cell_default = false;
+    let mut non_cell_reaches = false;
+
+    for line in proc_route.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let iface = cols[0];
+        if iface == "lo" {
+            continue;
+        }
+        let Ok(dest) = u32::from_str_radix(cols[1], 16) else {
+            continue;
+        };
+        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        let Ok(mask) = u32::from_str_radix(cols[7], 16) else {
+            continue;
+        };
+        // RTF_UP (0x0001) must be set.
+        if (flags & 0x0001) == 0 {
+            continue;
+        }
+        if is_cellular_iface_name(iface) {
+            if dest == 0 && mask == 0 {
+                has_cell_default = true;
+            }
+        } else if dest == 0 && mask == 0 {
+            non_cell_reaches = true;
+        } else if let Some(ip_ne) = proxy_ip_ne
+            && mask != 0
+            && (ip_ne & mask) == (dest & mask)
+        {
+            non_cell_reaches = true;
+        }
+    }
+    has_cell_default && !non_cell_reaches
+}
+
+/// Live runtime check: returns `true` when `proxy_url` is a private LAN proxy that is
+/// unreachable because the device is currently running on cellular 4G/5G without Wi-Fi/Ethernet.
+pub fn should_bypass_lan_proxy(proxy_url: &str) -> bool {
+    if !is_lan_proxy_url(proxy_url) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/net/route") {
+            return should_bypass_lan_proxy_for_proc(proxy_url, &raw);
+        }
+    }
+    false
 }
 
 /// True when `target_url`'s host should bypass the proxy per a comma-separated `no_proxy` list.
@@ -562,5 +656,70 @@ mod tests {
 
         srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lan_proxy_bypass_positive_and_negative() {
+        assert!(is_lan_proxy_url("socks5h://192.168.1.5:7891"));
+        assert!(is_lan_proxy_url("http://10.0.0.2:7890"));
+        assert!(is_lan_proxy_url("http://172.16.8.9:8080"));
+        assert!(is_lan_proxy_url("http://router.local:7890"));
+        // Loopback and public hosts must NEVER be classified as unreachable LAN proxies.
+        assert!(!is_lan_proxy_url("socks5h://127.0.0.1:8800"));
+        assert!(!is_lan_proxy_url("http://localhost:7890"));
+        assert!(!is_lan_proxy_url("https://proxy.example.com:8443"));
+        assert!(!is_lan_proxy_url("http://172.32.0.1:8080"));
+
+        // Pure 4G route table (rmnet_data0 default + synthetic CGNAT 10.10.20.0/24, NO wlan0)
+        let pure_4g = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+rmnet_data0\t00000000\t00000000\t0001\t0\t0\t500\t00000000\t0\t0\t0
+rmnet_data0\t00140A0A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        assert!(should_bypass_lan_proxy_for_proc(
+            "socks5h://192.168.1.5:7891",
+            pure_4g
+        ));
+        assert!(should_bypass_lan_proxy_for_proc(
+            "http://10.0.0.5:7890",
+            pure_4g
+        ));
+        // On-device 127.0.0.1:8800 and public proxy stay active on pure 4G
+        assert!(!should_bypass_lan_proxy_for_proc(
+            "socks5h://127.0.0.1:8800",
+            pure_4g
+        ));
+        assert!(!should_bypass_lan_proxy_for_proc(
+            "https://proxy.example.com:8443",
+            pure_4g
+        ));
+
+        // Wi-Fi + 4G active simultaneously: LAN proxy MUST remain active (not bypassed)
+        let wifi_and_4g = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+wlan0\t00000000\t0103A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+rmnet_data0\t00000000\t00000000\t0001\t0\t0\t500\t00000000\t0\t0\t0
+wlan0\t0003A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        assert!(!should_bypass_lan_proxy_for_proc(
+            "socks5h://192.168.1.5:7891",
+            wifi_and_4g
+        ));
+
+        // Local-only Wi-Fi subnet covering 192.168.1.0/24 + 4G default: 192.168.1.5 reachable!
+        let lan_only_wifi_plus_4g = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+rmnet_data0\t00000000\t00000000\t0001\t0\t0\t500\t00000000\t0\t0\t0
+wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        assert!(!should_bypass_lan_proxy_for_proc(
+            "socks5h://192.168.1.5:7891",
+            lan_only_wifi_plus_4g
+        ));
+        // But 10.0.0.5 is NOT on 192.168.1.0/24 -> bypassed
+        assert!(should_bypass_lan_proxy_for_proc(
+            "http://10.0.0.5:7890",
+            lan_only_wifi_plus_4g
+        ));
     }
 }

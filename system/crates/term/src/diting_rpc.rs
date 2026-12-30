@@ -1871,6 +1871,20 @@ impl DitingHost {
                 );
                 self.reply_result(&call, res);
             }
+            "settings_wifi_toggle" => {
+                let enable = call
+                    .params
+                    .get("enable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_wifi::settings_wifi_toggle(
+                        Path::new(crate::settings_wifi::WIFI_CONF_PATH),
+                        Path::new(crate::settings_wifi::WIFI_DISABLED_PATH),
+                        enable,
+                    )
+                });
+            }
             "settings_cellular_status" => {
                 self.spawn_async_reply(&call, || {
                     Ok(crate::settings_cellular::cellular_status_json(Path::new(

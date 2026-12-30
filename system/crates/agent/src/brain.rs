@@ -408,6 +408,9 @@ fn resolve_llm_proxy_url(base_url: &str) -> Option<String> {
         "HTTP_PROXY",
         "http_proxy",
     ])?;
+    if baize_common::should_bypass_lan_proxy(&proxy) {
+        return None;
+    }
     let no_proxy = env_non_empty(&["BAIZE_NO_PROXY", "NO_PROXY", "no_proxy"])
         .unwrap_or_else(|| baize_common::DEFAULT_NO_PROXY.to_string());
     if baize_common::host_matches_no_proxy(base_url, &no_proxy) {
@@ -416,7 +419,10 @@ fn resolve_llm_proxy_url(base_url: &str) -> Option<String> {
     Some(proxy)
 }
 
-fn build_http_client(cfg: &BrainConfig) -> Result<reqwest::Client> {
+fn build_http_client_with_proxy(
+    cfg: &BrainConfig,
+    proxy_url: Option<&str>,
+) -> Result<reqwest::Client> {
     // Match crates/channels mobile hardening: HTTP/1.1 + short idle pool so Wi-Fi AP drops
     // shed half-open sockets quickly. Honor explicit BAIZE_PROXY_URL / HTTPS_PROXY for
     // overseas endpoints (OpenAI / OpenRouter / Groq) while bypassing domestic/LAN hosts via NO_PROXY.
@@ -427,9 +433,9 @@ fn build_http_client(cfg: &BrainConfig) -> Result<reqwest::Client> {
         .pool_idle_timeout(Duration::from_secs(20))
         .tcp_nodelay(true)
         .connect_timeout(cfg.connect_timeout);
-    if let Some(proxy_url) = resolve_llm_proxy_url(&cfg.base_url) {
-        let proxy = reqwest::Proxy::all(&proxy_url)
-            .with_context(|| format!("invalid LLM proxy URL: {proxy_url}"))?;
+    if let Some(url) = proxy_url {
+        let proxy = reqwest::Proxy::all(url)
+            .with_context(|| format!("invalid LLM proxy URL: {url}"))?;
         builder = builder.proxy(proxy);
     }
     builder.build().context("failed to build reqwest client")
@@ -438,15 +444,16 @@ fn build_http_client(cfg: &BrainConfig) -> Result<reqwest::Client> {
 #[derive(Clone)]
 pub struct BrainClient {
     config: BrainConfig,
-    http: Arc<RwLock<reqwest::Client>>,
+    http: Arc<RwLock<(Option<String>, reqwest::Client)>>,
 }
 
 impl BrainClient {
     pub fn new(config: BrainConfig) -> Result<Self> {
-        let http = build_http_client(&config)?;
+        let proxy_url = resolve_llm_proxy_url(&config.base_url);
+        let http = build_http_client_with_proxy(&config, proxy_url.as_deref())?;
         Ok(Self {
             config,
-            http: Arc::new(RwLock::new(http)),
+            http: Arc::new(RwLock::new((proxy_url, http))),
         })
     }
 
@@ -455,19 +462,37 @@ impl BrainClient {
     }
 
     fn current_http(&self) -> reqwest::Client {
+        let want_proxy = resolve_llm_proxy_url(&self.config.base_url);
+        {
+            let guard = self.http.read().expect("http client lock poisoned");
+            if guard.0 == want_proxy {
+                return guard.1.clone();
+            }
+        }
+        // Network route changed (e.g. Wi-Fi off -> pure 4G bypassing LAN proxy, or Wi-Fi back):
+        // hot-swap the HTTP client transparently with zero daemon restart.
+        if let Ok(fresh) = build_http_client_with_proxy(&self.config, want_proxy.as_deref())
+            && let Ok(mut guard) = self.http.write()
+        {
+            *guard = (want_proxy, fresh.clone());
+            return fresh;
+        }
         self.http
             .read()
             .expect("http client lock poisoned")
+            .1
             .clone()
     }
 
     /// Replace the pooled HTTP client with a fresh instance to discard
     /// stale/half-open TCP sockets after a Wi-Fi or upstream hiccup.
     pub fn refresh_http(&self) {
-        if let Ok(fresh) = build_http_client(&self.config)
-            && let Ok(mut guard) = self.http.write() {
-                *guard = fresh;
-            }
+        let proxy_url = resolve_llm_proxy_url(&self.config.base_url);
+        if let Ok(fresh) = build_http_client_with_proxy(&self.config, proxy_url.as_deref())
+            && let Ok(mut guard) = self.http.write()
+        {
+            *guard = (proxy_url, fresh);
+        }
     }
 
     /// Stream a chat completion from `aginxbrain`.

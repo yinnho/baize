@@ -175,12 +175,15 @@ impl PhoneShellRuntime {
             .unwrap_or("wake");
         let (cell_label, cell_bars, cell_connected) =
             crate::settings_cellular::read_cached_bar_badge();
+        let (wifi_enabled, wifi_connected) = crate::settings_wifi::read_cached_wifi_bar_state();
         json!({
             "time": time,
             "date": date,
             "battery_pct": self.telemetry.battery_pct,
             "charging": self.telemetry.charging,
             "net": net || cell_connected,
+            "wifi_enabled": wifi_enabled,
+            "wifi_connected": wifi_connected,
             "cell_label": cell_label,
             "cell_bars": cell_bars,
             "cell_connected": cell_connected,

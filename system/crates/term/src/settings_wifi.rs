@@ -20,6 +20,35 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const WIFI_CONF_PATH: &str = "/etc/wifi.conf";
+pub const WIFI_DISABLED_PATH: &str = "/etc/aginx/wifi.disabled";
+
+/// True when Wi-Fi has not been explicitly disabled by the user (`/etc/aginx/wifi.disabled`).
+pub fn wifi_is_enabled(disabled_path: &Path) -> bool {
+    !disabled_path.exists()
+}
+
+/// Fast, non-blocking O(1) Wi-Fi status for the 60fps home status bar (zero subprocesses).
+/// Returns `(wifi_enabled, wifi_carrier_up)`.
+pub fn read_cached_wifi_bar_state() -> (bool, bool) {
+    let enabled = wifi_is_enabled(Path::new(WIFI_DISABLED_PATH));
+    if !enabled {
+        return (false, false);
+    }
+    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("wlan") || name.starts_with("wlp") {
+                let carrier = fs::read_to_string(e.path().join("carrier"))
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(false);
+                if carrier {
+                    return (true, true);
+                }
+            }
+        }
+    }
+    (true, false)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WifiNetwork {
@@ -775,8 +804,17 @@ mod nl80211_linux {
 
 /// Fast, non-disruptive live Wi-Fi summary for Settings overview and header card.
 pub fn wifi_status(conf_path: &Path) -> Value {
+    wifi_status_with_flag(conf_path, Path::new(WIFI_DISABLED_PATH))
+}
+
+pub fn wifi_status_with_flag(conf_path: &Path, disabled_path: &Path) -> Value {
+    let enabled = wifi_is_enabled(disabled_path);
     let iface = detect_wlan_iface();
-    let ip = read_iface_ipv4(&iface);
+    let ip = if enabled {
+        read_iface_ipv4(&iface)
+    } else {
+        String::new()
+    };
     let saved_entries = fs::read_to_string(conf_path)
         .map(|s| parse_wifi_conf(&s))
         .unwrap_or_default();
@@ -787,17 +825,22 @@ pub fn wifi_status(conf_path: &Path) -> Value {
         .map(|e| e.ssid.clone())
         .unwrap_or_default();
 
-    let cached_bss = nl80211_linux::dump_scan(&iface).unwrap_or_default();
-    let assoc = cached_bss.iter().find(|b| b.associated);
-    let sta_sig = nl80211_linux::read_station_signal_dbm(&iface);
+    let (current_ssid, signal_dbm, freq_mhz, connected) = if enabled {
+        let cached_bss = nl80211_linux::dump_scan(&iface).unwrap_or_default();
+        let assoc = cached_bss.iter().find(|b| b.associated);
+        let sta_sig = nl80211_linux::read_station_signal_dbm(&iface);
 
-    let current_ssid = assoc
-        .map(|b| b.ssid.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| if !ip.is_empty() { conf_cur.clone() } else { String::new() });
-    let signal_dbm = sta_sig.or_else(|| assoc.map(|b| b.signal_dbm));
-    let freq_mhz = assoc.map(|b| b.freq_mhz).unwrap_or(0);
-    let connected = !ip.is_empty() || assoc.is_some();
+        let cur = assoc
+            .map(|b| b.ssid.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if !ip.is_empty() { conf_cur.clone() } else { String::new() });
+        let sig = sta_sig.or_else(|| assoc.map(|b| b.signal_dbm));
+        let freq = assoc.map(|b| b.freq_mhz).unwrap_or(0);
+        let conn = !ip.is_empty() || assoc.is_some();
+        (cur, sig, freq, conn)
+    } else {
+        (String::new(), None, 0, false)
+    };
 
     let saved_list: Vec<Value> = saved_entries
         .iter()
@@ -812,6 +855,7 @@ pub fn wifi_status(conf_path: &Path) -> Value {
     let _ = saved_ssids;
 
     json!({
+        "enabled": enabled,
         "interface": iface,
         "connected": connected,
         "ssid": current_ssid,
@@ -824,8 +868,90 @@ pub fn wifi_status(conf_path: &Path) -> Value {
     })
 }
 
+/// Persist Wi-Fi ON/OFF toggle (`/etc/aginx/wifi.disabled`), tear down or bring up the WLAN
+/// interface immediately, and promote cellular 4G DNS immediately when switching Wi-Fi off.
+pub fn settings_wifi_toggle(
+    conf_path: &Path,
+    disabled_path: &Path,
+    enable: bool,
+) -> Result<Value, String> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let iface = detect_wlan_iface();
+    if !enable {
+        if let Some(parent) = disabled_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        }
+        fs::write(disabled_path, b"1\n").map_err(|e| format!("写入 Wi-Fi 关闭标记失败: {e}"))?;
+
+        #[cfg(target_os = "linux")]
+        {
+            if !Path::new("/usr/bin/aginx-net-join").is_file()
+                && (Path::new("/usr/bin/nmcli").is_file() || Path::new("/bin/nmcli").is_file())
+            {
+                let _ = Command::new("nmcli").args(["radio", "wifi", "off"]).status();
+            } else {
+                let _ = Command::new("killall")
+                    .args(["wpa_supplicant"])
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = Command::new("ip")
+                    .args(["route", "del", "default", "dev", &iface])
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = Command::new("ip")
+                    .args(["addr", "flush", "dev", &iface])
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = Command::new("ip")
+                    .args(["link", "set", &iface, "down"])
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            // Instant 0ms DNS failover to 4G cellular when mobile data is active.
+            let cell_resolv = Path::new(crate::settings_cellular::CELLULAR_RESOLV_PATH);
+            if cell_resolv.is_file()
+                && let Ok(body) = fs::read_to_string(cell_resolv)
+                && !body.trim().is_empty()
+            {
+                let _ = fs::write("/etc/resolv.conf", body);
+                let _ = fs::remove_file("/run/aginx-warn/net");
+            }
+        }
+    } else {
+        if disabled_path.exists() {
+            fs::remove_file(disabled_path).map_err(|e| format!("移除 Wi-Fi 关闭标记失败: {e}"))?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if !Path::new("/usr/bin/aginx-net-join").is_file()
+                && (Path::new("/usr/bin/nmcli").is_file() || Path::new("/bin/nmcli").is_file())
+            {
+                let _ = Command::new("nmcli").args(["radio", "wifi", "on"]).status();
+            } else {
+                let _ = Command::new("ip")
+                    .args(["link", "set", &iface, "up"])
+                    .stderr(Stdio::null())
+                    .status();
+                if conf_path.is_file() {
+                    spawn_background_rejoin();
+                }
+            }
+        }
+    }
+
+    let status = wifi_status_with_flag(conf_path, disabled_path);
+    Ok(json!({
+        "ok": true,
+        "enabled": enable,
+        "status": status,
+    }))
+}
+
 /// Trigger an active nearby Wi-Fi scan and return deduplicated networks with live signal dBm.
 pub fn settings_wifi_scan(conf_path: &Path) -> Result<Value, String> {
+    if !wifi_is_enabled(Path::new(WIFI_DISABLED_PATH)) {
+        return Err("Wi-Fi 已关闭，请先开启 Wi-Fi 后再扫描附近信号".into());
+    }
     let iface = detect_wlan_iface();
     let _ = Command::new("ip").args(["link", "set", &iface, "up"]).status();
     let raw = nl80211_linux::trigger_and_dump_scan(&iface)?;
@@ -897,6 +1023,8 @@ pub fn settings_wifi_connect(
     };
 
     let (clean_ssid, clean_psk) = validate_wifi_credentials(ssid, &resolved_psk)?;
+    // Explicitly connecting to a Wi-Fi network re-enables Wi-Fi if it was previously toggled off.
+    let _ = fs::remove_file(WIFI_DISABLED_PATH);
     let iface = detect_wlan_iface();
 
     if Path::new("/usr/bin/aginx-net-join").is_file() {
@@ -1073,5 +1201,31 @@ mod tests {
         let next = remove_saved_ssid_from_conf(conf, "OldNet").unwrap();
         assert!(next.contains("ssid=MainNet"));
         assert!(!next.contains("OldNet"));
+    }
+
+    #[test]
+    fn wifi_toggle_persists_disabled_flag_and_reflects_in_status() {
+        let dir = std::env::temp_dir().join(format!("baize-wifi-toggle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("wifi.conf");
+        let flag = dir.join("wifi.disabled");
+        fs::write(&conf, "ssid=HomeNet\npsk=secret1234\n").unwrap();
+
+        assert!(wifi_is_enabled(&flag));
+        let st_on = wifi_status_with_flag(&conf, &flag);
+        assert_eq!(st_on["enabled"], true);
+
+        let off = settings_wifi_toggle(&conf, &flag, false).unwrap();
+        assert_eq!(off["enabled"], false);
+        assert_eq!(off["status"]["enabled"], false);
+        assert_eq!(off["status"]["connected"], false);
+        assert!(flag.exists());
+
+        let on = settings_wifi_toggle(&conf, &flag, true).unwrap();
+        assert_eq!(on["enabled"], true);
+        assert_eq!(on["status"]["enabled"], true);
+        assert!(!flag.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

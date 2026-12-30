@@ -727,6 +727,23 @@ async fn execute_bash(ws: &Workspace, command: &str) -> Result<String> {
     for var in STRIPPED_ENV_VARS {
         cmd.env_remove(var);
     }
+    // On pure cellular 4G (no Wi-Fi/LAN route), strip inherited LAN proxies (192.168.x.x etc.)
+    // so shell tools (curl, git, aginx-download, TUI CLIs) work directly instead of timing out.
+    for pvar in [
+        "BAIZE_PROXY_URL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(pvar)
+            && baize_common::should_bypass_lan_proxy(&val)
+        {
+            cmd.env_remove(pvar);
+        }
+    }
 
     let output = tokio::time::timeout(Duration::from_secs(BASH_TIMEOUT_SECS), cmd.output())
         .await

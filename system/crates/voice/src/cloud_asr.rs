@@ -247,7 +247,10 @@ fn resolve_asr_proxy_uri(cfg: &CloudAsrConfig) -> Option<String> {
     };
     if let Some(explicit) = get("BAIZE_ASR_PROXY") {
         let t = explicit.trim();
-        if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("direct") {
+        if t.eq_ignore_ascii_case("none")
+            || t.eq_ignore_ascii_case("direct")
+            || baize_common::should_bypass_lan_proxy(t)
+        {
             return None;
         }
         return Some(t.to_string());
@@ -261,7 +264,10 @@ fn resolve_asr_proxy_uri(cfg: &CloudAsrConfig) -> Option<String> {
     }
     if let Some(p) = get("ALL_PROXY").or_else(|| get("HTTPS_PROXY")) {
         let t = p.trim();
-        if !t.is_empty() && !t.eq_ignore_ascii_case("none") {
+        if !t.is_empty()
+            && !t.eq_ignore_ascii_case("none")
+            && !baize_common::should_bypass_lan_proxy(t)
+        {
             return Some(t.to_string());
         }
     }

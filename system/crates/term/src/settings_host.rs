@@ -124,10 +124,11 @@ pub fn detect_provider(base_url: &str) -> &'static str {
 }
 
 /// Read configured proxy env vars from `/etc/aginx/env` for TUI child processes (`pty.rs`).
+/// Automatically bypasses unreachable LAN proxies (`192.168.x.x` / `10.x.x.x`) when only 4G is up.
 pub fn configured_tui_proxy_env() -> Option<Vec<(String, String)>> {
     let map = parse_env_file(Path::new(ENV_FILE_PATH));
     let url = env_pick(&map, &["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY"]);
-    if url.is_empty() {
+    if url.is_empty() || baize_common::should_bypass_lan_proxy(&url) {
         return None;
     }
     let no_proxy = {
@@ -165,7 +166,7 @@ pub(crate) fn build_http_client_for(
     let allow_proxy = !is_llm_call || !matches!(proxy_for_llm.as_str(), "0" | "false" | "off" | "no");
     if allow_proxy {
         let proxy_url = env_pick(env_map, &["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY"]);
-        if !proxy_url.is_empty() {
+        if !proxy_url.is_empty() && !baize_common::should_bypass_lan_proxy(&proxy_url) {
             let no_proxy = {
                 let v = env_pick(env_map, &["BAIZE_NO_PROXY", "NO_PROXY"]);
                 if v.is_empty() {
@@ -541,6 +542,7 @@ pub fn settings_overview(home: &Path) -> Value {
             "no_proxy": proxy_no_proxy,
             "for_llm": proxy_for_llm,
             "local_aginx_proxy_open": local_aginx_proxy_open,
+            "lan_bypassed": !proxy_url.is_empty() && baize_common::should_bypass_lan_proxy(&proxy_url),
         },
         "relay": relay_info,
         "diting": diting_info,
@@ -1112,6 +1114,11 @@ pub fn settings_test_proxy(env_path: &Path, url_override: &str) -> Result<Value,
     let clean_url = baize_common::validate_proxy_url(&raw)?;
     if clean_url.is_empty() {
         return Err("请先填入代理地址（例如 http://192.168.1.5:7890 或 socks5h://127.0.0.1:8800）".into());
+    }
+    if baize_common::should_bypass_lan_proxy(&clean_url) {
+        return Err(format!(
+            "当前仅使用 4G 移动网络，无法访问家里/局域网代理（{clean_url}）；已为你自动绕过并走 4G 直连，连回 Wi-Fi 后自动恢复"
+        ));
     }
     let proxy = reqwest::Proxy::all(&clean_url)
         .map_err(|e| format!("代理地址无效：{e}"))?;

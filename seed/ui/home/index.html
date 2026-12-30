@@ -782,7 +782,8 @@
     tbFill.style.width = pctStr;
     tbFill.className = "bat-fill" + (sysState.charging ? " charging" : (bat !== null && bat <= 20 ? " low" : ""));
 
-    var wifiCol = sysState.net ? "#ffffff" : "#ff453a";
+    var wifiUp = (typeof sysState.wifi_connected === "boolean") ? sysState.wifi_connected : !!sysState.net;
+    var wifiCol = wifiUp ? "#ffffff" : (sysState.cell_connected ? "#4b6078" : "#ff453a");
     document.getElementById("wifiArc1").setAttribute("stroke", wifiCol);
     document.getElementById("wifiArc2").setAttribute("stroke", wifiCol);
     document.getElementById("wifiDot").setAttribute("fill", wifiCol);

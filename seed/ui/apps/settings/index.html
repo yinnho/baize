@@ -315,6 +315,15 @@
     </div>
     <div class="vscroll" data-scroll="wifi"><div class="vinner">
       <div class="card">
+        <div class="card-title">Wi-Fi 无线开关</div>
+        <div class="card-sub" id="wifi-switch-desc">关闭后系统不再自动重连 Wi-Fi，流量立即走 4G 移动网络，并自动绕过不可达的局域网代理（如 192.168.x.x）。</div>
+        <div class="status-box" id="box-wifi-toggle"></div>
+        <div class="btn-row">
+          <div class="btn danger" id="btn-wifi-toggle">关闭 Wi-Fi（切纯 4G）</div>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="card-title">当前连接</div>
         <div class="kv"><span class="kv-k">网络名称</span><span class="kv-v" id="wifi-cur-ssid">--</span></div>
         <div class="kv"><span class="kv-k">实时信号强度</span><span class="kv-v" id="wifi-cur-sig">--</span></div>
@@ -764,7 +773,7 @@
   }
 
   function showView(name) {
-    ["home", "wifi", "llm", "voice", "proxy", "relay", "update", "device"].forEach(function (v) {
+    ["home", "wifi", "cellular", "llm", "voice", "proxy", "relay", "update", "device"].forEach(function (v) {
       $("view-" + v).classList.toggle("active", v === name);
     });
     setScroll(name, 0);
@@ -782,15 +791,22 @@
 
   function renderWifiStatus(w) {
     w = w || {};
-    var connected = !!w.connected;
+    state.wifi = w;
+    var enabled = w.enabled !== false;
+    var connected = enabled && !!w.connected;
     var ssid = w.ssid || "";
     var dbm = (typeof w.signal_dbm === "number") ? (w.signal_dbm + " dBm") : "";
     var bars = Number(w.signal_bars || 0);
-    $("sum-wifi").textContent = connected
-      ? ((ssid || "已连接") + (dbm ? (" · " + dbm) : "") + (w.ip ? (" · " + w.ip) : ""))
-      : "未连接 Wi-Fi（点击扫描并输入密码）";
+    $("sum-wifi").textContent = !enabled
+      ? "Wi-Fi 已关闭（已停用自动重连，走移动网络）"
+      : (connected
+        ? ((ssid || "已连接") + (dbm ? (" · " + dbm) : "") + (w.ip ? (" · " + w.ip) : ""))
+        : "未连接 Wi-Fi（点击扫描并输入密码）");
     var pw = $("pill-wifi");
-    if (connected) {
+    if (!enabled) {
+      pw.textContent = "已关闭";
+      pw.className = "pill";
+    } else if (connected) {
       pw.textContent = dbm ? (bars + "格 " + dbm) : "已连接";
       pw.className = "pill ok";
     } else {
@@ -798,12 +814,29 @@
       pw.className = "pill warn";
     }
 
-    $("wifi-cur-ssid").textContent = connected ? (ssid || "已连接") : "未连接";
+    var tbtn = $("btn-wifi-toggle");
+    if (tbtn) {
+      if (state.wifiToggleBusy) {
+        tbtn.textContent = "切换中…";
+        tbtn.className = "btn soft";
+      } else if (enabled) {
+        tbtn.textContent = "关闭 Wi-Fi（切纯 4G）";
+        tbtn.className = "btn danger";
+      } else {
+        tbtn.textContent = "开启 Wi-Fi";
+        tbtn.className = "btn green";
+      }
+    }
+
+    $("wifi-cur-ssid").textContent = !enabled ? "已手动关闭" : (connected ? (ssid || "已连接") : "未连接");
     $("wifi-cur-sig").innerHTML = connected
       ? (renderSigBars(bars) + ' <span style="margin-left:8px">' + esc(dbm || (bars + "/4 格")) + '</span>')
       : "--";
     $("wifi-cur-band").textContent = (w.band ? (w.band + " · ") : "") + (w.interface || "wlan0");
-    $("wifi-cur-ip").textContent = w.ip || "未获取 IP";
+    $("wifi-cur-ip").textContent = w.ip || (enabled ? "未获取 IP" : "已关闭");
+    if (!enabled) {
+      $("wifi-scan-list").innerHTML = '<div class="card-sub">Wi-Fi 已关闭；点击上方「开启 Wi-Fi」恢复扫描与自动重连。</div>';
+    }
 
     var saved = w.saved || [];
     var sEl = $("wifi-saved-list");
@@ -1159,12 +1192,19 @@
     pv.textContent = (voice.siliconflow_set || voice.groq_set) ? "云端+离线" : "离线";
     pv.className = "pill " + ((voice.siliconflow_set || voice.groq_set) ? "ok" : "");
 
-    $("sum-proxy").textContent = proxy.enabled
-      ? proxy.url
-      : (proxy.local_aginx_proxy_open ? "直连（检测到本机 8800 代理可用）" : "直连（未配置代理）");
+    $("sum-proxy").textContent = proxy.lan_bypassed
+      ? ("4G 已自动绕过局域网代理：" + (proxy.url || ""))
+      : (proxy.enabled
+        ? proxy.url
+        : (proxy.local_aginx_proxy_open ? "直连（检测到本机 8800 代理可用）" : "直连（未配置代理）"));
     var ppr = $("pill-proxy");
-    ppr.textContent = proxy.enabled ? "已开启" : "直连";
-    ppr.className = "pill " + (proxy.enabled ? "ok" : "");
+    if (proxy.lan_bypassed) {
+      ppr.textContent = "4G直连";
+      ppr.className = "pill ok";
+    } else {
+      ppr.textContent = proxy.enabled ? "已开启" : "直连";
+      ppr.className = "pill " + (proxy.enabled ? "ok" : "");
+    }
 
     var rmode = relay.mode || "off";
     $("sum-relay").textContent = rmode === "direct"
@@ -1205,9 +1245,16 @@
     $("inp-proxy-url").value = proxy.url || "";
     $("inp-proxy-no").value = proxy.no_proxy || "";
     state.proxyForLlm = proxy.for_llm !== false;
-    $("hint-local-proxy").textContent = proxy.local_aginx_proxy_open
-      ? "检测到本机 aginx-proxy（127.0.0.1:8800）正在运行，可一键选用；国内大模型与局域网通过 NO_PROXY 自动直连。"
-      : "自动应用于境外大模型（OpenAI / OpenRouter / Groq）、GitHub 更新检查及终端里的 Claude Code / Codex / Grok / git；国内接口与局域网通过 NO_PROXY 自动直连。";
+    $("hint-local-proxy").textContent = proxy.lan_bypassed
+      ? ("当前仅使用 4G 移动网络，已自动绕过不可达的局域网代理（" + (proxy.url || "") + "）直接联网；连回 Wi-Fi 后自动恢复使用该代理。")
+      : (proxy.local_aginx_proxy_open
+        ? "检测到本机 aginx-proxy（127.0.0.1:8800）正在运行，可一键选用；国内大模型与局域网通过 NO_PROXY 自动直连。"
+        : "自动应用于境外大模型（OpenAI / OpenRouter / Groq）、GitHub 更新检查及终端里的 Claude Code / Codex / Grok / git；国内接口与局域网通过 NO_PROXY 自动直连。");
+    var pbox = $("box-proxy-status");
+    if (pbox && proxy.lan_bypassed && !pbox.classList.contains("err")) {
+      pbox.className = "status-box show ok";
+      pbox.textContent = "4G 移动网络模式：已自动绕过局域网代理 " + (proxy.url || "") + "（无需手动关闭，回连 Wi-Fi 自动恢复）";
+    }
     renderProxyPresets();
     syncProxyLlmToggle();
 
@@ -1277,7 +1324,9 @@
   $("btn-refresh").addEventListener("click", function () { toast("刷新中…"); loadOverview(); });
   $("row-wifi").addEventListener("click", function () {
     showView("wifi");
-    scanWifiNow();
+    if (!state.wifi || state.wifi.enabled !== false) {
+      scanWifiNow();
+    }
   });
   $("row-cellular").addEventListener("click", function () {
     showView("cellular");
@@ -1343,6 +1392,35 @@
     }).catch(function (e) {
       box.className = "status-box show err";
       box.textContent = String(e);
+    });
+  });
+  $("btn-wifi-toggle").addEventListener("click", function () {
+    if (state.wifiToggleBusy) return;
+    var curOn = !state.wifi || state.wifi.enabled !== false;
+    var wantOn = !curOn;
+    state.wifiToggleBusy = true;
+    renderWifiStatus(state.wifi || {});
+    var box = $("box-wifi-toggle");
+    box.className = "status-box show";
+    box.textContent = wantOn ? "正在开启 Wi-Fi 并重连已保存网络…" : "正在关闭 Wi-Fi 并切到 4G 移动网络…";
+    rpc("settings_wifi_toggle", { enable: wantOn }).then(function (r) {
+      state.wifiToggleBusy = false;
+      if (r && r.status) renderWifiStatus(r.status);
+      box.className = "status-box show ok";
+      box.textContent = wantOn
+        ? "Wi-Fi 已开启，正在后台自动重连已保存网络（约 3–5 秒）"
+        : "Wi-Fi 已关闭（不再自动重连）；如有 4G 将立即走 4G 并自动绕过家里局域网代理";
+      toast(wantOn ? "Wi-Fi 已开启" : "Wi-Fi 已关闭");
+      loadOverview();
+      if (wantOn) {
+        setTimeout(function () { loadOverview(); scanWifiNow(); }, 4000);
+      }
+    }).catch(function (e) {
+      state.wifiToggleBusy = false;
+      renderWifiStatus(state.wifi || {});
+      box.className = "status-box show err";
+      box.textContent = String(e);
+      toast("切换 Wi-Fi 失败");
     });
   });
   $("btn-wifi-scan").addEventListener("click", scanWifiNow);
