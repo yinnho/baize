@@ -173,12 +173,17 @@ impl PhoneShellRuntime {
             .as_ref()
             .map(|v| v.mode.as_str())
             .unwrap_or("wake");
+        let (cell_label, cell_bars, cell_connected) =
+            crate::settings_cellular::read_cached_bar_badge();
         json!({
             "time": time,
             "date": date,
             "battery_pct": self.telemetry.battery_pct,
             "charging": self.telemetry.charging,
-            "net": net,
+            "net": net || cell_connected,
+            "cell_label": cell_label,
+            "cell_bars": cell_bars,
+            "cell_connected": cell_connected,
             "knowledge_count": self.telemetry.knowledge_count,
             "today_turns": self.telemetry.today_turns,
             "model_tag": self.telemetry.model_tag,

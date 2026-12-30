@@ -70,11 +70,24 @@ WARN_NET=$WARN_DIR/net
 # /sys/class/net 载波，零机型串（手机无 eth 口=恒空，整腿不生效，
 # 行为与旧版逐字节同）。phone 上 wlan0 归 wlan* 类跳过——它与 wifi 腿
 # 的 IF 名重合是巧合不是约定。
-wired_if() {  # echo 第一个有载波的非 lo/wlan 口；无则 rc1
+wired_if() {  # echo 第一个有载波的非 lo/wlan/蜂窝口；无则 rc1
   for i in /sys/class/net/*; do
     n=${i##*/}
-    case "$n" in lo|wlan*) continue ;; esac
+    case "$n" in lo|wlan*|rmnet*|wwan*|usb*|ccmni*|dummy*) continue ;; esac
     [ "$(cat "$i/carrier" 2>/dev/null)" = "1" ] && { echo "$n"; return 0; }
+  done
+  return 1
+}
+
+cell_wan_ok() {  # 蜂窝移动数据在役且通外网（metric 500 兜底）；通则补 DNS 并返回 0
+  for _ci in rmnet_data0 wwan0; do
+    [ -d "/sys/class/net/$_ci" ] || continue
+    if ip route 2>/dev/null | grep -q "^default .*dev $_ci"; then
+      if ping -I "$_ci" -c1 -W3 "$WAN_PROBE" >/dev/null 2>&1; then
+        [ -s /run/aginx-cell/resolv.conf ] && cp /run/aginx-cell/resolv.conf /etc/resolv.conf 2>/dev/null
+        return 0
+      fi
+    fi
   done
   return 1
 }
@@ -506,17 +519,27 @@ while :; do
     fi
   else
     wanfail=0
-    fail=$((fail+1))
-    # 红警先于 rejoin 落（WARN_TRIP=2）：单次探测抖动不闪红，断链
-    # ~15-30s 上屏；rejoin 阻塞期间文件自然持留。
-    [ $fail -ge $WARN_TRIP ] && warn_net '无网络 · 自动重连中'
-    if [ $fail -ge $FAILS_TRIP ]; then
-      carrier=$(cat /sys/class/net/$IF/carrier 2>/dev/null || echo '?')
-      log "link lost ($fail probes, carrier=$carrier gw=${gw:-none}) — healing"
-      heal
-      fail=0
+    if cell_wan_ok; then
+      warn_net ''
+      fail=$((fail+1))
+      if [ $fail -ge $FAILS_TRIP ] && [ -f /etc/wifi.conf ]; then
+        log "wifi down while cellular active — quietly attempting wifi rejoin"
+        heal
+        fail=0
+      fi
     else
-      log "probe fail $fail/$FAILS_TRIP (gw=${gw:-none})"
+      fail=$((fail+1))
+      # 红警先于 rejoin 落（WARN_TRIP=2）：单次探测抖动不闪红，断链
+      # ~15-30s 上屏；rejoin 阻塞期间文件自然持留。
+      [ $fail -ge $WARN_TRIP ] && warn_net '无网络 · 自动重连中'
+      if [ $fail -ge $FAILS_TRIP ]; then
+        carrier=$(cat /sys/class/net/$IF/carrier 2>/dev/null || echo '?')
+        log "link lost ($fail probes, carrier=$carrier gw=${gw:-none}) — healing"
+        heal
+        fail=0
+      else
+        log "probe fail $fail/$FAILS_TRIP (gw=${gw:-none})"
+      fi
     fi
   fi
   # keep logs bounded (no logd here; adbd can spam on ffs disconnect)

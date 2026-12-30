@@ -1871,6 +1871,50 @@ impl DitingHost {
                 );
                 self.reply_result(&call, res);
             }
+            "settings_cellular_status" => {
+                self.spawn_async_reply(&call, || {
+                    Ok(crate::settings_cellular::cellular_status_json(Path::new(
+                        crate::settings_cellular::CELLULAR_CONF_PATH,
+                    )))
+                });
+            }
+            "settings_cellular_toggle" => {
+                let enable = call
+                    .params
+                    .get("enable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_cellular::settings_cellular_toggle(
+                        Path::new(crate::settings_cellular::CELLULAR_CONF_PATH),
+                        enable,
+                    )
+                });
+            }
+            "settings_cellular_save_apn" => {
+                let apn = pstr("apn", "");
+                let username = pstr("username", "");
+                let password = call
+                    .params
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_cellular::settings_cellular_save_apn(
+                        Path::new(crate::settings_cellular::CELLULAR_CONF_PATH),
+                        &apn,
+                        &username,
+                        password.as_deref(),
+                    )
+                });
+            }
+            "settings_cellular_test" => {
+                self.spawn_async_reply(&call, || {
+                    crate::settings_cellular::settings_cellular_test(Path::new(
+                        crate::settings_cellular::CELLULAR_CONF_PATH,
+                    ))
+                });
+            }
             "settings_save_proxy" => {
                 let url = pstr("url", "");
                 let no_proxy = pstr("no_proxy", "");

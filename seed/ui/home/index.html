@@ -89,6 +89,24 @@
   .bat-fill.low { background: var(--hm-red); }
   .bat-tip { width: 4px; height: 11px; border-radius: 0 3px 3px 0; background: rgba(255, 255, 255, 0.68); }
   .tb-bat-txt { font-size: 24px; font-weight: 600; color: var(--hm-ink-soft); }
+  .tb-cell {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--hm-ink-soft);
+    letter-spacing: 0.2px;
+  }
+  .tb-cell.show { display: inline-flex; }
+  .tb-cell.idle { opacity: 0.55; }
+  .tb-bars { display: inline-flex; align-items: flex-end; gap: 2.5px; height: 18px; }
+  .tb-b { width: 4px; border-radius: 1.5px; background: rgba(255, 255, 255, 0.28); }
+  .tb-b.on { background: #ffffff; }
+  .tb-b.b1 { height: 5px; }
+  .tb-b.b2 { height: 9px; }
+  .tb-b.b3 { height: 13px; }
+  .tb-b.b4 { height: 18px; }
 
   /* === 2. Swipeable Stage === */
   .stage {
@@ -393,6 +411,12 @@
       <span id="tbBrand">baize</span>
     </div>
     <div class="tb-right">
+      <div class="tb-cell" id="tbCell">
+        <span class="tb-bars" id="tbCellBars">
+          <span class="tb-b b1"></span><span class="tb-b b2"></span><span class="tb-b b3"></span><span class="tb-b b4"></span>
+        </span>
+        <span id="tbCellTxt">4G</span>
+      </div>
       <svg width="32" height="24" viewBox="0 0 24 20" fill="none">
         <path d="M2 7.5C7.5 2.5 16.5 2.5 22 7.5" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" id="wifiArc1"/>
         <path d="M6 12C9.5 8.8 14.5 8.8 18 12" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" id="wifiArc2"/>
@@ -762,6 +786,22 @@
     document.getElementById("wifiArc1").setAttribute("stroke", wifiCol);
     document.getElementById("wifiArc2").setAttribute("stroke", wifiCol);
     document.getElementById("wifiDot").setAttribute("fill", wifiCol);
+
+    var tbCell = document.getElementById("tbCell");
+    if (tbCell) {
+      var cl = sysState.cell_label || "";
+      var cb = Number(sysState.cell_bars || 0);
+      if (cl) {
+        tbCell.className = "tb-cell show" + (sysState.cell_connected ? "" : " idle");
+        document.getElementById("tbCellTxt").textContent = cl;
+        var bars = tbCell.querySelectorAll(".tb-b");
+        for (var bi = 0; bi < bars.length; bi++) {
+          bars[bi].className = "tb-b b" + (bi + 1) + (bi < cb ? " on" : "");
+        }
+      } else {
+        tbCell.className = "tb-cell";
+      }
+    }
 
     document.getElementById("mModel").textContent = sysState.model_tag || "OPUS";
     document.getElementById("mMemVal").textContent = (sysState.knowledge_count || 0) + " 条";

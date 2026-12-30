@@ -164,7 +164,8 @@
   .wifi-dbm { font-size: 23px; color: var(--dim); font-variant-numeric: tabular-nums; }
   .pwd-wrap { display: flex; gap: 12px; align-items: center; }
   .pwd-wrap input.inp { flex: 1; }
-  .vscroll[data-scroll="wifi"] .vinner { padding-bottom: 680px; }
+  .vscroll[data-scroll="wifi"] .vinner,
+  .vscroll[data-scroll="cellular"] .vinner { padding-bottom: 680px; }
 
   .toast {
     position: fixed; left: 50%; bottom: 110px; transform: translateX(-50%);
@@ -198,6 +199,19 @@
             </div>
           </div>
           <div class="row-right"><span class="pill" id="pill-wifi">--</span><span class="chev">›</span></div>
+        </div>
+
+        <div class="row-item" id="row-cellular">
+          <div class="row-left">
+            <div class="row-ico" style="background:linear-gradient(135deg,#059669,#10b981)">
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20v-4"/><path d="M9 20v-8"/><path d="M14 20v-12"/><path d="M19 20V4"/></svg>
+            </div>
+            <div class="row-meta">
+              <div class="row-name">移动网络 (4G/5G)</div>
+              <div class="row-desc" id="sum-cellular">加载中…</div>
+            </div>
+          </div>
+          <div class="row-right"><span class="pill" id="pill-cellular">--</span><span class="chev">›</span></div>
         </div>
 
         <div class="row-item" id="row-proxy">
@@ -340,6 +354,59 @@
       <div class="card">
         <div class="card-title">已保存的网络（断网自动回退）</div>
         <div id="wifi-saved-list"><div class="card-sub">暂无已保存网络</div></div>
+      </div>
+    </div></div>
+  </div>
+
+  <!-- CELLULAR VIEW -->
+  <div id="view-cellular" class="view">
+    <div class="nav">
+      <div class="nav-left"><div class="nav-btn" data-back="home">‹ 返回</div></div>
+      <div class="nav-center"><div class="nav-title">移动网络</div></div>
+      <div class="nav-right"><div class="nav-btn" id="btn-cell-refresh">刷新</div></div>
+    </div>
+    <div class="vscroll" data-scroll="cellular"><div class="vinner">
+      <div class="card">
+        <div class="card-title">移动数据开关</div>
+        <div class="card-sub" id="cell-switch-desc">开启后采用「Wi-Fi 优先 + 4G 自动兜底」（路由 metric 500），连着 Wi-Fi 时不消耗手机流量，离开 Wi-Fi 秒切移动网络。</div>
+        <div class="status-box" id="box-cell-status"></div>
+        <div class="btn-row">
+          <div class="btn green" id="btn-cell-toggle">开启移动数据</div>
+          <div class="btn soft" id="btn-cell-test">测试 4G 连通性</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">SIM 卡与信号状态</div>
+        <div class="kv"><span class="kv-k">SIM 卡</span><span class="kv-v" id="cell-sim">--</span></div>
+        <div class="kv"><span class="kv-k">运营商</span><span class="kv-v" id="cell-carrier">--</span></div>
+        <div class="kv"><span class="kv-k">网络制式</span><span class="kv-v" id="cell-rat">--</span></div>
+        <div class="kv"><span class="kv-k">实时信号强度</span><span class="kv-v" id="cell-sig">--</span></div>
+        <div class="kv"><span class="kv-k">移动数据 IP</span><span class="kv-v" id="cell-ip">--</span></div>
+        <div class="kv"><span class="kv-k">DNS 服务器</span><span class="kv-v" id="cell-dns">--</span></div>
+        <div class="kv"><span class="kv-k">累计流量 (收/发)</span><span class="kv-v" id="cell-traffic">--</span></div>
+        <div class="kv"><span class="kv-k">基带通道</span><span class="kv-v" id="cell-backend">--</span></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">接入点（APN）设置</div>
+        <div class="presets" id="cell-apn-presets"></div>
+        <div class="field">
+          <div class="label">APN 名称（留空使用运营商默认档案）</div>
+          <input class="inp" id="inp-cell-apn" type="text" placeholder="留空自动，或输入 ctnet / cmnet / 3gnet" />
+        </div>
+        <div class="field">
+          <div class="label">用户名（可选，绝大多数运营商留空）</div>
+          <input class="inp" id="inp-cell-user" type="text" placeholder="可选" />
+        </div>
+        <div class="field">
+          <div class="label">密码（可选，留空保持已保存设置）</div>
+          <input class="inp" id="inp-cell-pass" type="password" placeholder="可选" />
+          <div class="hint" id="hint-cell-pass">APN 配置保存在本机 /etc/aginx/cellular.toml（0600 权限）。</div>
+        </div>
+        <div class="btn-row">
+          <div class="btn primary" id="btn-cell-save-apn">保存 APN 设置</div>
+        </div>
       </div>
     </div></div>
   </div>
@@ -638,9 +705,15 @@
     { id: "direct", label: "固定 IP / 域名直连" },
     { id: "relay",  label: "自定义中继服务器" }
   ];
+  var APN_PRESETS = [
+    { id: "auto",  label: "自动默认", apn: "" },
+    { id: "ctnet", label: "中国电信 ctnet", apn: "ctnet" },
+    { id: "cmnet", label: "中国移动 cmnet", apn: "cmnet" },
+    { id: "3gnet", label: "中国联通 3gnet", apn: "3gnet" }
+  ];
 
-  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", curRelayMode: "off", proxyForLlm: true, rebootArmed: false, wifiNetworks: [], wifiScanning: false, wifiJoinUseSaved: false, wifiPskShown: false };
-  var scrollY = { home: 0, wifi: 0, llm: 0, voice: 0, proxy: 0, relay: 0, update: 0, device: 0 };
+  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", curRelayMode: "off", proxyForLlm: true, rebootArmed: false, wifiNetworks: [], wifiScanning: false, wifiJoinUseSaved: false, wifiPskShown: false, cellular: null, cellBusy: false };
+  var scrollY = { home: 0, wifi: 0, cellular: 0, llm: 0, voice: 0, proxy: 0, relay: 0, update: 0, device: 0 };
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -947,11 +1020,123 @@
     });
   }
 
+  function fmtBytes(n) {
+    var b = Number(n || 0);
+    if (b >= 1073741824) return (b / 1073741824).toFixed(2) + " GB";
+    if (b >= 1048576) return (b / 1048576).toFixed(1) + " MB";
+    if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
+    return b + " B";
+  }
+
+  function renderApnPresets() {
+    var wrap = $("cell-apn-presets");
+    if (!wrap) return;
+    var cur = ($("inp-cell-apn").value || "").trim().toLowerCase();
+    wrap.innerHTML = APN_PRESETS.map(function (p) {
+      var active = cur === p.apn;
+      return '<div class="chip' + (active ? ' active' : '') + '" data-apn="' + esc(p.apn) + '">' + esc(p.label) + '</div>';
+    }).join("");
+    wrap.querySelectorAll("[data-apn]").forEach(function (el) {
+      el.addEventListener("click", function () {
+        $("inp-cell-apn").value = el.getAttribute("data-apn") || "";
+        renderApnPresets();
+      });
+    });
+  }
+
+  function renderCellularStatus(c) {
+    c = c || {};
+    state.cellular = c;
+    var pill = $("pill-cellular");
+    var sum = $("sum-cellular");
+    var carrier = c.carrier || (c.mcc ? (c.mcc + "-" + c.mnc) : "");
+    var rat = c.rat || "";
+    if (!c.available) {
+      sum.textContent = c.note || "当前设备无蜂窝移动基带";
+      pill.textContent = "不支持";
+      pill.className = "pill";
+    } else if (c.connected) {
+      sum.textContent = (carrier || "已连接") + (rat ? (" · " + rat) : "") + (c.ip ? (" · " + c.ip) : "");
+      pill.textContent = rat.indexOf("5G") >= 0 ? "5G" : "4G";
+      pill.className = "pill ok";
+    } else if (!c.sim_present) {
+      sum.textContent = c.note || "未检测到 SIM 卡";
+      pill.textContent = "无卡";
+      pill.className = "pill warn";
+    } else {
+      sum.textContent = (carrier || "已插卡") + (rat ? (" · " + rat) : "") + " · 未开启数据";
+      pill.textContent = "待机";
+      pill.className = "pill";
+    }
+
+    var btn = $("btn-cell-toggle");
+    if (btn) {
+      if (state.cellBusy) {
+        btn.textContent = "处理中…";
+        btn.className = "btn soft";
+      } else if (c.connected) {
+        btn.textContent = "关闭移动数据";
+        btn.className = "btn danger";
+      } else {
+        btn.textContent = "开启 4G 移动数据";
+        btn.className = "btn green";
+      }
+    }
+
+    $("cell-sim").textContent = !c.available ? "无基带" : (c.sim_present ? "已插入就绪" : "未插入 SIM 卡");
+    $("cell-carrier").textContent = carrier || (c.sim_present ? "搜网中…" : "--");
+    $("cell-rat").textContent = rat || (c.registered ? "已注册" : "--");
+    if (typeof c.signal_rsrp === "number") {
+      var snrTxt = (typeof c.signal_snr_db10 === "number") ? (" · SNR " + (c.signal_snr_db10 / 10).toFixed(1) + " dB") : "";
+      $("cell-sig").innerHTML = renderSigBars(c.signal_bars || 0) + ' <span style="margin-left:8px">' + esc(c.signal_rsrp) + ' dBm' + esc(snrTxt) + '</span>';
+    } else if (c.signal_bars) {
+      $("cell-sig").innerHTML = renderSigBars(c.signal_bars);
+    } else {
+      $("cell-sig").textContent = "--";
+    }
+    $("cell-ip").textContent = c.ip ? (c.ip + (c.prefix ? ("/" + c.prefix) : "")) : "未拨号";
+    $("cell-dns").textContent = (c.dns && c.dns.length) ? c.dns.join(", ") : "--";
+    $("cell-traffic").textContent = (c.rx_bytes || c.tx_bytes)
+      ? ("↓ " + fmtBytes(c.rx_bytes) + " / ↑ " + fmtBytes(c.tx_bytes))
+      : "--";
+    $("cell-backend").textContent = c.backend === "qmi_ipa"
+      ? ("原生 QMI-QRTR + IPA (" + (c.iface || "rmnet_data0") + ")")
+      : (c.backend === "mmcli" ? ("ModemManager (" + (c.iface || "wwan0") + ")") : "无蜂窝基带");
+
+    if (document.activeElement !== $("inp-cell-apn")) $("inp-cell-apn").value = c.apn || "";
+    if (document.activeElement !== $("inp-cell-user")) $("inp-cell-user").value = c.username || "";
+    $("hint-cell-pass").textContent = c.password_set
+      ? "当前已保存 APN 密码（留空保存将保留原密码）"
+      : "APN 配置保存在本机 /etc/aginx/cellular.toml（0600 权限）。";
+    renderApnPresets();
+
+    if (c.note && !state.cellBusy) {
+      var box = $("box-cell-status");
+      if (!box.classList.contains("ok")) {
+        box.className = "status-box show";
+        box.textContent = c.note;
+      }
+    }
+  }
+
+  function refreshCellularNow() {
+    $("btn-cell-refresh").textContent = "刷新中…";
+    rpc("settings_cellular_status", {}).then(function (r) {
+      $("btn-cell-refresh").textContent = "刷新";
+      renderCellularStatus(r);
+    }).catch(function (e) {
+      $("btn-cell-refresh").textContent = "刷新";
+      toast("读取移动网络失败：" + e);
+    });
+  }
+
   function renderOverview(d) {
     state.overview = d;
     var wifi = d.wifi || {};
+    var cellular = d.cellular || {};
     var llm = d.llm || {};
     renderWifiStatus(wifi);
+    renderCellularStatus(cellular);
     var voice = d.voice || {};
     var proxy = d.proxy || {};
     var relay = d.relay || {};
@@ -1093,6 +1278,72 @@
   $("row-wifi").addEventListener("click", function () {
     showView("wifi");
     scanWifiNow();
+  });
+  $("row-cellular").addEventListener("click", function () {
+    showView("cellular");
+    refreshCellularNow();
+  });
+  $("btn-cell-refresh").addEventListener("click", refreshCellularNow);
+  $("inp-cell-apn").addEventListener("input", renderApnPresets);
+  $("btn-cell-toggle").addEventListener("click", function () {
+    if (state.cellBusy) return;
+    var wantOn = !(state.cellular && state.cellular.connected);
+    state.cellBusy = true;
+    renderCellularStatus(state.cellular || {});
+    var box = $("box-cell-status");
+    box.className = "status-box show";
+    box.textContent = wantOn ? "正在初始化 4G 基带并拨号（约 4–10 秒）…" : "正在断开移动数据连接…";
+    toast(wantOn ? "正在开启 4G 移动数据…" : "正在关闭移动数据…");
+    rpc("settings_cellular_toggle", { enable: wantOn }).then(function (r) {
+      state.cellBusy = false;
+      renderCellularStatus(r);
+      box.className = "status-box show ok";
+      box.textContent = wantOn
+        ? ("4G 移动数据已连接" + (r.ip ? (" · IP " + r.ip) : "") + "（Wi-Fi 在线时自动优先 Wi-Fi）")
+        : "移动数据已关闭";
+      toast(wantOn ? "4G 移动数据已开启" : "移动数据已关闭");
+      loadOverview();
+    }).catch(function (e) {
+      state.cellBusy = false;
+      renderCellularStatus(state.cellular || {});
+      box.className = "status-box show err";
+      box.textContent = String(e);
+      toast(wantOn ? "开启移动数据失败" : "关闭移动数据失败");
+    });
+  });
+  $("btn-cell-test").addEventListener("click", function () {
+    var box = $("box-cell-status");
+    box.className = "status-box show";
+    box.textContent = "正在强制经由 4G 网卡探测 223.5.5.5…";
+    rpc("settings_cellular_test", {}).then(function (r) {
+      box.className = "status-box show ok";
+      box.textContent = "4G 链路畅通 · " + (r.iface || "rmnet_data0") + " (" + (r.ip || "") + ") → " + (r.target || "223.5.5.5") + " · 延迟 " + (r.rtt || "");
+      toast("4G 网络畅通");
+    }).catch(function (e) {
+      box.className = "status-box show err";
+      box.textContent = String(e);
+      toast("4G 测试未通过");
+    });
+  });
+  $("btn-cell-save-apn").addEventListener("click", function () {
+    var box = $("box-cell-status");
+    box.className = "status-box show";
+    box.textContent = "正在保存 APN 设置…";
+    rpc("settings_cellular_save_apn", {
+      apn: $("inp-cell-apn").value,
+      username: $("inp-cell-user").value,
+      password: $("inp-cell-pass").value
+    }).then(function (r) {
+      $("inp-cell-pass").value = "";
+      renderCellularStatus(r);
+      box.className = "status-box show ok";
+      box.textContent = "APN 已保存" + (r.connected ? ("并重连成功（" + (r.ip || "") + "）") : "");
+      toast("APN 设置已保存");
+      loadOverview();
+    }).catch(function (e) {
+      box.className = "status-box show err";
+      box.textContent = String(e);
+    });
   });
   $("btn-wifi-scan").addEventListener("click", scanWifiNow);
   $("btn-wifi-manual").addEventListener("click", function () {

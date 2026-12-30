@@ -511,9 +511,13 @@ pub fn settings_overview(home: &Path) -> Value {
     let relay_info = read_relay_overview(home, Path::new(CONFIG_TOML_PATH));
     let diting_info = probe_local_diting(Path::new("/"));
     let wifi_info = crate::settings_wifi::wifi_status(Path::new(crate::settings_wifi::WIFI_CONF_PATH));
+    let cellular_info = crate::settings_cellular::cellular_status_json(Path::new(
+        crate::settings_cellular::CELLULAR_CONF_PATH,
+    ));
 
     json!({
         "wifi": wifi_info,
+        "cellular": cellular_info,
         "llm": {
             "provider": provider,
             "base_url": base_url,

@@ -45,6 +45,7 @@ mod pinyin;
 mod pty;
 mod recorder;
 mod research_host;
+mod settings_cellular;
 mod settings_host;
 mod settings_update;
 mod settings_wifi;
@@ -327,6 +328,45 @@ fn main() {
             }
         }
     }
+    if args.len() > 1 && args[1] == "--cellular-status" {
+        println!(
+            "{}",
+            settings_cellular::cellular_status_json(std::path::Path::new(
+                settings_cellular::CELLULAR_CONF_PATH,
+            ))
+        );
+        return;
+    }
+    if args.len() > 1 && (args[1] == "--cellular-on" || args[1] == "--cellular-off") {
+        let on = args[1] == "--cellular-on";
+        match settings_cellular::settings_cellular_toggle(
+            std::path::Path::new(settings_cellular::CELLULAR_CONF_PATH),
+            on,
+        ) {
+            Ok(v) => {
+                println!("{v}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("cellular-toggle({on}) failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.len() > 1 && args[1] == "--cellular-test" {
+        match settings_cellular::settings_cellular_test(std::path::Path::new(
+            settings_cellular::CELLULAR_CONF_PATH,
+        )) {
+            Ok(v) => {
+                println!("{v}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("cellular-test failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.len() > 1 && args[1] == "--ppm" {
         host_ppm(args.get(2).map(String::as_str).unwrap_or("/tmp/aginx-term.ppm"));
         return;
@@ -344,6 +384,8 @@ fn main() {
         eprintln!("aginx-term: headless device (shell=terminal) — exiting cleanly");
         return;
     }
+
+    settings_cellular::spawn_boot_autoconnect();
 
     let font = font::font_init();
     release_panel_off_holder();
