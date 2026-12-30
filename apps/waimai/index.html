@@ -359,6 +359,7 @@
       h += '<div class="search-row"><input class="inp" id="kw-inp" type="text" value="' + esc(st.kw) + '" placeholder="搜咖啡、奶茶、快餐、汉堡..." />' +
            '<button class="btn" id="btn-go">' + (st.busy ? '查询中' : '搜附近') + '</button></div>';
       h += '<div class="pills">' +
+           '<span class="pill" data-kw="__all__">全部附近</span>' +
            '<span class="pill" data-kw="咖啡">瑞幸 / 咖啡</span>' +
            '<span class="pill" data-kw="奶茶">霸王茶姬 / 奶茶</span>' +
            '<span class="pill" data-kw="简餐">盖浇饭 / 简餐</span>' +
@@ -373,10 +374,29 @@
           '</div>';
       } else if (st.stores.length > 0) {
         for (var j = 0; j < st.stores.length; j++) {
-          h += '<div class="card"><div class="c-title">' + esc(st.stores[j]) + '</div></div>';
+          var item = st.stores[j];
+          if (item && typeof item === "object") {
+            var tagsHtml = "";
+            if (Array.isArray(item.tags)) {
+              for (var ti = 0; ti < item.tags.length; ti++) {
+                tagsHtml += '<span class="tag custom">' + esc(item.tags[ti]) + '</span>';
+              }
+            }
+            h += '<div class="card">' +
+              '<div class="c-title">' + esc(item.name || item.summary || "") + '</div>' +
+              '<div class="c-desc" style="margin-top:8px">' +
+                (item.rating ? '<span class="tag jd" style="background:#fff7ed;color:#ea580c">' + esc(item.rating) + '</span>' : '') +
+                (item.sales ? '<span class="tag cur">' + esc(item.sales) + '</span>' : '') +
+                '<span>' + esc(item.delivery || "") + '</span>' +
+              '</div>' +
+              (tagsHtml ? '<div style="margin-top:10px">' + tagsHtml + '</div>' : '') +
+            '</div>';
+          } else {
+            h += '<div class="card"><div class="c-title">' + esc(item) + '</div></div>';
+          }
         }
       } else {
-        h += '<div class="empty">点上方「搜附近」拉取周边商家<br/>若触发安全滑块，会直接弹出屏幕滑块供你手动滑过</div>';
+        h += '<div class="empty">点上方「搜附近」或「全部附近」拉取周边商家<br/>若触发安全滑块，会直接弹出屏幕滑块供你手动滑过</div>';
       }
       box.innerHTML = h;
       syncChallengeModal();
@@ -712,7 +732,8 @@
       return;
     }
     if (el.getAttribute("data-kw")) {
-      searchStores(el.getAttribute("data-kw"));
+      var kwVal = el.getAttribute("data-kw");
+      searchStores(kwVal === "__all__" ? "" : kwVal);
       return;
     }
     if (el.id === "btn-sync-jd-in") { syncJd(); return; }

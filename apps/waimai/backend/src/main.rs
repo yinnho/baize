@@ -595,9 +595,30 @@ fn diting_ws_touch_replay(sid: &str, req: &TouchReplayReq) -> Result<usize, Stri
     Ok(sent)
 }
 
-fn create_eleme_session(st: &AppState, wait_secs: u64) -> Result<String, String> {
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn resolved_coords(st: &AppState) -> Option<(f64, f64)> {
+    let (display_city, _) = active_city_and_address(st);
+    if st.latitude.abs() > 0.01 && st.longitude.abs() > 0.01 {
+        Some((st.latitude, st.longitude))
+    } else {
+        default_coords_for_city(&display_city)
+    }
+}
+
+fn create_eleme_session_url(st: &AppState, url: &str, wait_secs: u64) -> Result<String, String> {
     let mut payload = json!({
-        "url": "https://h5.ele.me/minisite/",
+        "url": url,
         "account": ELEME_ACCOUNT,
         "mobile": true,
         "user_agent": MOBILE_UA,
@@ -606,10 +627,7 @@ fn create_eleme_session(st: &AppState, wait_secs: u64) -> Result<String, String>
         "wait_secs": wait_secs,
         "persistent": false
     });
-    let (display_city, _) = active_city_and_address(st);
-    if st.latitude.abs() > 0.01 && st.longitude.abs() > 0.01 {
-        payload["geolocation"] = json!({ "latitude": st.latitude, "longitude": st.longitude });
-    } else if let Some((lat, lon)) = default_coords_for_city(&display_city) {
+    if let Some((lat, lon)) = resolved_coords(st) {
         payload["geolocation"] = json!({ "latitude": lat, "longitude": lon });
     }
     let resp = diting_post_json("/session/create", &payload, 35)?;
@@ -618,6 +636,25 @@ fn create_eleme_session(st: &AppState, wait_secs: u64) -> Result<String, String>
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| "创建饿了么谛听会话失败".into())
+}
+
+fn create_eleme_session(st: &AppState, wait_secs: u64) -> Result<String, String> {
+    create_eleme_session_url(st, "https://h5.ele.me/minisite/", wait_secs)
+}
+
+fn eleme_search_url(st: &AppState, keyword: &str) -> String {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return "https://h5.ele.me/minisite/".to_string();
+    }
+    let mut u = format!(
+        "https://h5.ele.me/minisearch?from=mobile.default&keyword={}",
+        url_encode(kw)
+    );
+    if let Some((lat, lon)) = resolved_coords(st) {
+        u.push_str(&format!("&latitude={lat:.6}&longitude={lon:.6}"));
+    }
+    u
 }
 
 /// Parse Eleme H5 address list page text into `(city, current_poi, Vec<SavedAddress>)`.
@@ -686,32 +723,151 @@ fn session_needs_human(sid: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn extract_eleme_stores(sid: &str, keyword: &str, settle_ms: u64) -> Vec<String> {
+/// Format raw multi-line Eleme card text (which often duplicates tags in MorJS) into a crisp display object.
+fn format_eleme_store_card(raw: &str) -> Option<Value> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // Merge standalone "分" onto preceding numeric rating (e.g. "4.9" + "分" -> "4.9分")
+        if s == "分" {
+            if let Some(prev) = lines.last_mut() {
+                if !prev.ends_with('分') && prev.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    prev.push('分');
+                    continue;
+                }
+            }
+        }
+        if !lines.iter().any(|x| x == s) {
+            lines.push(s.to_string());
+        }
+    }
+    if lines.len() < 2 {
+        return None;
+    }
+    let name = lines[0].clone();
+    if name.chars().count() < 2
+        || name.contains("为你推荐")
+        || name.contains("正在获取定位")
+        || name.contains("美食果蔬医药")
+    {
+        return None;
+    }
+
+    let mut rating = String::new();
+    let mut sales = String::new();
+    let mut delivery: Vec<String> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
+
+    for l in &lines[1..] {
+        if rating.is_empty()
+            && l.ends_with('分')
+            && l.len() <= 8
+            && l.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            rating = l.clone();
+        } else if sales.is_empty() && l.contains("月售") {
+            sales = l.clone();
+        } else if l.contains("起送")
+            || l.contains("配送")
+            || l.contains("免配送")
+            || (l.contains("分钟") && (l.contains("km") || l.contains("m")))
+        {
+            if delivery.len() < 4 {
+                delivery.push(l.clone());
+            }
+        } else if tags.len() < 3 && l.chars().count() <= 24 {
+            tags.push(l.clone());
+        }
+    }
+
+    let mut summary = name.clone();
+    if !rating.is_empty() {
+        summary.push_str(&format!(" · {rating}"));
+    }
+    if !sales.is_empty() {
+        summary.push_str(&format!(" · {sales}"));
+    }
+    if !delivery.is_empty() {
+        summary.push_str(&format!(" · {}", delivery.join(" · ")));
+    }
+
+    Some(json!({
+        "name": name,
+        "rating": rating,
+        "sales": sales,
+        "delivery": delivery.join(" · "),
+        "tags": tags,
+        "summary": summary,
+    }))
+}
+
+/// Poll Eleme DOM (both `minisite` and `minisearch` `tiga-view` trees) for real merchant cards
+/// or a visible cross-origin punish iframe. Returns `(stores, has_dom_punish_iframe)`.
+fn extract_eleme_stores_and_gate(sid: &str, max_polls: usize, poll_ms: u64) -> (Vec<Value>, bool) {
     let script = format!(
-        "(async () => {{ if ({settle_ms} > 0) await new Promise(r => setTimeout(r, {settle_ms})); const cards = Array.from(document.querySelectorAll('a, div')).filter(e => {{ const t = (e.innerText || '').trim(); if (t.length < 15 || t.length > 180) return false; if (t.includes('美食果蔬医药') || t.includes('为你推荐附近的商家') || t.includes('正在获取定位') || t.includes('首页\\n订单')) return false; return t.includes('起送') || t.includes('月售'); }}).map(e => e.innerText.trim().replace(/\\n+/g, ' · ')).slice(0, 20); return JSON.stringify({{cards}}); }})()"
+        r#"(async () => {{
+  const check = () => {{
+    const ifrPunish = Array.from(document.querySelectorAll('iframe')).some(f => (f.src || '').includes('punish') || (f.src || '').includes('_____tmd_____'));
+    const baxia = !!document.querySelector('.baxia-dialog, #baxia-dialog-content');
+    const raw = [];
+    for (const el of document.querySelectorAll('div, section, li, a, article, tiga-view')) {{
+      const t = (el.innerText || '').trim();
+      if (t.length < 18 || t.length > 900) continue;
+      if (t.includes('美食果蔬医药') || t.includes('为你推荐附近的商家') || t.includes('正在获取定位')) continue;
+      if (!(t.includes('起送') && t.includes('月售'))) continue;
+      const childHas = Array.from(el.children).some(c => {{
+        const ct = (c.innerText || '');
+        return ct.includes('起送') && ct.includes('月售');
+      }});
+      if (!childHas) raw.push(t);
+    }}
+    return {{ punish: ifrPunish || baxia, raw: raw.slice(0, 20) }};
+  }};
+  let res = check();
+  for (let i = 0; i < {max_polls}; i++) {{
+    if (res.punish || res.raw.length > 0) break;
+    await new Promise(r => setTimeout(r, {poll_ms}));
+    res = check();
+  }}
+  return JSON.stringify(res);
+}})()"#
     );
     let ev = diting_post_json(
         &format!("/session/{sid}/eval"),
-        &json!({ "script": script, "timeout_ms": 12000 }),
-        18,
+        &json!({ "script": script, "timeout_ms": 14000 }),
+        20,
     );
-    let mut stores = Vec::new();
-    let kw = keyword.trim();
+    let mut stores: Vec<Value> = Vec::new();
+    let mut seen_names: Vec<String> = Vec::new();
+    let mut dom_punish = false;
+
     if let Ok(v) = &ev {
-        let raw = v.get("result").and_then(|x| x.as_str()).unwrap_or("{}");
-        if let Ok(p) = serde_json::from_str::<Value>(raw) {
-            if let Some(arr) = p.get("cards").and_then(|x| x.as_array()) {
+        let raw_s = v.get("result").and_then(|x| x.as_str()).unwrap_or("{}");
+        if let Ok(p) = serde_json::from_str::<Value>(raw_s) {
+            dom_punish = p.get("punish").and_then(|b| b.as_bool()).unwrap_or(false);
+            if let Some(arr) = p.get("raw").and_then(|x| x.as_array()) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        if (kw.is_empty() || s.contains(kw)) && !stores.iter().any(|x| x == s) {
-                            stores.push(s.to_string());
+                        if let Some(card) = format_eleme_store_card(s) {
+                            let name = card
+                                .get("name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !name.is_empty() && !seen_names.contains(&name) {
+                                seen_names.push(name);
+                                stores.push(card);
+                            }
                         }
                     }
                 }
             }
         }
     }
-    stores
+    (stores, dom_punish)
 }
 
 fn capture_session_screenshot(sid: &str) -> Result<(u32, u32, String), String> {
@@ -1034,13 +1190,14 @@ fn cmd_stores(keyword: &str) -> Result<Value, String> {
         save_state(&sp, &st);
     }
 
-    let sid = create_eleme_session(&st, 5)?;
-    let stores = extract_eleme_stores(&sid, keyword, 1500);
+    let target_url = eleme_search_url(&st, keyword);
+    let sid = create_eleme_session_url(&st, &target_url, 5)?;
+    let (stores, dom_punish) = extract_eleme_stores_and_gate(&sid, 5, 800);
     let net = diting_get_json(&format!("/session/{sid}/network"), 10).unwrap_or(Value::Null);
-    let challenge = has_punish_challenge(&net) || session_needs_human(&sid);
+    let challenge = dom_punish || has_punish_challenge(&net) || session_needs_human(&sid);
 
-    if challenge {
-        thread::sleep(Duration::from_millis(500));
+    if challenge && stores.is_empty() {
+        thread::sleep(Duration::from_millis(600));
         let (w, h, img_url) = capture_session_screenshot(&sid)?;
         let live_url = format!("http://{}/live?session={sid}", diting_addr());
         st.last_live_url = live_url.clone();
@@ -1069,18 +1226,19 @@ fn cmd_stores(keyword: &str) -> Result<Value, String> {
     }))
 }
 
-fn cmd_challenge_frame(sid: &str, keyword: &str) -> Result<Value, String> {
+fn cmd_challenge_frame(sid: &str, _keyword: &str) -> Result<Value, String> {
     if !is_valid_session_id(sid) {
         return Err("无效的验证会话 ID".into());
     }
     let sp = state_path();
     let mut st = load_state(&sp);
 
-    let needs = session_needs_human(sid);
-    let mut stores = extract_eleme_stores(sid, keyword, 400);
-    if !needs {
+    let (mut stores, dom_punish) = extract_eleme_stores_and_gate(sid, 2, 600);
+    let needs = dom_punish || session_needs_human(sid);
+    if !needs || !stores.is_empty() {
         if stores.is_empty() {
-            stores = extract_eleme_stores(sid, keyword, 1400);
+            let (more, _) = extract_eleme_stores_and_gate(sid, 4, 800);
+            stores = more;
         }
         diting_delete(&format!("/session/{sid}"));
         if st.active_challenge_sid == sid {
@@ -1109,7 +1267,7 @@ fn cmd_challenge_frame(sid: &str, keyword: &str) -> Result<Value, String> {
     }))
 }
 
-fn cmd_challenge_touch(sid: &str, keyword: &str) -> Result<Value, String> {
+fn cmd_challenge_touch(sid: &str, _keyword: &str) -> Result<Value, String> {
     if !is_valid_session_id(sid) {
         return Err("无效的验证会话 ID".into());
     }
@@ -1125,12 +1283,13 @@ fn cmd_challenge_touch(sid: &str, keyword: &str) -> Result<Value, String> {
 
     let sp = state_path();
     let mut st = load_state(&sp);
-    let needs = session_needs_human(sid);
-    let mut stores = extract_eleme_stores(sid, keyword, 500);
+    let (mut stores, dom_punish) = extract_eleme_stores_and_gate(sid, 2, 700);
+    let needs = dom_punish || session_needs_human(sid);
 
     if !needs || !stores.is_empty() {
         if stores.is_empty() {
-            stores = extract_eleme_stores(sid, keyword, 1600);
+            let (more, _) = extract_eleme_stores_and_gate(sid, 5, 800);
+            stores = more;
         }
         diting_delete(&format!("/session/{sid}"));
         if st.active_challenge_sid == sid {
@@ -1309,5 +1468,17 @@ mod tests {
         assert!(is_valid_session_id("s_255"));
         assert!(!is_valid_session_id("../accounts"));
         assert!(!is_valid_session_id(""));
+    }
+
+    #[test]
+    fn format_store_card_deduplicates_morjs_lines_and_parses_fields() {
+        let raw = "示例鲜生(园区站)\n4.9\n分\n月售8000+\n30分钟2.5km\n起送¥19\n满49免配送费\n商家自配送\n商家自配送\n24小时营业\n24小时营业\n";
+        let card = format_eleme_store_card(raw).unwrap();
+        assert_eq!(card["name"], "示例鲜生(园区站)");
+        assert_eq!(card["rating"], "4.9分");
+        assert_eq!(card["sales"], "月售8000+");
+        assert!(card["delivery"].as_str().unwrap().contains("起送¥19"));
+        assert_eq!(url_encode("奶茶"), "%E5%A5%B6%E8%8C%B6");
+        assert!(format_eleme_store_card("为你推荐附近的商家\nfoo").is_none());
     }
 }
