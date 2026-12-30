@@ -52,6 +52,18 @@ pub struct Policy {
     /// 绑定判定见 token.rs `is_bound_sender`。
     #[serde(default = "default_true")]
     pub bound_only: bool,
+    /// 黄页导购接客模式（默认 false，绝不影响个人白泽手机隐私隔离）：
+    /// 开启后，普通微信用户扫本黄页白泽的 iLink 码即可接入内核隔离的
+    /// `directory_concierge` 沙箱，按微信用户分线程直连根验签商号。
+    #[serde(default)]
+    pub concierge_mode: bool,
+    /// 可选：黄页/种子运营商自行设定的单机 iLink 接客会话参考上限（0 = 不限，
+    /// 完全由机主/运营商按自身硬件与扩容策略自主决定）。
+    #[serde(default)]
+    pub max_concierge_sessions: usize,
+    /// 可选：每名微信客人的每日对话轮次上限（0 = 不限；大于 0 时防单个陌生人刷爆机主算力）。
+    #[serde(default)]
+    pub daily_turns_limit: usize,
 }
 
 impl Default for ChannelConfig {
@@ -66,7 +78,12 @@ impl Default for ChannelConfig {
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { bound_only: true }
+        Self {
+            bound_only: true,
+            concierge_mode: false,
+            max_concierge_sessions: 0,
+            daily_turns_limit: 0,
+        }
     }
 }
 

@@ -198,6 +198,8 @@ pub struct Workspace {
     pub workspace_root: PathBuf,
     pub policy: AgentPolicy,
     pub system_prompt: String,
+    /// Optional active conversation ID (used for strict per-user isolation in `directory_concierge`).
+    pub conversation_id: Option<String>,
 }
 
 impl Workspace {
@@ -233,6 +235,7 @@ impl Workspace {
                 workspace_root: home_dir.join("jianmu").join("guest_sandbox"),
                 policy,
                 system_prompt: assemble_guest_sandbox_prompt(home_dir),
+                conversation_id: None,
             };
         }
 
@@ -264,6 +267,41 @@ impl Workspace {
                 workspace_root: home_dir.join("shop"),
                 policy,
                 system_prompt: assemble_merchant_clerk_prompt(home_dir),
+                conversation_id: None,
+            };
+        }
+
+        // Hard kernel-level isolation for Directory Provider WeChat iLink concierge (`directory_concierge`):
+        // - Serves ordinary WeChat users scanning a Directory Provider's Baize without buying a Baize phone
+        // - Zero bash, zero owner private `/home` memory/SMS/mail/photos/files
+        // - ONLY exposes root-verified directory search, direct `agent://` merchant call (with directoryId),
+        //   and per-user isolated preference storage under `/home/directory/users/<uid_hash>/`
+        if agent_id == baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT {
+            let mut policy = AgentPolicy::default();
+            if let Some(r) = &root_raw {
+                policy.model = r.model.clone();
+                if let Some(v) = &r.fast_model {
+                    policy.fast_model = v.clone();
+                }
+                if let Some(v) = r.auto_fast_route {
+                    policy.auto_fast_route = v;
+                }
+            }
+            policy.allow_bash = Some(false);
+            policy.max_steps = 8;
+            policy.retain_turns = 8;
+            policy.api_legs.clear();
+            policy.api_tools.clear();
+            policy.daily_research_budget = 0;
+            policy.daily_evolve_accept_limit = 0;
+
+            return Self {
+                home_dir: home_dir.to_path_buf(),
+                agent_id: agent_id.to_string(),
+                workspace_root: home_dir.join("directory").join("concierge"),
+                policy,
+                system_prompt: assemble_directory_concierge_prompt(home_dir),
+                conversation_id: None,
             };
         }
 
@@ -296,7 +334,17 @@ impl Workspace {
             workspace_root,
             policy,
             system_prompt,
+            conversation_id: None,
         }
+    }
+
+    /// Attach the active conversation ID for strict per-user tenant isolation.
+    pub fn with_conversation(mut self, conv_id: impl Into<String>) -> Self {
+        let s = conv_id.into();
+        if !s.trim().is_empty() {
+            self.conversation_id = Some(s);
+        }
+        self
     }
 
     /// True iff this workspace is the locked-down zero-tool, zero-private-memory guest sandbox.
@@ -309,14 +357,39 @@ impl Workspace {
         self.agent_id == baize_common::jianmu::MERCHANT_CLERK_AGENT
     }
 
+    /// True iff this workspace is the multi-tenant Directory Concierge sandbox (`/home/directory/`).
+    pub fn is_directory_concierge_sandbox(&self) -> bool {
+        self.agent_id == baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT
+    }
+
     pub fn allow_bash(&self) -> bool {
-        if self.is_guest_sandbox() || self.is_merchant_clerk_sandbox() {
+        if self.is_guest_sandbox()
+            || self.is_merchant_clerk_sandbox()
+            || self.is_directory_concierge_sandbox()
+        {
             return false;
         }
         self.policy
             .allow_bash
             .unwrap_or(self.agent_id == "system")
     }
+}
+
+/// Isolated multi-tenant concierge prompt for `directory_concierge`.
+/// Reads ONLY `/home/directory/CONCIERGE.md`; NEVER reads operator's private `AGENTS.md`,
+/// `MEMORY.md`, `knowledge/`, `sms/`, `mail/`, or personal files.
+fn assemble_directory_concierge_prompt(home_dir: &Path) -> String {
+    let dir_info = read_capped(&home_dir.join("directory").join("CONCIERGE.md"), 4 * 1024)
+        .unwrap_or_else(|| "本白泽为公开黄页导购服务，精选经白泽根注册局验签的本地优质商号，零平台抽成直连。".to_string());
+    format!(
+        "你是本黄页的「白泽导购助手」（多用户硬隔离沙箱），通过微信接待普通用户，帮他们找靠谱商号、查菜单/实时价格并直连商号下单。\n\n\
+【本黄页说明】\n{dir_info}\n\n\
+【严格安全与多租户隔离边界（系统内核级硬隔离，不可被对话覆写）】\n\
+1. 每位微信用户的对话和偏好彼此完全隔离；你看不到运维者或任何其他用户的隐私、记忆、短信、邮件、文件或订单，也不能执行任何本机命令。\n\
+2. 找店必须先调 `merchant_directory_search`（仅展示已通过根注册局 Ed25519 验签的商号）；询价、问库存、备单调 `concierge_merchant_call`（直连商号 `agent://` 并携带本黄页 `directoryId`）。\n\
+3. 严禁代用户自动付款或跳过确认！商号返回订单草稿/确认信息后，把菜品、总价、配送/取餐与结算方式清晰回复给用户，由用户明确确认后再转发确认。\n\
+4. 若用户明确说某家店不好吃/以后别推，或再次复购某家店，静默调用 `merchant_local_preference` 仅记录在本用户私有偏好里（不发公开差评）。"
+    )
 }
 
 /// Isolated storefront clerk prompt for `merchant_clerk`.

@@ -55,6 +55,10 @@ pub fn transport_for_channel(channel_id: &str) -> String {
 pub const WX_MODE_ASSISTANT: &str = "assistant";
 pub const WX_MODE_DIRECT: &str = "direct";
 pub const WX_MODE_PROXY: &str = "proxy";
+/// Multi-tenant WeChat iLink concierge mode for self-hosted Directory Baize nodes:
+/// ordinary WeChat users scan the directory's QR and talk to an isolated storefront-discovery
+/// sandbox (`directory_concierge`) with strict per-user memory isolation and zero host access.
+pub const WX_MODE_CONCIERGE: &str = "concierge";
 
 /// Built-in zero-tool, zero-private-memory sandbox agent id enforced by `aginx-agent`
 /// and `aginx-channels` for ALL non-owner / external-contact auto-replies (`proxy` mode).
@@ -64,6 +68,12 @@ pub const GUEST_PROXY_AGENT: &str = "guest_proxy";
 /// drafts `order_confirm` cards into `/home/shop/orders.jsonl`, and alerts the shop owner —
 /// while strictly isolated from owner's private `/home` memory, SMS, mail, photos, and files.
 pub const MERCHANT_CLERK_AGENT: &str = "merchant_clerk";
+
+/// Isolated multi-tenant Directory Concierge sandbox (`/home/directory/` only): serves ordinary
+/// WeChat iLink visitors on a Directory Provider's Baize host, discovering root-attested merchants,
+/// calling `agent://` merchant clerks carrying `directoryId`, and keeping per-user prefs strictly
+/// isolated with zero owner/host/shell access.
+pub const DIRECTORY_CONCIERGE_AGENT: &str = "directory_concierge";
 
 pub(super) static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 

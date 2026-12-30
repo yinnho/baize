@@ -162,7 +162,7 @@ async fn handle_client(
 
                 let turn_handle = tokio::spawn(async move {
                     let _session_guard = conv_lock.lock().await;
-                    let ws = Workspace::load(&home_clone, &agent_clone);
+                    let ws = Workspace::load(&home_clone, &agent_clone).with_conversation(&conv_clone);
                     let mut session = SessionStore::open(&home_clone, &agent_clone, &conv_clone)?;
                     run_turn(&brain_clone, &ws, &mut session, &message, |ev| {
                         let _ = tx.send(ev);

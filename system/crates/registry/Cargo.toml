@@ -14,10 +14,12 @@ path = "src/main.rs"
 [dependencies]
 baize-acp = { path = "../acp" }
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 chrono.workspace = true
 ed25519-dalek = "2"
 hex.workspace = true
+qrcodegen = "1"
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

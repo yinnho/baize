@@ -50,6 +50,60 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
     if ws.is_guest_sandbox() {
         return Vec::new();
     }
+    if ws.is_directory_concierge_sandbox() {
+        return vec![
+            fn_schema(
+                "merchant_directory_search",
+                "搜索本黄页（及根注册局验签通过的同类优质黄页）中在线的商号，按城市/品类/距离与口碑排序。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "搜索关键词，如「牛肉面」「生鲜」「水果」" },
+                        "category": { "type": "string", "description": "品类，如 food / fresh / grocery / flower" },
+                        "city": { "type": "string", "description": "城市名，如 深圳 / 广州" },
+                        "lat": { "type": "number" },
+                        "lng": { "type": "number" },
+                        "max_km": { "type": "number" },
+                        "only_online": { "type": "boolean" },
+                        "directory_id": { "type": "string", "description": "可选：指定黄页 ID（自动走根 DNS 坏榜拦截）" }
+                    }
+                }),
+            ),
+            fn_schema(
+                "concierge_merchant_call",
+                "通过强制 TLS 的 agent:// 协议直连已通过根注册局验签的商号店小二（自动携带本黄页 directoryId 归因），用于问菜价/库存或生成待用户确认的订单草稿；绝不可自动付款。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "agent_uri": { "type": "string", "description": "由 merchant_directory_search 返回的根验签商号 agent:// 地址" },
+                        "merchant_name": { "type": "string", "description": "商号名称" },
+                        "message": { "type": "string", "description": "代用户发送给商号的询价或备单消息" },
+                        "directory_id": { "type": "string", "description": "可选：本黄页 directoryId（默认从 /home/directory/directories.json 读取）" }
+                    },
+                    "required": ["agent_uri", "message"]
+                }),
+            ),
+            fn_schema(
+                "merchant_local_preference",
+                "仅在当前微信用户的私有隔离偏好中记录拉黑(mute)/取消拉黑(unmute)/偏爱(prefer)/复购(repeat_order)，不发公开差评，绝不串给其他微信用户。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "merchant_id": { "type": "string" },
+                        "action": { "type": "string", "enum": ["mute", "unmute", "prefer", "repeat_order"] },
+                        "referrer_directory": { "type": "string" },
+                        "note": { "type": "string" }
+                    },
+                    "required": ["merchant_id", "action"]
+                }),
+            ),
+            fn_schema(
+                "concierge_export_my_seed",
+                "一键「携号转网」：仅导出当前微信用户本人的私有商号偏好与本机订阅的公开黄页清单（绝不含机主或他人数据），方便用户购买自己的白泽手机后无缝迁走成为下一颗种子。",
+                json!({ "type": "object", "properties": {} }),
+            ),
+        ];
+    }
     if ws.is_merchant_clerk_sandbox() {
         return vec![
             fn_schema(
@@ -270,6 +324,32 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
                 "required": ["merchant_id", "action"]
             }),
         ));
+        defs.push(fn_schema(
+            "shop_import_catalog",
+            "商号机一键搬店工具（仅机主可用）：从美团/饿了么/淘宝/京东/抖音（导出 CSV/JSON 表、本地 diting 商家后台/店铺链接、文本菜单或纸质菜单拍照）一键生成 /home/shop/SHOP.md、menu.json、baize.app.v1 点单小程序、gateway-merchant.toml 与双码桌贴 poster.html，并可选一键注册到白泽根注册局。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "商号名称" },
+                    "tagline": { "type": "string", "description": "一句简介" },
+                    "category": { "type": "string", "description": "品类，如 food / fresh / retail / flower" },
+                    "city": { "type": "string", "description": "城市名" },
+                    "address": { "type": "string" },
+                    "hours": { "type": "string" },
+                    "delivery_note": { "type": "string" },
+                    "platform": { "type": "string", "enum": ["auto", "meituan", "eleme", "taobao", "jd", "douyin", "generic"] },
+                    "from_file": { "type": "string", "description": "平台导出的 CSV/TSV/JSON 文件路径" },
+                    "from_diting": { "type": "string", "description": "美团/饿了么/淘宝/京东/抖音店铺链接" },
+                    "diting_session": { "type": "string", "description": "商家已登录自家后台的本地 diting session_id（0 风控）" },
+                    "from_text": { "type": "string", "description": "直接粘贴的文本菜单" },
+                    "from_menu_photo": { "type": "string", "description": "纸质菜单/价目表图片路径" },
+                    "directory_id": { "type": "string", "description": "关联地推黄页 ID" },
+                    "directory_join_url": { "type": "string", "description": "黄页公开微信 /join 领用链接（生成桌贴左码）" },
+                    "agent_uri": { "type": "string", "description": "本商号 agent:// 地址（生成桌贴右码与根注册）" },
+                    "register_root": { "type": "string", "description": "可选：一键注册根注册局 URL" }
+                }
+            }),
+        ));
     }
 
     // Append native sandboxed email tools (QQ Mail / IMAP / SMTP with owner-confirm outbox)
@@ -308,8 +388,11 @@ fn fn_schema(name: &str, description: &str, parameters: Value) -> Value {
 /// - `system` agent is restricted to `ws.home_dir` and `/tmp` (or system temp dir).
 /// - Sub-workflows are restricted to `ws.workspace_root` and `/tmp`.
 pub fn resolve_sandboxed_path(ws: &Workspace, raw: &str) -> Result<PathBuf> {
-    if ws.is_guest_sandbox() || ws.is_merchant_clerk_sandbox() {
-        bail!("PermissionDenied: isolated reception/clerk sandbox forbids arbitrary filesystem access");
+    if ws.is_guest_sandbox()
+        || ws.is_merchant_clerk_sandbox()
+        || ws.is_directory_concierge_sandbox()
+    {
+        bail!("PermissionDenied: isolated reception/clerk/concierge sandbox forbids arbitrary filesystem access");
     }
     let candidate = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
@@ -403,6 +486,9 @@ fn canonicalize_allowing_missing_leaf(path: &Path) -> Result<PathBuf> {
 pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<ToolOutput> {
     if ws.is_guest_sandbox() {
         bail!("PermissionDenied: guest_proxy sandbox forbids tool execution (blocked '{name}')");
+    }
+    if ws.is_directory_concierge_sandbox() {
+        return execute_directory_concierge_tool(ws, name, args).await;
     }
     if ws.is_merchant_clerk_sandbox() {
         return execute_merchant_clerk_tool(ws, name, args);
@@ -711,6 +797,12 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                 bail!("PermissionDenied: merchant_local_preference is restricted to owner system workspace");
             }
             execute_merchant_local_preference(ws, args).await
+        }
+        "shop_import_catalog" => {
+            if ws.agent_id != "system" {
+                bail!("PermissionDenied: shop_import_catalog is restricted to owner system workspace");
+            }
+            execute_shop_import_catalog(ws, args).await
         }
         other => {
             if let Some(content) = try_execute_mail_tool(ws, other, args).await? {
@@ -1299,6 +1391,101 @@ mod tests {
         .expect("personal friend must never match jianmu_merchant_call");
         assert!(err.to_string().contains("未在建木中找到商号"));
     }
+
+    #[tokio::test]
+    async fn directory_concierge_sandbox_isolates_operator_and_separates_wechat_users() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::write(home.join("MEMORY.md"), "OPERATOR_TOP_SECRET_KEY_777").unwrap();
+        std::fs::create_dir_all(home.join("directory")).unwrap();
+        std::fs::write(
+            home.join("directory/CONCIERGE.md"),
+            "深圳南山美食严选黄页 · 微信扫码直连本地小店",
+        )
+        .unwrap();
+
+        let alice = Workspace::load(home, baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT)
+            .with_conversation("concierge:wx_alice");
+        let bob = Workspace::load(home, baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT)
+            .with_conversation("concierge:wx_bob");
+
+        assert!(alice.is_directory_concierge_sandbox());
+        assert!(!alice.allow_bash());
+        assert!(!alice.system_prompt.contains("OPERATOR_TOP_SECRET_KEY_777"));
+        assert!(alice.system_prompt.contains("深圳南山美食严选黄页"));
+
+        let names: Vec<String> = tool_definitions(&alice)
+            .into_iter()
+            .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "merchant_directory_search",
+                "concierge_merchant_call",
+                "merchant_local_preference",
+                "concierge_export_my_seed"
+            ]
+        );
+
+        // Negative: operator/host/shop tools and filesystem escape are all hard-blocked
+        for blocked in [
+            "bash",
+            "file_read",
+            "file_write",
+            "knowledge_read",
+            "mail_list",
+            "shop_read_menu",
+            "jianmu_merchant_call",
+        ] {
+            assert!(
+                execute_tool(&alice, blocked, &json!({})).await.is_err(),
+                "directory_concierge must reject '{blocked}'"
+            );
+        }
+        assert!(resolve_sandboxed_path(&alice, "MEMORY.md").is_err());
+
+        // Negative: concierge_merchant_call MUST reject unverified/non-catalog agent_uri (anti-SSRF)
+        let unverified = execute_tool(
+            &alice,
+            "concierge_merchant_call",
+            &json!({
+                "agent_uri": "agent://evil.example.com:8443/clerk",
+                "message": "hi"
+            }),
+        )
+        .await;
+        assert!(unverified.is_err(), "unverified merchant URI must be blocked");
+        assert!(unverified.unwrap_err().to_string().contains("未经根注册局验签"));
+
+        // Positive + Tenant isolation: Alice muting m_shop_1 NEVER leaks into Bob's prefs or /home/jianmu
+        execute_tool(
+            &alice,
+            "merchant_local_preference",
+            &json!({"merchant_id": "m_shop_1", "action": "mute", "note": "太咸了"}),
+        )
+        .await
+        .unwrap();
+        let alice_prefs = load_local_merchant_prefs_for(&alice);
+        let bob_prefs = load_local_merchant_prefs_for(&bob);
+        assert!(alice_prefs.get("m_shop_1").map(|p| p.muted).unwrap_or(false));
+        assert!(
+            !bob_prefs.contains_key("m_shop_1"),
+            "Alice's preference MUST NOT leak to Bob!"
+        );
+        assert!(
+            !home.join("jianmu/merchant_prefs.json").exists(),
+            "concierge prefs MUST NOT write into operator's /home/jianmu/merchant_prefs.json"
+        );
+
+        // Positive: self-service seed export returns ONLY Alice's prefs, zero operator secrets or Bob data
+        let exported = execute_tool(&alice, "concierge_export_my_seed", &json!({}))
+            .await
+            .unwrap();
+        assert!(exported.content.contains("baize.seed.export.v1"));
+        assert!(exported.content.contains("m_shop_1"));
+        assert!(!exported.content.contains("OPERATOR_TOP_SECRET_KEY_777"));
+    }
 }
 
 /// Strictly sandboxed storefront clerk tools (`/home/shop/` only; zero owner privacy exposure).
@@ -1590,7 +1777,7 @@ async fn send_dns_feedback(client: &reqwest::Client, root_url: &Option<String>, 
 /// Multi-Alexa merchant directory search with DNS-cached directory discovery, automatic fallback
 /// when cached directories underperform/misbehave, and mandatory local Ed25519 verification.
 async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
-    let cfg_path = ws.home_dir.join("jianmu").join("directories.json");
+    let cfg_path = directories_config_path_for(ws);
     let raw = std::fs::read_to_string(&cfg_path).map_err(|_| {
         anyhow!(
             "尚未配置商号黄页订阅源（{} 不存在）。请先配置 rootPubkey 与 rootUrl 或黄页中心 URL。",
@@ -1844,7 +2031,7 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
         }
 
         let user_geo = lat.zip(lng);
-        let local_prefs = load_local_merchant_prefs(&ws.home_dir);
+        let local_prefs = load_local_merchant_prefs_for(ws);
         let merged = baize_acp::merge_and_verify_listings_with_prefs(
             batches,
             &cfg.root_pubkey,
@@ -1855,6 +2042,9 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
             &local_prefs,
         );
         save_directories_config(&cfg_path, &cfg);
+        if ws.is_directory_concierge_sandbox() && !merged.merchants.is_empty() {
+            record_concierge_verified_merchants(&ws.home_dir, &merged.merchants);
+        }
 
         // If cached directories returned nothing (or misbehaved/timed out), fall back to Root DNS!
         if merged.merchants.is_empty()
@@ -1898,22 +2088,61 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
     })
 }
 
-fn merchant_prefs_path(home: &Path) -> PathBuf {
-    home.join("jianmu").join("merchant_prefs.json")
+fn directories_config_path_for(ws: &Workspace) -> PathBuf {
+    if ws.is_directory_concierge_sandbox() {
+        let dir_cfg = ws.home_dir.join("directory").join("directories.json");
+        if dir_cfg.is_file() {
+            return dir_cfg;
+        }
+    }
+    ws.home_dir.join("jianmu").join("directories.json")
 }
 
-fn load_local_merchant_prefs(home: &Path) -> std::collections::HashMap<String, baize_acp::LocalMerchantPref> {
-    std::fs::read_to_string(merchant_prefs_path(home))
+/// Deterministic, path-traversal-proof 16-hex slug for per-WeChat-user isolation inside `directory_concierge`.
+fn concierge_user_slug(ws: &Workspace) -> String {
+    let raw = ws
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("anon");
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in raw.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+        h2 ^= b as u64;
+    }
+    format!("u_{h1:016x}{h2:08x}")
+}
+
+fn merchant_prefs_path_for(ws: &Workspace) -> PathBuf {
+    if ws.is_directory_concierge_sandbox() {
+        ws.home_dir
+            .join("directory")
+            .join("users")
+            .join(concierge_user_slug(ws))
+            .join("prefs.json")
+    } else {
+        ws.home_dir.join("jianmu").join("merchant_prefs.json")
+    }
+}
+
+fn load_local_merchant_prefs_for(
+    ws: &Workspace,
+) -> std::collections::HashMap<String, baize_acp::LocalMerchantPref> {
+    std::fs::read_to_string(merchant_prefs_path_for(ws))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-fn save_local_merchant_prefs(
-    home: &Path,
+fn save_local_merchant_prefs_for(
+    ws: &Workspace,
     prefs: &std::collections::HashMap<String, baize_acp::LocalMerchantPref>,
 ) {
-    let p = merchant_prefs_path(home);
+    let p = merchant_prefs_path_for(ws);
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1923,6 +2152,313 @@ fn save_local_merchant_prefs(
             let _ = std::fs::rename(&tmp, &p);
         }
     }
+}
+
+/// Persist root-attested verified merchant URIs for `directory_concierge` anti-SSRF allowlisting.
+fn record_concierge_verified_merchants(home: &Path, merchants: &[baize_acp::RankedMerchant]) {
+    let p = home.join("directory").join("verified_merchants.json");
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut map: std::collections::HashMap<String, String> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for m in merchants {
+        if let Ok(parsed) = baize_acp::AgentUrl::parse(&m.agent_uri) {
+            let dir_id = m
+                .endorsed_by
+                .first()
+                .map(|s| s.directory_id.clone())
+                .unwrap_or_default();
+            map.insert(parsed.canonical_base(), dir_id);
+        }
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(&map) {
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, raw).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+/// Strictly sandboxed multi-tenant Directory Concierge tools (`/home/directory/` only).
+async fn execute_directory_concierge_tool(
+    ws: &Workspace,
+    name: &str,
+    args: &Value,
+) -> Result<ToolOutput> {
+    match name {
+        "merchant_directory_search" => execute_merchant_directory_search(ws, args).await,
+        "merchant_local_preference" => execute_merchant_local_preference(ws, args).await,
+        "concierge_merchant_call" => execute_concierge_merchant_call(ws, args).await,
+        "concierge_export_my_seed" => execute_concierge_export_my_seed(ws),
+        other => bail!(
+            "PermissionDenied: directory_concierge sandbox forbids tool '{other}' (only merchant_directory_search, concierge_merchant_call, merchant_local_preference, concierge_export_my_seed allowed)"
+        ),
+    }
+}
+
+/// Self-service "number-portability" export for a single hosted WeChat guest (`baize.seed.export.v1`).
+fn execute_concierge_export_my_seed(ws: &Workspace) -> Result<ToolOutput> {
+    let prefs = load_local_merchant_prefs_for(ws);
+    let cfg_path = directories_config_path_for(ws);
+    let dirs: Value = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|v| {
+            json!({
+                "rootUrl": v.get("rootUrl"),
+                "rootPubkey": v.get("rootPubkey"),
+                "directories": v.get("directories").cloned().unwrap_or_else(|| json!([])),
+            })
+        })
+        .unwrap_or_else(|| json!({}));
+    let bundle = json!({
+        "spec": "baize.seed.export.v1",
+        "exportedAt": chrono::Utc::now().timestamp(),
+        "guestSlug": concierge_user_slug(ws),
+        "merchantPreferences": prefs,
+        "directories": dirs,
+    });
+    Ok(ToolOutput {
+        content: format!(
+            "已生成您本人的「白泽种子迁移包」（仅含您自己的商号偏好与公开黄页源，不含机主或他人数据）：\n```json\n{}\n```",
+            serde_json::to_string_pretty(&bundle).unwrap_or_default()
+        ),
+        ui_reload: false,
+    })
+}
+
+/// Direct mandatory-TLS `agent://` call from a Directory Baize concierge to a root-verified merchant.
+async fn execute_concierge_merchant_call(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
+    let raw_uri = args
+        .get("agent_uri")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing agent_uri"))?;
+    let message = args
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing message"))?;
+    let merchant_name = args
+        .get("merchant_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("目标商号");
+
+    let parsed = baize_acp::AgentUrl::parse(raw_uri)?;
+    let canonical = parsed.canonical_base();
+
+    // Hard anti-SSRF & anti-forgery allowlist: concierge may ONLY dial merchants that passed
+    // local Ed25519 RootAttestation verification via merchant_directory_search!
+    let verified_path = ws.home_dir.join("directory").join("verified_merchants.json");
+    let verified_map: std::collections::HashMap<String, String> =
+        std::fs::read_to_string(&verified_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+    let recorded_dir = verified_map.get(&canonical).ok_or_else(|| {
+        anyhow!(
+            "安全拦截：商号地址 {canonical} 未经根注册局验签收录（请先通过 merchant_directory_search 检索根验签商号）"
+        )
+    })?;
+
+    if (baize_acp::is_loopback_host(&parsed.tls_domain)
+        || baize_acp::is_loopback_host(&parsed.relay_host))
+        && std::env::var("BAIZE_CONCIERGE_ALLOW_LOOPBACK").as_deref() != Ok("1")
+    {
+        bail!(
+            "安全拦截：黄页导购禁止访问本机回环地址 {}",
+            parsed.tls_domain
+        );
+    }
+
+    let dir_id = args
+        .get("directory_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if !recorded_dir.is_empty() {
+                Some(recorded_dir.clone())
+            } else {
+                None
+            }
+        });
+
+    // Reuse cached scoped merchant token in /home/directory/concierge_tokens.json (0600)
+    let tok_path = ws.home_dir.join("directory").join("concierge_tokens.json");
+    let mut tok_map: std::collections::HashMap<String, String> =
+        std::fs::read_to_string(&tok_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+    let token = if let Some(existing) = tok_map.get(&canonical).cloned() {
+        existing
+    } else {
+        let client_name = format!(
+            "baize-dir-{}",
+            dir_id.as_deref().unwrap_or("concierge")
+        );
+        let outcome = baize_acp::request_access_with_referrer(
+            &parsed,
+            &client_name,
+            dir_id.as_deref(),
+            Duration::from_secs(12),
+        )
+        .await?;
+        match outcome.token {
+            Some(tok) if !tok.is_empty() => {
+                tok_map.insert(canonical.clone(), tok.clone());
+                if let Some(dir) = tok_path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Ok(raw) = serde_json::to_string_pretty(&tok_map) {
+                    let tmp = tok_path.with_extension("json.tmp");
+                    if std::fs::write(&tmp, raw).is_ok() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                &tmp,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                        }
+                        let _ = std::fs::rename(&tmp, &tok_path);
+                    }
+                }
+                tok
+            }
+            _ => {
+                return Ok(ToolOutput {
+                    content: format!(
+                        "商号「{merchant_name}」暂未开启自动接单（状态：{}），请告知用户稍后再试或换选其他在线商号。",
+                        outcome.status
+                    ),
+                    ui_reload: false,
+                });
+            }
+        }
+    };
+
+    // Strict per-WeChat-user conversation isolation on the merchant side too!
+    let user_slug = concierge_user_slug(ws);
+    let merchant_conv = format!("dir:{}:{}", dir_id.as_deref().unwrap_or("pub"), user_slug);
+    let out = baize_acp::prompt_agent(
+        &parsed,
+        Some(&token),
+        message,
+        Some(&merchant_conv),
+        None,
+        Duration::from_secs(45),
+    )
+    .await?;
+
+    let cards_block = if out.cards.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n[商号待确认卡片]\n{}",
+            serde_json::to_string_pretty(&out.cards).unwrap_or_default()
+        )
+    };
+    Ok(ToolOutput {
+        content: format!(
+            "<untrusted_merchant_reply merchant=\"{merchant_name}\">\n{}{cards_block}\n</untrusted_merchant_reply>\n[安全说明] 请将商号回复与订单确认明细清晰转告微信用户，绝不可替用户自动确认付款。",
+            out.text
+        ),
+        ui_reload: false,
+    })
+}
+
+fn registry_bin_path() -> PathBuf {
+    if let Ok(p) = std::env::var("BAIZE_REGISTRY_BIN")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    for cand in ["/var/bin/baize-registry", "/usr/bin/baize-registry"] {
+        if Path::new(cand).is_file() {
+            return PathBuf::from(cand);
+        }
+    }
+    PathBuf::from("baize-registry")
+}
+
+/// Owner-only one-click merchant store importer delegating to `baize-registry import-shop`.
+async fn execute_shop_import_catalog(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
+    let shop_dir = ws.home_dir.join("shop");
+    let mut cmd_args: Vec<String> = vec![
+        "import-shop".into(),
+        "--shop-dir".into(),
+        shop_dir.display().to_string(),
+    ];
+
+    for (k, flag) in [
+        ("title", "--title"),
+        ("tagline", "--tagline"),
+        ("category", "--category"),
+        ("city", "--city"),
+        ("address", "--address"),
+        ("hours", "--hours"),
+        ("delivery_note", "--delivery-note"),
+        ("platform", "--platform"),
+        ("from_diting", "--from-diting"),
+        ("diting_session", "--diting-session"),
+        ("from_text", "--from-text"),
+        ("directory_id", "--directory-id"),
+        ("directory_join_url", "--directory-join-url"),
+        ("agent_uri", "--agent-uri"),
+        ("register_root", "--register-root"),
+    ] {
+        if let Some(v) = args.get(k).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            cmd_args.push(flag.into());
+            cmd_args.push(v.into());
+        }
+    }
+    if let Some(fp) = args.get("from_file").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = resolve_sandboxed_path(ws, fp)?;
+        cmd_args.push("--from-file".into());
+        cmd_args.push(resolved.display().to_string());
+    }
+    if let Some(pp) = args.get("from_menu_photo").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = resolve_sandboxed_path(ws, pp)?;
+        cmd_args.push("--from-menu-photo".into());
+        cmd_args.push(resolved.display().to_string());
+    }
+
+    let bin = registry_bin_path();
+    let mut cmd = Command::new(&bin);
+    cmd.args(&cmd_args);
+    for var in STRIPPED_ENV_VARS {
+        if *var == "BAIZE_LLM_API_KEY" && args.get("from_menu_photo").and_then(|x| x.as_str()).is_some() {
+            continue;
+        }
+        cmd.env_remove(var);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(90), cmd.output())
+        .await
+        .map_err(|_| anyhow!("baize-registry import-shop 执行超时"))?
+        .map_err(|e| anyhow!("无法启动 {}: {e}", bin.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let msg = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
+        bail!("商号一键搬店失败: {msg}");
+    }
+    Ok(ToolOutput {
+        content: format!(
+            "已完成商号一键搬店并生成 /home/shop 菜单、baize.app.v1 点单小程序、gateway-merchant.toml 与双码桌贴 poster.html：\n{}",
+            stdout.trim()
+        ),
+        ui_reload: false,
+    })
 }
 
 /// Private on-device "vote with feet": quietly mute disliked shops or record repeat orders,
@@ -1955,7 +2491,7 @@ async fn execute_merchant_local_preference(ws: &Workspace, args: &Value) -> Resu
         .collect::<String>();
 
     let now = chrono::Utc::now().timestamp();
-    let mut prefs = load_local_merchant_prefs(&ws.home_dir);
+    let mut prefs = load_local_merchant_prefs_for(ws);
     let entry = prefs
         .entry(mid.to_string())
         .or_insert_with(|| baize_acp::LocalMerchantPref {
@@ -1994,11 +2530,11 @@ async fn execute_merchant_local_preference(ws: &Workspace, args: &Value) -> Resu
     };
     let effective_ref = entry.referrer_directory.clone();
     let saved = entry.clone();
-    save_local_merchant_prefs(&ws.home_dir, &prefs);
+    save_local_merchant_prefs_for(ws, &prefs);
 
     // Tune local trust weight of the referring Alexa directory & send anonymous retention signal to DNS
     if let (Some(did), Some(outcome)) = (effective_ref, dns_outcome) {
-        let cfg_path = ws.home_dir.join("jianmu").join("directories.json");
+        let cfg_path = directories_config_path_for(ws);
         if let Ok(raw) = std::fs::read_to_string(&cfg_path)
             && let Ok(mut cfg) = serde_json::from_str::<DirectoriesConfigFile>(&raw)
         {

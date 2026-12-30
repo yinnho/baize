@@ -84,3 +84,44 @@ cargo run --release -p baize-registry -- directory \
 1. 在 `/home/shop/` 放 `SHOP.md`（营业时间/配送范围）与 `menu.json`（菜单单价与库存）；
 2. `/etc/aginx/config.toml` 的 `[relay]` 打开 `public_merchant = true`（经中继自带正规 SSL/TLS 暴露 `agent://<shop-id>.relay.aginx.net/shop`）；
 3. 商号分身指向原生内核 `uds_agent = "merchant_clerk"`——店小二仅能看菜单、出确认卡并提醒店主，完全隔离店主私人记忆、短信与相册。
+
+## 地推 5 分钟一键搬店（`baize-registry import-shop`）
+
+黄页地推人员进店部署商号盒子时，支持从**美团 / 饿了么 / 淘宝 / 京东 / 抖音**或纸质菜单一键生成全套 `/home/shop/`、`baize.app.v1` 点单小程序、`gateway-merchant.toml` 与打印级双码桌贴 `poster.html`：
+
+```bash
+# 方式 1（最稳·0风控）：导入商家后台导出的 CSV / JSON 商品表，并一键注册根注册局
+baize-registry import-shop \
+  --shop-dir /home/shop \
+  --title "老张牛肉面" --city "深圳" --category food \
+  --from-file ./meituan_export.csv \
+  --directory-id sz-food-alexa \
+  --directory-join-url "https://food.sz.example/join" \
+  --agent-uri "agent://noodle.example.com:8443/merchant_clerk" \
+  --register-root "https://root.baize.example"
+
+# 方式 2：商家在本地 diting 窗口扫码登录自家后台（美团/饿了么/千牛/京麦/抖音来客）后直导
+baize-registry import-shop --shop-dir /home/shop --platform meituan --diting-session <session_id>
+
+# 方式 3：墙面纸质菜单拍照一键结构化入库（需配置 BAIZE_LLM_API_KEY）
+baize-registry import-shop --shop-dir /home/shop --title "巷口小面" --from-menu-photo ./menu.jpg
+```
+
+## 任何一台白泽机一键兼任「种子运营商」（`baize-registry operator`）
+
+**不必自建黄页**：任何一台已装好白泽的手机或 ARM 小盒子，运行一条命令即可把本机订阅的好黄页共享给亲友、邻里或私域粉丝（微信扫 `/join` 即用；单机承载量与每日配额完全由机主自定，绝不干扰机主私人隐私与熟人 `direct` 会话）：
+
+```bash
+baize-registry operator \
+  --listen 0.0.0.0:8443 --tls-cert /etc/aginx/tls/server.crt --tls-key /etc/aginx/tls/server.key \
+  --home-dir /home \
+  --operator-id geek-seed-01 --brand-name "我的白泽种子站" \
+  --admin-token "$OPERATOR_ADMIN_TOKEN" \
+  --max-sessions 0 --daily-turns-limit 30
+```
+
+- 普通人微信扫 `https://<本机域名>/join` → 长按确认 → 5 秒内挂入内核硬隔离多租户沙箱 `directory_concierge`；
+- 机主可随时查看在线私域（`GET /api/v1/operator/users`）或一键吊销异常客人（`POST /api/v1/operator/users/revoke`）；
+- 客人购入自己的白泽机时，可自助导出 `baize.seed.export.v1`（`concierge_export_my_seed` 或 `GET /api/v1/operator/export?user=<uid>`）无缝迁走常点商号与偏好，变成下一颗种子！
+
+（若黄页方想同机兼任运营商，也可直接在 `baize-registry directory` 上加 `--concierge-weixin-dir /home/channels/weixin`。）

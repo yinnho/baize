@@ -155,6 +155,8 @@ fn weixin_channel_main(ch: ChannelEntry) {
         channel = %name,
         channel_type = "weixin",
         default_agent = %config.default_agent,
+        concierge_mode = config.policy.concierge_mode,
+        max_concierge_sessions = config.policy.max_concierge_sessions,
         root = %root.display(),
         "weixin channel online (SessionWatcher + ACP bridge)"
     );
@@ -233,15 +235,37 @@ struct ReplyExecPolicy {
 /// - ONLY the explicitly bound owner WeChat account (`channel_type == "weixin" && is_owner`)
 ///   in `assistant` mode may invoke `system` (or an account-bound workflow), fall back to ACP,
 ///   or emit `[IMAGE:...]` / `[FILE:...]` local media markers.
-/// - EVERY other contact (non-owner WeChat friend, `proxy` mode, WeCom/Feishu/DingTalk) is
+/// - When a Directory Provider explicitly enables `policy.concierge_mode = true` on their
+///   self-hosted WeChat iLink node, non-owner WeChat users route into `DIRECTORY_CONCIERGE_AGENT`
+///   (`"directory_concierge"`), strictly sandboxed with zero host access and ACP/media disabled.
+/// - EVERY other contact (personal Baize phones, `proxy` mode, WeCom/Feishu/DingTalk) is
 ///   unconditionally forced onto `GUEST_PROXY_AGENT` (`"guest_proxy"`), with ACP fallback and
 ///   local media-marker exfiltration hard-disabled.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_reply_execution_policy(
     channel_type: &str,
     is_owner: bool,
     contact_mode: &str,
     account_bind: Option<&str>,
     default_agent: &str,
+) -> ReplyExecPolicy {
+    resolve_reply_execution_policy_with_concierge(
+        channel_type,
+        is_owner,
+        contact_mode,
+        account_bind,
+        default_agent,
+        false,
+    )
+}
+
+fn resolve_reply_execution_policy_with_concierge(
+    channel_type: &str,
+    is_owner: bool,
+    contact_mode: &str,
+    account_bind: Option<&str>,
+    default_agent: &str,
+    concierge_mode: bool,
 ) -> ReplyExecPolicy {
     let owner_assistant = channel_type.eq_ignore_ascii_case("weixin")
         && is_owner
@@ -257,6 +281,17 @@ fn resolve_reply_execution_policy(
             sandboxed: false,
             allow_acp_fallback: true,
             allow_media_markers: true,
+        }
+    } else if concierge_mode
+        && channel_type.eq_ignore_ascii_case("weixin")
+        && !is_owner
+        && contact_mode == baize_common::jianmu::WX_MODE_CONCIERGE
+    {
+        ReplyExecPolicy {
+            agent: baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT.to_string(),
+            sandboxed: true,
+            allow_acp_fallback: false,
+            allow_media_markers: false,
         }
     } else {
         ReplyExecPolicy {
@@ -334,7 +369,12 @@ async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig)
         }
 
         // Phase 1（毫秒级即时归档，绝不被 LLM 回合锁阻塞）：
-        let Some(queued) = archive_inbound_message(&channel_type, &root, &msg) else {
+        let Some(queued) = archive_inbound_message(
+            &channel_type,
+            &root,
+            &msg,
+            config.policy.concierge_mode,
+        ) else {
             continue;
         };
 
@@ -382,6 +422,11 @@ async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig)
                     .all(|x| x.contact_mode == baize_common::jianmu::WX_MODE_ASSISTANT)
                 {
                     baize_common::jianmu::WX_MODE_ASSISTANT
+                } else if batch
+                    .iter()
+                    .all(|x| x.contact_mode == baize_common::jianmu::WX_MODE_CONCIERGE)
+                {
+                    baize_common::jianmu::WX_MODE_CONCIERGE
                 } else {
                     baize_common::jianmu::WX_MODE_PROXY
                 };
@@ -417,16 +462,28 @@ fn archive_inbound_message(
     channel_type: &str,
     root: &Path,
     msg: &PluginMessage,
+    concierge_mode: bool,
 ) -> Option<QueuedReply> {
     let home = home_dir();
-    archive_inbound_message_in(&home, channel_type, root, msg)
+    archive_inbound_message_in_with_concierge(&home, channel_type, root, msg, concierge_mode)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn archive_inbound_message_in(
     home: &Path,
     channel_type: &str,
-    _root: &Path,
+    root: &Path,
     msg: &PluginMessage,
+) -> Option<QueuedReply> {
+    archive_inbound_message_in_with_concierge(home, channel_type, root, msg, false)
+}
+
+fn archive_inbound_message_in_with_concierge(
+    home: &Path,
+    channel_type: &str,
+    root: &Path,
+    msg: &PluginMessage,
+    concierge_mode: bool,
 ) -> Option<QueuedReply> {
     let thread_id = format!("{channel_type}:{}", msg.sender_id);
     let transport = baize_common::jianmu::transport_for_channel(channel_type);
@@ -446,13 +503,17 @@ fn archive_inbound_message_in(
             .position(|s| s == &msg.sender_id)
             .unwrap_or(0);
         let is_owner = baize_common::jianmu::is_owner_weixin_uid(home, &jm_profile, &msg.sender_id);
-        let m = baize_common::jianmu::effective_weixin_mode(
-            home,
-            &jm_profile,
-            &msg.sender_id,
-            is_owner,
-        )
-        .to_string();
+        let m = if concierge_mode && !is_owner && is_concierge_bound_session(root, &msg.sender_id) {
+            baize_common::jianmu::WX_MODE_CONCIERGE.to_string()
+        } else {
+            baize_common::jianmu::effective_weixin_mode(
+                home,
+                &jm_profile,
+                &msg.sender_id,
+                is_owner,
+            )
+            .to_string()
+        };
         let lbl =
             baize_common::jianmu::effective_weixin_alias(home, &msg.sender_id, is_owner, acc_idx);
         (is_owner, m, lbl)
@@ -710,16 +771,19 @@ fn run_agent_reply(
         "dingtalk" => crate::dingtalk::find_bind_agent(root, bot_id),
         _ => None,
     };
-    let exec_policy = resolve_reply_execution_policy(
+    let exec_policy = resolve_reply_execution_policy_with_concierge(
         channel_type,
         is_owner,
         contact_mode,
         account_bind.as_deref(),
         &config.default_agent,
+        config.policy.concierge_mode,
     );
     let agent = exec_policy.agent.clone();
 
-    let conv_id = if channel_type == "weixin" {
+    let conv_id = if agent == baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT {
+        format!("concierge:{sender_id}")
+    } else if channel_type == "weixin" {
         sender_id.to_string()
     } else {
         format!("{channel_type}:{sender_id}")
@@ -741,8 +805,23 @@ fn run_agent_reply(
         conversation = %conv_id,
         "bridge turn"
     );
+    let quota_hit = if agent == baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT
+        && config.policy.daily_turns_limit > 0
+    {
+        !consume_concierge_daily_quota(&home, sender_id, config.policy.daily_turns_limit)
+    } else {
+        false
+    };
     let agent_sock = PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET);
-    let (mut reply_text, reply_media) = if agent_sock.exists() {
+    let (mut reply_text, reply_media) = if quota_hit {
+        (
+            format!(
+                "今日体验额度已用完（{}/{} 轮），明天自动恢复；若想无限使用，可购买自己的白泽手机并导出偏好无缝迁移。",
+                config.policy.daily_turns_limit, config.policy.daily_turns_limit
+            ),
+            Vec::new(),
+        )
+    } else if agent_sock.exists() {
         match baize_common::send_agent_prompt(
             &agent_sock,
             &agent,
@@ -1032,6 +1111,101 @@ fn migrate_legacy_sessions(root: &Path) -> usize {
     moved
 }
 
+/// Check whether a WeChat sender onboarded via `/join` (session.json has `bind_agent == "directory_concierge"`).
+/// Ensures personal phone friends in `direct` / `proxy` mode are NEVER hijacked when the device
+/// simultaneously acts as a Seed Operator!
+fn is_concierge_bound_session(root: &Path, sender_id: &str) -> bool {
+    let senders_dir = root.join("senders");
+    let direct = senders_dir.join(sender_id).join("session.json");
+    if let Ok(raw) = std::fs::read_to_string(&direct)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        return v.get("bind_agent").and_then(|x| x.as_str())
+            == Some(baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT);
+    }
+    let Ok(rd) = std::fs::read_dir(&senders_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path().join("session.json");
+        if let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && v.get("user_id").and_then(|x| x.as_str()) == Some(sender_id)
+        {
+            return v.get("bind_agent").and_then(|x| x.as_str())
+                == Some(baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT);
+        }
+    }
+    false
+}
+
+/// Deterministic guest directory slug matching `aginx-agent` & `baize-registry operator`.
+fn concierge_guest_slug(sender_id: &str) -> String {
+    let conv = format!("concierge:{}", sender_id.trim());
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in conv.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+        h2 ^= b as u64;
+    }
+    format!("u_{h1:016x}{h2:08x}")
+}
+
+fn utc_today_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Check & increment a hosted concierge guest's daily turn count (`quota.json`).
+/// Returns `true` if allowed, `false` when `daily_limit` is reached.
+fn consume_concierge_daily_quota(home: &Path, sender_id: &str, daily_limit: usize) -> bool {
+    if daily_limit == 0 {
+        return true;
+    }
+    let today = utc_today_ymd();
+    let dir = home
+        .join("directory")
+        .join("users")
+        .join(concierge_guest_slug(sender_id));
+    let qp = dir.join("quota.json");
+    let current = std::fs::read_to_string(&qp)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            if v.get("date").and_then(|x| x.as_str()) == Some(today.as_str()) {
+                v.get("turns").and_then(|x| x.as_u64()).map(|n| n as usize)
+            } else {
+                Some(0)
+            }
+        })
+        .unwrap_or(0);
+    if current >= daily_limit {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let next = serde_json::json!({ "date": today, "turns": current + 1 });
+    let tmp = qp.with_extension("json.tmp");
+    if std::fs::write(&tmp, next.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &qp);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,6 +1484,138 @@ mod tests {
         let queued_p = archive_inbound_message_in(&home, "weixin", &root, &msg_proxy)
             .expect("proxy mode should queue reply");
         assert!(queued_p.prompt.contains("视频") && queued_p.prompt.contains(".mp4"));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn directory_concierge_mode_isolates_wechat_guests_and_never_affects_personal_phones() {
+        // Negative (personal phone, concierge_mode=false): non-owner NEVER gets directory_concierge
+        let personal = resolve_reply_execution_policy_with_concierge(
+            "weixin",
+            false,
+            baize_common::jianmu::WX_MODE_CONCIERGE,
+            Some("system"),
+            "system",
+            false,
+        );
+        assert_eq!(personal.agent, baize_common::jianmu::GUEST_PROXY_AGENT);
+        assert!(personal.sandboxed);
+        assert!(!personal.allow_acp_fallback);
+        assert!(!personal.allow_media_markers);
+
+        // Positive (Directory Baize, concierge_mode=true): non-owner WeChat user gets sandboxed directory_concierge
+        let concierge = resolve_reply_execution_policy_with_concierge(
+            "weixin",
+            false,
+            baize_common::jianmu::WX_MODE_CONCIERGE,
+            Some("system"),
+            "system",
+            true,
+        );
+        assert_eq!(concierge.agent, baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT);
+        assert!(concierge.sandboxed);
+        assert!(!concierge.allow_acp_fallback);
+        assert!(!concierge.allow_media_markers);
+
+        // Positive: owner on the directory machine still retains assistant access
+        let owner = resolve_reply_execution_policy_with_concierge(
+            "weixin",
+            true,
+            baize_common::jianmu::WX_MODE_ASSISTANT,
+            None,
+            "system",
+            true,
+        );
+        assert_eq!(owner.agent, "system");
+        assert!(!owner.sandboxed);
+
+        // Coexistence on a personal phone acting as Seed Operator:
+        // - Owner's personal friend (`direct`, no concierge bind_agent) stays SILENT (None)
+        // - `/join` guest (`bind_agent = "directory_concierge"`) queues WX_MODE_CONCIERGE!
+        let home = std::env::temp_dir().join(format!(
+            "baize-seed-op-coexist-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = home.join("channels/weixin");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(root.join("senders/owner_wx")).unwrap();
+        std::fs::write(root.join("senders/owner_wx/session.json"), r#"{"channel":"weixin","user_id":"owner_wx"}"#).unwrap();
+        std::fs::create_dir_all(root.join("senders/friend_quiet")).unwrap();
+        std::fs::write(root.join("senders/friend_quiet/session.json"), r#"{"channel":"weixin","user_id":"friend_quiet"}"#).unwrap();
+        std::fs::create_dir_all(root.join("senders/guest_join")).unwrap();
+        std::fs::write(
+            root.join("senders/guest_join/session.json"),
+            r#"{"channel":"weixin","user_id":"guest_join","bind_agent":"directory_concierge"}"#,
+        )
+        .unwrap();
+        baize_common::jianmu::set_owner_weixin_uid(&home, "owner_wx").unwrap();
+        baize_common::jianmu::set_weixin_contact(
+            &home,
+            "friend_quiet",
+            "老朋友",
+            baize_common::jianmu::WX_MODE_DIRECT,
+            "",
+        )
+        .unwrap();
+        baize_common::jianmu::set_weixin_contact(
+            &home,
+            "friend_proxy",
+            "普通好友",
+            baize_common::jianmu::WX_MODE_PROXY,
+            "",
+        )
+        .unwrap();
+
+        let base_msg = PluginMessage {
+            channel_type: "weixin".into(),
+            platform_message_id: "301".into(),
+            sender_id: "friend_quiet".into(),
+            sender_name: "老朋友".into(),
+            bot_id: String::new(),
+            content: PluginContent::Text("周末吃饭吗".into()),
+            timestamp_ms: 1798369000000,
+            is_group: false,
+            thread_id: None,
+            metadata: Default::default(),
+        };
+        assert!(
+            archive_inbound_message_in_with_concierge(&home, "weixin", &root, &base_msg, true)
+                .is_none(),
+            "personal friend in direct mode MUST stay silent even when device runs Seed Operator"
+        );
+        let proxy_msg = PluginMessage {
+            sender_id: "friend_proxy".into(),
+            sender_name: "普通好友".into(),
+            ..base_msg.clone()
+        };
+        let queued_proxy =
+            archive_inbound_message_in_with_concierge(&home, "weixin", &root, &proxy_msg, true)
+                .expect("proxy friend queues guest_proxy");
+        assert_eq!(
+            queued_proxy.contact_mode,
+            baize_common::jianmu::WX_MODE_PROXY,
+            "non-/join proxy friend must remain guest_proxy, not directory_concierge"
+        );
+        let guest_msg = PluginMessage {
+            sender_id: "guest_join".into(),
+            sender_name: "扫码客人".into(),
+            content: PluginContent::Text("帮我找附近牛肉面".into()),
+            ..base_msg
+        };
+        let queued =
+            archive_inbound_message_in_with_concierge(&home, "weixin", &root, &guest_msg, true)
+                .expect("/join guest must queue concierge turn");
+        assert_eq!(queued.contact_mode, baize_common::jianmu::WX_MODE_CONCIERGE);
+        assert!(!queued.is_owner);
+
+        // Optional per-guest daily quota: allows 2 turns, cleanly blocks 3rd
+        assert!(consume_concierge_daily_quota(&home, "guest_join", 2));
+        assert!(consume_concierge_daily_quota(&home, "guest_join", 2));
+        assert!(!consume_concierge_daily_quota(&home, "guest_join", 2));
 
         let _ = std::fs::remove_dir_all(&home);
     }

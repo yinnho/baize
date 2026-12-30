@@ -713,3 +713,16 @@ materials 体量超限统一报内层 -32002。台账 JSONL 只记
    - **抗女巫多黄页合并 + 用脚投票评价体系**：收到结果后逐条本地验签 `rootSig`（伪造/篡改硬丢弃并自动拉黑该黄页向 DNS 报 `untrusted`）；同一商号被 N 个黄页收录时采用**加权平均分 + 对数封顶共识加分 + 真实复购留存率（`repeatRate`）**合并排序（防野黄页刷榜）；主人说「不好吃以后别点」时由白泽在本机静默 `mute`（`merchant_local_preference`，不发公开恶评）并自动调低推荐黄页的本地权重；首次连入新商号时 `requestAccess` 可选附带 `referrerDirectory` 作一次性拉新归因（老客复购永远零归因零抽成）。
 4. **小商户手机「店小二 (`merchant_clerk`)」隔离接单**：
    - 小商户手机无公网 IP 时通过 `[relay] public_merchant = true` 经中继统一 TLS 暴露 `agent://<shop>.relay.aginx.net/shop`，后端直连内核沙箱 `merchant_clerk`（仅可读写 `/home/shop/` 菜单与订单草稿并提醒店主，物理隔离店主私人记忆、短信、邮件与文件）。
+
+### 10.7 人人皆可做「种子运营商」(`baize-registry operator`) 与商号机一键搬店（冷启动裂变闭环）
+
+为解决早期只有极客拥有白泽机、普通人零门槛进场以及小商户迁移成本问题，系统把**「种子运营商（Operator）」**从**「黄页策展（Directory）」**中正式解耦——**任何一台白泽机（个人手机或小盒子）无需自建黄页，即可一键兼任种子运营商**（白泽本身不代管、不设集中式限流）：
+
+1. **独立种子运营商模式（`baize-registry operator` + `/join` 动态领码 + 个人机和平共存）**：
+   - 任何极客/社区主/门店主/黄页方在自己的白泽机上运行 `baize-registry operator --operator-id <id> --brand-name <名> --admin-token <tok>`（可选 `--max-sessions N`、`--daily-turns-limit M`，默认均 `0` 不限，完全由机主自主决定），直接复用本机 `/home/jianmu/directories.json` 的高口碑黄页源，并在 `/home/channels/weixin/channel.toml` 自动启用 `concierge_mode = true`。
+   - **三权分立、绝不干扰个人使用**：机主本人微信（`is_owner`）仍进全权 `system`；机主原有设为 `direct` 的微信熟人保持静默存档绝不乱回；仅通过 `/join` 扫码进入的微信私域客人（`session.json` 标记 `bind_agent = "directory_concierge"`）由 `SessionWatcher` 5 秒热挂载进内核硬隔离的 **`directory_concierge`** 多租户沙箱。
+   - **严格隔离 + 一键「携号转网」种子裂变**：每位微信客人的对话、每日配额（`quota.json`）与偏好（`prefs.json`）落在独立的 `/home/directory/users/<uid_hash>/`；机主可通过 `GET /api/v1/operator/users` 查活跃、经 `POST /api/v1/operator/users/revoke` 踢异常客人（硬保护绝不可误删机主自身会话）；客人用顺手购入自己的白泽机时，可自助调用 `concierge_export_my_seed`（或经 `GET /api/v1/operator/export`）导出 `baize.seed.export.v1` 带走偏好与常点商号，立即成长为下一颗种子运营商。
+   - 黄页节点（`baize-registry directory --concierge-weixin-dir ...`）仍可同机兼任运营商。
+2. **商号机四通道一键搬店（`baize-registry import-shop`）**：
+   - 面向美团、饿了么、淘宝/天猫（千牛）、京东（京麦）、抖音（来客/抖店）及纸质菜单提供四条无死角导入通道：① 商家自扫后台的本地 `diting` 会话（`--diting-session`，0 风控全量读取）；② 公开店铺链接抓取（`--from-diting`，遇登录墙/滑块如实报错引导，绝不绕过验证码）；③ 后台导出 CSV/TSV/JSON 通用表格导入（`--from-file`，中英列名自动映射）；④ 文本菜单或墙面价目表拍照结构化导入（`--from-text` / `--from-menu-photo`）。
+   - 一键输出完整商号套件至 `/home/shop/`：`SHOP.md`、`menu.json`、自动生成的 **`baize.app.v1`** 视觉点单微应用（`app/{app.json,index.html}`）、强制 TLS 网关模板（`gateway-merchant.toml`）、打印级前台双码桌贴（`poster.html`：左码微信进黄页 `/join`、右码白泽手机扫 `agent://`），并支持 `--register-root` 一步注册至根注册局推入黄页。

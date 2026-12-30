@@ -24,6 +24,7 @@ pub struct HttpRequest {
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
+    pub content_type: &'static str,
     pub body: Vec<u8>,
 }
 
@@ -31,7 +32,16 @@ impl HttpResponse {
     pub fn json(status: u16, value: &serde_json::Value) -> Self {
         Self {
             status,
+            content_type: "application/json; charset=utf-8",
             body: serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
+        }
+    }
+
+    pub fn html(status: u16, html: String) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8",
+            body: html.into_bytes(),
         }
     }
 
@@ -167,9 +177,10 @@ where
         Err(e) => HttpResponse::err(400, &format!("bad request: {e}")),
     };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         resp.status,
         status_reason(resp.status),
+        resp.content_type,
         resp.body.len()
     );
     let _ = w.write_all(head.as_bytes()).await;

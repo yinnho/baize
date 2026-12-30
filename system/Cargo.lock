@@ -553,10 +553,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "baize-acp",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "ed25519-dalek",
  "hex",
+ "qrcodegen",
  "rand 0.8.8",
  "reqwest",
  "rustls",

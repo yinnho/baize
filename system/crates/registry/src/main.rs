@@ -9,8 +9,14 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 
+use baize_registry::concierge::{ConciergeJoinService, DEFAULT_ILINK_API_BASE};
 use baize_registry::directory::{CurateRequest, DirectorySearchParams, DirectoryService};
 use baize_registry::http::{self, HttpRequest, HttpResponse};
+use baize_registry::importer::{
+    import_from_diting, import_from_file, import_from_menu_photo, import_from_text,
+    register_shop_with_root, write_shop_bundle, SourcePlatform, StoreProfile,
+};
+use baize_registry::operator::{OperatorConfig, OperatorService};
 use baize_registry::root::{
     push_attestation_to_subscribers, push_heartbeat_to_subscribers, DirectorySubscriber,
     RegisterMerchantRequest, RootService,
@@ -71,6 +77,113 @@ enum Cmd {
         /// 是否自动通过收录（仅用于全量总榜，专业策展黄页默认 false 须审核员审批）
         #[arg(long)]
         auto_approve: bool,
+        /// 可选：开启自托管微信 iLink `/join` 动态领码接客页，指向该节点的 `/home/channels/weixin` 目录
+        #[arg(long)]
+        concierge_weixin_dir: Option<PathBuf>,
+        /// 可选：黄页运营商自主设置的单机 iLink 接客会话参考上限（0 = 不限，完全由黄页方决定）
+        #[arg(long, default_value_t = 0)]
+        concierge_max_sessions: usize,
+        /// 可选：覆盖微信 iLink API 地址（默认 https://ilinkai.weixin.qq.com，测试可指向本地 mock）
+        #[arg(long, default_value = DEFAULT_ILINK_API_BASE)]
+        ilink_api_base: String,
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+    },
+    /// 商号机一键搬店：从美团/饿了么/淘宝/京东/抖音（商家后台 diting / 公开链接 / 导出 CSV·JSON / 菜单图）一键生成 /home/shop + 点单小程序 + 双码桌贴 + 可选根注册
+    ImportShop {
+        /// 目标商号目录（默认 /home/shop）
+        #[arg(long, default_value = "/home/shop")]
+        shop_dir: PathBuf,
+        /// 商号名称（如不填则尝试从导入源自动提取）
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, default_value = "")]
+        tagline: String,
+        #[arg(long, default_value = "food")]
+        category: String,
+        #[arg(long, default_value = "")]
+        city: String,
+        #[arg(long, default_value = "")]
+        address: String,
+        #[arg(long, default_value = "09:00-22:00")]
+        hours: String,
+        #[arg(long, default_value = "")]
+        delivery_note: String,
+        #[arg(long, default_value = "")]
+        phone: String,
+        /// 来源平台提示：auto | meituan | eleme | taobao | jd | douyin | generic
+        #[arg(long)]
+        platform: Option<String>,
+        /// 通道 C：导入平台导出的 CSV / TSV / JSON 商品表或文本菜单文件
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        /// 通道 A/B：通过本地 diting 抓取美团/饿了么/淘宝/京东/抖音店铺链接或已登录商家后台
+        #[arg(long)]
+        from_diting: Option<String>,
+        /// 本地 diting HTTP 地址（默认 http://127.0.0.1:9222）
+        #[arg(long, default_value = "http://127.0.0.1:9222")]
+        diting_url: String,
+        /// 通道 A：商家在本地 diting 扫码登录后拿到的 session_id（0 风控读取自家后台全量商品）
+        #[arg(long)]
+        diting_session: Option<String>,
+        /// 通道 D（纯文本）：直接传入文本菜单内容
+        #[arg(long)]
+        from_text: Option<String>,
+        /// 通道 D（拍照识别）：传入纸质菜单/价目表图片路径，调多模态模型结构化入库
+        #[arg(long)]
+        from_menu_photo: Option<PathBuf>,
+        /// 多模态识别模型名称（仅 --from-menu-photo 使用）
+        #[arg(long, default_value = "gpt-4o-mini")]
+        vision_model: String,
+        /// 关联的地推黄页 directoryId（自动写入 gateway-merchant.toml 推荐黄页）
+        #[arg(long, default_value = "")]
+        directory_id: String,
+        /// 地推黄页的公开微信领用入口 URL（如 https://food.sz.example/join，渲染到桌贴左码）
+        #[arg(long, default_value = "")]
+        directory_join_url: String,
+        /// 本商号的强制 TLS `agent://` 地址（渲染到桌贴右码，同时用于一键注册根注册局）
+        #[arg(long, default_value = "")]
+        agent_uri: String,
+        /// 可选：商号配套 baize.app.v1 清单公开 URL
+        #[arg(long)]
+        app_manifest_url: Option<String>,
+        /// 可选：导入完成后一键向白泽根注册局注册并自动推送给优质黄页
+        #[arg(long)]
+        register_root: Option<String>,
+    },
+    /// 独立种子运营商模式：任何一台白泽机（无需自建黄页）一键开放微信 iLink `/join` 接客、私域管理与客人偏好「携号转网」导出
+    Operator {
+        #[arg(long, default_value = "127.0.0.1:8702")]
+        listen: String,
+        /// 白泽家目录（默认 /home，自动复用 /home/jianmu/directories.json 与 /home/directory/）
+        #[arg(long, default_value = "/home")]
+        home_dir: PathBuf,
+        /// 微信频道目录（默认 <home_dir>/channels/weixin，aginx-channels 5 秒内自动热加载新扫码客人）
+        #[arg(long)]
+        weixin_dir: Option<PathBuf>,
+        /// 运营商节点标识（如 geek-seed-01）
+        #[arg(long)]
+        operator_id: String,
+        /// 对外展示的运营商/白泽站名称（如「老张的白泽种子站」）
+        #[arg(long)]
+        brand_name: String,
+        /// 可选：给微信客人的欢迎语
+        #[arg(long, default_value = "")]
+        welcome_note: String,
+        /// 运营商管理令牌（保护 /users /revoke /export，通过 X-Operator-Token 校验）
+        #[arg(long)]
+        admin_token: String,
+        /// 可选：本机承载的在线微信 iLink 会话上限（0 = 不限，完全由机主/运营商自主决定）
+        #[arg(long, default_value_t = 0)]
+        max_sessions: usize,
+        /// 可选：每名微信客人每日免费对话轮次上限（0 = 不限，方便机主防刷爆额度或做会员分层）
+        #[arg(long, default_value_t = 0)]
+        daily_turns_limit: usize,
+        /// 可选：覆盖微信 iLink API 地址（测试可指向本地 mock）
+        #[arg(long, default_value = DEFAULT_ILINK_API_BASE)]
+        ilink_api_base: String,
         #[arg(long)]
         tls_cert: Option<PathBuf>,
         #[arg(long)]
@@ -280,8 +393,37 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
     }
 }
 
-async fn handle_dir_req(svc: Arc<DirectoryService>, req: HttpRequest) -> HttpResponse {
+async fn handle_dir_req(
+    svc: Arc<DirectoryService>,
+    concierge: Option<Arc<ConciergeJoinService>>,
+    req: HttpRequest,
+) -> HttpResponse {
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/join") => match concierge {
+            Some(c) => HttpResponse::html(200, c.render_join_html()),
+            None => HttpResponse::err(
+                404,
+                "本黄页节点未开启微信 iLink 自托管领码页（启动时传 --concierge-weixin-dir 即可开启）",
+            ),
+        },
+        ("POST", "/api/v1/directory/concierge/qr") => match concierge {
+            Some(c) => match c.create_qr().await {
+                Ok((status, body)) => HttpResponse::json(status, &body),
+                Err(e) => HttpResponse::err(502, &e.to_string()),
+            },
+            None => HttpResponse::err(404, "concierge mode not enabled on this directory node"),
+        },
+        ("GET", "/api/v1/directory/concierge/qr/status") => match concierge {
+            Some(c) => {
+                let token = req.query.get("token").map(String::as_str).unwrap_or("");
+                let base = req.query.get("base").map(String::as_str);
+                match c.poll_status(token, base).await {
+                    Ok(v) => HttpResponse::ok(v),
+                    Err(e) => HttpResponse::err(400, &e.to_string()),
+                }
+            }
+            None => HttpResponse::err(404, "concierge mode not enabled on this directory node"),
+        },
         ("GET", "/api/v1/directory/info") => HttpResponse::ok(svc.info()),
         ("POST", "/api/v1/directory/ingest") => {
             let body: IngestBody = match serde_json::from_slice(&req.body) {
@@ -383,6 +525,67 @@ async fn handle_dir_req(svc: Arc<DirectoryService>, req: HttpRequest) -> HttpRes
     }
 }
 
+async fn handle_operator_req(svc: Arc<OperatorService>, req: HttpRequest) -> HttpResponse {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/join") => HttpResponse::html(200, svc.concierge.render_join_html()),
+        ("GET", "/api/v1/operator/info") => HttpResponse::ok(svc.public_info()),
+        ("POST", "/api/v1/operator/qr") | ("POST", "/api/v1/directory/concierge/qr") => {
+            match svc.concierge.create_qr().await {
+                Ok((status, body)) => HttpResponse::json(status, &body),
+                Err(e) => HttpResponse::err(502, &e.to_string()),
+            }
+        }
+        ("GET", "/api/v1/operator/qr/status")
+        | ("GET", "/api/v1/directory/concierge/qr/status") => {
+            let token = req.query.get("token").map(String::as_str).unwrap_or("");
+            let base = req.query.get("base").map(String::as_str);
+            match svc.concierge.poll_status(token, base).await {
+                Ok(v) => HttpResponse::ok(v),
+                Err(e) => HttpResponse::err(400, &e.to_string()),
+            }
+        }
+        ("GET", "/api/v1/operator/users") => {
+            if let Err(e) = svc.verify_admin(req.headers.get("x-operator-token").map(String::as_str)) {
+                return HttpResponse::err(401, &e.to_string());
+            }
+            HttpResponse::ok(serde_json::json!({
+                "ok": true,
+                "operatorId": svc.config.operator_id,
+                "users": svc.list_users(),
+            }))
+        }
+        ("POST", "/api/v1/operator/users/revoke") => {
+            if let Err(e) = svc.verify_admin(req.headers.get("x-operator-token").map(String::as_str)) {
+                return HttpResponse::err(401, &e.to_string());
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                user: String,
+            }
+            let body: P = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::err(400, &format!("invalid JSON: {e}")),
+            };
+            match svc.revoke_user(&body.user) {
+                Ok(revoked) => HttpResponse::ok(serde_json::json!({ "ok": true, "revoked": revoked })),
+                Err(e) => HttpResponse::err(400, &e.to_string()),
+            }
+        }
+        ("GET", "/api/v1/operator/export") => {
+            if let Err(e) = svc.verify_admin(req.headers.get("x-operator-token").map(String::as_str)) {
+                return HttpResponse::err(401, &e.to_string());
+            }
+            let user = req.query.get("user").map(String::as_str).unwrap_or("");
+            match svc.export_guest_seed(user) {
+                Ok(bundle) => HttpResponse::ok(serde_json::json!({ "ok": true, "bundle": bundle })),
+                Err(e) => HttpResponse::err(400, &e.to_string()),
+            }
+        }
+        _ => HttpResponse::err(404, "not found"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -423,10 +626,27 @@ async fn main() -> anyhow::Result<()> {
             peer_directories,
             max_listings,
             auto_approve,
+            concierge_weixin_dir,
+            concierge_max_sessions,
+            ilink_api_base,
             tls_cert,
             tls_key,
         } => {
             let dir_id_for_sync = directory_id.clone();
+            let concierge = concierge_weixin_dir.map(|wx_dir| {
+                tracing::info!(
+                    weixin_dir = %wx_dir.display(),
+                    max_sessions = concierge_max_sessions,
+                    "Directory self-hosted WeChat iLink /join concierge onboarding enabled"
+                );
+                Arc::new(ConciergeJoinService::new(
+                    directory_id.clone(),
+                    directory_name.clone(),
+                    wx_dir,
+                    concierge_max_sessions,
+                    ilink_api_base,
+                ))
+            });
             let svc = Arc::new(DirectoryService::open(
                 &data_dir,
                 directory_id,
@@ -498,7 +718,130 @@ async fn main() -> anyhow::Result<()> {
             }
 
             http::serve(&listen, tls_cert.as_deref(), tls_key.as_deref(), move |req| {
-                handle_dir_req(svc.clone(), req)
+                handle_dir_req(svc.clone(), concierge.clone(), req)
+            })
+            .await
+        }
+        Cmd::ImportShop {
+            shop_dir,
+            title,
+            tagline,
+            category,
+            city,
+            address,
+            hours,
+            delivery_note,
+            phone,
+            platform,
+            from_file,
+            from_diting,
+            diting_url,
+            diting_session,
+            from_text,
+            from_menu_photo,
+            vision_model,
+            directory_id,
+            directory_join_url,
+            agent_uri,
+            app_manifest_url,
+            register_root,
+        } => {
+            let (detected_title, detected_plat, items) = if let Some(ref fpath) = from_file {
+                import_from_file(fpath, platform.as_deref())?
+            } else if from_diting.is_some() || diting_session.is_some() {
+                import_from_diting(
+                    &diting_url,
+                    from_diting.as_deref(),
+                    diting_session.as_deref(),
+                    platform.as_deref(),
+                )
+                .await?
+            } else if let Some(ref raw_txt) = from_text {
+                let p = SourcePlatform::detect(platform.as_deref(), raw_txt);
+                let items = import_from_text(raw_txt, p)?;
+                (None, p, items)
+            } else if let Some(ref img_path) = from_menu_photo {
+                let llm_base = std::env::var("BAIZE_LLM_BASE_URL")
+                    .or_else(|_| std::env::var("OPENAI_BASE_URL"))
+                    .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+                let llm_key = std::env::var("BAIZE_LLM_API_KEY")
+                    .or_else(|_| std::env::var("OPENAI_API_KEY"))
+                    .map_err(|_| anyhow::anyhow!("使用 --from-menu-photo 需设置 BAIZE_LLM_API_KEY"))?;
+                let (t, items) =
+                    import_from_menu_photo(img_path, &llm_base, &llm_key, &vision_model).await?;
+                (t, SourcePlatform::Generic, items)
+            } else {
+                anyhow::bail!(
+                    "请指定至少一种导入来源：--from-file <CSV/JSON> | --from-diting <店铺链接> | --diting-session <ID> | --from-text <菜单> | --from-menu-photo <图片>"
+                );
+            };
+
+            let final_title = title
+                .filter(|s| !s.trim().is_empty())
+                .or(detected_title)
+                .unwrap_or_else(|| "白泽直连商号".to_string());
+            let profile = StoreProfile {
+                title: final_title,
+                tagline,
+                category,
+                city,
+                address,
+                hours,
+                delivery_note,
+                phone,
+                source_platform: detected_plat,
+                source_url: from_diting.unwrap_or_default(),
+                directory_id,
+                directory_join_url,
+                agent_uri,
+                app_manifest_url,
+            };
+
+            let mut report = write_shop_bundle(&shop_dir, &profile, &items)?;
+            if let Some(ref rurl) = register_root {
+                let mid = register_shop_with_root(rurl, &profile, &shop_dir).await?;
+                report.registered_merchant_id = Some(mid);
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Cmd::Operator {
+            listen,
+            home_dir,
+            weixin_dir,
+            operator_id,
+            brand_name,
+            welcome_note,
+            admin_token,
+            max_sessions,
+            daily_turns_limit,
+            ilink_api_base,
+            tls_cert,
+            tls_key,
+        } => {
+            let wx_dir = weixin_dir.unwrap_or_else(|| home_dir.join("channels").join("weixin"));
+            let svc = Arc::new(OperatorService::open(
+                home_dir,
+                wx_dir,
+                OperatorConfig {
+                    operator_id,
+                    brand_name,
+                    welcome_note,
+                    max_sessions,
+                    daily_turns_limit,
+                },
+                admin_token,
+                ilink_api_base,
+            )?);
+            tracing::info!(
+                operator = %svc.config.operator_id,
+                brand = %svc.config.brand_name,
+                max_sessions = svc.config.max_sessions,
+                daily_turns_limit = svc.config.daily_turns_limit,
+                "Baize Seed Operator online (/join ready)"
+            );
+            http::serve(&listen, tls_cert.as_deref(), tls_key.as_deref(), move |req| {
+                handle_operator_req(svc.clone(), req)
             })
             .await
         }
