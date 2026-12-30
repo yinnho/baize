@@ -595,18 +595,6 @@ fn diting_ws_touch_replay(sid: &str, req: &TouchReplayReq) -> Result<usize, Stri
     Ok(sent)
 }
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 3);
-    for b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
-            out.push(*b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
 fn resolved_coords(st: &AppState) -> Option<(f64, f64)> {
     let (display_city, _) = active_city_and_address(st);
     if st.latitude.abs() > 0.01 && st.longitude.abs() > 0.01 {
@@ -616,9 +604,9 @@ fn resolved_coords(st: &AppState) -> Option<(f64, f64)> {
     }
 }
 
-fn create_eleme_session_url(st: &AppState, url: &str, wait_secs: u64) -> Result<String, String> {
+fn create_eleme_session(st: &AppState, wait_secs: u64) -> Result<String, String> {
     let mut payload = json!({
-        "url": url,
+        "url": "https://h5.ele.me/minisite/",
         "account": ELEME_ACCOUNT,
         "mobile": true,
         "user_agent": MOBILE_UA,
@@ -636,25 +624,6 @@ fn create_eleme_session_url(st: &AppState, url: &str, wait_secs: u64) -> Result<
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| "创建饿了么谛听会话失败".into())
-}
-
-fn create_eleme_session(st: &AppState, wait_secs: u64) -> Result<String, String> {
-    create_eleme_session_url(st, "https://h5.ele.me/minisite/", wait_secs)
-}
-
-fn eleme_search_url(st: &AppState, keyword: &str) -> String {
-    let kw = keyword.trim();
-    if kw.is_empty() {
-        return "https://h5.ele.me/minisite/".to_string();
-    }
-    let mut u = format!(
-        "https://h5.ele.me/minisearch?from=mobile.default&keyword={}",
-        url_encode(kw)
-    );
-    if let Some((lat, lon)) = resolved_coords(st) {
-        u.push_str(&format!("&latitude={lat:.6}&longitude={lon:.6}"));
-    }
-    u
 }
 
 /// Parse Eleme H5 address list page text into `(city, current_poi, Vec<SavedAddress>)`.
@@ -804,16 +773,94 @@ fn format_eleme_store_card(raw: &str) -> Option<Value> {
     }))
 }
 
-/// Poll Eleme DOM (both `minisite` and `minisearch` `tiga-view` trees) for real merchant cards
-/// or a visible cross-origin punish iframe. Returns `(stores, has_dom_punish_iframe)`.
-fn extract_eleme_stores_and_gate(sid: &str, max_polls: usize, poll_ms: u64) -> (Vec<Value>, bool) {
+fn is_hard_denied_punish_url(url: &str) -> bool {
+    (url.contains("_____tmd_____/punish") || url.contains("sufei-punish"))
+        && url.contains("x5step=2")
+}
+
+fn keyword_synonyms(kw: &str) -> Vec<&'static str> {
+    let k = kw.trim();
+    if k.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    for (trigger, syns) in [
+        ("汉堡", &["汉堡", "肯德基", "麦当劳", "塔斯汀", "华莱士", "汉堡王", "炸鸡", "宅急送", "麦乐送"][..]),
+        ("快餐", &["快餐", "肯德基", "麦当劳", "盖浇饭", "饭盒", "便当", "煲仔", "米饭", "鸡排"][..]),
+        ("简餐", &["简餐", "盖浇饭", "饭盒", "盖饭", "粉丝汤", "鸭血", "面馆", "米线", "麻辣烫", "饺子", "家常菜", "粥", "炒菜"][..]),
+        ("粉面", &["粉丝", "鸭血", "面", "粉", "米线", "螺蛳粉", "馄饨", "饺子"][..]),
+        ("咖啡", &["咖啡", "瑞幸", "库迪", "星巴克", "Manner", "manner", "幸运咖", "拿铁", "美式"][..]),
+        ("奶茶", &["奶茶", "茶", "蜜雪", "霸王茶姬", "喜茶", "奈雪", "一点点", "古茗", "茶百道", "沪上阿姨", "书亦", "益禾堂", "茶颜"][..]),
+        ("超市", &["超市", "便利店", "盒马", "永辉", "沃尔玛", "大润发", "山姆", "百佳", "百货"][..]),
+        ("生鲜", &["生鲜", "鲜生", "盒马", "超市", "水果", "买菜", "蔬", "便利店"][..]),
+        ("水果", &["水果", "鲜果", "果切", "百果园", "鲜丰", "板栗", "炒货", "零食"][..]),
+        ("零食", &["零食", "炒货", "板栗", "薛记", "便利店", "坚果", "甜品", "烘焙", "蛋糕"][..]),
+    ] {
+        if k.contains(trigger) || trigger.contains(k) {
+            out.extend_from_slice(syns);
+        }
+    }
+    out
+}
+
+fn store_matches_keyword(card: &Value, kw: &str) -> bool {
+    let k = kw.trim();
+    if k.is_empty() {
+        return true;
+    }
+    let name = card.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let summary = card.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+    let tags = card
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let hay = format!("{name} {summary} {tags}");
+    let hay_low = hay.to_ascii_lowercase();
+    for token in k.split(|c: char| c.is_whitespace() || c == '/' || c == '、' || c == ',') {
+        let t = token.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if hay.contains(t) || hay_low.contains(&t.to_ascii_lowercase()) {
+            return true;
+        }
+        for syn in keyword_synonyms(t) {
+            if hay.contains(syn) || hay_low.contains(&syn.to_ascii_lowercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Poll Eleme `minisite` DOM and scroll `.mor-comp-page-content` to harvest up to 35 nearby stores,
+/// while detecting punish slider or `x5step=2` hard-deny overlays immediately.
+/// Returns `(stores, has_punish, is_hard_denied)`.
+fn extract_eleme_stores_and_gate(
+    sid: &str,
+    max_polls: usize,
+    poll_ms: u64,
+    scroll_pages: usize,
+) -> (Vec<Value>, bool, bool) {
     let script = format!(
         r#"(async () => {{
-  const check = () => {{
-    const ifrPunish = Array.from(document.querySelectorAll('iframe')).some(f => (f.src || '').includes('punish') || (f.src || '').includes('_____tmd_____'));
+  const readGate = () => {{
+    const ifrs = Array.from(document.querySelectorAll('iframe')).map(f => f.src || '');
+    const punishIfr = ifrs.find(s => s.includes('punish') || s.includes('_____tmd_____')) || '';
     const baxia = !!document.querySelector('.baxia-dialog, #baxia-dialog-content');
+    const bodyTxt = (document.body && document.body.innerText) || '';
+    const denied = punishIfr.includes('x5step=2') || bodyTxt.includes('亲，访问被拒绝');
+    return {{ punish: !!punishIfr || baxia || denied, denied }};
+  }};
+  const grabCards = () => {{
     const raw = [];
-    for (const el of document.querySelectorAll('div, section, li, a, article, tiga-view')) {{
+    for (const el of document.querySelectorAll('.card-takeaway-big, div, section, li, a, article, tiga-view')) {{
       const t = (el.innerText || '').trim();
       if (t.length < 18 || t.length > 900) continue;
       if (t.includes('美食果蔬医药') || t.includes('为你推荐附近的商家') || t.includes('正在获取定位')) continue;
@@ -824,30 +871,52 @@ fn extract_eleme_stores_and_gate(sid: &str, max_polls: usize, poll_ms: u64) -> (
       }});
       if (!childHas) raw.push(t);
     }}
-    return {{ punish: ifrPunish || baxia, raw: raw.slice(0, 20) }};
+    return raw;
   }};
-  let res = check();
+  let g = readGate();
+  let raw = grabCards();
   for (let i = 0; i < {max_polls}; i++) {{
-    if (res.punish || res.raw.length > 0) break;
+    if (g.punish || raw.length > 0) break;
     await new Promise(r => setTimeout(r, {poll_ms}));
-    res = check();
+    g = readGate();
+    raw = grabCards();
   }}
-  return JSON.stringify(res);
+  if (!g.punish && raw.length > 0 && {scroll_pages} > 0) {{
+    let prevCnt = raw.length;
+    for (let s = 0; s < {scroll_pages}; s++) {{
+      const scrollers = Array.from(document.querySelectorAll('.mor-comp-page-content, *')).filter(
+        e => e.scrollHeight > e.clientHeight + 100
+      );
+      if (scrollers.length === 0) break;
+      for (const sc of scrollers) {{
+        sc.scrollTop = sc.scrollHeight;
+        sc.dispatchEvent(new Event('scroll', {{ bubbles: true }}));
+      }}
+      await new Promise(r => setTimeout(r, 1100));
+      g = readGate();
+      raw = grabCards();
+      if (g.punish || raw.length <= prevCnt || raw.length >= 35) break;
+      prevCnt = raw.length;
+    }}
+  }}
+  return JSON.stringify({{ punish: g.punish, denied: g.denied, raw: raw.slice(0, 40) }});
 }})()"#
     );
     let ev = diting_post_json(
         &format!("/session/{sid}/eval"),
-        &json!({ "script": script, "timeout_ms": 14000 }),
-        20,
+        &json!({ "script": script, "timeout_ms": 18000 }),
+        24,
     );
     let mut stores: Vec<Value> = Vec::new();
     let mut seen_names: Vec<String> = Vec::new();
     let mut dom_punish = false;
+    let mut dom_denied = false;
 
     if let Ok(v) = &ev {
         let raw_s = v.get("result").and_then(|x| x.as_str()).unwrap_or("{}");
         if let Ok(p) = serde_json::from_str::<Value>(raw_s) {
             dom_punish = p.get("punish").and_then(|b| b.as_bool()).unwrap_or(false);
+            dom_denied = p.get("denied").and_then(|b| b.as_bool()).unwrap_or(false);
             if let Some(arr) = p.get("raw").and_then(|x| x.as_array()) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
@@ -867,7 +936,31 @@ fn extract_eleme_stores_and_gate(sid: &str, max_polls: usize, poll_ms: u64) -> (
             }
         }
     }
-    (stores, dom_punish)
+    (stores, dom_punish, dom_denied)
+}
+
+fn filter_and_rank_stores(stores: Vec<Value>, keyword: &str) -> (Vec<Value>, usize, usize) {
+    let total = stores.len();
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return (stores, total, total);
+    }
+    let mut matched: Vec<Value> = Vec::new();
+    let mut others: Vec<Value> = Vec::new();
+    for mut card in stores {
+        let is_hit = store_matches_keyword(&card, kw);
+        if let Some(obj) = card.as_object_mut() {
+            obj.insert("matched".into(), json!(is_hit));
+        }
+        if is_hit {
+            matched.push(card);
+        } else {
+            others.push(card);
+        }
+    }
+    let hit_cnt = matched.len();
+    matched.extend(others);
+    (matched, hit_cnt, total)
 }
 
 fn capture_session_screenshot(sid: &str) -> Result<(u32, u32, String), String> {
@@ -1181,6 +1274,16 @@ fn cmd_select_address(idx_str: &str) -> Result<Value, String> {
     }))
 }
 
+fn net_has_hard_deny(net: &Value) -> bool {
+    let Some(reqs) = net.get("requests").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    reqs.iter().any(|r| {
+        let u = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        is_hard_denied_punish_url(u)
+    })
+}
+
 fn cmd_stores(keyword: &str) -> Result<Value, String> {
     let sp = state_path();
     let mut st = load_state(&sp);
@@ -1190,22 +1293,30 @@ fn cmd_stores(keyword: &str) -> Result<Value, String> {
         save_state(&sp, &st);
     }
 
-    let target_url = eleme_search_url(&st, keyword);
-    let sid = create_eleme_session_url(&st, &target_url, 5)?;
-    let (stores, dom_punish) = extract_eleme_stores_and_gate(&sid, 5, 800);
+    // Always pull from unlocked `h5.ele.me/minisite/` with multi-page inner scroll (25-35 nearby stores)
+    // instead of `h5.ele.me/minisearch` whose MTOP recommend API currently hard-denies with `x5step=2`.
+    let sid = create_eleme_session(&st, 5)?;
+    let (raw_stores, dom_punish, dom_denied) = extract_eleme_stores_and_gate(&sid, 5, 700, 4);
     let net = diting_get_json(&format!("/session/{sid}/network"), 10).unwrap_or(Value::Null);
+    let denied = dom_denied || net_has_hard_deny(&net);
     let challenge = dom_punish || has_punish_challenge(&net) || session_needs_human(&sid);
 
-    if challenge && stores.is_empty() {
+    if challenge && raw_stores.is_empty() {
         thread::sleep(Duration::from_millis(600));
         let (w, h, img_url) = capture_session_screenshot(&sid)?;
         let live_url = format!("http://{}/live?session={sid}", diting_addr());
         st.last_live_url = live_url.clone();
         st.active_challenge_sid = sid.clone();
         save_state(&sp, &st);
+        let hint = if denied {
+            "阿里风控返回「亲，访问被拒绝」(x5step=2，无滑块)，请关闭后稍等几秒再试"
+        } else {
+            "请直接在画面上按住白色滑块，向右拖到最右端松手完成验证"
+        };
         return Ok(json!({
             "ok": true,
             "challenge": true,
+            "denied": denied,
             "session_id": sid,
             "width": w,
             "height": h,
@@ -1213,42 +1324,58 @@ fn cmd_stores(keyword: &str) -> Result<Value, String> {
             "live_url": live_url,
             "keyword": keyword.trim(),
             "stores": [],
-            "hint": "请直接在画面上按住白色滑块，向右拖到最右端松手完成验证"
+            "hint": hint
         }));
     }
 
     diting_delete(&format!("/session/{sid}"));
+    let (stores, matched_count, total_count) = filter_and_rank_stores(raw_stores, keyword);
+    let kw = keyword.trim();
+    let filter_note = if kw.is_empty() {
+        format!("已为你拉取附近 {total_count} 家营业商家")
+    } else if matched_count > 0 {
+        format!("在附近 {total_count} 家商家中找到 {matched_count} 家匹配「{kw}」（已置顶）")
+    } else {
+        format!("附近推荐流 {total_count} 家商家中暂未刷到「{kw}」，已为你展示全部附近商家")
+    };
     Ok(json!({
         "ok": true,
         "challenge": false,
-        "keyword": keyword.trim(),
+        "denied": false,
+        "keyword": kw,
+        "matched_count": matched_count,
+        "total_count": total_count,
+        "filter_note": filter_note,
         "stores": stores,
     }))
 }
 
-fn cmd_challenge_frame(sid: &str, _keyword: &str) -> Result<Value, String> {
+fn cmd_challenge_frame(sid: &str, keyword: &str) -> Result<Value, String> {
     if !is_valid_session_id(sid) {
         return Err("无效的验证会话 ID".into());
     }
     let sp = state_path();
     let mut st = load_state(&sp);
 
-    let (mut stores, dom_punish) = extract_eleme_stores_and_gate(sid, 2, 600);
+    let (mut raw_stores, dom_punish, dom_denied) = extract_eleme_stores_and_gate(sid, 2, 600, 3);
     let needs = dom_punish || session_needs_human(sid);
-    if !needs || !stores.is_empty() {
-        if stores.is_empty() {
-            let (more, _) = extract_eleme_stores_and_gate(sid, 4, 800);
-            stores = more;
+    if !needs || !raw_stores.is_empty() {
+        if raw_stores.is_empty() {
+            let (more, _, _) = extract_eleme_stores_and_gate(sid, 4, 700, 3);
+            raw_stores = more;
         }
         diting_delete(&format!("/session/{sid}"));
         if st.active_challenge_sid == sid {
             st.active_challenge_sid.clear();
             save_state(&sp, &st);
         }
+        let (stores, matched_count, total_count) = filter_and_rank_stores(raw_stores, keyword);
         return Ok(json!({
             "ok": true,
             "challenge": false,
             "solved": true,
+            "matched_count": matched_count,
+            "total_count": total_count,
             "stores": stores,
             "hint": "安全验证已通过！"
         }));
@@ -1258,16 +1385,21 @@ fn cmd_challenge_frame(sid: &str, _keyword: &str) -> Result<Value, String> {
     Ok(json!({
         "ok": true,
         "challenge": true,
+        "denied": dom_denied,
         "solved": false,
         "session_id": sid,
         "width": w,
         "height": h,
         "image_data_url": img_url,
-        "hint": "已刷新验证画面，请按住白色滑块向右拖到最右端"
+        "hint": if dom_denied {
+            "当前触发阿里「访问被拒绝」(x5step=2)，请关闭弹窗后重试"
+        } else {
+            "已刷新验证画面，请按住白色滑块向右拖到最右端"
+        }
     }))
 }
 
-fn cmd_challenge_touch(sid: &str, _keyword: &str) -> Result<Value, String> {
+fn cmd_challenge_touch(sid: &str, keyword: &str) -> Result<Value, String> {
     if !is_valid_session_id(sid) {
         return Err("无效的验证会话 ID".into());
     }
@@ -1283,24 +1415,27 @@ fn cmd_challenge_touch(sid: &str, _keyword: &str) -> Result<Value, String> {
 
     let sp = state_path();
     let mut st = load_state(&sp);
-    let (mut stores, dom_punish) = extract_eleme_stores_and_gate(sid, 2, 700);
+    let (mut raw_stores, dom_punish, dom_denied) = extract_eleme_stores_and_gate(sid, 2, 700, 3);
     let needs = dom_punish || session_needs_human(sid);
 
-    if !needs || !stores.is_empty() {
-        if stores.is_empty() {
-            let (more, _) = extract_eleme_stores_and_gate(sid, 5, 800);
-            stores = more;
+    if !needs || !raw_stores.is_empty() {
+        if raw_stores.is_empty() {
+            let (more, _, _) = extract_eleme_stores_and_gate(sid, 4, 700, 3);
+            raw_stores = more;
         }
         diting_delete(&format!("/session/{sid}"));
         if st.active_challenge_sid == sid {
             st.active_challenge_sid.clear();
             save_state(&sp, &st);
         }
+        let (stores, matched_count, total_count) = filter_and_rank_stores(raw_stores, keyword);
         return Ok(json!({
             "ok": true,
             "challenge": false,
             "solved": true,
             "sent_events": sent_events,
+            "matched_count": matched_count,
+            "total_count": total_count,
             "stores": stores,
             "hint": "安全滑块验证通过！"
         }));
@@ -1310,13 +1445,18 @@ fn cmd_challenge_touch(sid: &str, _keyword: &str) -> Result<Value, String> {
     Ok(json!({
         "ok": true,
         "challenge": true,
+        "denied": dom_denied,
         "solved": false,
         "sent_events": sent_events,
         "session_id": sid,
         "width": w,
         "height": h,
         "image_data_url": img_url,
-        "hint": "验证未通过或滑块已重置，请按住滑块匀速拖到最右端再松手"
+        "hint": if dom_denied {
+            "风控页返回「访问被拒绝」(x5step=2)，请关闭弹窗后重试"
+        } else {
+            "验证未通过或滑块已重置，请按住滑块匀速拖到最右端再松手"
+        }
     }))
 }
 
@@ -1478,7 +1618,21 @@ mod tests {
         assert_eq!(card["rating"], "4.9分");
         assert_eq!(card["sales"], "月售8000+");
         assert!(card["delivery"].as_str().unwrap().contains("起送¥19"));
-        assert_eq!(url_encode("奶茶"), "%E5%A5%B6%E8%8C%B6");
         assert!(format_eleme_store_card("为你推荐附近的商家\nfoo").is_none());
+    }
+
+    #[test]
+    fn keyword_synonym_filter_and_hard_deny_detector() {
+        let kfc = json!({"name": "肯德基宅急送(示例店)", "summary": "肯德基 · 4.8分", "tags": ["炸鸡"]});
+        let hema = json!({"name": "盒马鲜生(示例站)", "summary": "盒马 · 4.9分", "tags": ["24小时营业"]});
+        let (ranked, hits, total) = filter_and_rank_stores(vec![hema, kfc], "汉堡");
+        assert_eq!(total, 2);
+        assert_eq!(hits, 1);
+        assert_eq!(ranked[0]["name"], "肯德基宅急送(示例店)");
+        assert_eq!(ranked[0]["matched"], true);
+        assert_eq!(ranked[1]["matched"], false);
+
+        assert!(is_hard_denied_punish_url("https://waimai-guide.ele.me/_____tmd_____/punish?x5secdata=a&x5step=2"));
+        assert!(!is_hard_denied_punish_url("https://waimai-guide.ele.me/_____tmd_____/punish?x5secdata=a&x5step=1"));
     }
 }

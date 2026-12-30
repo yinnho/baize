@@ -2,7 +2,7 @@
   "schema": "baize.app.v1",
   "id": "waimai",
   "name": "外卖助手",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "kind": "hybrid",
   "icon": "waimai",
   "author": "baize",

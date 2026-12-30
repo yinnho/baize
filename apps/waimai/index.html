@@ -267,6 +267,7 @@
     chW: 390,
     chH: 844,
     chImage: "",
+    chDenied: false,
     chBusy: false,
     hint: "",
     busy: false,
@@ -327,8 +328,20 @@
     }
     document.getElementById("ch-hint").textContent = st.hint || "请按住下方画面中的白色滑块，向右拖到最右端松手";
     var badge = document.getElementById("ch-badge");
-    badge.textContent = st.chBusy ? "校验中..." : "可直接手滑";
-    badge.className = st.chBusy ? "ch-badge busy" : "ch-badge";
+    if (st.chBusy) {
+      badge.textContent = "校验中...";
+      badge.className = "ch-badge busy";
+    } else if (st.chDenied) {
+      badge.textContent = "访问被拒绝";
+      badge.className = "ch-badge";
+      badge.style.background = "#fee2e2";
+      badge.style.color = "#b91c1c";
+    } else {
+      badge.textContent = "可直接手滑";
+      badge.className = "ch-badge";
+      badge.style.background = "";
+      badge.style.color = "";
+    }
     document.getElementById("ch-busy").className = st.chBusy ? "ch-busy show" : "ch-busy";
   }
 
@@ -360,17 +373,19 @@
            '<button class="btn" id="btn-go">' + (st.busy ? '查询中' : '搜附近') + '</button></div>';
       h += '<div class="pills">' +
            '<span class="pill" data-kw="__all__">全部附近</span>' +
-           '<span class="pill" data-kw="咖啡">瑞幸 / 咖啡</span>' +
-           '<span class="pill" data-kw="奶茶">霸王茶姬 / 奶茶</span>' +
+           '<span class="pill" data-kw="汉堡">汉堡 / 快餐</span>' +
            '<span class="pill" data-kw="简餐">盖浇饭 / 简餐</span>' +
-           '<span class="pill" data-kw="汉堡">肯德基 / 汉堡</span>' +
+           '<span class="pill" data-kw="粉面">鸭血粉丝 / 粉面</span>' +
+           '<span class="pill" data-kw="超市">盒马 / 超市</span>' +
+           '<span class="pill" data-kw="水果">水果 / 零食</span>' +
+           '<span class="pill" data-kw="咖啡">咖啡 / 奶茶</span>' +
            '</div>';
 
       if (st.challenge && st.chSid) {
         h += '<div class="card warn">' +
-          '<div class="c-title">饿了么触发安全滑块验证</div>' +
+          '<div class="c-title">' + (st.chDenied ? '饿了么返回「访问被拒绝」' : '饿了么触发安全滑块验证') + '</div>' +
           '<div class="c-desc">' + esc(st.hint || "点击下方按钮直接在屏幕上手动滑动解锁") + '</div>' +
-          '<div class="btn-row"><button class="btn" id="btn-open-slider">打开手滑验证界面</button></div>' +
+          '<div class="btn-row"><button class="btn" id="btn-open-slider">查看验证画面</button></div>' +
           '</div>';
       } else if (st.stores.length > 0) {
         for (var j = 0; j < st.stores.length; j++) {
@@ -382,8 +397,9 @@
                 tagsHtml += '<span class="tag custom">' + esc(item.tags[ti]) + '</span>';
               }
             }
-            h += '<div class="card">' +
-              '<div class="c-title">' + esc(item.name || item.summary || "") + '</div>' +
+            var hitBadge = item.matched === true ? '<span class="tag jd" style="background:#dcfce7;color:#15803d">匹配</span>' : '';
+            h += '<div class="card' + (item.matched === true ? ' active' : '') + '">' +
+              '<div class="c-title">' + hitBadge + esc(item.name || item.summary || "") + '</div>' +
               '<div class="c-desc" style="margin-top:8px">' +
                 (item.rating ? '<span class="tag jd" style="background:#fff7ed;color:#ea580c">' + esc(item.rating) + '</span>' : '') +
                 (item.sales ? '<span class="tag cur">' + esc(item.sales) + '</span>' : '') +
@@ -396,7 +412,7 @@
           }
         }
       } else {
-        h += '<div class="empty">点上方「搜附近」或「全部附近」拉取周边商家<br/>若触发安全滑块，会直接弹出屏幕滑块供你手动滑过</div>';
+        h += '<div class="empty">点上方「搜附近」或「全部附近」拉取周边 25+ 家营业商家<br/>若触发安全滑块，会直接弹出屏幕滑块供你手动滑过</div>';
       }
       box.innerHTML = h;
       syncChallengeModal();
@@ -501,17 +517,20 @@
   function searchStores(kw) {
     if (st.busy) return;
     st.kw = kw || "";
-    st.busy = true; st.challenge = false; st.chSid = ""; st.chImage = ""; st.msg = "";
+    st.busy = true; st.challenge = false; st.chDenied = false; st.chSid = ""; st.chImage = ""; st.msg = "正在拉取附近营业商家（自动翻页）..."; st.msgErr = false;
     render();
     exec(["stores", st.kw]).then(function (d) {
       st.busy = false;
       st.stores = d.stores || [];
       st.challenge = !!d.challenge;
+      st.chDenied = !!d.denied;
       st.chSid = d.session_id || "";
       st.chW = Number(d.width || 390);
       st.chH = Number(d.height || 844);
       st.chImage = d.image_data_url || "";
       st.hint = d.hint || "";
+      st.msg = d.filter_note || "";
+      st.msgErr = false;
       render();
     }).catch(function (e) {
       st.busy = false;
@@ -540,6 +559,7 @@
       }
       st.chW = Number(d.width || st.chW);
       st.chH = Number(d.height || st.chH);
+      st.chDenied = !!d.denied;
       st.chImage = d.image_data_url || st.chImage;
       st.hint = d.hint || st.hint;
       syncChallengeModal();
@@ -663,6 +683,7 @@
       }
       st.chW = Number(res.width || st.chW);
       st.chH = Number(res.height || st.chH);
+      st.chDenied = !!res.denied;
       st.chImage = res.image_data_url || st.chImage;
       st.hint = res.hint || "验证未通过，请按住滑块一直拖到最右端再松手";
       syncChallengeModal();
