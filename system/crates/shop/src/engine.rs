@@ -2299,9 +2299,9 @@ mod tests {
                         // Step 2b: first run succeeds (WeChat Pay selected); second run simulates negative card-still-selected abort
                         settle_call_idx += 1;
                         if settle_call_idx == 1 {
-                            json!({ "result": "{\"submitted\":true,\"mode\":\"modern\",\"pay\":\"¥39.90\",\"addr\":\"江苏南京市建邺区河西金茂府\",\"payment\":\"微信支付\"}" })
+                            json!({ "result": "{\"submitted\":true,\"mode\":\"modern\",\"pay\":\"¥39.90\",\"addr\":\"江苏南京市建邺区示范花园1栋101\",\"payment\":\"微信支付\"}" })
                         } else {
-                            json!({ "result": "{\"error\":\"未能将京东付款方式切换为微信支付（当前：中国民生银行信用卡(0560)）；为防误用绑定银行卡快捷支付，已中止提交\"}" })
+                            json!({ "result": "{\"error\":\"未能将京东付款方式切换为微信支付（当前：示例银行信用卡(0000)）；为防误用绑定银行卡快捷支付，已中止提交\"}" })
                         }
                     } else if body_s.contains("__baizeCashierWxClicked") {
                         // Step 3: WeChat Pay QR poll returns weixin:// code_url + order_id
