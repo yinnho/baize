@@ -16,6 +16,7 @@
 
 mod apps_host;
 mod camera_host;
+mod cellular_sms;
 mod chrome;
 mod cjk;
 mod diting_host;
@@ -367,6 +368,13 @@ fn main() {
             }
         }
     }
+    if args.len() > 1 && args[1] == "--sms-list" {
+        println!(
+            "{}",
+            cellular_sms::sms_list_json(std::path::Path::new(cellular_sms::SMS_INBOX_PATH), 30)
+        );
+        return;
+    }
     if args.len() > 1 && args[1] == "--wifi-status" {
         println!(
             "{}",
@@ -410,6 +418,7 @@ fn main() {
     }
 
     settings_cellular::spawn_boot_autoconnect();
+    cellular_sms::spawn_ims_sms_daemon();
 
     let font = font::font_init();
     release_panel_off_holder();

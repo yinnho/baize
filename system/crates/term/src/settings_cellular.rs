@@ -1962,7 +1962,20 @@ pub fn cellular_status(conf_path: &Path) -> CellularStatus {
 }
 
 pub fn cellular_status_json(conf_path: &Path) -> Value {
-    serde_json::to_value(cellular_status(conf_path)).unwrap_or_else(|_| json!({}))
+    let mut v = serde_json::to_value(cellular_status(conf_path)).unwrap_or_else(|_| json!({}));
+    let ims = crate::cellular_sms::read_ims_sms_status();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("ims_registered".into(), json!(ims.ims_registered));
+        obj.insert("ims_sms".into(), json!(ims.ims_sms));
+        obj.insert("ims_volte".into(), json!(ims.ims_volte));
+        obj.insert("ims_ip".into(), json!(ims.ims_ip));
+        obj.insert("sms_count".into(), json!(ims.sms_count));
+        obj.insert("latest_otp".into(), json!(ims.latest_otp));
+        if !ims.note.is_empty() {
+            obj.insert("ims_note".into(), json!(ims.note));
+        }
+    }
+    v
 }
 
 pub fn settings_cellular_toggle(conf_path: &Path, enable: bool) -> Result<Value, String> {

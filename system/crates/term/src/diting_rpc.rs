@@ -1929,6 +1929,27 @@ impl DitingHost {
                     ))
                 });
             }
+            "settings_cellular_sms_list" => {
+                let limit = call
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(1, 100))
+                    .unwrap_or(30);
+                self.spawn_async_reply(&call, move || {
+                    Ok(crate::cellular_sms::sms_list_json(
+                        Path::new(crate::cellular_sms::SMS_INBOX_PATH),
+                        limit,
+                    ))
+                });
+            }
+            "settings_cellular_sms_clear" => {
+                self.spawn_async_reply(&call, || {
+                    crate::cellular_sms::settings_cellular_sms_clear(Path::new(
+                        crate::cellular_sms::SMS_INBOX_PATH,
+                    ))
+                });
+            }
             "settings_save_proxy" => {
                 let url = pstr("url", "");
                 let no_proxy = pstr("no_proxy", "");
