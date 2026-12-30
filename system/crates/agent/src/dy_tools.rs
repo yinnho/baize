@@ -80,7 +80,7 @@ pub fn dy_tool_definitions(ws: &Workspace) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "limit": { "type": "integer", "description": "返回条数（1-50，默认 25）" },
-                    "filter": { "type": "string", "description": "可选过滤关键词，例如 AI / 广州 / 科技" }
+                    "filter": { "type": "string", "description": "可选过滤关键词，例如 AI / 开源 / 科技" }
                 }
             }),
         ),

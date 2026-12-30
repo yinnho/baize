@@ -129,7 +129,19 @@ impl WxRoute {
 
 fn resolve_wx_route(proxy: &str) -> Result<WxRoute> {
     let p = proxy.trim();
-    if p.eq_ignore_ascii_case("relay") || p.eq_ignore_ascii_case("86quan") {
+    if p.eq_ignore_ascii_case("system") {
+        let sys_proxy = crate::http::read_system_proxy_url();
+        if sys_proxy.is_empty() {
+            bail!("尚未在「设置 → 网络代理」中配置系统代理，请先配置或切回手机直连 / 自定义代理");
+        }
+        return Ok(WxRoute {
+            host: WX_HOST.to_string(),
+            path_prefix: "",
+            headers: Vec::new(),
+            transport_proxy: sys_proxy,
+        });
+    }
+    if p.eq_ignore_ascii_case("relay") {
         let cfg = load_relay_config(None)?;
         return Ok(WxRoute {
             host: cfg.domain,
@@ -814,7 +826,7 @@ pub fn freepublish_batchget(
     Ok((total, out))
 }
 
-/// Probe the fixed egress IP of the paired `aginx-relay` server (`86quan` -> `relay.aginx.net`).
+/// Probe the fixed egress IP of the paired `aginx-relay` server (`relay.aginx.net`).
 pub fn detect_relay_egress_ip() -> Result<(String, String)> {
     let cfg = load_relay_config(None)?;
     let hdrs = [

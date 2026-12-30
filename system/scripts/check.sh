@@ -181,6 +181,31 @@ grep -q 'baize-hwcheck' "${PD}" \
 grep -q 'platform bundle must not pre-contain /etc/aginx/device.toml' "${PD}" \
   || { echo "DECOUPLED-PACK: pack-device.sh must reject D14-violating platform bundles" >&2; exit 1; }
 
+# ---- 3e. PRIVACY-SEED gate (no personal projects in open-source OS/seed) ----
+echo "==> PRIVACY-SEED gate (zero personal project names in seed/home/crates)"
+BAD_PRIV="$(grep -rnE 'taishigong|duanju|shenhua|bencao|qujiu|86quan|太史公|刀环|白泽神话库|本草研究|短剧产线' \
+  "${ROOT}/../seed" "${ROOT}/home" "${ROOT}/crates" 2>/dev/null || true)"
+if [ -n "${BAD_PRIV}" ]; then
+  echo "PRIVACY-SEED: personal project references must NOT live in open-source seed/home/crates:" >&2
+  echo "${BAD_PRIV}" >&2
+  exit 1
+fi
+
+# ---- 3f. APP-SPEC gate (baize.app.v1 standard + bin/baize-app + app_exec) ---
+echo "==> APP-SPEC gate (baize.app.v1 + bin/baize-app + hybrid app_exec)"
+test -f "${ROOT}/../APP-SPEC.md" \
+  || { echo "APP-SPEC: missing APP-SPEC.md at repo root" >&2; exit 1; }
+test -x "${ROOT}/../bin/baize-app" \
+  || { echo "APP-SPEC: bin/baize-app must exist and be executable" >&2; exit 1; }
+sh -n "${ROOT}/../bin/baize-app" \
+  || { echo "APP-SPEC: syntax error in bin/baize-app" >&2; exit 1; }
+sh -n "${ROOT}/../bin/baize" \
+  || { echo "APP-SPEC: syntax error in bin/baize" >&2; exit 1; }
+grep -q 'pub fn app_exec_jailed' "${ROOT}/crates/term/src/apps_host.rs" \
+  || { echo "APP-SPEC: missing app_exec_jailed contract in apps_host.rs" >&2; exit 1; }
+grep -q '"app_exec"' "${ROOT}/crates/term/src/diting_rpc.rs" \
+  || { echo "APP-SPEC: missing app_exec RPC wiring in diting_rpc.rs" >&2; exit 1; }
+
 # ---- 4. registry lint (CLI file-is-registry + aginx: metadata) -------------
 # Faces live in rootfs/usr/bin (scripts + .aginxmd sidecars). Host gate
 # plants non-shebang stubs beside sidecars so read_strict uses metadata

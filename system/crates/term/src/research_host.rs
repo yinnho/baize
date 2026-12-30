@@ -1,11 +1,10 @@
-//! Jailed OS-level host RPC handlers for the 4 Research Project mini-apps:
-//! - `duanju`     → `/home/research/duanju`     (短剧研究)
-//! - `taishigong` → `/home/research/taishigong` (太史公)
-//! - `shenhua`    → `/home/research/baize`      (白泽神话)
-//! - `bencao`     → `/home/research/qujiu`      (本草研究)
+//! Jailed OS-level host RPC handlers for user-created Research Project mini-apps
+//! under `/home/research/<dir>/`.
 //!
-//! Each project is an independent mini-app with strict session ACLs (`app-<id>`),
-//! live SQLite progress inspection (`?mode=ro`), archive search & full-text reader,
+//! Zero personal project names are hardcoded in the OS: projects are discovered
+//! dynamically from `/home/research/<dir>` (with optional `"research_dir"` mapping
+//! in `/home/ui/apps/<app_id>/app.json`). Each project enforces strict session ACLs
+//! (`app-<id>`), live SQLite progress inspection (`?mode=ro`), archive search & reader,
 //! custom question queueing, instant Pause/Resume (`program.md` <-> `program.md.off`
 //! + targeted SIGTERM of active round), and on-demand single-round execution.
 
@@ -15,56 +14,76 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use baize_common::is_valid_app_id;
 use serde_json::{json, Value};
 
-/// Authoritative metadata for a built-in research project mini-app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Dynamically resolved metadata for a user research project under `/home/research/<dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResearchProjectSpec {
-    pub app_id: &'static str,
-    pub dir_name: &'static str,
-    pub title: &'static str,
-    pub subtitle: &'static str,
-    pub accent: &'static str,
+    pub app_id: String,
+    pub dir_name: String,
+    pub title: String,
+    pub subtitle: String,
+    pub accent: String,
 }
 
-pub const RESEARCH_PROJECTS: &[ResearchProjectSpec] = &[
-    ResearchProjectSpec {
-        app_id: "duanju",
-        dir_name: "duanju",
-        title: "短剧研究",
-        subtitle: "竖屏短剧题材·人设·套路·分镜军火库",
-        accent: "#db2777",
-    },
-    ResearchProjectSpec {
-        app_id: "taishigong",
-        dir_name: "taishigong",
-        title: "太史公",
-        subtitle: "《史记》《汉书》史料考据与剧本弹药库",
-        accent: "#b91c1c",
-    },
-    ResearchProjectSpec {
-        app_id: "shenhua",
-        dir_name: "baize",
-        title: "白泽神话",
-        subtitle: "《白泽图》神兽实体·源流·故事圣经库",
-        accent: "#4f46e5",
-    },
-    ResearchProjectSpec {
-        app_id: "bencao",
-        dir_name: "qujiu",
-        title: "本草研究",
-        subtitle: "植物·活性成分·提取工艺·方剂药理网络",
-        accent: "#059669",
-    },
-];
+/// Resolve a user research project dynamically from `<home_dir>/ui/apps/<id>/app.json`
+/// (optional `research_dir`) and `<home_dir>/research/<dir_name>/`.
+/// Strictly validates IDs to prevent path traversal.
+pub fn resolve_project(home_dir: &Path, raw: &str) -> Option<ResearchProjectSpec> {
+    let key = raw.trim();
+    if !is_valid_app_id(key) {
+        return None;
+    }
 
-/// Resolve either an app ID (`duanju`/`taishigong`/`shenhua`/`bencao`) or the underlying
-/// `/home/research/<dir>` name (`baize`/`qujiu`) to its authoritative project spec.
-pub fn resolve_project(raw: &str) -> Option<&'static ResearchProjectSpec> {
-    let key = raw.trim().to_ascii_lowercase();
-    RESEARCH_PROJECTS
-        .iter()
-        .find(|p| p.app_id == key || p.dir_name == key)
+    let app_meta_path = home_dir.join("ui/apps").join(key).join("app.json");
+    let meta: Value = fs::read_to_string(&app_meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+
+    let dir_name = meta
+        .get("research_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| is_valid_app_id(s))
+        .unwrap_or(key)
+        .to_string();
+
+    let research_dir = home_dir.join("research").join(&dir_name);
+    if !research_dir.is_dir() {
+        return None;
+    }
+
+    let title = meta
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(key)
+        .to_string();
+    let subtitle = meta
+        .get("subtitle")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("自主研究资料库")
+        .to_string();
+    let accent = meta
+        .get("accent")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("#2563eb")
+        .to_string();
+
+    Some(ResearchProjectSpec {
+        app_id: key.to_string(),
+        dir_name,
+        title,
+        subtitle,
+        accent,
+    })
 }
 
 /// Check whether `session` is permitted to access `spec` (`write=false` also permits `"home"`).
@@ -204,42 +223,22 @@ fn stop_active_round(_dir_name: &str) -> usize {
     0
 }
 
-fn count_table(db_path: &Path, table: &str) -> u64 {
-    let sql = format!("SELECT count(*) AS c FROM {table};");
-    sqlite_query_json(db_path, &sql)
-        .ok()
-        .and_then(|rows| rows.first()?.get("c")?.as_u64())
-        .unwrap_or(0)
-}
-
-fn domain_stats_for(spec: &ResearchProjectSpec, db_path: &Path, done_q: u64, archives: u64, assets: u64) -> Vec<Value> {
-    match spec.dir_name {
-        "duanju" => vec![
-            json!({ "label": "角色人设", "value": count_table(db_path, "prompt_characters") }),
-            json!({ "label": "套路梗库", "value": count_table(db_path, "tropes_library") }),
-            json!({ "label": "剧情模板", "value": count_table(db_path, "plot_templates") }),
-            json!({ "label": "风格提示", "value": count_table(db_path, "prompt_styles") }),
-        ],
-        "baize" => vec![
-            json!({ "label": "神话实体", "value": count_table(db_path, "mythical_entities") }),
-            json!({ "label": "实体故事", "value": count_table(db_path, "entity_stories") }),
-            json!({ "label": "典籍文献", "value": count_table(db_path, "literature") }),
-        ],
-        "qujiu" => vec![
-            json!({ "label": "本草植物", "value": count_table(db_path, "plants") }),
-            json!({ "label": "活性成分", "value": count_table(db_path, "compounds") }),
-            json!({ "label": "关联方剂", "value": count_table(db_path, "formulas") }),
-        ],
-        _ => vec![
-            json!({ "label": "史料档案", "value": archives }),
-            json!({ "label": "已考题目", "value": done_q }),
-            json!({ "label": "采集史证", "value": assets }),
-        ],
-    }
+fn domain_stats_for(
+    _spec: &ResearchProjectSpec,
+    _db_path: &Path,
+    done_q: u64,
+    archives: u64,
+    assets: u64,
+) -> Vec<Value> {
+    vec![
+        json!({ "label": "研究档案", "value": archives }),
+        json!({ "label": "已考题目", "value": done_q }),
+        json!({ "label": "采集素材", "value": assets }),
+    ]
 }
 
 fn instance_dir(home_dir: &Path, spec: &ResearchProjectSpec) -> PathBuf {
-    home_dir.join("research").join(spec.dir_name)
+    home_dir.join("research").join(&spec.dir_name)
 }
 
 fn db_file(home_dir: &Path, spec: &ResearchProjectSpec) -> PathBuf {
@@ -255,17 +254,17 @@ fn log_file(home_dir: &Path, spec: &ResearchProjectSpec) -> PathBuf {
 
 /// Full live status, metrics, archive list (with optional search), queue, log & charter snapshot.
 pub fn research_snapshot(home_dir: &Path, project: &str, query: &str) -> Result<Value, String> {
-    let spec = resolve_project(project)
+    let spec = resolve_project(home_dir, project)
         .ok_or_else(|| format!("未知研究项目: {project}"))?;
-    let dir = instance_dir(home_dir, spec);
+    let dir = instance_dir(home_dir, &spec);
     if !dir.is_dir() {
         return Err(format!("未找到研究目录: {}", dir.display()));
     }
-    let db = db_file(home_dir, spec);
+    let db = db_file(home_dir, &spec);
 
     let loop_enabled = dir.join("program.md").is_file();
     let paused = !loop_enabled && dir.join("program.md.off").is_file();
-    let active_round = is_round_active(spec.dir_name);
+    let active_round = is_round_active(&spec.dir_name);
 
     let db_bytes = fs::metadata(&db).map(|m| m.len()).unwrap_or(0);
     let db_mb = ((db_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
@@ -362,10 +361,10 @@ pub fn research_snapshot(home_dir: &Path, project: &str, query: &str) -> Result<
     )
     .unwrap_or_default();
 
-    let domain_stats = domain_stats_for(spec, &db, done_q, archives_total, assets_count);
+    let domain_stats = domain_stats_for(&spec, &db, done_q, archives_total, assets_count);
 
     // Recent log tail (bounded to last 30 lines)
-    let log_raw = fs::read_to_string(log_file(home_dir, spec)).unwrap_or_default();
+    let log_raw = fs::read_to_string(log_file(home_dir, &spec)).unwrap_or_default();
     let tail: Vec<&str> = log_raw
         .lines()
         .rev()
@@ -423,9 +422,9 @@ pub fn research_archive_detail(home_dir: &Path, project: &str, id: i64) -> Resul
     if id <= 0 {
         return Err("无效的档案编号".into());
     }
-    let spec = resolve_project(project)
+    let spec = resolve_project(home_dir, project)
         .ok_or_else(|| format!("未知研究项目: {project}"))?;
-    let db = db_file(home_dir, spec);
+    let db = db_file(home_dir, &spec);
     let sql = format!(
         "SELECT id, coalesce(question_id,'') AS question_id, \
          coalesce(archive_type,'') AS archive_type, \
@@ -445,9 +444,9 @@ pub fn research_archive_detail(home_dir: &Path, project: &str, id: i64) -> Resul
 /// Toggle continuous research loop for one project (`program.md` <-> `program.md.off`).
 /// Pausing also sends SIGTERM to any active `aginxresearch run` for this specific project.
 pub fn research_toggle(home_dir: &Path, project: &str, enabled: bool) -> Result<Value, String> {
-    let spec = resolve_project(project)
+    let spec = resolve_project(home_dir, project)
         .ok_or_else(|| format!("未知研究项目: {project}"))?;
-    let dir = instance_dir(home_dir, spec);
+    let dir = instance_dir(home_dir, &spec);
     if !dir.is_dir() {
         return Err(format!("未找到研究目录: {}", spec.dir_name));
     }
@@ -466,7 +465,7 @@ pub fn research_toggle(home_dir: &Path, project: &str, enabled: bool) -> Result<
         if on_p.is_file() {
             fs::rename(&on_p, &off_p).map_err(|e| format!("暂停研究失败: {e}"))?;
         }
-        stopped_pids = stop_active_round(spec.dir_name);
+        stopped_pids = stop_active_round(&spec.dir_name);
     }
     Ok(json!({
         "ok": true,
@@ -483,7 +482,7 @@ pub fn research_add_question(
     project: &str,
     question: &str,
 ) -> Result<Value, String> {
-    let spec = resolve_project(project)
+    let spec = resolve_project(home_dir, project)
         .ok_or_else(|| format!("未知研究项目: {project}"))?;
     let q = question.trim();
     if q.is_empty() {
@@ -492,7 +491,7 @@ pub fn research_add_question(
     if q.chars().count() > 400 {
         return Err("单个研究问题请控制在 400 字以内".into());
     }
-    let db = db_file(home_dir, spec);
+    let db = db_file(home_dir, &spec);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -517,16 +516,16 @@ pub fn research_add_question(
 /// Trigger one single on-demand round (`aginxresearch run <dir> --rounds 1`) without turning on
 /// the infinite background loop. Refuses if queue is empty or a round is already executing.
 pub fn research_run_once(home_dir: &Path, project: &str) -> Result<Value, String> {
-    let spec = resolve_project(project)
+    let spec = resolve_project(home_dir, project)
         .ok_or_else(|| format!("未知研究项目: {project}"))?;
-    let dir = instance_dir(home_dir, spec);
+    let dir = instance_dir(home_dir, &spec);
     if !dir.is_dir() {
         return Err(format!("未找到研究目录: {}", spec.dir_name));
     }
-    if is_round_active(spec.dir_name) {
+    if is_round_active(&spec.dir_name) {
         return Err("当前项目已有一轮研究正在执行，请稍候刷新进展".into());
     }
-    let db = db_file(home_dir, spec);
+    let db = db_file(home_dir, &spec);
     let pending = sqlite_query_json(
         &db,
         "SELECT count(*) AS c FROM research_questions WHERE status='pending';",
@@ -538,7 +537,7 @@ pub fn research_run_once(home_dir: &Path, project: &str) -> Result<Value, String
         return Err("待研究队列为空（0 条），请先在「研究队列」输入新课题或点快捷选题".into());
     }
 
-    let log_p = log_file(home_dir, spec);
+    let log_p = log_file(home_dir, &spec);
     if let Some(parent) = log_p.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -603,9 +602,9 @@ mod tests {
                 bytes INTEGER, sha TEXT, collected_at TEXT\
             );\
             INSERT INTO research_questions (question_id, question_text, status, priority, depth, fails, created_at, updated_at) \
-            VALUES ('q-1', '司马迁《报任安书》纪年考', 'done', 5, 0, 0, '2026-10-25 12:00:00', '2026-10-25 13:00:00');\
+            VALUES ('q-1', 'Linux DRM KMS 零拷贝帧缓冲原理', 'done', 5, 0, 0, '2026-10-25 12:00:00', '2026-10-25 13:00:00');\
             INSERT INTO research_archives (question_id, archive_type, title, content, summary, source_url, collected_at) \
-            VALUES ('q-1', 'note', '报任安书考据', '完整正文内容：征和二年七月。', '核心摘要：征和二年七月。', 'https://example.org/shiji', '2026-10-25 13:00:00');\
+            VALUES ('q-1', 'note', 'DRM 零拷贝调研', '完整正文内容：DMA-BUF PRIME 句柄直出。', '核心摘要：DMA-BUF PRIME 句柄直出。', 'https://example.org/drm', '2026-10-25 13:00:00');\
             INSERT INTO assets (question_id, url, path, kind, bytes, sha, collected_at) \
             VALUES ('q-1', 'https://example.org/a.jpg', 'assets/a.jpg', 'image', 2097152, 'abc', '2026-10-25 13:00:00');";
         let out = Command::new(sqlite_bin())
@@ -618,29 +617,41 @@ mod tests {
 
     #[test]
     fn project_resolution_and_session_acl_enforce_isolation() {
-        let sh = resolve_project("shenhua").expect("shenhua resolves");
-        assert_eq!(sh.dir_name, "baize");
-        assert!(is_session_allowed("app-shenhua", sh, true));
-        assert!(is_session_allowed("home", sh, false));
-        assert!(!is_session_allowed("home", sh, true));
-        assert!(!is_session_allowed("app-duanju", sh, false));
-        assert!(resolve_project("../etc/passwd").is_none());
-        assert!(resolve_project("unknown").is_none());
+        let dir = std::env::temp_dir().join(format!("baize-research-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("research/mapped_dir")).unwrap();
+        fs::create_dir_all(dir.join("ui/apps/demo_alias")).unwrap();
+        fs::write(
+            dir.join("ui/apps/demo_alias/app.json"),
+            r#"{"name":"样例研究","research_dir":"mapped_dir"}"#,
+        )
+        .unwrap();
+
+        let sh = resolve_project(&dir, "demo_alias").expect("mapped alias resolves");
+        assert_eq!(sh.dir_name, "mapped_dir");
+        assert!(is_session_allowed("app-demo_alias", &sh, true));
+        assert!(is_session_allowed("home", &sh, false));
+        assert!(!is_session_allowed("home", &sh, true));
+        assert!(!is_session_allowed("app-other", &sh, false));
+        assert!(resolve_project(&dir, "../etc/passwd").is_none());
+        assert!(resolve_project(&dir, "unknown").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn snapshot_toggle_queue_and_reader_work_end_to_end() {
         let dir = std::env::temp_dir().join(format!("baize-research-host-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let tdir = dir.join("research/taishigong");
+        let tdir = dir.join("research/demo_topic");
         fs::create_dir_all(&tdir).unwrap();
         fs::create_dir_all(dir.join("research/logs")).unwrap();
-        fs::write(tdir.join("program.md.off"), "# 太史公研究纲领\n只收可拍史料。").unwrap();
-        fs::write(dir.join("research/logs/taishigong.log"), "=== 2026-10-25 ===\n[1] 完成\n--- rc=0\n").unwrap();
-        create_mock_research_db(&tdir.join("taishigong.db"));
+        fs::write(tdir.join("program.md.off"), "# 样例研究纲领\n只收技术实证。").unwrap();
+        fs::write(dir.join("research/logs/demo_topic.log"), "=== 2026-10-25 ===\n[1] 完成\n--- rc=0\n").unwrap();
+        create_mock_research_db(&tdir.join("demo_topic.db"));
 
         // Initially paused, pending=0, done=1, archives=1
-        let snap = research_snapshot(&dir, "taishigong", "").unwrap();
+        let snap = research_snapshot(&dir, "demo_topic", "").unwrap();
         assert_eq!(snap["running"], json!(false));
         assert_eq!(snap["paused"], json!(true));
         assert_eq!(snap["archives_total"], json!(1));
@@ -650,39 +661,39 @@ mod tests {
         assert_eq!(snap["recent_archives"].as_array().unwrap().len(), 1);
 
         // Negative: run_once must refuse when pending == 0
-        assert!(research_run_once(&dir, "taishigong").is_err());
+        assert!(research_run_once(&dir, "demo_topic").is_err());
 
         // Negative: empty or overly long question rejected
-        assert!(research_add_question(&dir, "taishigong", "   ").is_err());
-        assert!(research_add_question(&dir, "taishigong", &"字".repeat(401)).is_err());
+        assert!(research_add_question(&dir, "demo_topic", "   ").is_err());
+        assert!(research_add_question(&dir, "demo_topic", &"字".repeat(401)).is_err());
 
         // Positive: add question with single quotes (SQL escape test)
-        let added = research_add_question(&dir, "taishigong", "核对「刀环」与 '汉书' 礼制细节").unwrap();
+        let added = research_add_question(&dir, "demo_topic", "核对「Vulkan」与 'Turnip' 驱动细节").unwrap();
         assert_eq!(added["ok"], json!(true));
 
-        let snap2 = research_snapshot(&dir, "taishigong", "报任安书").unwrap();
+        let snap2 = research_snapshot(&dir, "demo_topic", "零拷贝").unwrap();
         assert_eq!(snap2["questions"]["pending"], json!(1));
         assert_eq!(snap2["queue_pending"].as_array().unwrap().len(), 1);
-        assert!(snap2["queue_pending"][0]["text"].as_str().unwrap().contains("刀环"));
+        assert!(snap2["queue_pending"][0]["text"].as_str().unwrap().contains("Vulkan"));
         assert_eq!(snap2["recent_archives"].as_array().unwrap().len(), 1);
 
         // Search miss returns 0 archives cleanly
-        let snap_miss = research_snapshot(&dir, "taishigong", "完全不存在的关键词xyz").unwrap();
+        let snap_miss = research_snapshot(&dir, "demo_topic", "完全不存在的关键词xyz").unwrap();
         assert_eq!(snap_miss["recent_archives"].as_array().unwrap().len(), 0);
 
         // Reader detail positive + negative
-        let det = research_archive_detail(&dir, "taishigong", 1).unwrap();
-        assert!(det["content"].as_str().unwrap().contains("征和二年七月"));
-        assert!(research_archive_detail(&dir, "taishigong", 9999).is_err());
-        assert!(research_archive_detail(&dir, "taishigong", 0).is_err());
+        let det = research_archive_detail(&dir, "demo_topic", 1).unwrap();
+        assert!(det["content"].as_str().unwrap().contains("DMA-BUF"));
+        assert!(research_archive_detail(&dir, "demo_topic", 9999).is_err());
+        assert!(research_archive_detail(&dir, "demo_topic", 0).is_err());
 
         // Toggle ON -> program.md exists; toggle OFF -> program.md.off restored
-        let t_on = research_toggle(&dir, "taishigong", true).unwrap();
+        let t_on = research_toggle(&dir, "demo_topic", true).unwrap();
         assert_eq!(t_on["running"], json!(true));
         assert!(tdir.join("program.md").is_file());
         assert!(!tdir.join("program.md.off").is_file());
 
-        let t_off = research_toggle(&dir, "taishigong", false).unwrap();
+        let t_off = research_toggle(&dir, "demo_topic", false).unwrap();
         assert_eq!(t_off["running"], json!(false));
         assert!(!tdir.join("program.md").is_file());
         assert!(tdir.join("program.md.off").is_file());

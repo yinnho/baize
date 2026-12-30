@@ -391,7 +391,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let hw = dir.join("voice-hotwords.txt");
-        fs::write(&hw, "# comment\n大纲=太史公大纲\n短剧产线\n").unwrap();
+        fs::write(&hw, "# comment\n大纲=项目大纲\n编译产线\n").unwrap();
 
         // Real Pixel 5 SenseVoice slips from 2026-12-26 logs
         assert_eq!(
@@ -428,8 +428,8 @@ mod tests {
         );
         // Custom mapping + 3/4-char fuzzy hotword snap (3/4 = 75%)
         assert_eq!(
-            tidy_asr_text_with_file("看一下大纲和短剧产现", Some(&hw)),
-            "看一下太史公大纲和短剧产线"
+            tidy_asr_text_with_file("看一下大纲和编译产现", Some(&hw)),
+            "看一下项目大纲和编译产线"
         );
         // Negative: ordinary unrelated sentence stays untouched
         assert_eq!(

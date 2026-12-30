@@ -100,7 +100,7 @@ enum Cmd {
         #[arg(long)]
         topic: Option<String>,
     },
-    /// 查看创作者中心登录状态（经 86quan 鉴权网桥实时核验）
+    /// 查看创作者中心登录状态（由本机谛听实时核验）
     CreatorStatus,
     /// 获取创作者中心扫码登录二维码（PNG base64）
     CreatorQr {

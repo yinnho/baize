@@ -215,7 +215,7 @@ pub fn parse_gzh_auth_qr(raw: &str) -> Option<GzhQrPayload> {
     let mut account_type = AccountType::Subscription;
     let mut verified = false;
     let mut author = String::new();
-    let mut proxy = "relay".to_string();
+    let mut proxy = String::new();
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             let val = baize_common::jianmu::percent_decode_query(v);

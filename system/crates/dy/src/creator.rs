@@ -1,6 +1,6 @@
 //! Douyin Creator Account Takeover Engine — 100% On-Device via Local `diting` (`127.0.0.1:8089`).
 //!
-//! Runs directly on Pixel 5's own local `diting` browser engine (zero Chromium, zero 86quan cloud IP,
+//! Runs directly on the device's own local `diting` browser engine (zero Chromium, zero remote cloud IP,
 //! zero secrets leaving the phone!). Uses `diting`'s named persistent account store
 //! (`account: "douyin_creator"`, `persistent: true`, `keepalive: true`) on the user's own Wi-Fi/5G IP.
 //!

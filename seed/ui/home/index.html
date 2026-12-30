@@ -565,10 +565,6 @@
     if (key.indexOf("gzh") >= 0 || key.indexOf("wechat") >= 0) return ["#34d399", "#07c160", "#ffffff"];
     if (key.indexOf("douyin") >= 0 || key === "dy") return ["#262635", "#111118", "#ffffff"];
     if (key.indexOf("morning") >= 0) return ["#f59e0b", "#d97706", "#ffffff"];
-    if (key.indexOf("duanju") >= 0) return ["#ec4899", "#7c3aed", "#ffffff"];
-    if (key.indexOf("taishigong") >= 0) return ["#dc2626", "#991b1b", "#ffffff"];
-    if (key.indexOf("shenhua") >= 0) return ["#4f46e5", "#0d9488", "#ffffff"];
-    if (key.indexOf("bencao") >= 0 || key.indexOf("qujiu") >= 0) return ["#10b981", "#047857", "#ffffff"];
     if (key.indexOf("claude") >= 0) return ["#e88358", "#c25027", "#ffffff"];
     if (key.indexOf("grok") >= 0) return ["#27272a", "#09090b", "#ffffff"];
     if (key.indexOf("codex") >= 0) return ["#10b981", "#047857", "#ffffff"];
@@ -609,29 +605,6 @@
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
         '<circle cx="32" cy="27" r="10" fill="#fef3c7"/>' +
         '<path d="M12 42 L52 42 M18 49 L46 49 M32 9 L32 13 M17 16 L20 19 M47 16 L44 19 M11 27 L15 27 M49 27 L53 27" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/></svg>';
-    }
-    if (id.indexOf("duanju") >= 0 || title.indexOf("短剧") >= 0) {
-      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
-        '<rect x="10" y="15" width="44" height="34" rx="8" fill="rgba(255,255,255,0.18)" stroke="#ffffff" stroke-width="3.6"/>' +
-        '<polygon points="27,24 27,40 42,32" fill="#ffffff"/></svg>';
-    }
-    if (id.indexOf("taishigong") >= 0 || title.indexOf("太史公") >= 0) {
-      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
-        '<rect x="13" y="12" width="38" height="40" rx="7" fill="rgba(255,255,255,0.16)" stroke="#ffffff" stroke-width="3.4"/>' +
-        '<path d="M23 12 V52 M32 12 V52 M41 12 V52" stroke="rgba(255,255,255,0.65)" stroke-width="2.6"/>' +
-        '<path d="M13 24 H51 M13 40 H51" stroke="#fde68a" stroke-width="3.6" stroke-linecap="round"/></svg>';
-    }
-    if (id.indexOf("shenhua") >= 0 || title.indexOf("神话") >= 0) {
-      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
-        '<circle cx="32" cy="34" r="16" fill="rgba(255,255,255,0.16)" stroke="#ffffff" stroke-width="3.6"/>' +
-        '<path d="M22 20 L18 10 L27 16 M42 20 L46 10 L37 16" stroke="#fde68a" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>' +
-        '<circle cx="26" cy="33" r="2.8" fill="#ffffff"/><circle cx="38" cy="33" r="2.8" fill="#ffffff"/>' +
-        '<path d="M27 42 Q32 46 37 42" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/></svg>';
-    }
-    if (id.indexOf("bencao") >= 0 || id.indexOf("qujiu") >= 0 || title.indexOf("本草") >= 0) {
-      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
-        '<path d="M16 48 C16 26 30 14 50 14 C50 34 38 48 16 48 Z" fill="rgba(255,255,255,0.20)" stroke="#ffffff" stroke-width="3.6" stroke-linejoin="round"/>' +
-        '<path d="M16 48 C25 39 34 30 45 19 M26 38 L24 28 M34 30 L43 32" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/></svg>';
     }
     if (id.indexOf("claude") >= 0 || title.toLowerCase().indexOf("claude") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
@@ -908,11 +881,8 @@
   function refreshFromHost() {
     if (!window.baize) {
       apps = [
+        { id: "settings", title: "设置", icon: "settings", kind: "web" },
         { id: "morning-report", title: "晨报", icon: "morning-report", kind: "flow" },
-        { id: "duanju", title: "短剧研究", icon: "duanju", kind: "flow" },
-        { id: "taishigong", title: "太史公", icon: "taishigong", kind: "flow" },
-        { id: "shenhua", title: "白泽神话", icon: "shenhua", kind: "flow" },
-        { id: "bencao", title: "本草研究", icon: "bencao", kind: "flow" },
         { id: "grok", title: "Grok", icon: "grok", kind: "tui" },
         { id: "claude", title: "Claude Code", icon: "claude", kind: "tui" },
         { id: "codex", title: "Codex", icon: "codex", kind: "tui" },

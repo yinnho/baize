@@ -13,7 +13,8 @@ use baize_common::send_agent_prompt;
 use serde_json::{json, Value};
 
 use crate::apps_host::{
-    delete_app_jailed, discover_apps, flow_snapshot, toggle_research, try_prepare_tui_app,
+    app_exec_jailed, delete_app_jailed, discover_apps, flow_snapshot, toggle_research,
+    try_prepare_tui_app,
 };
 use crate::diting_host::{DitingHost, HostAction};
 use crate::diting_ipc::{
@@ -314,6 +315,30 @@ impl DitingHost {
                     false,
                     false,
                 )
+            }
+            "app_exec" => {
+                let args: Vec<String> = call
+                    .params
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let stdin_str = call
+                    .params
+                    .get("stdin")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let timeout_secs = call.params.get("timeout_secs").and_then(|v| v.as_u64());
+                let home = home_dir.to_path_buf();
+                let sess = call.session.clone();
+                self.spawn_async_reply(&call, move || {
+                    app_exec_jailed(&home, &sess, &args, stdin_str.as_deref(), timeout_secs)
+                });
+                NOOP
             }
             "storage_get" => {
                 let key = call
@@ -791,8 +816,8 @@ impl DitingHost {
                     .to_string();
                 let allowed = call.session == "home"
                     || call.session == format!("app-{flow}")
-                    || crate::research_host::resolve_project(&flow)
-                        .map(|s| crate::research_host::is_session_allowed(&call.session, s, false))
+                    || crate::research_host::resolve_project(home_dir, &flow)
+                        .map(|s| crate::research_host::is_session_allowed(&call.session, &s, false))
                         .unwrap_or(false);
                 if !allowed {
                     let _ = self.send_host_reply(
@@ -821,7 +846,7 @@ impl DitingHost {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let Some(spec) = crate::research_host::resolve_project(&name) else {
+                let Some(spec) = crate::research_host::resolve_project(home_dir, &name) else {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -830,7 +855,7 @@ impl DitingHost {
                     );
                     return NOOP;
                 };
-                if !crate::research_host::is_session_allowed(&call.session, spec, false) {
+                if !crate::research_host::is_session_allowed(&call.session, &spec, false) {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -857,7 +882,7 @@ impl DitingHost {
                     .get("id")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
-                let Some(spec) = crate::research_host::resolve_project(&name) else {
+                let Some(spec) = crate::research_host::resolve_project(home_dir, &name) else {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -866,7 +891,7 @@ impl DitingHost {
                     );
                     return NOOP;
                 };
-                if !crate::research_host::is_session_allowed(&call.session, spec, true) {
+                if !crate::research_host::is_session_allowed(&call.session, &spec, true) {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -892,7 +917,7 @@ impl DitingHost {
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let Some(spec) = crate::research_host::resolve_project(name) else {
+                let Some(spec) = crate::research_host::resolve_project(home_dir, name) else {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -901,7 +926,7 @@ impl DitingHost {
                     );
                     return NOOP;
                 };
-                if !crate::research_host::is_session_allowed(&call.session, spec, true) {
+                if !crate::research_host::is_session_allowed(&call.session, &spec, true) {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -929,7 +954,7 @@ impl DitingHost {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let Some(spec) = crate::research_host::resolve_project(&name) else {
+                let Some(spec) = crate::research_host::resolve_project(home_dir, &name) else {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -938,7 +963,7 @@ impl DitingHost {
                     );
                     return NOOP;
                 };
-                if !crate::research_host::is_session_allowed(&call.session, spec, true) {
+                if !crate::research_host::is_session_allowed(&call.session, &spec, true) {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -960,7 +985,7 @@ impl DitingHost {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let Some(spec) = crate::research_host::resolve_project(&name) else {
+                let Some(spec) = crate::research_host::resolve_project(home_dir, &name) else {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,
@@ -969,7 +994,7 @@ impl DitingHost {
                     );
                     return NOOP;
                 };
-                if !crate::research_host::is_session_allowed(&call.session, spec, true) {
+                if !crate::research_host::is_session_allowed(&call.session, &spec, true) {
                     let _ = self.send_host_reply(
                         &call.session,
                         &call.id,

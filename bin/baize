@@ -1,7 +1,7 @@
 #!/bin/sh
 # baize:summary=白泽面：唯一裸命令，派发 baize-* 各腿（D13 三代版：姓=baize）
-# baize:args=<腿> [args…]（day/night/harvest/adopt/k）
-# baize:examples=baize day / baize k rulings / baize k verify
+# baize:args=<腿> [args…]（day/night/harvest/adopt/k/app）
+# baize:examples=baize day / baize k rulings / baize app list
 # baize:group=core
 set -eu
 SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
@@ -30,8 +30,8 @@ fi
 
 case "${1:-}" in
   ""|-h|--help)
-    echo "usage: baize <day|night|harvest|gate|adopt|k> [args…]" ;;
-  day|night|harvest|gate|adopt|k)
+    echo "usage: baize <day|night|harvest|gate|adopt|k|app> [args…]" ;;
+  day|night|harvest|gate|adopt|k|app)
     exec "$B/baize-$@" ;;
   *)
     echo "baize: 未知腿 $1" >&2; exit 2 ;;

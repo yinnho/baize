@@ -35,9 +35,9 @@ echo "日循环(23:47)尾: $(tail -1 /var/log/day-review.log 2>/dev/null)"
 echo "知识库最新件: $(ls -lt /home/knowledge 2>/dev/null | sed -n 2p | sed 's/^[-dl][^ ]* *[0-9]* [^ ]* [^ ]* [0-9]* //')"
 echo
 
-for n in duanju taishigong qujiu baize; do
-  f=/home/research/logs/$n.log
+for f in /home/research/logs/*.log; do
   [ -f "$f" ] || continue
+  n="$(basename "$f" .log)"
   rounds=0; rc0=0; rcbad=0; skipped=0; vtoday=0; lastts="-"; lastbad=""; badcause=""; titles=""; inwin=0
   while IFS= read -r line; do
     case "$line" in

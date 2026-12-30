@@ -2220,7 +2220,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("workflows/morning-report/ui")).unwrap();
         fs::create_dir_all(dir.join("workflows/morning-report/output")).unwrap();
-        fs::create_dir_all(dir.join("research/duanju/assets")).unwrap();
+        fs::create_dir_all(dir.join("research/demo_topic/assets")).unwrap();
         fs::create_dir_all(dir.join("research/logs")).unwrap();
 
         fs::write(
@@ -2233,8 +2233,8 @@ mod tests {
             "# 晨报\n今日机身状态正常。",
         )
         .unwrap();
-        fs::write(dir.join("research/duanju/program.md.off"), "# 短剧研究\n").unwrap();
-        fs::write(dir.join("research/logs/duanju.log"), "line1\nline2\n").unwrap();
+        fs::write(dir.join("research/demo_topic/program.md.off"), "# 样例研究\n").unwrap();
+        fs::write(dir.join("research/logs/demo_topic.log"), "line1\nline2\n").unwrap();
 
         // Positive: Flow discovered and resolvable by `resolve_app_entry`
         let apps = discover_apps(&dir);
@@ -2246,20 +2246,20 @@ mod tests {
         assert_eq!(mr["title"], "晨报");
         assert!(resolve_app_entry(&dir, "morning-report").is_some());
 
-        // Positive: flow_snapshot reads morning-report output and duanju paused state
+        // Positive: flow_snapshot reads morning-report output and demo_topic paused state
         let snap_mr = flow_snapshot(&dir, "morning-report").unwrap();
         assert_eq!(snap_mr["reports"].as_array().unwrap().len(), 1);
-        let snap_dj = flow_snapshot(&dir, "duanju").unwrap();
+        let snap_dj = flow_snapshot(&dir, "demo_topic").unwrap();
         assert_eq!(snap_dj["running"], false);
         assert_eq!(snap_dj["paused"], true);
 
         // Positive: toggle_research enables then pauses cleanly
-        let r_on = toggle_research(&dir, "duanju", true).unwrap();
+        let r_on = toggle_research(&dir, "demo_topic", true).unwrap();
         assert_eq!(r_on["running"], true);
-        assert!(dir.join("research/duanju/program.md").is_file());
-        let r_off = toggle_research(&dir, "duanju", false).unwrap();
+        assert!(dir.join("research/demo_topic/program.md").is_file());
+        let r_off = toggle_research(&dir, "demo_topic", false).unwrap();
         assert_eq!(r_off["running"], false);
-        assert!(dir.join("research/duanju/program.md.off").is_file());
+        assert!(dir.join("research/demo_topic/program.md.off").is_file());
 
         // Negative: invalid flow / path-traversal research name rejected
         assert!(flow_snapshot(&dir, "../etc").is_err());

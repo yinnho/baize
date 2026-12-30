@@ -1,0 +1,511 @@
+#!/bin/sh
+# baize:summary=白泽应用管理（baize.app.v1：安装/打包/列表/卸载 Web/Hybrid Rust/TUI 应用）
+# baize:args=<install|pack|list|info|remove> [args…]
+# baize:examples=baize-app list / baize-app pack ./my-app / baize-app install ./my-app.baizeapp.tar.gz
+# baize:group=core
+set -eu
+
+HOME_ROOT="${AGINX_HOME:-${BAIZE_HOME:-/home}}"
+APPS_DIR="${HOME_ROOT}/ui/apps"
+DATA_DIR="${HOME_ROOT}/data"
+CORE_APPS=" jianmu camera photos files mail gzh douyin settings "
+
+die() {
+  echo "baize-app: $*" >&2
+  exit 1
+}
+
+is_core_app() {
+  case "${CORE_APPS}" in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_valid_id() {
+  id="$1"
+  [ -n "${id}" ] || return 1
+  [ "${#id}" -le 48 ] || return 1
+  case "${id}" in
+    .*|-*) return 1 ;;
+  esac
+  # Must contain only ASCII letters, digits, '-' or '_'
+  bad="$(printf '%s' "${id}" | tr -d 'A-Za-z0-9_-')"
+  [ -z "${bad}" ]
+}
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
+  else
+    die "缺少 sha256sum / shasum / openssl，无法校验 SHA-256"
+  fi
+}
+
+# Extract a string value from a JSON file (uses jq if available, POSIX awk fallback for BusyBox).
+json_get_str() {
+  file="$1"
+  key="$2"
+  [ -f "${file}" ] || { printf ''; return 0; }
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "${key}" '
+      if $k == "backend.bin" then (.backend.bin // "")
+      elif $k == "exec.0" then (.exec[0] // "")
+      else (.[$k] // "")
+      end
+    ' "${file}" 2>/dev/null || true
+    return 0
+  fi
+  case "${key}" in
+    backend.bin)
+      awk '
+        match($0, /"bin"[[:space:]]*:[[:space:]]*"[^"]*"/) {
+          s = substr($0, RSTART, RLENGTH)
+          sub(/^"bin"[[:space:]]*:[[:space:]]*"/, "", s)
+          sub(/"$/, "", s)
+          print s
+          exit
+        }
+      ' "${file}"
+      ;;
+    exec.0)
+      awk '
+        match($0, /"exec"[[:space:]]*:[[:space:]]*\[[[:space:]]*"[^"]*"/) {
+          s = substr($0, RSTART, RLENGTH)
+          sub(/^"exec"[[:space:]]*:[[:space:]]*\[[[:space:]]*"/, "", s)
+          sub(/"$/, "", s)
+          print s
+          exit
+        }
+      ' "${file}"
+      ;;
+    *)
+      awk -v k="${key}" '
+        {
+          pat = "\"" k "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+          if (match($0, pat)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub("^\\\"" k "\\\"[[:space:]]*:[[:space:]]*\\\"", "", s)
+            sub(/"$/, "", s)
+            print s
+            exit
+          }
+        }
+      ' "${file}"
+      ;;
+  esac
+}
+
+validate_app_dir() {
+  dir="$1"
+  manifest="${dir}/app.json"
+  [ -f "${manifest}" ] || die "缺少 app.json：${dir}"
+
+  id="$(json_get_str "${manifest}" id)"
+  kind="$(json_get_str "${manifest}" kind)"
+  [ -n "${kind}" ] || kind="web"
+
+  is_valid_id "${id}" || die "app.json 缺少合法 id（仅允许字母/数字/-/_，1..=48 字符，收到 '${id}'）"
+  if is_core_app "${id}"; then
+    die "「${id}」为系统核心应用，禁止打包覆盖或安装"
+  fi
+
+  case "${kind}" in
+    web)
+      [ -f "${dir}/index.html" ] || die "web 应用缺少 index.html"
+      ;;
+    hybrid)
+      [ -f "${dir}/index.html" ] || die "hybrid 应用缺少 index.html"
+      bin_rel="$(json_get_str "${manifest}" backend.bin)"
+      case "${bin_rel}" in
+        bin/*)
+          bin_name="${bin_rel#bin/}"
+          case "${bin_name}" in
+            ""|*/*|*\\*|.*|..|.*) die "backend.bin 必须为 bin/<单文件名>（收到 '${bin_rel}'）" ;;
+          esac
+          [ -f "${dir}/${bin_rel}" ] || die "hybrid 应用缺少后端二进制 ${bin_rel}"
+          [ ! -L "${dir}/${bin_rel}" ] || die "安全拦截：backend.bin 不能为符号链接"
+          ;;
+        *)
+          die "hybrid 应用 app.json 的 backend.bin 必须以 bin/ 开头（收到 '${bin_rel}'）"
+          ;;
+      esac
+      ;;
+    tui)
+      exec0="$(json_get_str "${manifest}" exec.0)"
+      [ -n "${exec0}" ] || die "tui 应用缺少 exec 数组"
+      case "${exec0}" in
+        bin/*)
+          [ -f "${dir}/${exec0}" ] || die "tui 应用缺少 ${exec0}"
+          [ ! -L "${dir}/${exec0}" ] || die "安全拦截：tui exec 不能为符号链接"
+          ;;
+      esac
+      ;;
+    *)
+      die "不支持的 kind='${kind}'（合法值：web / hybrid / tui）"
+      ;;
+  esac
+}
+
+notify_shell_refresh() {
+  toast="$1"
+  mkdir -p "${HOME_ROOT}/ui"
+  # Escape double quotes in toast minimally
+  safe_toast="$(printf '%s' "${toast}" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  printf '{"refresh_apps":true,"toast":"%s"}\n' "${safe_toast}" > "${HOME_ROOT}/ui/.open_app"
+}
+
+cmd_pack() {
+  [ $# -ge 1 ] || die "用法：baize-app pack <app-dir> [out.baizeapp.tar.gz]"
+  src_dir="$1"
+  [ -d "${src_dir}" ] || die "目录不存在：${src_dir}"
+  validate_app_dir "${src_dir}"
+
+  id="$(json_get_str "${src_dir}/app.json" id)"
+  ver="$(json_get_str "${src_dir}/app.json" version)"
+  [ -n "${ver}" ] || ver="0.1.0"
+  out="${2:-${id}-${ver}.baizeapp.tar.gz}"
+
+  # Reject symlinks inside source dir before packing
+  if find "${src_dir}" -type l 2>/dev/null | grep -q .; then
+    die "安全拦截：源目录中不能包含符号链接（.baizeapp.tar.gz 禁止软链接）"
+  fi
+
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/baize-app-pack.XXXXXX")"
+  trap 'rm -rf "${stage}"' EXIT
+  mkdir -p "${stage}/pkg"
+  cp -R "${src_dir}/." "${stage}/pkg/"
+  find "${stage}/pkg" \( -name '.DS_Store' -o -name '._*' \) -delete 2>/dev/null || true
+  if [ -d "${stage}/pkg/bin" ]; then
+    chmod 755 "${stage}/pkg/bin"/* 2>/dev/null || true
+  fi
+
+  out_dir="$(dirname "${out}")"
+  mkdir -p "${out_dir}"
+  out_abs="$(cd "${out_dir}" && pwd)/$(basename "${out}")"
+  COPYFILE_DISABLE=1 tar -czf "${out_abs}" -C "${stage}/pkg" .
+  sum="$(sha256_file "${out_abs}")"
+  printf '%s  %s\n' "${sum}" "$(basename "${out_abs}")" > "${out_abs}.sha256"
+
+  echo "packed: ${out_abs}"
+  echo "sha256: ${sum}"
+}
+
+download_to() {
+  url="$1"
+  dst="$2"
+  if [ -x /usr/bin/aginx-download ]; then
+    /usr/bin/aginx-download "${url}" "${dst}" || die "下载失败：${url}"
+  elif [ -x /var/bin/aginx-download ]; then
+    /var/bin/aginx-download "${url}" "${dst}" || die "下载失败：${url}"
+  elif command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 60 -o "${dst}" "${url}" || die "下载失败：${url}"
+  else
+    die "缺少 aginx-download 或 curl，无法下载远程应用包"
+  fi
+}
+
+inspect_tar_safety() {
+  archive="$1"
+  # 1. Check verbose listing for symlinks ('l'), hardlinks ('h'), device nodes ('b'/'c'/'p')
+  bad_type="$(tar -tvzf "${archive}" 2>/dev/null | awk '/^[lhbcp]/ {print; exit}')"
+  if [ -n "${bad_type}" ]; then
+    die "安全拦截：应用包包含禁止的链接或设备节点：${bad_type}"
+  fi
+  # 2. Check paths for leading '/' or '..' traversal
+  bad_path="$(tar -tzf "${archive}" 2>/dev/null | awk '
+    /^\// || /(^|\/)\.\.($|\/)/ { print; exit }
+  ')"
+  if [ -n "${bad_path}" ]; then
+    die "安全拦截：应用包包含绝对路径或目录穿越：${bad_path}"
+  fi
+}
+
+cmd_install() {
+  src=""
+  want_sha=""
+  id_override=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --sha256)
+        shift; [ $# -gt 0 ] || die "--sha256 需要参数"
+        want_sha="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+        ;;
+      --id)
+        shift; [ $# -gt 0 ] || die "--id 需要参数"
+        id_override="$1"
+        ;;
+      -h|--help)
+        echo "用法：baize-app install <url|file.baizeapp.tar.gz|file.html> [--sha256 <hex>] [--id <id>]"
+        exit 0
+        ;;
+      -*)
+        die "未知选项：$1"
+        ;;
+      *)
+        [ -z "${src}" ] || die "多余的参数：$1"
+        src="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "${src}" ] || die "用法：baize-app install <url|file.baizeapp.tar.gz|file.html> [--sha256 <hex>]"
+
+  work="$(mktemp -d "${TMPDIR:-/tmp}/baize-app-install.XXXXXX")"
+  trap 'rm -rf "${work}"' EXIT
+
+  pkg_file="${work}/payload.bin"
+  case "${src}" in
+    http://*|https://*)
+      download_to "${src}" "${pkg_file}"
+      ;;
+    *)
+      [ -f "${src}" ] || die "文件不存在：${src}"
+      cp "${src}" "${pkg_file}"
+      ;;
+  esac
+
+  if [ -n "${want_sha}" ]; then
+    got_sha="$(sha256_file "${pkg_file}")"
+    [ "${got_sha}" = "${want_sha}" ] || die "SHA-256 校验失败：期望 ${want_sha}，实际 ${got_sha}"
+  fi
+
+  # Detect gzip magic bytes 1f 8b
+  magic="$(od -An -tx1 -N2 "${pkg_file}" 2>/dev/null | tr -d ' \n\r')"
+  if [ "${magic}" = "1f8b" ]; then
+    inspect_tar_safety "${pkg_file}"
+    mkdir -p "${work}/raw"
+    tar -xzf "${pkg_file}" -C "${work}/raw" || die "解压应用包失败"
+    find "${work}/raw" \( -name '.DS_Store' -o -name '._*' \) -delete 2>/dev/null || true
+
+    # Auto-strip single top-level wrapper directory if root app.json is absent
+    src_root="${work}/raw"
+    if [ ! -f "${src_root}/app.json" ]; then
+      top_count=0
+      top_dir=""
+      for entry in "${src_root}"/*; do
+        [ -e "${entry}" ] || continue
+        top_count=$((top_count + 1))
+        top_dir="${entry}"
+      done
+      if [ "${top_count}" -eq 1 ] && [ -d "${top_dir}" ] && [ -f "${top_dir}/app.json" ]; then
+        src_root="${top_dir}"
+      fi
+    fi
+
+    validate_app_dir "${src_root}"
+    id="$(json_get_str "${src_root}/app.json" id)"
+    title="$(json_get_str "${src_root}/app.json" name)"
+    kind="$(json_get_str "${src_root}/app.json" kind)"
+    [ -n "${title}" ] || title="${id}"
+    [ -n "${kind}" ] || kind="web"
+
+    if [ -d "${src_root}/bin" ]; then
+      chmod 755 "${src_root}/bin"/* 2>/dev/null || true
+    fi
+
+    mkdir -p "${APPS_DIR}" "${DATA_DIR}/${id}"
+    chmod 700 "${DATA_DIR}/${id}" 2>/dev/null || true
+
+    stage_dest="${APPS_DIR}/.stage-${id}-$$"
+    rm -rf "${stage_dest}"
+    cp -R "${src_root}" "${stage_dest}"
+    backup="${APPS_DIR}/.old-${id}-$$"
+    rm -rf "${backup}"
+    if [ -d "${APPS_DIR}/${id}" ]; then
+      mv "${APPS_DIR}/${id}" "${backup}"
+    fi
+    if ! mv "${stage_dest}" "${APPS_DIR}/${id}"; then
+      [ -d "${backup}" ] && mv "${backup}" "${APPS_DIR}/${id}" || true
+      rm -rf "${stage_dest}"
+      die "原子落位失败"
+    fi
+    rm -rf "${backup}"
+    notify_shell_refresh "已安装「${title}」(${kind})"
+    echo "installed: ${id} (${kind}) -> ${APPS_DIR}/${id}"
+    echo "data_dir:  ${DATA_DIR}/${id}"
+  else
+    # Single-file HTML web app
+    base="$(basename "${src%%\?*}")"
+    id="${id_override:-${base%.html}}"
+    id="${id%.htm}"
+    id="$(printf '%s' "${id}" | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9_-' '-' | sed 's/^-*//; s/-*$//')"
+    is_valid_id "${id}" || die "无法推断合法应用 ID，请通过 --id 指定"
+    if is_core_app "${id}"; then
+      die "「${id}」为系统核心应用，禁止覆盖安装"
+    fi
+    mkdir -p "${APPS_DIR}/${id}" "${DATA_DIR}/${id}"
+    chmod 700 "${DATA_DIR}/${id}" 2>/dev/null || true
+    cp "${pkg_file}" "${APPS_DIR}/${id}/index.html"
+    cat > "${APPS_DIR}/${id}/app.json" <<EOF
+{
+  "schema": "baize.app.v1",
+  "id": "${id}",
+  "name": "${id}",
+  "kind": "web",
+  "version": "1.0.0",
+  "source": "${src}"
+}
+EOF
+    notify_shell_refresh "已安装「${id}」(web)"
+    echo "installed: ${id} (web) -> ${APPS_DIR}/${id}"
+  fi
+}
+
+cmd_list() {
+  as_json=0
+  [ "${1:-}" = "--json" ] && as_json=1
+  if [ ! -d "${APPS_DIR}" ]; then
+    [ "${as_json}" -eq 1 ] && echo "[]" || echo "(no apps installed under ${APPS_DIR})"
+    return 0
+  fi
+  if [ "${as_json}" -eq 1 ]; then
+    printf '['
+    first=1
+    for d in "${APPS_DIR}"/*; do
+      [ -d "${d}" ] || continue
+      id="$(basename "${d}")"
+      is_valid_id "${id}" || continue
+      kind="$(json_get_str "${d}/app.json" kind)"; [ -n "${kind}" ] || kind="web"
+      name="$(json_get_str "${d}/app.json" name)"; [ -n "${name}" ] || name="${id}"
+      ver="$(json_get_str "${d}/app.json" version)"
+      [ "${first}" -eq 1 ] && first=0 || printf ','
+      printf '{"id":"%s","kind":"%s","version":"%s","name":"%s"}' "${id}" "${kind}" "${ver}" "${name}"
+    done
+    printf ']\n'
+    return 0
+  fi
+  printf '%-20s %-8s %-10s %s\n' "ID" "KIND" "VERSION" "NAME"
+  for d in "${APPS_DIR}"/*; do
+    [ -d "${d}" ] || continue
+    id="$(basename "${d}")"
+    is_valid_id "${id}" || continue
+    kind="$(json_get_str "${d}/app.json" kind)"; [ -n "${kind}" ] || kind="web"
+    name="$(json_get_str "${d}/app.json" name)"; [ -n "${name}" ] || name="${id}"
+    ver="$(json_get_str "${d}/app.json" version)"; [ -n "${ver}" ] || ver="-"
+    printf '%-20s %-8s %-10s %s\n' "${id}" "${kind}" "${ver}" "${name}"
+  done
+}
+
+cmd_info() {
+  [ $# -ge 1 ] || die "用法：baize-app info <id>"
+  id="$1"
+  is_valid_id "${id}" || die "非法应用 ID：${id}"
+  dir="${APPS_DIR}/${id}"
+  [ -d "${dir}" ] || die "未安装应用：${id}"
+  echo "dir:  ${dir}"
+  echo "data: ${DATA_DIR}/${id}"
+  if [ -f "${dir}/app.json" ]; then
+    cat "${dir}/app.json"
+  fi
+}
+
+cmd_remove() {
+  id=""
+  purge=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --purge-data) purge=1 ;;
+      -*) die "未知选项：$1" ;;
+      *) [ -z "${id}" ] || die "多余的参数：$1"; id="$1" ;;
+    esac
+    shift
+  done
+  [ -n "${id}" ] || die "用法：baize-app remove <id> [--purge-data]"
+  is_valid_id "${id}" || die "非法应用 ID：${id}"
+  if is_core_app "${id}"; then
+    die "「${id}」为系统核心应用，不可卸载"
+  fi
+  dir="${APPS_DIR}/${id}"
+  [ -d "${dir}" ] || die "未找到应用：${id}"
+  rm -rf "${dir}"
+  if [ "${purge}" -eq 1 ] && [ -d "${DATA_DIR}/${id}" ]; then
+    rm -rf "${DATA_DIR}/${id}"
+    echo "removed: ${id} (including ${DATA_DIR}/${id})"
+  else
+    echo "removed: ${id} (data preserved at ${DATA_DIR}/${id})"
+  fi
+  notify_shell_refresh "已卸载「${id}」"
+}
+
+cmd_register_tui() {
+  [ $# -ge 3 ] || die "用法：baize-app register-tui <id> <name> <local-bin|https-url> [--cwd DIR] [--sha256 HEX]"
+  id="$1"; name="$2"; bin_src="$3"; shift 3
+  cwd="/home"
+  want_sha=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --cwd) shift; [ $# -gt 0 ] || die "--cwd 需要参数"; cwd="$1" ;;
+      --sha256) shift; [ $# -gt 0 ] || die "--sha256 需要参数"; want_sha="$(printf '%s' "$1" | tr 'A-Z' 'a-z')" ;;
+      *) die "未知选项：$1" ;;
+    esac
+    shift
+  done
+  is_valid_id "${id}" || die "非法应用 ID：${id}"
+  if is_core_app "${id}"; then
+    die "「${id}」为系统核心应用，禁止覆盖"
+  fi
+  work="$(mktemp -d "${TMPDIR:-/tmp}/baize-app-tui.XXXXXX")"
+  trap 'rm -rf "${work}"' EXIT
+  bin_tmp="${work}/${id}"
+  case "${bin_src}" in
+    http://*|https://*)
+      download_to "${bin_src}" "${bin_tmp}"
+      ;;
+    *)
+      [ -f "${bin_src}" ] || die "二进制文件不存在：${bin_src}"
+      cp "${bin_src}" "${bin_tmp}"
+      ;;
+  esac
+  if [ -n "${want_sha}" ]; then
+    got_sha="$(sha256_file "${bin_tmp}")"
+    [ "${got_sha}" = "${want_sha}" ] || die "SHA-256 校验失败：期望 ${want_sha}，实际 ${got_sha}"
+  fi
+  mkdir -p "${APPS_DIR}/${id}/bin" "${DATA_DIR}/${id}"
+  chmod 700 "${DATA_DIR}/${id}" 2>/dev/null || true
+  install -m 755 "${bin_tmp}" "${APPS_DIR}/${id}/bin/${id}"
+  safe_name="$(printf '%s' "${name}" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  safe_cwd="$(printf '%s' "${cwd}" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  cat > "${APPS_DIR}/${id}/app.json" <<EOF
+{
+  "schema": "baize.app.v1",
+  "id": "${id}",
+  "name": "${safe_name}",
+  "version": "1.0.0",
+  "kind": "tui",
+  "exec": ["bin/${id}"],
+  "cwd": "${safe_cwd}",
+  "icon": "${id}"
+}
+EOF
+  notify_shell_refresh "已安装终端应用「${name}」"
+  echo "installed tui: ${id} -> ${APPS_DIR}/${id} (bin/${id})"
+  echo "tip: 运行 baize-app pack ${APPS_DIR}/${id} 可一键导出 .baizeapp.tar.gz 分享包"
+}
+
+case "${1:-}" in
+  ""|-h|--help)
+    cat <<'USAGE'
+baize-app — 白泽应用标准（baize.app.v1）打包与安装器
+
+用法：
+  baize-app pack         <app-dir> [out.baizeapp.tar.gz]        校验并打包为可分发应用包 + .sha256
+  baize-app install      <url|file> [--sha256 <hex>] [--id ID]  安装 .baizeapp.tar.gz 或单文件 .html
+  baize-app register-tui <id> <name> <bin|url> [--cwd /home]    把任意 ARM64 musl 二进制一键注册为桌面 TUI 应用
+  baize-app list         [--json]                               查看已安装应用（web / hybrid / tui）
+  baize-app info         <id>                                   查看应用清单与数据目录
+  baize-app remove       <id> [--purge-data]                    卸载应用（默认保留 /home/data/<id>）
+USAGE
+    ;;
+  pack)         shift; cmd_pack "$@" ;;
+  install)      shift; cmd_install "$@" ;;
+  register-tui) shift; cmd_register_tui "$@" ;;
+  list)         shift; cmd_list "$@" ;;
+  info)         shift; cmd_info "$@" ;;
+  remove)       shift; cmd_remove "$@" ;;
+  *) die "未知子命令：$1（运行 baize-app --help 查看用法）" ;;
+esac

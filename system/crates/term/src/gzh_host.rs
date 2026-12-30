@@ -51,7 +51,7 @@ pub fn gzh_auth(home: &Path, params: &Value) -> Result<Value, String> {
     };
     let proxy = match params.get("proxy").and_then(|v| v.as_str()) {
         Some(v) => v.trim().to_string(),
-        None => "relay".to_string(),
+        None => String::new(),
     };
     let req = AuthRequest {
         appid: pstr("appid"),
@@ -239,7 +239,7 @@ mod tests {
         .unwrap();
         assert_eq!(res["account"]["appid"], "wx1111222233334444");
         assert_eq!(res["account"]["publish_policy"], "draft_only");
-        assert_eq!(res["account"]["proxy"], "relay");
+        assert_eq!(res["account"]["proxy"], "");
 
         let ov = gzh_overview(&dir);
         let dumped = serde_json::to_string(&ov).unwrap();
@@ -252,10 +252,14 @@ mod tests {
         assert_eq!(p["publish_policy"], "confirm");
         assert!(gzh_set_policy(&dir, "AginxOS", "bogus").is_err());
 
+        let px_sys = gzh_set_proxy(&dir, "AginxOS", "system").unwrap();
+        assert_eq!(px_sys["proxy"], "system");
         let px = gzh_set_proxy(&dir, "AginxOS", "socks5h://127.0.0.1:8800").unwrap();
         assert_eq!(px["proxy"], "socks5h://127.0.0.1:8800");
-        let px_rel = gzh_set_proxy(&dir, "AginxOS", "relay").unwrap();
-        assert_eq!(px_rel["proxy"], "relay");
+        let px_http = gzh_set_proxy(&dir, "AginxOS", "http://192.168.1.5:7890").unwrap();
+        assert_eq!(px_http["proxy"], "http://192.168.1.5:7890");
+        let px_dir = gzh_set_proxy(&dir, "AginxOS", "direct").unwrap();
+        assert_eq!(px_dir["proxy"], "");
         assert!(gzh_set_proxy(&dir, "AginxOS", "ftp://bad:1").is_err());
 
         gzh_remove(&dir, "AginxOS").unwrap();

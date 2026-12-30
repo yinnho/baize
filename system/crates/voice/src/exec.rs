@@ -505,9 +505,9 @@ mod roster_tests {
 
     #[test]
     fn clean_for_tts_strips_markdown_and_caps_cleanly() {
-        let md = "## **晨报摘要**\n- `机身`：全绿。\n```sh\necho skip\n```\n- **太史公**：大纲已定。";
+        let md = "## **晨报摘要**\n- `机身`：全绿。\n```sh\necho skip\n```\n- **项目进度**：大纲已定。";
         let out = clean_for_tts(md);
-        assert_eq!(out, "晨报摘要。机身：全绿。太史公：大纲已定。");
+        assert_eq!(out, "晨报摘要。机身：全绿。项目进度：大纲已定。");
 
         let zen = "已入**禅意大师**形态：琥珀暖色 #f59e0b/#ea580c，兽球 compact→sm，大时钟已就绪。";
         let zen_out = clean_for_tts(zen);

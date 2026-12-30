@@ -50,7 +50,8 @@
 | [`system/`](system/README.md) | 纯 Rust 1.101（Edition 2024）整机源码：`crates/agent`（原生 Agent 内核）、`crates/term`（DRM 手机壳/键盘/拼音/建木宿主/录屏）、`crates/channels`（微信/企微/飞书/钉钉全渠道）、`crates/voice`（唤醒/ASR/TTS）、`crates/common`、`crates/img`、`crates/hwd`（含 `baize-hwcheck` 硬件验收工具）、`crates/pkg`、`crates/update` 等，以及 `devices/`、`rootfs/`、`pkgs/` |
 | [`PORTING.md`](PORTING.md) | **白泽支持机型清单与开放移植指南**：postmarketOS 主线推荐手机表、4 步 `pmos-ride` 上机、Tier 0–3 分级验收与 `baize-hwcheck` 收据规范 |
 | [`PORT-WITH-AI.md`](PORT-WITH-AI.md) | **零基础用 AI 移植指南**：5 段可复制提示词，让 Claude Code / Codex / Cursor / Antigravity 带你把旧手机刷成白泽 |
-| `bin/baize*` | 人格核与夜巡命令：`baize <day\|night\|harvest\|gate\|adopt\|k>`（纯 `sh` + `jq`） |
+| [`APP-SPEC.md`](APP-SPEC.md) | **白泽应用标准 (`baize.app.v1`)**：支持纯 HTML (`web`)、**HTML + 原生 Rust/Go/C 后端 (`hybrid`)** 与全屏终端 (`tui`)，通过 `.baizeapp.tar.gz` 独立打包、命令行或扫码安装 |
+| `bin/baize*` | 人格核与工具命令：`baize <day\|night\|harvest\|gate\|adopt\|k\|app>`（纯 `sh` + `jq`） |
 | `seed/` | 新机出生底模（基础人格件与通用正典，不含任何个人隐私或密钥） |
 | [`manual/`](manual/README.md) | 主人使用手册与从零安装指南（[`manual/01-install.md`](manual/01-install.md)） |
 | `check.sh` | 宿主机绿门：正典体检 + 合成日心跳（stub） |
@@ -80,6 +81,7 @@ cd system && cargo test -p hwd -p baize-common -p channels -p aginx-term -p agin
 - **快速入口**：
   - 📋 [**支持机型清单与 4 步移植指南 (`PORTING.md`)**](PORTING.md)
   - 🤖 [**没写过驱动？用 AI 一步步把旧手机刷成白泽 (`PORT-WITH-AI.md`)**](PORT-WITH-AI.md)
+  - 🧩 [**白泽应用开发与打包标准：HTML / Rust Hybrid / TUI (`APP-SPEC.md`)**](APP-SPEC.md)
   - 📦 [**预编译通用平台包与 `baize-hwcheck` (`Releases`)**](https://github.com/yinnho/baize/releases) · 🙋 [**申请 / 认领新机型**](https://github.com/yinnho/baize/issues/new?template=device_request.yml)
 - **整机实机演示视频**：[Watch the live Pixel 5 demo on X](https://x.com/aginxbrowser/status/2137011723030630491)
 - **开源协议**：[Apache-2.0](LICENSE)

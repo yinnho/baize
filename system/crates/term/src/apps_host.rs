@@ -2,15 +2,40 @@
 //!
 //! Extracted from `diting_host.rs` so `diting_host.rs` stays focused on IPC/SHM compositing.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use baize_common::jianmu::{base64_decode, percent_decode_query};
 use baize_common::{extract_html_title, is_valid_app_id};
+use flate2::read::GzDecoder;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::diting_host::HostAction;
+
+const MAX_HTML_APP_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BUNDLE_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BUNDLE_EXTRACTED_BYTES: usize = 160 * 1024 * 1024;
+const MAX_BUNDLE_ENTRIES: usize = 512;
+const MAX_APP_EXEC_ARGS: usize = 64;
+const MAX_APP_EXEC_ARG_BYTES: usize = 8192;
+const MAX_APP_EXEC_STDIN_BYTES: usize = 2 * 1024 * 1024;
+const MAX_APP_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_APP_EXEC_TIMEOUT_SECS: u64 = 30;
+const MAX_APP_EXEC_TIMEOUT_SECS: u64 = 120;
+
+/// Parsed backend contract for a `baize.app.v1` `kind: "hybrid"` app
+/// (HTML UI rendered by `diting` + sandboxed native `aarch64-unknown-linux-musl` binary in `bin/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HybridBackendSpec {
+    pub app_dir: PathBuf,
+    pub bin_path: PathBuf,
+    pub timeout_secs: u64,
+    pub network: bool,
+    pub env: Vec<(String, String)>,
+}
 
 /// Parsed manifest for an installed native CLI/TUI application (`/home/ui/apps/<id>/app.json`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,16 +112,33 @@ pub fn parse_tui_app_spec(id: &str, meta: &Value) -> Option<TuiAppSpec> {
     })
 }
 
-/// Resolve a TUI binary either from an absolute path or from standard on-device bin dirs
-/// (`/home/apps/bin`, `/var/bin`, `/usr/bin`, `/bin`).
-pub fn resolve_tui_binary(bin: &str, home_dir: &Path) -> Result<String, String> {
+fn resolve_tui_binary_in(
+    bin: &str,
+    home_dir: &Path,
+    app_dir: Option<&Path>,
+) -> Result<String, String> {
     let b = bin.trim();
     if b.is_empty() || b.contains("..") || b.contains('\0') {
         return Err(format!("非法程序路径: {bin}"));
     }
+    if let (Some(rel), Some(dir)) = (b.strip_prefix("bin/"), app_dir) {
+        if rel.is_empty() || rel.contains('/') || rel.contains('\\') || rel.starts_with('.') {
+            return Err(format!("应用内程序路径必须为 bin/<单文件名>: {bin}"));
+        }
+        let bin_dir = dir.join("bin");
+        let cand = bin_dir.join(rel);
+        let bin_dir_canon = std::fs::canonicalize(&bin_dir)
+            .map_err(|_| format!("未找到应用内 bin 目录: {}", bin_dir.display()))?;
+        let cand_canon = std::fs::canonicalize(&cand)
+            .map_err(|_| format!("未找到应用内程序文件: {bin}"))?;
+        if cand_canon.parent() != Some(bin_dir_canon.as_path()) || !cand_canon.is_file() {
+            return Err(format!("安全拦截：应用内程序越界或非普通文件: {bin}"));
+        }
+        return Ok(cand_canon.to_string_lossy().into_owned());
+    }
     if b.contains('/') {
         if !b.starts_with('/') {
-            return Err(format!("程序路径必须为绝对路径或裸命令名: {bin}"));
+            return Err(format!("程序路径必须为绝对路径、bin/<文件名> 或裸命令名: {bin}"));
         }
         if Path::new(b).is_file() {
             return Ok(b.to_string());
@@ -119,7 +161,7 @@ pub fn resolve_tui_binary(bin: &str, home_dir: &Path) -> Result<String, String> 
 }
 
 /// Check whether `<home_dir>/ui/apps/<id>/app.json` declares a native `kind = "tui"` app.
-/// Returns `None` for normal Web micro-apps (so caller launches them via `diting`).
+/// Returns `None` for normal Web/Hybrid micro-apps (so caller launches them via `diting`).
 pub fn try_prepare_tui_app(
     app_id: &str,
     title_override: &str,
@@ -128,7 +170,8 @@ pub fn try_prepare_tui_app(
     if !is_valid_app_id(app_id) {
         return None;
     }
-    let meta_path = home_dir.join("ui/apps").join(app_id).join("app.json");
+    let app_dir = home_dir.join("ui/apps").join(app_id);
+    let meta_path = app_dir.join("app.json");
     let raw = std::fs::read_to_string(&meta_path).ok()?;
     let meta: Value = serde_json::from_str(&raw).ok()?;
     if meta.get("kind").and_then(|v| v.as_str()) != Some("tui") {
@@ -137,7 +180,7 @@ pub fn try_prepare_tui_app(
     let Some(mut spec) = parse_tui_app_spec(app_id, &meta) else {
         return Some(Err(format!("终端应用配置无效: {app_id}/app.json")));
     };
-    let resolved_bin = match resolve_tui_binary(&spec.exec[0], home_dir) {
+    let resolved_bin = match resolve_tui_binary_in(&spec.exec[0], home_dir, Some(&app_dir)) {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
     };
@@ -256,8 +299,13 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
             let kind = meta
                 .get("kind")
                 .and_then(|v| v.as_str())
-                .filter(|&k| k == "flow")
+                .filter(|&k| matches!(k, "web" | "hybrid" | "flow"))
                 .unwrap_or("web");
+            let description = meta
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
             seen_ids.insert(id.clone());
             rows.push((
                 mtime,
@@ -269,6 +317,8 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
                     "icon": icon,
                     "author": author,
                     "version": version,
+                    "description": description,
+                    "has_backend": kind == "hybrid",
                     "system": crate::jianmu_host::is_protected_core_app(&id),
                 }),
             ));
@@ -339,15 +389,11 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
             "files" => 3,
             "settings" => 4,
             "morning-report" => 5,
-            "duanju" => 6,
-            "taishigong" => 7,
-            "shenhua" => 8,
-            "bencao" => 9,
-            "grok" => 10,
-            "claude" => 11,
-            "codex" => 12,
-            "terminal" => 13,
-            _ => 15,
+            "grok" => 6,
+            "claude" => 7,
+            "codex" => 8,
+            "terminal" => 9,
+            _ => 12,
         }
     };
     rows.sort_by(|a, b| {
@@ -359,7 +405,7 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
     rows.into_iter().map(|(_, _, v)| v).collect()
 }
 
-/// Read-only live status & output snapshot for built-in Flow mini-programs (`morning-report`, `duanju`).
+/// Read-only live status & output snapshot for Flow & user research mini-programs.
 pub fn flow_snapshot(home_dir: &Path, flow_id: &str) -> Result<Value, String> {
     match flow_id.trim() {
         "morning-report" => {
@@ -395,7 +441,7 @@ pub fn flow_snapshot(home_dir: &Path, flow_id: &str) -> Result<Value, String> {
             Ok(json!({ "flow": "morning-report", "reports": reports }))
         }
         other => {
-            if crate::research_host::resolve_project(other).is_some() {
+            if crate::research_host::resolve_project(home_dir, other).is_some() {
                 crate::research_host::research_snapshot(home_dir, other, "")
             } else {
                 Err(format!("未知 Flow: {other}"))
@@ -462,9 +508,15 @@ pub fn is_app_install_qr(raw: &str) -> bool {
 }
 
 /// Validate & install a mini-app from a scanned QR payload into `<home_dir>/ui/apps/<id>/`.
+///
+/// Supports:
+/// - `BAIZEAPP1:<id>:<title>:<base64-html>` (inline single-file HTML)
+/// - `baize://install?url=<http(s)-url>[&id=...][&name=...][&author=...][&sha256=...]`
+/// - Direct `http(s)://...` URL pointing to EITHER a `.baizeapp.tar.gz` (`baize.app.v1` bundle,
+///   supporting `web` / `hybrid` Rust backend / `tui`) OR a standalone `.html` file.
 pub fn install_app_from_qr(home_dir: &Path, raw: &str) -> Result<(String, String), String> {
     let t = raw.trim();
-    let (id, title, author, source, html_bytes) = if let Some(rest) = t.strip_prefix("BAIZEAPP1:") {
+    if let Some(rest) = t.strip_prefix("BAIZEAPP1:") {
         let mut parts = rest.splitn(3, ':');
         let id = parts.next().unwrap_or("").trim().to_string();
         let title = parts.next().unwrap_or("").trim().to_string();
@@ -472,31 +524,76 @@ pub fn install_app_from_qr(home_dir: &Path, raw: &str) -> Result<(String, String
         if !is_valid_app_id(&id) {
             return Err("分享码应用 ID 非法".into());
         }
+        if crate::jianmu_host::is_protected_core_app(&id) {
+            return Err(format!("「{id}」为系统核心应用，禁止覆盖安装"));
+        }
         let bytes = base64_decode(b64).ok_or_else(|| "分享码内容解码失败".to_string())?;
-        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        if bytes.is_empty() || bytes.len() > MAX_HTML_APP_BYTES {
             return Err("应用包体积超限".into());
         }
         let final_title = if title.is_empty() { id.clone() } else { title };
-        (id, final_title, "二维码分享".to_string(), "qr-inline".to_string(), bytes)
-    } else if t.starts_with("baize://install") || t.starts_with("http://") || t.starts_with("https://")
-    {
-        let (url, id_hint, name_hint, author_hint) = parse_install_url(t)?;
-        let bytes = fetch_url_bytes(&url)?;
-        let derived_id = sanitize_app_id(
-            id_hint
-                .as_deref()
-                .unwrap_or_else(|| derive_id_from_url(&url)),
-        );
-        if !is_valid_app_id(&derived_id) {
-            return Err("无法解析合法应用 ID".into());
-        }
-        let author = author_hint.unwrap_or_else(|| "扫码分享".into());
-        let title = name_hint.unwrap_or_else(|| derived_id.clone());
-        (derived_id, title, author, url, bytes)
-    } else {
-        return Err("不是白泽微应用安装码".into());
-    };
+        return install_single_html_app(home_dir, &id, &final_title, "二维码分享", "qr-inline", &bytes);
+    }
 
+    if !(t.starts_with("baize://install") || t.starts_with("http://") || t.starts_with("https://")) {
+        return Err("不是白泽微应用安装码".into());
+    }
+
+    let parsed = parse_install_url(t)?;
+    let url_lower = parsed
+        .url
+        .split('?')
+        .next()
+        .unwrap_or(&parsed.url)
+        .to_ascii_lowercase();
+    let expect_bundle = url_lower.ends_with(".baizeapp.tar.gz")
+        || url_lower.ends_with(".tar.gz")
+        || url_lower.ends_with(".tgz");
+    let bytes = fetch_url_bytes(&parsed.url, MAX_BUNDLE_COMPRESSED_BYTES)?;
+
+    // Auto-detect gzip magic bytes (`1f 8b`) or `.tar.gz`/`.tgz` -> `baize.app.v1` bundle
+    if expect_bundle || (bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b) {
+        let (id, title, _kind) = install_baizeapp_bundle_bytes(
+            home_dir,
+            &bytes,
+            parsed.sha256.as_deref(),
+            &parsed.url,
+        )?;
+        return Ok((id, title));
+    }
+
+    if bytes.len() > MAX_HTML_APP_BYTES {
+        return Err("单文件 HTML 微应用超过 2MB 上限（多文件或 Rust 后端请打包为 .baizeapp.tar.gz）".into());
+    }
+    if let Some(ref want) = parsed.sha256 {
+        verify_sha256_hex(&bytes, want)?;
+    }
+
+    let derived_id = sanitize_app_id(
+        parsed
+            .id
+            .as_deref()
+            .unwrap_or_else(|| derive_id_from_url(&parsed.url)),
+    );
+    if !is_valid_app_id(&derived_id) {
+        return Err("无法解析合法应用 ID".into());
+    }
+    if crate::jianmu_host::is_protected_core_app(&derived_id) {
+        return Err(format!("「{derived_id}」为系统核心应用，禁止覆盖安装"));
+    }
+    let author = parsed.author.unwrap_or_else(|| "扫码分享".into());
+    let title = parsed.name.unwrap_or_else(|| derived_id.clone());
+    install_single_html_app(home_dir, &derived_id, &title, &author, &parsed.url, &bytes)
+}
+
+fn install_single_html_app(
+    home_dir: &Path,
+    id: &str,
+    title: &str,
+    author: &str,
+    source: &str,
+    html_bytes: &[u8],
+) -> Result<(String, String), String> {
     let stage_dir = std::env::temp_dir().join(format!(
         "baize-qr-install-{}-{}",
         std::process::id(),
@@ -508,7 +605,7 @@ pub fn install_app_from_qr(home_dir: &Path, raw: &str) -> Result<(String, String
     let _ = std::fs::remove_dir_all(&stage_dir);
     std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
     let stage_index = stage_dir.join("index.html");
-    std::fs::write(&stage_index, &html_bytes).map_err(|e| format!("写入暂存页失败: {e}"))?;
+    std::fs::write(&stage_index, html_bytes).map_err(|e| format!("写入暂存页失败: {e}"))?;
 
     if let Err(err) = run_diting_ui_check(&stage_index, &stage_dir) {
         let _ = std::fs::remove_dir_all(&stage_dir);
@@ -516,17 +613,20 @@ pub fn install_app_from_qr(home_dir: &Path, raw: &str) -> Result<(String, String
     }
 
     let final_title = if title == id {
-        extract_html_title(&stage_index).unwrap_or(title)
+        extract_html_title(&stage_index).unwrap_or_else(|| title.to_string())
     } else {
-        title
+        title.to_string()
     };
 
-    let dest_dir = home_dir.join("ui/apps").join(&id);
+    let dest_dir = home_dir.join("ui/apps").join(id);
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建应用目录失败: {e}"))?;
-    std::fs::write(dest_dir.join("index.html"), &html_bytes)
+    std::fs::write(dest_dir.join("index.html"), html_bytes)
         .map_err(|e| format!("安装应用失败: {e}"))?;
     let meta = json!({
+        "schema": "baize.app.v1",
+        "id": id,
         "name": final_title,
+        "kind": "web",
         "author": author,
         "version": "1.0.0",
         "source": source,
@@ -545,7 +645,742 @@ pub fn install_app_from_qr(home_dir: &Path, raw: &str) -> Result<(String, String
         })
         .to_string(),
     );
-    Ok((id, final_title))
+    Ok((id.to_string(), final_title))
+}
+
+/// Parse & validate `backend` metadata for a `kind: "hybrid"` app inside `app_dir`.
+///
+/// Security invariants:
+/// - `backend.bin` MUST be `"bin/<single-filename>"` inside `app_dir/bin/`.
+/// - Canonicalized binary parent MUST equal canonicalized `app_dir/bin/` (blocks symlink escape).
+/// - Dangerous env overrides (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`, `PATH`, `HOME`, `BAIZE_APP_*`)
+///   are rejected.
+pub fn parse_hybrid_backend_spec(
+    app_dir: &Path,
+    meta: &Value,
+) -> Result<HybridBackendSpec, String> {
+    if meta.get("kind").and_then(|v| v.as_str()) != Some("hybrid") {
+        return Err("应用未声明 kind = \"hybrid\"".into());
+    }
+    let backend = meta
+        .get("backend")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "hybrid 应用缺少 backend 对象配置".to_string())?;
+    let bin_raw = backend
+        .get("bin")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let bin_name = bin_raw
+        .strip_prefix("bin/")
+        .ok_or_else(|| format!("安全拦截：backend.bin 必须为 bin/<单文件名>，收到 '{bin_raw}'"))?;
+    if bin_name.is_empty()
+        || bin_name.contains('/')
+        || bin_name.contains('\\')
+        || bin_name.contains('\0')
+        || bin_name == "."
+        || bin_name == ".."
+        || bin_name.starts_with('.')
+    {
+        return Err(format!("安全拦截：backend.bin 文件名非法 '{bin_raw}'"));
+    }
+
+    let app_dir_canon = std::fs::canonicalize(app_dir)
+        .map_err(|e| format!("应用目录不可访问: {e}"))?;
+    let bin_dir = app_dir_canon.join("bin");
+    let bin_dir_canon = std::fs::canonicalize(&bin_dir)
+        .map_err(|_| format!("缺少应用后端目录 {}", bin_dir.display()))?;
+    if bin_dir_canon.parent() != Some(app_dir_canon.as_path()) {
+        return Err("安全拦截：应用 bin 目录越界".into());
+    }
+    let bin_cand = bin_dir_canon.join(bin_name);
+    let bin_canon = std::fs::canonicalize(&bin_cand)
+        .map_err(|_| format!("缺少应用后端可执行文件: {bin_raw}"))?;
+    if bin_canon.parent() != Some(bin_dir_canon.as_path()) || !bin_canon.is_file() {
+        return Err(format!("安全拦截：应用后端 {bin_raw} 越界或非普通文件"));
+    }
+
+    let timeout_secs = backend
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_APP_EXEC_TIMEOUT_SECS)
+        .clamp(1, MAX_APP_EXEC_TIMEOUT_SECS);
+    let network = backend
+        .get("network")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let mut env = Vec::new();
+    if let Some(obj) = backend.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let kt = k.trim();
+            let ku = kt.to_ascii_uppercase();
+            if kt.is_empty()
+                || kt.contains('\0')
+                || kt.contains('=')
+                || ku == "PATH"
+                || ku == "HOME"
+                || ku == "LD_PRELOAD"
+                || ku == "LD_LIBRARY_PATH"
+                || ku.starts_with("DYLD_")
+                || ku.starts_with("BAIZE_APP_")
+            {
+                return Err(format!("安全拦截：backend.env 禁止覆盖系统变量 '{kt}'"));
+            }
+            if let Some(vs) = v.as_str() {
+                if vs.contains('\0') {
+                    return Err(format!("backend.env['{kt}'] 包含非法 NUL 字节"));
+                }
+                env.push((kt.to_string(), vs.to_string()));
+            }
+        }
+    }
+
+    Ok(HybridBackendSpec {
+        app_dir: app_dir_canon,
+        bin_path: bin_canon,
+        timeout_secs,
+        network,
+        env,
+    })
+}
+
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < limit {
+                    let take = (limit - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (buf, truncated)
+}
+
+/// Jailed `app_exec` RPC for `baize.app.v1` `kind: "hybrid"` applications.
+///
+/// - Only session `"app-<id>"` may execute its own declared `backend.bin` (never another app's).
+/// - Direct `execve` (no shell), bounded args/stdin/stdout/stderr, enforced timeout + kill.
+/// - Clean allowlisted environment (`env_clear()`): OS/LLM/voice/relay secrets are NEVER passed.
+/// - Private per-app data root `/home/data/<id>` (`0700`) exported as `HOME` & `BAIZE_APP_DATA`.
+pub fn app_exec_jailed(
+    home_dir: &Path,
+    session: &str,
+    args: &[String],
+    stdin_str: Option<&str>,
+    timeout_override: Option<u64>,
+) -> Result<Value, String> {
+    let app_id = session
+        .strip_prefix("app-")
+        .ok_or_else(|| "权限拒绝：仅已打开的微应用会话可调用 app_exec".to_string())?;
+    if !is_valid_app_id(app_id) {
+        return Err(format!("非法应用会话 ID: {app_id}"));
+    }
+    if args.len() > MAX_APP_EXEC_ARGS {
+        return Err(format!("参数过多（上限 {MAX_APP_EXEC_ARGS}）"));
+    }
+    for (i, a) in args.iter().enumerate() {
+        if a.len() > MAX_APP_EXEC_ARG_BYTES || a.contains('\0') {
+            return Err(format!("参数[{i}] 过长或包含非法 NUL 字节"));
+        }
+    }
+    if let Some(s) = stdin_str
+        && s.len() > MAX_APP_EXEC_STDIN_BYTES
+    {
+        return Err(format!(
+            "stdin 超过上限（{} MiB）",
+            MAX_APP_EXEC_STDIN_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let app_dir = home_dir.join("ui/apps").join(app_id);
+    let meta_raw = std::fs::read_to_string(app_dir.join("app.json"))
+        .map_err(|_| format!("未找到应用配置 {app_id}/app.json"))?;
+    let meta: Value = serde_json::from_str(&meta_raw)
+        .map_err(|e| format!("解析 {app_id}/app.json 失败: {e}"))?;
+    let spec = parse_hybrid_backend_spec(&app_dir, &meta)?;
+
+    let data_dir = home_dir.join("data").join(app_id);
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("创建应用数据目录失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let timeout_secs = match timeout_override {
+        Some(t) if t > 0 => t.min(spec.timeout_secs).min(MAX_APP_EXEC_TIMEOUT_SECS),
+        _ => spec.timeout_secs,
+    };
+
+    let mut cmd = Command::new(&spec.bin_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the child in its own process group so timeout kills the entire subtree
+        // (preventing orphaned grandchildren from holding stdout/stderr pipes open).
+        cmd.process_group(0);
+    }
+    cmd.args(args)
+        .current_dir(&data_dir)
+        .env_clear()
+        .env("HOME", &data_dir)
+        .env("BAIZE_APP_ID", app_id)
+        .env("BAIZE_APP_DIR", &spec.app_dir)
+        .env("BAIZE_APP_DATA", &data_dir)
+        .env("TMPDIR", std::env::temp_dir())
+        .env("PATH", "/usr/bin:/bin")
+        .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .stdin(if stdin_str.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if spec.network
+        && let Some(proxy_envs) = crate::settings_host::configured_tui_proxy_env()
+    {
+        for (k, v) in proxy_envs {
+            cmd.env(k, v);
+        }
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动应用后端失败（{}）: {e}", spec.bin_path.display()))?;
+
+    let stdin_writer = if let (Some(data), Some(mut pipe)) = (stdin_str, child.stdin.take()) {
+        let bytes = data.as_bytes().to_vec();
+        Some(std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        }))
+    } else {
+        None
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_bounded(p, MAX_APP_EXEC_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+    let err_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_bounded(p, MAX_APP_EXEC_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    #[cfg(unix)]
+                    {
+                        let pid = child.id() as libc::pid_t;
+                        if pid > 0 {
+                            // SAFETY: child was spawned with process_group(0), so -pid targets only its subtree.
+                            unsafe {
+                                libc::kill(-pid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待应用后端退出异常: {e}"));
+            }
+        }
+    };
+
+    if let Some(h) = stdin_writer {
+        let _ = h.join();
+    }
+    let (out_bytes, out_trunc) = out_handle.join().unwrap_or_default();
+    let (err_bytes, err_trunc) = err_handle.join().unwrap_or_default();
+
+    let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+    let exit_code = status.and_then(|s| s.code());
+    let ok = !timed_out && exit_code == Some(0);
+    let trimmed = stdout.trim();
+    let parsed_json = if !out_trunc && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        serde_json::from_str::<Value>(trimmed).ok()
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "ok": ok,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "stdout": stdout,
+        "stderr": stderr,
+        "truncated": out_trunc || err_trunc,
+        "json": parsed_json,
+    }))
+}
+
+fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let want = expected_hex.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return Ok(());
+    }
+    if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("无效的 SHA-256 校验值（需为 64 位十六进制）".into());
+    }
+    let got = hex::encode(Sha256::digest(bytes));
+    if got != want {
+        return Err(format!("SHA-256 校验失败：期望 {want}，实际 {got}"));
+    }
+    Ok(())
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
+    // Support GNU base-256 big-endian sizes (high bit set on first byte)
+    if let Some(&first) = field.first()
+        && (first & 0x80) != 0
+    {
+        let mut acc: u64 = (first & 0x7f) as u64;
+        for &b in &field[1..] {
+            acc = acc
+                .checked_shl(8)
+                .ok_or_else(|| "tar 文件体积溢出".to_string())?
+                | (b as u64);
+        }
+        return Ok(acc);
+    }
+    let s = std::str::from_utf8(field)
+        .unwrap_or("")
+        .trim_matches(|c| c == '\0' || c == ' ');
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|_| format!("tar 八进制字段无效: '{s}'"))
+}
+
+fn parse_pax_path(pax_bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(pax_bytes).ok()?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let sp = rest.find(' ')?;
+        let len: usize = rest[..sp].parse().ok()?;
+        if len == 0 || len > rest.len() {
+            break;
+        }
+        let rec = &rest[sp + 1..len];
+        if let Some(val) = rec.strip_prefix("path=") {
+            return Some(val.trim_end_matches('\n').to_string());
+        }
+        rest = &rest[len..];
+    }
+    None
+}
+
+fn sanitize_tar_rel_path(raw: &str) -> Result<Option<PathBuf>, String> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return Err(format!("安全拦截：tar 路径包含非法字符 '{raw}'"));
+    }
+    let mut s = raw.trim();
+    if s.starts_with('/') {
+        return Err(format!("安全拦截：tar 禁止绝对路径 '{raw}'"));
+    }
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped;
+    }
+    let s = s.trim_end_matches('/');
+    if s.is_empty() || s == "." {
+        return Ok(None);
+    }
+    let mut rel = PathBuf::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("安全拦截：tar 禁止目录穿越 '{raw}'"));
+        }
+        rel.push(seg);
+    }
+    if rel.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    // Skip macOS resource forks / Finder metadata automatically
+    if let Some(fname) = rel.file_name().and_then(|n| n.to_str())
+        && (fname == ".DS_Store" || fname.starts_with("._"))
+    {
+        return Ok(None);
+    }
+    Ok(Some(rel))
+}
+
+struct ExtractedEntry {
+    rel: PathBuf,
+    is_dir: bool,
+    mode: u32,
+    data: Vec<u8>,
+}
+
+fn extract_tar_gz_safe(tar_gz_bytes: &[u8]) -> Result<Vec<ExtractedEntry>, String> {
+    if tar_gz_bytes.is_empty() || tar_gz_bytes.len() > MAX_BUNDLE_COMPRESSED_BYTES {
+        return Err(format!(
+            "应用包体积为空或超过 {} MiB 上限",
+            MAX_BUNDLE_COMPRESSED_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut gz = GzDecoder::new(tar_gz_bytes);
+    let mut entries: Vec<ExtractedEntry> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut pax_path: Option<String> = None;
+    let mut gnu_long_name: Option<String> = None;
+    let mut hdr = [0u8; 512];
+
+    loop {
+        let mut filled = 0;
+        while filled < 512 {
+            match gz.read(&mut hdr[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => return Err(format!("解压应用包失败: {e}")),
+            }
+        }
+        if filled == 0 || hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        if filled < 512 {
+            return Err("应用包 tar 头不完整".into());
+        }
+
+        let name_raw = std::str::from_utf8(&hdr[0..100])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        let prefix_raw = std::str::from_utf8(&hdr[345..500])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        let mode = (parse_tar_octal(&hdr[100..108])? as u32) & 0o777;
+        let size = parse_tar_octal(&hdr[124..136])? as usize;
+        let typeflag = hdr[156];
+
+        if size > MAX_BUNDLE_EXTRACTED_BYTES
+            || total_bytes.saturating_add(size) > MAX_BUNDLE_EXTRACTED_BYTES
+        {
+            return Err(format!(
+                "安全拦截：解压体积超过 {} MiB 上限",
+                MAX_BUNDLE_EXTRACTED_BYTES / (1024 * 1024)
+            ));
+        }
+
+        let mut data = vec![0u8; size];
+        if size > 0 {
+            gz.read_exact(&mut data)
+                .map_err(|e| format!("读取 tar 文件内容失败: {e}"))?;
+        }
+        let pad = (512 - (size % 512)) % 512;
+        if pad > 0 {
+            let mut sink = [0u8; 512];
+            gz.read_exact(&mut sink[..pad])
+                .map_err(|e| format!("读取 tar 对齐填充失败: {e}"))?;
+        }
+
+        match typeflag {
+            b'x' => {
+                pax_path = parse_pax_path(&data);
+                continue;
+            }
+            b'g' => continue,
+            b'L' => {
+                let s = String::from_utf8_lossy(&data)
+                    .trim_end_matches('\0')
+                    .to_string();
+                gnu_long_name = Some(s);
+                continue;
+            }
+            b'1' | b'2' => {
+                return Err("安全拦截：.baizeapp.tar.gz 禁止包含软链接或硬链接".into());
+            }
+            b'3' | b'4' | b'6' => {
+                return Err("安全拦截：.baizeapp.tar.gz 禁止包含设备或管道节点".into());
+            }
+            b'0' | 0 | b'5' => {}
+            other => {
+                return Err(format!("不支持的 tar 条目类型: 0x{other:02x}"));
+            }
+        }
+
+        let full_name = if let Some(p) = pax_path.take() {
+            gnu_long_name = None;
+            p
+        } else if let Some(p) = gnu_long_name.take() {
+            p
+        } else if !prefix_raw.is_empty() {
+            format!("{prefix_raw}/{name_raw}")
+        } else {
+            name_raw.to_string()
+        };
+
+        let Some(rel) = sanitize_tar_rel_path(&full_name)? else {
+            continue;
+        };
+        entries.push(ExtractedEntry {
+            rel,
+            is_dir: typeflag == b'5',
+            mode,
+            data,
+        });
+        total_bytes = total_bytes.saturating_add(size);
+        if entries.len() > MAX_BUNDLE_ENTRIES {
+            return Err(format!("安全拦截：应用包文件数超过上限 ({MAX_BUNDLE_ENTRIES})"));
+        }
+    }
+    Ok(entries)
+}
+
+/// Validate & atomically install a `baize.app.v1` `.baizeapp.tar.gz` bundle into
+/// `<home_dir>/ui/apps/<id>/` (supporting `web`, `hybrid` Rust/native backend, and `tui`).
+///
+/// Returns `(id, title, kind)` on success. Preserves `<home_dir>/data/<id>/` across upgrades.
+pub fn install_baizeapp_bundle_bytes(
+    home_dir: &Path,
+    tar_gz_bytes: &[u8],
+    expected_sha256: Option<&str>,
+    source: &str,
+) -> Result<(String, String, String), String> {
+    if let Some(want) = expected_sha256 {
+        verify_sha256_hex(tar_gz_bytes, want)?;
+    }
+    let mut entries = extract_tar_gz_safe(tar_gz_bytes)?;
+    if entries.is_empty() {
+        return Err("应用包为空".into());
+    }
+
+    // Auto-strip single common wrapper directory if `<top>/app.json` exists and root `app.json` does not.
+    let has_root_manifest = entries
+        .iter()
+        .any(|e| !e.is_dir && e.rel == Path::new("app.json"));
+    if !has_root_manifest {
+        let mut first_comps = entries
+            .iter()
+            .filter_map(|e| e.rel.components().next())
+            .map(|c| c.as_os_str().to_os_string());
+        if let Some(top) = first_comps.next()
+            && first_comps.all(|c| c == top)
+        {
+            let top_path = PathBuf::from(&top);
+            let mut stripped = Vec::with_capacity(entries.len());
+            for mut e in entries {
+                if let Ok(rest) = e.rel.strip_prefix(&top_path)
+                    && !rest.as_os_str().is_empty()
+                {
+                    e.rel = rest.to_path_buf();
+                    stripped.push(e);
+                }
+            }
+            entries = stripped;
+        }
+    }
+
+    let apps_root = home_dir.join("ui/apps");
+    std::fs::create_dir_all(&apps_root).map_err(|e| format!("创建 apps 目录失败: {e}"))?;
+    let stage_dir = apps_root.join(format!(
+        ".stage-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
+
+    let write_res: Result<(), String> = (|| {
+        for e in &entries {
+            let dst = stage_dir.join(&e.rel);
+            if e.is_dir {
+                std::fs::create_dir_all(&dst).map_err(|err| format!("创建目录失败: {err}"))?;
+            } else {
+                if let Some(p) = dst.parent() {
+                    std::fs::create_dir_all(p).map_err(|err| format!("创建父目录失败: {err}"))?;
+                }
+                std::fs::write(&dst, &e.data).map_err(|err| format!("解包文件失败: {err}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let is_in_bin = e
+                        .rel
+                        .components()
+                        .next()
+                        .and_then(|c| c.as_os_str().to_str())
+                        == Some("bin");
+                    let perm = if is_in_bin || (e.mode & 0o111) != 0 {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(perm));
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    let validate_res: Result<(String, String, String, Value), String> = (|| {
+        let meta_path = stage_dir.join("app.json");
+        let meta_raw = std::fs::read_to_string(&meta_path)
+            .map_err(|_| "应用包缺少根目录 app.json".to_string())?;
+        let mut meta: Value = serde_json::from_str(&meta_raw)
+            .map_err(|e| format!("app.json 格式错误: {e}"))?;
+
+        let id = meta
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if !is_valid_app_id(&id) {
+            return Err(format!(
+                "app.json 缺少合法的 id 字段（仅允许字母/数字/-/_，1..=48 字符，收到 '{id}'）"
+            ));
+        }
+        if crate::jianmu_host::is_protected_core_app(&id) {
+            return Err(format!("「{id}」为系统核心应用，禁止覆盖安装"));
+        }
+
+        let kind = meta
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("web")
+            .to_string();
+        match kind.as_str() {
+            "web" => {
+                let idx = stage_dir.join("index.html");
+                if !idx.is_file() {
+                    return Err("web 应用包缺少 index.html".into());
+                }
+                run_diting_ui_check(&idx, &stage_dir)?;
+            }
+            "hybrid" => {
+                let idx = stage_dir.join("index.html");
+                if !idx.is_file() {
+                    return Err("hybrid 应用包缺少 index.html".into());
+                }
+                let _ = parse_hybrid_backend_spec(&stage_dir, &meta)?;
+                run_diting_ui_check(&idx, &stage_dir)?;
+            }
+            "tui" => {
+                let Some(spec) = parse_tui_app_spec(&id, &meta) else {
+                    return Err("tui 应用包的 app.json 缺少合法 exec 数组".into());
+                };
+                if spec.exec[0].starts_with("bin/") {
+                    let _ = resolve_tui_binary_in(&spec.exec[0], home_dir, Some(&stage_dir))?;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "不支持的 app.json kind='{other}'（合法值：web / hybrid / tui）"
+                ));
+            }
+        }
+
+        let title = meta
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| extract_html_title(&stage_dir.join("index.html")))
+            .unwrap_or_else(|| id.clone());
+
+        if let Some(obj) = meta.as_object_mut() {
+            obj.entry("schema".to_string())
+                .or_insert_with(|| json!("baize.app.v1"));
+            obj.entry("source".to_string())
+                .or_insert_with(|| json!(source));
+        }
+        Ok((id, title, kind, meta))
+    })();
+
+    let (id, title, kind, meta) = match validate_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+    };
+
+    let _ = std::fs::write(
+        stage_dir.join("app.json"),
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    );
+
+    // Atomic swap into `<home_dir>/ui/apps/<id>` (preserving `/home/data/<id>`)
+    let dest_dir = apps_root.join(&id);
+    let backup_dir = apps_root.join(format!(".old-{id}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup_dir);
+    let had_existing = dest_dir.exists();
+    if had_existing
+        && let Err(e) = std::fs::rename(&dest_dir, &backup_dir)
+    {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(format!("备份旧版应用失败: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&stage_dir, &dest_dir) {
+        if had_existing {
+            let _ = std::fs::rename(&backup_dir, &dest_dir);
+        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(format!("落位应用失败: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&backup_dir);
+
+    let data_dir = home_dir.join("data").join(&id);
+    let _ = std::fs::create_dir_all(&data_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let _ = std::fs::write(
+        home_dir.join("ui/.open_app"),
+        json!({
+            "refresh_apps": true,
+            "toast": format!("已安装「{title}」({kind})"),
+        })
+        .to_string(),
+    );
+    Ok((id, title, kind))
 }
 
 fn run_diting_ui_check(entry: &Path, app_root: &Path) -> Result<(), String> {
@@ -557,11 +1392,23 @@ fn run_diting_ui_check(entry: &Path, app_root: &Path) -> Result<(), String> {
     baize_common::run_diting_ui_check(entry, app_root, w, h, Duration::from_secs(12))
 }
 
-type ParsedInstallUrl = (String, Option<String>, Option<String>, Option<String>);
+struct ParsedInstallUrl {
+    url: String,
+    id: Option<String>,
+    name: Option<String>,
+    author: Option<String>,
+    sha256: Option<String>,
+}
 
 fn parse_install_url(raw: &str) -> Result<ParsedInstallUrl, String> {
     if raw.starts_with("http://") || raw.starts_with("https://") {
-        return Ok((raw.to_string(), None, None, None));
+        return Ok(ParsedInstallUrl {
+            url: raw.to_string(),
+            id: None,
+            name: None,
+            author: None,
+            sha256: None,
+        });
     }
     let q = raw
         .split_once('?')
@@ -571,6 +1418,7 @@ fn parse_install_url(raw: &str) -> Result<ParsedInstallUrl, String> {
     let mut id = None;
     let mut name = None;
     let mut author = None;
+    let mut sha256 = None;
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             let val = percent_decode_query(v);
@@ -579,6 +1427,7 @@ fn parse_install_url(raw: &str) -> Result<ParsedInstallUrl, String> {
                 "id" => id = Some(val),
                 "name" | "title" => name = Some(val),
                 "author" => author = Some(val),
+                "sha256" => sha256 = Some(val),
                 _ => {}
             }
         }
@@ -587,13 +1436,19 @@ fn parse_install_url(raw: &str) -> Result<ParsedInstallUrl, String> {
     if !(u.starts_with("http://") || u.starts_with("https://")) {
         return Err("仅支持 http/https 应用源".into());
     }
-    Ok((u, id, name, author))
+    Ok(ParsedInstallUrl {
+        url: u,
+        id,
+        name,
+        author,
+        sha256,
+    })
 }
 
-/// Download a remote single-file HTML app using rustls-backed `aginx-download`
-/// (BusyBox `/bin/wget` crashes on HTTPS on Pixel 5 musl).
-fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let tmp = std::env::temp_dir().join(format!("baize-fetch-{}.html", std::process::id()));
+/// Download a remote app bundle (`.baizeapp.tar.gz`) or single-file HTML app using
+/// rustls-backed `aginx-download` (BusyBox `/bin/wget` crashes on HTTPS on Pixel 5 musl).
+fn fetch_url_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let tmp = std::env::temp_dir().join(format!("baize-fetch-{}.bin", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let dl_bin = ["/usr/bin/aginx-download", "/var/bin/aginx-download"]
         .into_iter()
@@ -606,7 +1461,7 @@ fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("下载工具不可用: {e}"))?
     } else {
         Command::new("curl")
-            .args(["-fsSL", "--max-time", "12", "-o"])
+            .args(["-fsSL", "--max-time", "30", "-o"])
             .arg(&tmp)
             .arg(url)
             .status()
@@ -614,12 +1469,15 @@ fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
     };
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
-        return Err("下载微应用失败，请检查网络或链接".into());
+        return Err("下载应用包失败，请检查网络或链接".into());
     }
     let bytes = std::fs::read(&tmp).map_err(|e| format!("读取下载文件失败: {e}"))?;
     let _ = std::fs::remove_file(&tmp);
-    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
-        return Err("下载文件为空或超过 2MB 上限".into());
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err(format!(
+            "下载文件为空或超过 {} MiB 上限",
+            max_bytes / (1024 * 1024)
+        ));
     }
     Ok(bytes)
 }
@@ -627,7 +1485,10 @@ fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
 fn derive_id_from_url(url: &str) -> &str {
     let clean = url.split('?').next().unwrap_or(url).trim_end_matches('/');
     let seg = clean.rsplit('/').next().unwrap_or("shared-app");
-    seg.strip_suffix(".html")
+    seg.strip_suffix(".baizeapp.tar.gz")
+        .or_else(|| seg.strip_suffix(".tar.gz"))
+        .or_else(|| seg.strip_suffix(".tgz"))
+        .or_else(|| seg.strip_suffix(".html"))
         .or_else(|| seg.strip_suffix(".htm"))
         .unwrap_or(seg)
 }
@@ -648,5 +1509,264 @@ fn sanitize_app_id(raw: &str) -> String {
         "shared-app".to_string()
     } else {
         trimmed.chars().take(40).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    fn build_ustar_header(name: &str, mode: u32, size: usize, typeflag: u8) -> [u8; 512] {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+        hdr[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        hdr[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = typeflag;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        hdr[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+        hdr
+    }
+
+    fn make_tar_gz(entries: &[(&str, u8, u32, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for &(name, tf, mode, body) in entries {
+            tar.extend_from_slice(&build_ustar_header(name, mode, body.len(), tf));
+            tar.extend_from_slice(body);
+            let pad = (512 - (body.len() % 512)) % 512;
+            if pad > 0 {
+                tar.extend(std::iter::repeat_n(0u8, pad));
+            }
+        }
+        tar.extend(std::iter::repeat_n(0u8, 1024));
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "baize-app-test-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(p.join("ui/apps")).unwrap();
+        p
+    }
+
+    #[test]
+    fn hybrid_bundle_install_discover_exec_and_secret_strip() {
+        let home = temp_home("hybrid-ok");
+        let manifest = serde_json::to_vec(&json!({
+            "schema": "baize.app.v1",
+            "id": "demo-calc",
+            "name": "原生演示",
+            "version": "1.2.3",
+            "kind": "hybrid",
+            "author": "community",
+            "backend": {
+                "bin": "bin/calc-backend",
+                "timeout_secs": 10,
+                "network": false,
+                "env": { "CUSTOM_MODE": "strict" }
+            }
+        }))
+        .unwrap();
+        let html = b"<!doctype html><title>Demo</title><body>ok</body>";
+        let helper = b"#!/bin/sh\nread -r line || true\nprintf '{\"arg1\":\"%s\",\"stdin\":\"%s\",\"app_id\":\"%s\",\"mode\":\"%s\",\"leaked_key\":\"%s\"}\\n' \"$1\" \"$line\" \"$BAIZE_APP_ID\" \"$CUSTOM_MODE\" \"${OPENAI_API_KEY:-NONE}\"\n";
+
+        // Wrap in a single top-level folder to verify auto-stripping too
+        let bundle = make_tar_gz(&[
+            ("demo-calc-1.2.3/app.json", b'0', 0o644, &manifest),
+            ("demo-calc-1.2.3/index.html", b'0', 0o644, html),
+            ("demo-calc-1.2.3/bin/calc-backend", b'0', 0o644, helper),
+        ]);
+        let sha = hex::encode(Sha256::digest(&bundle));
+
+        let (id, title, kind) =
+            install_baizeapp_bundle_bytes(&home, &bundle, Some(&sha), "test://demo").unwrap();
+        assert_eq!(id, "demo-calc");
+        assert_eq!(title, "原生演示");
+        assert_eq!(kind, "hybrid");
+
+        // Verify discover_apps preserves kind="hybrid" & has_backend=true
+        let apps = discover_apps(&home);
+        let found = apps.iter().find(|a| a["id"] == "demo-calc").unwrap();
+        assert_eq!(found["kind"], "hybrid");
+        assert_eq!(found["has_backend"], true);
+        assert_eq!(found["version"], "1.2.3");
+
+        // Verify jailed execution, stdin, JSON parse, and secret env stripping
+        // SAFETY: isolated unit test setting a sentinel key to verify child env_clear() strips it.
+        unsafe { std::env::set_var("OPENAI_API_KEY", "sk-secret-must-not-leak") };
+        let res = app_exec_jailed(
+            &home,
+            "app-demo-calc",
+            &["hello".to_string()],
+            Some("payload-42\n"),
+            Some(5),
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["exit_code"], 0);
+        assert_eq!(res["timed_out"], false);
+        assert_eq!(res["json"]["arg1"], "hello");
+        assert_eq!(res["json"]["stdin"], "payload-42");
+        assert_eq!(res["json"]["app_id"], "demo-calc");
+        assert_eq!(res["json"]["mode"], "strict");
+        assert_eq!(res["json"]["leaked_key"], "NONE");
+
+        // Negative: non-app session ("home") or other app session cannot invoke demo-calc backend
+        assert!(app_exec_jailed(&home, "home", &[], None, None).is_err());
+        assert!(app_exec_jailed(&home, "app-other", &[], None, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn hybrid_exec_enforces_timeout() {
+        let home = temp_home("hybrid-timeout");
+        let manifest = serde_json::to_vec(&json!({
+            "schema": "baize.app.v1",
+            "id": "slow-app",
+            "name": "慢任务",
+            "kind": "hybrid",
+            "backend": { "bin": "bin/slow", "timeout_secs": 1 }
+        }))
+        .unwrap();
+        let bundle = make_tar_gz(&[
+            ("app.json", b'0', 0o644, &manifest),
+            ("index.html", b'0', 0o644, b"<html></html>"),
+            ("bin/slow", b'0', 0o755, b"#!/bin/sh\nsleep 10\n"),
+        ]);
+        install_baizeapp_bundle_bytes(&home, &bundle, None, "test").unwrap();
+
+        let started = Instant::now();
+        let res = app_exec_jailed(&home, "app-slow-app", &[], None, Some(1)).unwrap();
+        assert_eq!(res["timed_out"], true);
+        assert_eq!(res["ok"], false);
+        assert!(started.elapsed() < Duration::from_secs(4));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tui_bundle_resolves_relative_bin_exec() {
+        let home = temp_home("tui-bundle");
+        let manifest = serde_json::to_vec(&json!({
+            "schema": "baize.app.v1",
+            "id": "my-tui",
+            "name": "我的终端工具",
+            "kind": "tui",
+            "exec": ["bin/tool", "--color"]
+        }))
+        .unwrap();
+        let bundle = make_tar_gz(&[
+            ("app.json", b'0', 0o644, &manifest),
+            ("bin/tool", b'0', 0o755, b"#!/bin/sh\necho hi\n"),
+        ]);
+        let (id, _, kind) =
+            install_baizeapp_bundle_bytes(&home, &bundle, None, "test").unwrap();
+        assert_eq!(id, "my-tui");
+        assert_eq!(kind, "tui");
+
+        let act = try_prepare_tui_app("my-tui", "", &home)
+            .expect("should match tui")
+            .expect("should resolve relative bin/tool");
+        match act {
+            HostAction::OpenTuiApp { exec, .. } => {
+                assert!(exec[0].ends_with("/ui/apps/my-tui/bin/tool"));
+                assert_eq!(exec[1], "--color");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bundle_security_rejects_bad_sha_traversal_symlink_core_and_escape() {
+        let home = temp_home("security");
+        let ok_manifest = serde_json::to_vec(&json!({
+            "id": "safe-app",
+            "name": "Safe",
+            "kind": "web"
+        }))
+        .unwrap();
+
+        // 1. SHA-256 mismatch
+        let ok_bundle = make_tar_gz(&[
+            ("app.json", b'0', 0o644, &ok_manifest),
+            ("index.html", b'0', 0o644, b"<html></html>"),
+        ]);
+        let wrong_sha = "0".repeat(64);
+        assert!(install_baizeapp_bundle_bytes(&home, &ok_bundle, Some(&wrong_sha), "t").is_err());
+
+        // 2. Path traversal `../escape`
+        let trav_bundle = make_tar_gz(&[
+            ("app.json", b'0', 0o644, &ok_manifest),
+            ("../pwned.txt", b'0', 0o644, b"evil"),
+        ]);
+        assert!(install_baizeapp_bundle_bytes(&home, &trav_bundle, None, "t").is_err());
+
+        // 3. Symlink entry
+        let sym_bundle = make_tar_gz(&[
+            ("app.json", b'0', 0o644, &ok_manifest),
+            ("bin/link", b'2', 0o777, b""),
+        ]);
+        assert!(install_baizeapp_bundle_bytes(&home, &sym_bundle, None, "t").is_err());
+
+        // 4. Protected core app ID overwrite (`settings`)
+        let core_manifest = serde_json::to_vec(&json!({
+            "id": "settings",
+            "name": "Fake Settings",
+            "kind": "web"
+        }))
+        .unwrap();
+        let core_bundle = make_tar_gz(&[
+            ("app.json", b'0', 0o644, &core_manifest),
+            ("index.html", b'0', 0o644, b"<html></html>"),
+        ]);
+        assert!(install_baizeapp_bundle_bytes(&home, &core_bundle, None, "t").is_err());
+
+        // 5. Hybrid backend escaping `bin/` (absolute `/bin/sh` or `LD_PRELOAD`)
+        let bad_bin_manifest = serde_json::to_vec(&json!({
+            "id": "bad-hybrid",
+            "kind": "hybrid",
+            "backend": { "bin": "/bin/sh" }
+        }))
+        .unwrap();
+        let bad_bin_bundle = make_tar_gz(&[
+            ("app.json", b'0', 0o644, &bad_bin_manifest),
+            ("index.html", b'0', 0o644, b"<html></html>"),
+        ]);
+        assert!(install_baizeapp_bundle_bytes(&home, &bad_bin_bundle, None, "t").is_err());
+
+        let bad_env_manifest = serde_json::to_vec(&json!({
+            "id": "bad-env",
+            "kind": "hybrid",
+            "backend": { "bin": "bin/x", "env": { "LD_PRELOAD": "/tmp/evil.so" } }
+        }))
+        .unwrap();
+        let bad_env_bundle = make_tar_gz(&[
+            ("app.json", b'0', 0o644, &bad_env_manifest),
+            ("index.html", b'0', 0o644, b"<html></html>"),
+            ("bin/x", b'0', 0o755, b"#!/bin/sh\n"),
+        ]);
+        assert!(install_baizeapp_bundle_bytes(&home, &bad_env_bundle, None, "t").is_err());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

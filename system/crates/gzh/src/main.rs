@@ -45,7 +45,8 @@ enum Cmd {
         theme_color: String,
         #[arg(long, default_value = "")]
         persona: String,
-        #[arg(long, default_value = "relay")]
+        /// 可选固定出口代理（默认留空=手机直连 IP；支持 system / http://host:port / socks5h://host:port）
+        #[arg(long, default_value = "")]
         proxy: String,
         #[arg(long, default_value = "draft_only")]
         policy: String,
@@ -64,7 +65,7 @@ enum Cmd {
         account: String,
         policy: String,
     },
-    /// 绑定或切换单个公众号的固定出口（relay=中继固定IP | direct=直连 | socks5h://host:port）
+    /// 绑定或切换单个公众号的网络出口（direct=手机直连 IP | system=跟随系统代理 | http:// 或 socks5h:// 自定义代理）
     Proxy {
         account: String,
         proxy: String,
@@ -91,7 +92,7 @@ enum Cmd {
     Remove {
         account: String,
     },
-    /// 探测中继器（86quan）固定 IP、本机直连与代理 8800 出口 IP（方便填进公众号白名单）
+    /// 探测本机直连、系统代理与中继器出口 IP（方便填进公众号 IP 白名单）
     EgressIp,
     /// 查看公众号永久图片素材库
     Materials {

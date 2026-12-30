@@ -67,12 +67,49 @@ fn parse_proxy_url(raw: &str) -> Option<ProxySpec> {
     }
 }
 
+/// Read the active system proxy URL configured via Settings (`BAIZE_PROXY_URL` / `HTTPS_PROXY` / `ALL_PROXY`).
+pub fn read_system_proxy_url() -> String {
+    if let Ok(raw) = std::fs::read_to_string("/etc/aginx/env") {
+        let mut map = std::collections::BTreeMap::new();
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let body = t.strip_prefix("export ").unwrap_or(t).trim();
+            if let Some((k, v)) = body.split_once('=') {
+                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                if !val.is_empty() {
+                    map.insert(k.trim().to_string(), val);
+                }
+            }
+        }
+        for k in ["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY", "https_proxy", "all_proxy"] {
+            if let Some(v) = map.get(k) {
+                return v.clone();
+            }
+        }
+    }
+    for k in ["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY", "https_proxy", "all_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 pub fn validate_proxy_url(raw: &str) -> Result<String> {
     let s = raw.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("direct") {
         return Ok(String::new());
     }
-    if s.eq_ignore_ascii_case("relay") || s.eq_ignore_ascii_case("86quan") {
+    if s.eq_ignore_ascii_case("system") {
+        return Ok("system".to_string());
+    }
+    if s.eq_ignore_ascii_case("relay") {
         return Ok("relay".to_string());
     }
     if let Some(domain) = s.strip_prefix("relay://") {
@@ -88,7 +125,7 @@ pub fn validate_proxy_url(raw: &str) -> Result<String> {
         return Ok(format!("relay://{host}"));
     }
     if parse_proxy_url(s).is_none() {
-        bail!("无效代理地址：{s}（支持 relay、socks5h://host:port、http://host:port 或 direct）");
+        bail!("无效代理地址：{s}（支持 direct、system、http://host:port 或 socks5h://host:port）");
     }
     Ok(s.to_string())
 }
@@ -434,8 +471,8 @@ mod tests {
         assert_eq!(resp2.text(), "1.2.3.4\r\n!");
 
         assert_eq!(validate_proxy_url("direct").unwrap(), "");
+        assert_eq!(validate_proxy_url("system").unwrap(), "system");
         assert_eq!(validate_proxy_url("relay").unwrap(), "relay");
-        assert_eq!(validate_proxy_url("86quan").unwrap(), "relay");
         assert_eq!(
             validate_proxy_url("relay://relay.aginx.net").unwrap(),
             "relay://relay.aginx.net"

@@ -325,7 +325,7 @@ mod tests {
             vec!["mail_accounts", "mail_inbox", "mail_search", "mail_read", "mail_send"]
         );
 
-        let sub = Workspace::load(&dir, "duanju");
+        let sub = Workspace::load(&dir, "demo-flow");
         assert!(
             mail_tool_definitions(&sub).is_empty(),
             "unrelated sub-workflow must NOT inherit user email tools by default"

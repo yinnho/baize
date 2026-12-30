@@ -34,6 +34,8 @@ aginx-dy = { path = "../dy" }
 aginx-shop = { path = "../shop" }
 baize-common = { path = "../common" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha2 = { workspace = true }
+hex = { workspace = true }
 # Native audio (MP3/AAC/FLAC/WAV/OGG) + MP4 container demuxer (100% pure Rust)
 symphonia = { version = "0.5", default-features = false, features = ["isomp4", "aac", "mp3", "flac", "pcm", "wav", "ogg", "vorbis"] }
 mp4 = "0.14"

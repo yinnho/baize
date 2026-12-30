@@ -469,24 +469,45 @@ pub fn reject_publish_request(home: &Path, req_id: &str) -> Result<PublishReques
 }
 
 pub fn check_egress_ips() -> serde_json::Value {
-    let t_relay = std::thread::spawn(detect_relay_egress_ip);
-    let t_direct = std::thread::spawn(|| detect_egress_ip(""));
-    let t_proxy = std::thread::spawn(|| detect_egress_ip("socks5h://127.0.0.1:8800"));
+    let sys_proxy = crate::http::read_system_proxy_url();
+    let sys_proxy_clone = sys_proxy.clone();
 
+    let t_direct = std::thread::spawn(|| detect_egress_ip(""));
+    let t_sys_proxy = std::thread::spawn(move || {
+        if sys_proxy_clone.is_empty() {
+            Ok(String::new())
+        } else {
+            detect_egress_ip(&sys_proxy_clone)
+        }
+    });
+    let t_relay = std::thread::spawn(|| {
+        if crate::api::load_relay_config(None).is_ok() {
+            detect_relay_egress_ip()
+        } else {
+            Ok((String::new(), String::new()))
+        }
+    });
+
+    let direct_ip = t_direct.join().ok().and_then(|r| r.ok()).unwrap_or_default();
+    let (system_proxy_ip, system_proxy_error) = match t_sys_proxy.join() {
+        Ok(Ok(ip)) => (ip, String::new()),
+        Ok(Err(e)) => (String::new(), e.to_string()),
+        Err(_) => (String::new(), "代理探测异常".to_string()),
+    };
     let (relay_ip, relay_domain, relay_error) = match t_relay.join() {
         Ok(Ok((ip, dom))) => (ip, dom, String::new()),
-        Ok(Err(e)) => (String::new(), "relay.aginx.net".to_string(), e.to_string()),
-        Err(_) => (String::new(), "relay.aginx.net".to_string(), "中继探测线程异常".to_string()),
+        Ok(Err(e)) => (String::new(), String::new(), e.to_string()),
+        Err(_) => (String::new(), String::new(), String::new()),
     };
-    let direct_ip = t_direct.join().ok().and_then(|r| r.ok()).unwrap_or_default();
-    let proxy_ip = t_proxy.join().ok().and_then(|r| r.ok()).unwrap_or_default();
 
     serde_json::json!({
+        "direct_ip": direct_ip,
+        "system_proxy_url": sys_proxy,
+        "system_proxy_ip": system_proxy_ip,
+        "system_proxy_error": system_proxy_error,
         "relay_ip": relay_ip,
         "relay_domain": relay_domain,
         "relay_error": relay_error,
-        "direct_ip": direct_ip,
-        "proxy_8800_ip": proxy_ip,
     })
 }
 

@@ -294,7 +294,7 @@
 
 <script>
 (function () {
-  var PRESET_TOPICS = ["AI", "Agent", "广州", "科技", "开源", "短剧", "新能源", "商业", "效率"];
+  var PRESET_TOPICS = ["AI", "Agent", "Linux", "科技", "开源", "Rust", "硬件", "商业", "效率"];
 
   var curTab = "account";       // comments | publish | account | discover
   var discoverSub = "feed";     // feed | lab | radar
@@ -929,7 +929,7 @@
           (twoFaState
             ? '<div class="qr-wrap" style="align-items:stretch;border-color:#fe2c55;background:#fff5f7">' +
                 '<div style="font-size:34px;font-weight:800;color:#161823">新设备身份验证' + (twoFaPhone ? (' · ' + esc(twoFaPhone)) : '') + '</div>' +
-                '<div class="sub-txt" style="margin-top:8px">' + esc(qrStateText || "首次在 86quan 登录需完成一次短信验证") + '</div>' +
+                '<div class="sub-txt" style="margin-top:8px">' + esc(qrStateText || "首次在本机登录需完成一次短信验证") + '</div>' +
                 '<div class="btn-dark' + (twoFaBusy ? ' busy' : '') + '" id="btnSend2faSms" style="margin-top:16px;height:84px;font-size:31px">' +
                   (twoFaBusy ? '发送中…' : (twoFaState === "verify_sms" ? '重新发送短信验证码' : '发送短信验证码到绑定手机')) +
                 '</div>' +
@@ -1031,7 +1031,7 @@
       '<div class="card">' +
         '<div class="card-title">按主题搜真实抖音视频</div>' +
         '<div class="inp-row">' +
-          '<div class="inp-wrap"><input id="inpSearchDy" class="inp" type="text" placeholder="输入关键词，如 AI Agent / 广州" value="' + esc(searchQuery) + '" /></div>' +
+          '<div class="inp-wrap"><input id="inpSearchDy" class="inp" type="text" placeholder="输入关键词，如 AI Agent / 开源" value="' + esc(searchQuery) + '" /></div>' +
           '<div class="btn-sm" id="btnDoSearchDy">' + (searchBusy ? '搜中…' : '搜视频') + '</div>' +
         '</div>' +
         (searchErr ? '<div class="banner err" style="margin-top:14px;margin-bottom:0">' + esc(searchErr) + '</div>' : '') +
@@ -1175,7 +1175,7 @@
         '<div class="card-title">关注雷达关键词</div>' +
         '<div class="sub-txt" style="margin-bottom:14px">热榜与巡检自动标出命中这些主题的内容</div>' +
         '<div class="inp-row">' +
-          '<div class="inp-wrap"><input id="inpRadarTopic" class="inp" type="text" placeholder="添加关注词，如 具身智能 / 广州" /></div>' +
+          '<div class="inp-wrap"><input id="inpRadarTopic" class="inp" type="text" placeholder="添加关注词，如 具身智能 / 开源" /></div>' +
           '<div class="btn-sm" id="btnAddRadarTopic">+ 添加</div>' +
         '</div>' +
         '<div style="font-size:28px;color:#6b7280;margin:18px 0 10px">已订阅（点词移除）：</div>' +
@@ -1254,7 +1254,7 @@
         '<div class="btn-sec" style="margin-top:14px" id="btnAiBreakdown">让白泽深度拆解爆款结构与钩子</div>' +
       '</div>',
       '<div class="card">' +
-        '<div class="row-between"><div class="card-title" style="margin-bottom:0">抖 → 微 跨平台成稿</div><span class="pill green">86quan 固定 IP</span></div>' +
+        '<div class="row-between"><div class="card-title" style="margin-bottom:0">抖 → 微 跨平台成稿</div><span class="pill green">本机 / 代理</span></div>' +
         '<div class="sub-txt" style="margin-top:8px">带入口播逐字稿 + 封面图，按公众号人设改写进草稿箱</div>' +
         gzhBtns.join("") +
       '</div>',
@@ -1279,7 +1279,7 @@
   /* ==================== DATA LOADING ==================== */
   function refreshOverview(syncRemoteStatus) {
     if (!window.baize || !window.baize.dyOverview) {
-      overview = { radar: { topics: ["AI", "广州"] }, library: [], gzh_accounts: [], creator: { account: {}, comments: [], publish_queue: [], local_videos: [] }, stats: {} };
+      overview = { radar: { topics: ["AI", "开源"] }, library: [], gzh_accounts: [], creator: { account: {}, comments: [], publish_queue: [], local_videos: [] }, stats: {} };
       renderMain();
       return;
     }
@@ -1780,7 +1780,7 @@
     if (e.target.closest("#btnAiBriefDy") && window.baize && window.baize.ask) {
       if (aiBusy) return;
       aiBusy = true; renderMain(); toast("白泽正在提纯今日抖音情报…");
-      var topics = radarTopics().join("、") || "AI、科技、广州";
+      var topics = radarTopics().join("、") || "AI、科技、开源";
       window.baize.ask("请调用 dy_trending 获取今日抖音热榜，按我的关注主题（" + topics + "）过滤八卦娱乐，输出 5 条以内《今日抖音反算法高价值情报简报》。")
         .then(function () { aiBusy = false; toast("情报简报已生成"); renderMain(); })
         .catch(function (err) { aiBusy = false; toast("失败：" + err); renderMain(); });
