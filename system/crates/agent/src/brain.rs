@@ -16,6 +16,79 @@ use serde_json::Value;
 pub const DEFAULT_BRAIN_URL: &str = "https://brain.aginx.net";
 pub const DEFAULT_MODEL_TAG: &str = "opus";
 
+fn env_non_empty(keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Ok(v) = std::env::var(k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// True when `base_url` points to the first-party `brain.aginx.net` gateway
+/// (which understands `"opus"` / `"fast"` / `"sonnet"` alias routing).
+pub fn is_aginxbrain_url(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    lower.contains("://brain.aginx.net")
+        || lower.starts_with("brain.aginx.net")
+}
+
+/// True when `base_url` targets localhost or a private LAN host (e.g. Ollama / vLLM),
+/// where an API key is commonly omitted.
+pub fn is_local_endpoint(base_url: &str) -> bool {
+    let stripped = base_url
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .to_string();
+    let host_port = stripped.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host.starts_with("192.168.")
+        || host.starts_with("10.")
+        || host.ends_with(".local")
+        || host.starts_with("172.")
+            && host
+                .split('.')
+                .nth(1)
+                .and_then(|s| s.parse::<u8>().ok())
+                .is_some_and(|n| (16..=31).contains(&n))
+}
+
+/// Build the OpenAI-compatible Chat Completions endpoint without duplicating `/v1`.
+///
+/// Examples:
+/// - `https://brain.aginx.net` -> `https://brain.aginx.net/v1/chat/completions`
+/// - `https://api.deepseek.com/v1` -> `https://api.deepseek.com/v1/chat/completions`
+/// - `https://api.siliconflow.cn/v1/` -> `https://api.siliconflow.cn/v1/chat/completions`
+/// - `https://open.bigmodel.cn/api/paas/v4` -> `https://open.bigmodel.cn/api/paas/v4/chat/completions`
+/// - `https://host/v1/chat/completions` -> unchanged
+pub fn completions_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        return base.to_string();
+    }
+    let last_seg = base.rsplit('/').next().unwrap_or("");
+    let is_version_seg = last_seg.len() >= 2
+        && last_seg.starts_with('v')
+        && last_seg[1..].bytes().all(|b| b.is_ascii_digit());
+    if is_version_seg {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BrainConfig {
     pub base_url: String,
@@ -28,32 +101,45 @@ pub struct BrainConfig {
 
 impl BrainConfig {
     pub fn from_env() -> Self {
-        let base_url = std::env::var("AGINXBRAIN_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        // Priority: explicit BYOK `BAIZE_LLM_*` -> legacy `AGINXBRAIN_*` -> standard `OPENAI_*`.
+        let base_url = env_non_empty(&["BAIZE_LLM_URL", "AGINXBRAIN_URL", "OPENAI_BASE_URL"])
             .unwrap_or_else(|| DEFAULT_BRAIN_URL.to_string());
-        // On-device first: ask aginx-secretd UDS (never exposes key in env);
-        // fall back to host env var AGINXBRAIN_API_KEY for local dev.
-        let api_key = fetch_brain_key_from_secretd()
+        let is_first_party = is_aginxbrain_url(&base_url);
+        let api_key = env_non_empty(&["BAIZE_LLM_API_KEY"])
             .or_else(|| {
-                std::env::var("AGINXBRAIN_API_KEY")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
+                if is_first_party {
+                    fetch_brain_key_from_secretd()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if is_first_party {
+                    env_non_empty(&["AGINXBRAIN_API_KEY", "OPENAI_API_KEY"])
+                } else {
+                    env_non_empty(&["OPENAI_API_KEY", "AGINXBRAIN_API_KEY"])
+                }
             })
             .unwrap_or_default();
-        let model = std::env::var("AGINXBRAIN_MODEL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let model = env_non_empty(&["BAIZE_LLM_MODEL", "AGINXBRAIN_MODEL", "OPENAI_MODEL"])
             .unwrap_or_else(|| DEFAULT_MODEL_TAG.to_string());
         Self {
             base_url,
             api_key,
             model,
             connect_timeout: Duration::from_secs(15),
-            // Reasoning models behind aginxbrain can take 20-35s before first token on tool chains.
+            // Reasoning models can take 20-35s before first token on tool chains.
             first_token_timeout: Duration::from_secs(45),
             frame_timeout: Duration::from_secs(45),
         }
+    }
+
+    pub fn is_aginxbrain(&self) -> bool {
+        is_aginxbrain_url(&self.base_url)
+    }
+
+    pub fn fast_model_from_env() -> Option<String> {
+        env_non_empty(&["BAIZE_FAST_MODEL", "AGINXBRAIN_FAST_MODEL"])
     }
 }
 
@@ -404,10 +490,12 @@ impl BrainClient {
     where
         F: FnMut(&str),
     {
-        let url = format!(
-            "{}/v1/chat/completions",
-            self.config.base_url.trim_end_matches('/')
-        );
+        if self.config.api_key.is_empty() && !is_local_endpoint(&self.config.base_url) {
+            return Err(AttemptError::Fatal(anyhow!(
+                "尚未配置大模型 API Key：请打开桌面「设置 → 大模型」填入 DeepSeek / 硅基流动 / 通义千问 / OpenRouter / OpenAI 或本地 Ollama，或在 /etc/aginx/env 中设置 OPENAI_BASE_URL、OPENAI_API_KEY、OPENAI_MODEL 后重启 aginx-agent"
+            )));
+        }
+        let url = completions_url(&self.config.base_url);
         let model = model_override.unwrap_or(&self.config.model);
 
         let mut body = serde_json::json!({
@@ -493,4 +581,75 @@ impl BrainClient {
 enum AttemptError {
     Retryable(anyhow::Error),
     Fatal(anyhow::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completions_url_avoids_duplicate_v1_and_handles_v4() {
+        assert_eq!(
+            completions_url("https://brain.aginx.net"),
+            "https://brain.aginx.net/v1/chat/completions"
+        );
+        assert_eq!(
+            completions_url("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            completions_url("https://api.siliconflow.cn/v1/"),
+            "https://api.siliconflow.cn/v1/chat/completions"
+        );
+        assert_eq!(
+            completions_url("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        );
+        assert_eq!(
+            completions_url("https://open.bigmodel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            completions_url("https://openrouter.ai/api/v1/chat/completions"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            completions_url("http://192.168.1.10:11434/v1"),
+            "http://192.168.1.10:11434/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn endpoint_classification_distinguishes_aginxbrain_cloud_and_local() {
+        assert!(is_aginxbrain_url("https://brain.aginx.net"));
+        assert!(is_aginxbrain_url("https://brain.aginx.net/v1"));
+        assert!(!is_aginxbrain_url("https://api.deepseek.com/v1"));
+
+        assert!(is_local_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(is_local_endpoint("http://localhost:8000/v1"));
+        assert!(is_local_endpoint("http://192.168.1.20:11434/v1"));
+        assert!(is_local_endpoint("http://10.0.0.5:11434/v1"));
+        assert!(!is_local_endpoint("https://api.deepseek.com/v1"));
+        assert!(!is_local_endpoint("https://brain.aginx.net"));
+    }
+
+    #[tokio::test]
+    async fn missing_api_key_fails_fast_for_cloud_with_onboarding_message() {
+        let client = BrainClient::new(BrainConfig {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: String::new(),
+            model: "deepseek-chat".into(),
+            connect_timeout: Duration::from_secs(2),
+            first_token_timeout: Duration::from_secs(2),
+            frame_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+        let err = client
+            .stream_chat(&[serde_json::json!({"role":"user","content":"hi"})], &[], None, |_| {})
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("尚未配置大模型 API Key"), "got: {msg}");
+        assert!(msg.contains("设置"), "got: {msg}");
+    }
 }

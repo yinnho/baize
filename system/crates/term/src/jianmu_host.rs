@@ -37,6 +37,7 @@ pub fn is_system_session(session: &str) -> bool {
             | "app-mail"
             | "app-gzh"
             | "app-douyin"
+            | "app-settings"
     )
 }
 
@@ -44,7 +45,7 @@ pub fn is_system_session(session: &str) -> bool {
 pub fn is_protected_core_app(id: &str) -> bool {
     matches!(
         id,
-        "jianmu" | "camera" | "photos" | "files" | "mail" | "gzh" | "douyin"
+        "jianmu" | "camera" | "photos" | "files" | "mail" | "gzh" | "douyin" | "settings"
     )
 }
 

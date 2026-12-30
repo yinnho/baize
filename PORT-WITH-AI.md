@@ -87,6 +87,8 @@
 
 **完成标志**：手机亮屏进入白泽原生桌面、触控可用、Wi-Fi 联网，并且拿到 `baize-hwcheck --markdown` 的 **Tier 1 PASS** 收据！
 
+> **开机后第 1 件事——接入你自己的大模型（BYOK）**：开源平台包里不含任何私人 API Key。点开白泽桌面上的 **「设置 → 大模型设置」**，一键选择 **DeepSeek / 硅基流动 / 通义千问 / OpenRouter / OpenAI / 本地 Ollama**，粘贴你自己的 API Key，点「测试连接 → 保存并生效」即可立刻和白泽对话（无屏设备直接编辑 `/etc/aginx/env` 写入 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL` 后执行 `aginx-svc restart aginx-agent`）。
+
 ---
 
 ## 第 5 步：提交 PR，以及按需继续升级 Tier 2 / Tier 3

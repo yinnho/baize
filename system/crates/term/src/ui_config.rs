@@ -190,11 +190,8 @@ impl Default for DeviceTelemetry {
 impl DeviceTelemetry {
     pub fn sample(home_dir: &Path) -> Self {
         let mut t = Self::default();
-        if let Ok(m) = std::env::var("AGINXBRAIN_MODEL") {
-            let trimmed = m.trim();
-            if !trimmed.is_empty() {
-                t.model_tag = trimmed.to_ascii_uppercase();
-            }
+        if let Some(m) = read_active_model_label() {
+            t.model_tag = m;
         }
         if let Ok(cap) = fs::read_to_string("/sys/class/power_supply/battery/capacity")
             && let Ok(v) = cap.trim().parse::<u8>()
@@ -231,4 +228,8 @@ impl DeviceTelemetry {
         }
         t
     }
+}
+
+fn read_active_model_label() -> Option<String> {
+    crate::settings_host::active_model_badge()
 }

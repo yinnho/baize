@@ -31,6 +31,7 @@ pub fn is_seamless_core_session(session: &str) -> bool {
             | "app-mail"
             | "app-gzh"
             | "app-douyin"
+            | "app-settings"
     )
 }
 

@@ -63,10 +63,10 @@ where
 
     let started = Instant::now();
     let tools = tool_definitions(ws);
-    let chosen_model = choose_turn_model(ws, user_message);
+    let chosen_model = choose_turn_model_for_brain(ws, brain.config(), user_message);
     tracing::info!(
         agent = %ws.agent_id,
-        model = chosen_model.as_deref().unwrap_or("default(opus)"),
+        model = chosen_model.as_deref().unwrap_or(&brain.config().model),
         "starting agent turn"
     );
     let mut call_counts: HashMap<(String, String), usize> = HashMap::new();
@@ -312,6 +312,47 @@ where
     })
 }
 
+/// Brain-aware model selector:
+/// - For first-party `brain.aginx.net`, applies dual-tier `"fast"` vs `"opus"` routing.
+/// - For external OpenAI-compatible providers (DeepSeek / SiliconFlow / Qwen / OpenRouter /
+///   OpenAI / Ollama), NEVER injects `brain.aginx.net`-only `"fast"` / `"opus"` aliases; uses
+///   `brain.model` unless the user explicitly pinned `policy.model` or `BAIZE_FAST_MODEL`.
+pub fn choose_turn_model_for_brain(
+    ws: &Workspace,
+    brain: &crate::brain::BrainConfig,
+    user_message: &str,
+) -> Option<String> {
+    if brain.is_aginxbrain() {
+        return choose_turn_model(ws, user_message);
+    }
+    if let Some(pinned) = &ws.policy.model {
+        let p = pinned.trim();
+        if !p.is_empty() {
+            return Some(p.to_string());
+        }
+    }
+    if !ws.policy.auto_fast_route {
+        return None;
+    }
+    let explicit_fast = crate::brain::BrainConfig::fast_model_from_env().or_else(|| {
+        let fm = ws.policy.fast_model.trim();
+        if !fm.is_empty() && fm != "fast" {
+            Some(fm.to_string())
+        } else {
+            None
+        }
+    });
+    let Some(fast_tag) = explicit_fast else {
+        return None;
+    };
+    let picked = choose_turn_model(ws, user_message);
+    if picked.as_deref() == Some(ws.policy.fast_model.trim()) && picked.as_deref() != Some("opus") {
+        Some(fast_tag)
+    } else {
+        None
+    }
+}
+
 /// Dual-tier model router (`fast` vs flagship `opus`, inspired by `dsh-skydive-win/config.mjs`).
 ///
 /// Rules:
@@ -390,6 +431,48 @@ mod tests {
         // Explicit policy.model always overrides auto_fast_route
         ws.policy.model = Some("opus".to_string());
         assert_eq!(choose_turn_model(&ws, "你好").as_deref(), Some("opus"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_openai_provider_never_receives_aginxbrain_fast_or_opus_aliases() {
+        let dir = std::env::temp_dir().join(format!("baize-byok-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ws = Workspace::load(&dir, "system");
+
+        let ds_brain = crate::brain::BrainConfig {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: "sk-test".into(),
+            model: "deepseek-chat".into(),
+            connect_timeout: std::time::Duration::from_secs(5),
+            first_token_timeout: std::time::Duration::from_secs(5),
+            frame_timeout: std::time::Duration::from_secs(5),
+        };
+        // Short chat & deep cues MUST stay None (meaning use `deepseek-chat`), never `"fast"` / `"opus"`
+        assert_eq!(choose_turn_model_for_brain(&ws, &ds_brain, "你好"), None);
+        assert_eq!(choose_turn_model_for_brain(&ws, &ds_brain, "深度思考一下"), None);
+        assert_eq!(choose_turn_model_for_brain(&ws, &ds_brain, "用opus帮我看看"), None);
+
+        // When user explicitly configures a custom fast_model in policy.toml, short chat uses it
+        ws.policy.fast_model = "Qwen/Qwen2.5-7B-Instruct".to_string();
+        assert_eq!(
+            choose_turn_model_for_brain(&ws, &ds_brain, "你好").as_deref(),
+            Some("Qwen/Qwen2.5-7B-Instruct")
+        );
+        assert_eq!(choose_turn_model_for_brain(&ws, &ds_brain, "帮我写个贪吃蛇游戏"), None);
+
+        // First-party brain.aginx.net retains `"fast"` / `"opus"` routing
+        ws.policy.fast_model = "fast".to_string();
+        let first_party = crate::brain::BrainConfig {
+            base_url: "https://brain.aginx.net".into(),
+            ..ds_brain
+        };
+        assert_eq!(
+            choose_turn_model_for_brain(&ws, &first_party, "你好").as_deref(),
+            Some("fast")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

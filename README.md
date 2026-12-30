@@ -19,6 +19,7 @@
 - **零 Android、零桌面环境**：Linux 内核之上直接由纯 Rust 编写的 `aginx-term`（DRM/KMS + `evdev` 触控 + NEON 渲染）驱动整块 `1080×2340` OLED 屏，搭配纯 Rust 渲染引擎 `diting`（`0.20.0`）实现全面屏 Web 微应用宿主与 `dirty_rects` 增量合成。
 - **一句话自造应用，桌面即数据（`/home/ui/`）**：对白泽说一句话即可现场生成并上线全新微应用（如数独、飞车、个人工具），桌面像真实手机一样左右滑屏、点击打开、长按卸载、**扫码分享安装**。
 - **内置硬件原生应用**：
+  - **设置（BYOK 大模型 / 语音 / 系统更新 / 硬件自检）**：开源系统包零预置密钥，在手机桌面点开「设置」即可一键切换任意 OpenAI 兼容大模型（DeepSeek / 硅基流动 / 通义千问 / OpenRouter / OpenAI / 局域网 Ollama）并实测连通性、检查 GitHub Releases 与 A/B 签名 OTA 更新、一键运行 `baize-hwcheck`。
   - **相机 / 相册 / 文件**：自研 Pixel 5 裸机相机栈（后摄 IMX363 30fps + Sobel Tenengrad 自动对焦/点按对焦 + 超广角 + 前置镜像自拍），独立 `/home/photos/` 与 `/home/files/`。
   - **原生离线中文输入法 + 语音听写**：纯 Rust Viterbi 全句中文拼音引擎（内置 5 万词库 + 用户自学习词库），搭配微信风格 26 键键盘与一键语音听写（支持硅基流动 / Groq / 本地离线三级容灾）。
 - **原生运行任意 ARM64 musl / TUI 工具**：可直接安装 **Claude Code、Grok、Codex** 或任意 `aarch64-unknown-linux-musl` CLI 程序，桌面生成原生图标，点开即进自研 VT100/Truecolor 全屏终端（自带系统输入法与外网 SOCKS5 代理注入）。

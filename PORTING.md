@@ -127,11 +127,30 @@ sudo postmarketos-mkinitfs
 # （若机型使用 extlinux / systemd-boot，可检查 /boot/extlinux/extlinux.conf 或 loader entry 已带入 init=/baize/init）
 sudo reboot
 ```
-重启亮屏进入白泽后，运行真机验收工具生成收据：
-```sh
-/usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown
-```
-把 `system/devices/<codename>/` + 这份完整收据（及 Tier 1 手机亮屏触控演示照片/短视频）提交 PR 即可合入主线！
+重启亮屏进入白泽后，做最后两件事：
+
+1. **配置你自己的大模型（BYOK · 1 分钟就能聊起来）**
+   开源通用平台包里**不含任何私人 API Key**（`/etc/aginx/env` 默认仅含 `HOME=/home`）。白泽支持任意 **OpenAI 兼容接口**（DeepSeek、硅基流动 SiliconFlow、通义千问、OpenRouter、OpenAI、局域网本地 Ollama 等），二选一配置即可：
+   - **方式 A（手机桌面可视化，推荐）**：点开桌面内置的 **「设置 → 大模型设置」**，一键选提供商、填 API Key → 点 **「测试连接」** 绿灯通过 → 点 **「保存并生效」**（自动写入 `0600` `/etc/aginx/env` 并重启 `aginx-agent`）。同时可在 **「设置 → 系统更新 / 硬件自检」** 里直接查 GitHub 最新 Release、配置 A/B OTA 频道或一键跑 `baize-hwcheck`。
+   - **方式 B（SSH / 无屏盒子命令行）**：编辑设备上 `/etc/aginx/env`（`chmod 600`）并重启 `aginx-agent`：
+     ```sh
+     cat <<'EOF' >> /etc/aginx/env
+     OPENAI_BASE_URL=https://api.deepseek.com/v1
+     OPENAI_API_KEY=sk-你的密钥
+     OPENAI_MODEL=deepseek-chat
+     # 可选：免费硅基流动语音识别（不填则自动回退本地）
+     # SILICONFLOW_API_KEY=sk-你的硅基流动密钥
+     EOF
+     chmod 600 /etc/aginx/env
+     aginx-svc restart aginx-agent
+     ```
+     > 环境变量优先级为 `BAIZE_LLM_*` > `AGINXBRAIN_*` > `OPENAI_*`；自动识别 URL 末尾的 `/v1`/`/v4`，不会重复拼接 `/v1/v1`；局域网 Ollama（如 `http://192.168.1.10:11434/v1`）可留空 API Key。
+
+2. **跑出真机硬件验收收据并提 PR**：
+   ```sh
+   /usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown
+   ```
+   把 `system/devices/<codename>/` + 这份完整收据（及 Tier 1 手机亮屏触控演示照片/短视频）提交 PR 即可合入主线！
 
 > **只做前期摸底？** 也可以在原 postmarketOS SSH 里直接运行从 Releases 下载的独立单文件 `baize-hwcheck-aarch64`（约 750 KB，零依赖）：
 > `/tmp/baize-hwcheck-aarch64 --profile /tmp/device.toml --markdown`

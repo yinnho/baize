@@ -1,8 +1,35 @@
-# aginx unit env (N4 切净版). Read via env_file by the aginx-server and
-# aginx-voice units; secrets belong on the device only, never in this
-# file — the real /etc/aginx/env (with AGINXBRAIN_API_KEY) rides the
-# aginx-update state tar from the running device, not the bake. HOME is the
-# avatar home (D5: workspaces folder + runtime engine state under it).
-# If a unit needs more vars later, add them here or put them in the
-# sidecar store (/usr/bin/aginx-secret) and read them over the socket.
+# baize device runtime env (/etc/aginx/env, chmod 600 on device).
+# Read via `env_file` by aginx-agent / aginx-channels / aginx-term / aginx-voice.
+# NEVER commit real API keys into git — configure via the desktop "设置 → 大模型"
+# app or edit this file directly on the device, then run:
+#   aginx-svc restart aginx-agent
 HOME=/home
+
+# ---- 1. 大模型设置 (BYOK · 支持任意 OpenAI 兼容接口) -------------------------
+# 优先级：BAIZE_LLM_* > AGINXBRAIN_* > OPENAI_*
+# 支持 DeepSeek / 硅基流动 / 通义千问 / OpenRouter / OpenAI / 本地 Ollama 等，
+# 自动识别 URL 末尾的 /v1（不会重复拼 /v1/v1）。
+#
+# 示例 A：DeepSeek
+# OPENAI_BASE_URL=https://api.deepseek.com/v1
+# OPENAI_API_KEY=sk-your-deepseek-key
+# OPENAI_MODEL=deepseek-chat
+#
+# 示例 B：硅基流动 SiliconFlow
+# OPENAI_BASE_URL=https://api.siliconflow.cn/v1
+# OPENAI_API_KEY=sk-your-siliconflow-key
+# OPENAI_MODEL=Qwen/Qwen2.5-72B-Instruct
+# BAIZE_FAST_MODEL=Qwen/Qwen2.5-7B-Instruct
+#
+# 示例 C：通义千问 DashScope
+# OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+# OPENAI_API_KEY=sk-your-dashscope-key
+# OPENAI_MODEL=qwen-plus
+#
+# 示例 D：局域网本地 Ollama（无需 API Key）
+# OPENAI_BASE_URL=http://192.168.1.10:11434/v1
+# OPENAI_MODEL=qwen2.5:7b
+
+# ---- 2. 语音识别 ASR（可选；未配置则自动离线回退） ---------------------------
+# SILICONFLOW_API_KEY=sk-your-siliconflow-key
+# GROQ_API_KEY=gsk_your-groq-key

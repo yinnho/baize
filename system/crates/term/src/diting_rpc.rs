@@ -110,6 +110,9 @@ impl DitingHost {
         if m.starts_with("shop_") {
             return self.rpc_shop(call, home_dir);
         }
+        if m.starts_with("settings_") {
+            return self.rpc_settings(call, home_dir);
+        }
         if m == "flow_snapshot" || m.starts_with("research_") {
             return self.rpc_flow(call, home_dir);
         }
@@ -1656,6 +1659,104 @@ impl DitingHost {
             "shop_watch_remove" => {
                 let id = pstr("id", "");
                 let res = crate::shop_host::shop_watch_remove(&home, &id);
+                self.reply_result(&call, res);
+            }
+            _ => {}
+        }
+        NOOP
+    }
+
+    /// Jailed host RPCs for the built-in 设置 (`app-settings`) mini-app.
+    fn rpc_settings(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        if call.session != "app-settings" {
+            let _ = self.send_host_reply(
+                &call.session,
+                &call.id,
+                false,
+                json!("PermissionDenied: settings_* RPCs are restricted to the built-in 设置 app"),
+            );
+            return NOOP;
+        }
+        let home = home_dir.to_path_buf();
+        let pstr = |k: &str, def: &str| -> String {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or(def)
+                .to_string()
+        };
+        let env_path = PathBuf::from(crate::settings_host::ENV_FILE_PATH);
+        let ch_path = PathBuf::from(crate::settings_host::UPDATE_CHANNEL_PATH);
+        match call.method.as_str() {
+            "settings_overview" => {
+                self.spawn_async_reply(&call, move || Ok(crate::settings_host::settings_overview(&home)));
+            }
+            "settings_save_llm" => {
+                let base_url = pstr("base_url", "");
+                let model = pstr("model", "");
+                let fast_model = pstr("fast_model", "");
+                let api_key = call.params.get("api_key").and_then(|v| v.as_str()).map(str::to_string);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_host::settings_save_llm(
+                        &env_path,
+                        &base_url,
+                        &model,
+                        &fast_model,
+                        api_key.as_deref(),
+                        true,
+                    )
+                });
+            }
+            "settings_test_llm" => {
+                let base_url = pstr("base_url", "");
+                let model = pstr("model", "");
+                let api_key = call.params.get("api_key").and_then(|v| v.as_str()).map(str::to_string);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_host::settings_test_llm(
+                        &env_path,
+                        &base_url,
+                        &model,
+                        api_key.as_deref(),
+                    )
+                });
+            }
+            "settings_save_voice" => {
+                let asr_provider = pstr("asr_provider", "auto");
+                let sf = call.params.get("siliconflow_key").and_then(|v| v.as_str()).map(str::to_string);
+                let gq = call.params.get("groq_key").and_then(|v| v.as_str()).map(str::to_string);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_host::settings_save_voice(
+                        &home,
+                        &env_path,
+                        &asr_provider,
+                        sf.as_deref(),
+                        gq.as_deref(),
+                    )
+                });
+            }
+            "settings_update_check" => {
+                self.spawn_async_reply(&call, crate::settings_host::settings_update_check);
+            }
+            "settings_update_channel_save" => {
+                let url = pstr("url", "");
+                let res = crate::settings_host::settings_update_channel_save(&ch_path, &url);
+                self.reply_result(&call, res);
+            }
+            "settings_update_apply" => {
+                self.spawn_async_reply(&call, crate::settings_host::settings_update_apply);
+            }
+            "settings_hwcheck" => {
+                self.spawn_async_reply(&call, crate::settings_host::settings_hwcheck);
+            }
+            "settings_restart_service" => {
+                let name = pstr("name", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_host::settings_restart_service(&name)
+                });
+            }
+            "settings_reboot" => {
+                let confirm = call.params.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false);
+                let res = crate::settings_host::settings_reboot(confirm);
                 self.reply_result(&call, res);
             }
             _ => {}

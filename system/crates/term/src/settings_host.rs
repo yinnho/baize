@@ -1,0 +1,962 @@
+//! Jailed OS-level host RPC handlers for the built-in 设置 (`app-settings`) mini-app.
+//!
+//! Only `session == "app-settings"` may invoke `settings_*` RPCs (enforced by `diting_rpc.rs`).
+//! Manages:
+//! - BYOK OpenAI-compatible LLM configuration (`/etc/aginx/env`, 0600, keys masked on read)
+//! - Voice ASR configuration (`/etc/aginx/env` keys + `/home/ui/voice.toml` provider)
+//! - System version, OTA update channel, `aginx-update check/apply`, and GitHub Release checks
+//! - Live `baize-hwcheck --json` hardware tier receipt & whitelisted service restart / reboot
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+pub const ENV_FILE_PATH: &str = "/etc/aginx/env";
+pub const UPDATE_CHANNEL_PATH: &str = "/etc/aginx/update-channel";
+pub const PLATFORM_JSON_PATH: &str = "/etc/aginx/platform.json";
+pub const VERSION_FILE_PATH: &str = "/etc/aginx-version";
+const DEFAULT_BRAIN_URL: &str = "https://brain.aginx.net";
+const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/yinnho/baize/releases/latest";
+
+const RESTARTABLE_SERVICES: &[&str] = &[
+    "aginx-agent",
+    "aginx-channels",
+    "diting",
+    "aginx-voice",
+    "aginx-term",
+];
+
+/// Mask a secret key before returning status to the WebView (raw keys never leave Rust).
+pub fn mask_secret(secret: &str) -> String {
+    let s = secret.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 8 {
+        return "••••".to_string();
+    }
+    let head: String = chars.iter().take(4).collect();
+    let tail: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{head}••••{tail}")
+}
+
+/// Build an OpenAI-compatible Chat Completions URL without duplicating `/v1`.
+pub fn completions_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        return base.to_string();
+    }
+    let last_seg = base.rsplit('/').next().unwrap_or("");
+    let is_version_seg = last_seg.len() >= 2
+        && last_seg.starts_with('v')
+        && last_seg[1..].bytes().all(|b| b.is_ascii_digit());
+    if is_version_seg {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
+pub fn is_local_endpoint(base_url: &str) -> bool {
+    let stripped = base_url
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .to_string();
+    let host_port = stripped.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host.starts_with("192.168.")
+        || host.starts_with("10.")
+        || host.ends_with(".local")
+        || (host.starts_with("172.")
+            && host
+                .split('.')
+                .nth(1)
+                .and_then(|s| s.parse::<u8>().ok())
+                .is_some_and(|n| (16..=31).contains(&n)))
+}
+
+pub fn detect_provider(base_url: &str) -> &'static str {
+    let u = base_url.trim().to_ascii_lowercase();
+    if u.is_empty() || u.contains("brain.aginx.net") {
+        "aginxbrain"
+    } else if u.contains("api.deepseek.com") {
+        "deepseek"
+    } else if u.contains("api.siliconflow.cn") || u.contains("siliconflow.com") {
+        "siliconflow"
+    } else if u.contains("dashscope.aliyuncs.com") {
+        "qwen"
+    } else if u.contains("openrouter.ai") {
+        "openrouter"
+    } else if u.contains("api.openai.com") {
+        "openai"
+    } else if u.contains("open.bigmodel.cn") {
+        "zhipu"
+    } else if u.contains(":11434") || is_local_endpoint(&u) {
+        "ollama"
+    } else {
+        "custom"
+    }
+}
+
+/// Parse `KEY=VALUE` lines from an env file (ignores blanks and `#` comments).
+pub fn parse_env_file(path: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return map;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((k, v)) = body.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim().to_string();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = val[1..val.len() - 1].to_string();
+        }
+        map.insert(key.to_string(), val);
+    }
+    map
+}
+
+fn validate_env_value(name: &str, val: &str) -> Result<(), String> {
+    if val.contains('\n') || val.contains('\r') || val.contains('\0') {
+        return Err(format!("配置项 {name} 包含非法换行或控制字符"));
+    }
+    Ok(())
+}
+
+/// Atomically merge key updates into `path` (preserving comments & unrelated variables,
+/// enforcing `0600` permissions on Unix). `None` removes the key; `Some(v)` sets `KEY=v`.
+pub fn update_env_file(path: &Path, updates: &[(&str, Option<&str>)]) -> Result<(), String> {
+    for &(k, v) in updates {
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!("非法环境变量名：{k}"));
+        }
+        if let Some(val) = v {
+            validate_env_value(k, val)?;
+        }
+    }
+
+    let existing = fs::read_to_string(path).unwrap_or_else(|_| "HOME=/home\n".to_string());
+    let mut pending: BTreeMap<&str, Option<&str>> = updates.iter().copied().collect();
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        if let Some((k, _)) = body.split_once('=') {
+            let key = k.trim();
+            if let Some(new_val) = pending.remove(key) {
+                if let Some(val) = new_val {
+                    out_lines.push(format!("{key}={val}"));
+                }
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    for (key, new_val) in pending {
+        if let Some(val) = new_val {
+            out_lines.push(format!("{key}={val}"));
+        }
+    }
+
+    let mut content = out_lines.join("\n");
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let tmp = path.with_extension(format!("env.tmp.{}", std::process::id()));
+    fs::write(&tmp, content.as_bytes()).map_err(|e| format!("写入临时配置失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("原子落盘配置失败：{e}")
+    })?;
+    Ok(())
+}
+
+fn env_pick(file_map: &BTreeMap<String, String>, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(v) = file_map.get(*k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+        if let Ok(v) = std::env::var(k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Active model label for the desktop status bar (`ui_config.rs`).
+pub fn active_model_badge() -> Option<String> {
+    let map = parse_env_file(Path::new(ENV_FILE_PATH));
+    let m = env_pick(&map, &["BAIZE_LLM_MODEL", "AGINXBRAIN_MODEL", "OPENAI_MODEL"]);
+    if m.is_empty() {
+        return None;
+    }
+    let short = m.rsplit('/').next().unwrap_or(&m);
+    let trimmed: String = short.chars().take(18).collect();
+    Some(trimmed.to_ascii_uppercase())
+}
+
+fn find_bin(candidates: &[&str]) -> Option<PathBuf> {
+    for c in candidates {
+        let p = Path::new(c);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn run_cmd_capture(bin: &Path, args: &[&str]) -> Result<(i32, String), String> {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("执行 {} 失败：{e}", bin.display()))?;
+    let code = out.status.code().unwrap_or(-1);
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&err);
+    }
+    Ok((code, text.trim().to_string()))
+}
+
+fn read_voice_toml_field(home: &Path, key: &str) -> String {
+    let p = home.join("ui/voice.toml");
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return String::new();
+    };
+    let Ok(val) = raw.parse::<toml::Value>() else {
+        return String::new();
+    };
+    val.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn read_service_states() -> Value {
+    let Some(svc_bin) = find_bin(&["/usr/bin/aginx-svc", "/var/bin/aginx-svc"]) else {
+        return json!([]);
+    };
+    let Ok((_, out)) = run_cmd_capture(&svc_bin, &["list"]) else {
+        return json!([]);
+    };
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 && RESTARTABLE_SERVICES.contains(&parts[0]) {
+            rows.push(json!({
+                "name": parts[0],
+                "state": parts[1],
+                "detail": parts[2..].join(" "),
+            }));
+        }
+    }
+    Value::Array(rows)
+}
+
+fn read_mem_summary() -> (u64, u64) {
+    let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in raw.lines() {
+        let mut it = line.split_whitespace();
+        let Some(k) = it.next() else { continue };
+        let Some(v) = it.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if k == "MemTotal:" {
+            total_kb = v;
+        } else if k == "MemAvailable:" {
+            avail_kb = v;
+        }
+    }
+    (total_kb / 1024, avail_kb / 1024)
+}
+
+fn read_net_ip() -> String {
+    let Ok(out) = Command::new("ip").args(["-4", "addr", "show"]).output() else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("inet ") {
+            let ip = rest.split('/').next().unwrap_or("").trim();
+            if !ip.is_empty() && !ip.starts_with("127.") {
+                return ip.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn settings_overview(home: &Path) -> Value {
+    let env_map = parse_env_file(Path::new(ENV_FILE_PATH));
+    let base_url_raw = env_pick(&env_map, &["BAIZE_LLM_URL", "AGINXBRAIN_URL", "OPENAI_BASE_URL"]);
+    let base_url = if base_url_raw.is_empty() {
+        DEFAULT_BRAIN_URL.to_string()
+    } else {
+        base_url_raw
+    };
+    let provider = detect_provider(&base_url);
+    let is_first_party = provider == "aginxbrain";
+    let raw_key = if is_first_party {
+        env_pick(&env_map, &["BAIZE_LLM_API_KEY", "AGINXBRAIN_API_KEY", "OPENAI_API_KEY"])
+    } else {
+        env_pick(&env_map, &["BAIZE_LLM_API_KEY", "OPENAI_API_KEY", "AGINXBRAIN_API_KEY"])
+    };
+    let model_raw = env_pick(&env_map, &["BAIZE_LLM_MODEL", "AGINXBRAIN_MODEL", "OPENAI_MODEL"]);
+    let model = if model_raw.is_empty() {
+        "opus".to_string()
+    } else {
+        model_raw
+    };
+    let fast_model = env_pick(&env_map, &["BAIZE_FAST_MODEL", "AGINXBRAIN_FAST_MODEL"]);
+
+    let sf_key = env_pick(&env_map, &["SILICONFLOW_API_KEY"]);
+    let groq_key = env_pick(&env_map, &["GROQ_API_KEY"]);
+    let asr_provider = {
+        let p = read_voice_toml_field(home, "asr_provider");
+        if p.is_empty() { "auto".to_string() } else { p }
+    };
+
+    let version_str = fs::read_to_string(VERSION_FILE_PATH)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let platform_json: Value = fs::read_to_string(PLATFORM_JSON_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let update_channel = fs::read_to_string(UPDATE_CHANNEL_PATH)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let has_updater = find_bin(&["/var/bin/aginx-update", "/usr/bin/aginx-update"]).is_some();
+    let has_hwcheck = find_bin(&["/usr/bin/baize-hwcheck", "/var/bin/baize-hwcheck"]).is_some();
+
+    let device_info = match hwd::from_path(&hwd::default_path()) {
+        Ok(d) => json!({
+            "codename": d.device.name,
+            "model": d.device.model,
+            "soc": d.device.soc,
+            "boot_style": d.device.boot_style,
+            "shell_mode": d.capabilities().shell_mode.as_str(),
+            "declared_tier": d.declared_tier().as_str(),
+        }),
+        Err(_) => json!({
+            "codename": "unknown",
+            "model": "Linux ARM64",
+            "soc": "-",
+            "boot_style": "-",
+            "shell_mode": "phone",
+            "declared_tier": "tier0",
+        }),
+    };
+
+    let kernel = Command::new("uname")
+        .arg("-r")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let (mem_total_mb, mem_avail_mb) = read_mem_summary();
+
+    json!({
+        "llm": {
+            "provider": provider,
+            "base_url": base_url,
+            "endpoint_preview": completions_url(&base_url),
+            "model": model,
+            "fast_model": fast_model,
+            "api_key_set": !raw_key.is_empty(),
+            "api_key_masked": mask_secret(&raw_key),
+            "is_local": is_local_endpoint(&base_url),
+        },
+        "voice": {
+            "asr_provider": asr_provider,
+            "siliconflow_set": !sf_key.is_empty(),
+            "siliconflow_masked": mask_secret(&sf_key),
+            "groq_set": !groq_key.is_empty(),
+            "groq_masked": mask_secret(&groq_key),
+        },
+        "system": {
+            "version": version_str,
+            "platform_commit": platform_json.get("commit").and_then(|v| v.as_str()).unwrap_or(""),
+            "platform_profile": platform_json.get("profile").and_then(|v| v.as_str()).unwrap_or(""),
+            "update_channel": update_channel,
+            "has_updater": has_updater,
+            "has_hwcheck": has_hwcheck,
+            "kernel": kernel,
+            "ip": read_net_ip(),
+            "mem_total_mb": mem_total_mb,
+            "mem_avail_mb": mem_avail_mb,
+            "device": device_info,
+            "services": read_service_states(),
+        }
+    })
+}
+
+pub fn settings_save_llm(
+    env_path: &Path,
+    base_url: &str,
+    model: &str,
+    fast_model: &str,
+    api_key: Option<&str>,
+    restart_agent: bool,
+) -> Result<Value, String> {
+    let url = base_url.trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("API 地址必须以 https:// 或 http:// 开头".into());
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("API 地址不能包含空格或控制字符".into());
+    }
+    let mdl = model.trim();
+    if mdl.is_empty() {
+        return Err("模型名称不能为空（例如 deepseek-chat / Qwen/Qwen2.5-72B-Instruct）".into());
+    }
+    if mdl.chars().any(|c| c.is_control()) {
+        return Err("模型名称包含非法控制字符".into());
+    }
+    let fm = fast_model.trim();
+    if fm.chars().any(|c| c.is_control()) {
+        return Err("快速模型名称包含非法控制字符".into());
+    }
+
+    let mut updates: Vec<(&str, Option<&str>)> = vec![
+        ("BAIZE_LLM_URL", Some(url)),
+        ("BAIZE_LLM_MODEL", Some(mdl)),
+        ("BAIZE_FAST_MODEL", if fm.is_empty() { None } else { Some(fm) }),
+    ];
+
+    if let Some(k) = api_key {
+        let kt = k.trim();
+        if kt == "__CLEAR__" {
+            updates.push(("BAIZE_LLM_API_KEY", None));
+        } else if !kt.is_empty() {
+            updates.push(("BAIZE_LLM_API_KEY", Some(kt)));
+        }
+    }
+
+    update_env_file(env_path, &updates)?;
+
+    let mut restarted = false;
+    if restart_agent
+        && let Some(svc) = find_bin(&["/usr/bin/aginx-svc", "/var/bin/aginx-svc"])
+    {
+        restarted = Command::new(svc)
+            .args(["restart", "aginx-agent"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+
+    Ok(json!({
+        "saved": true,
+        "restarted": restarted,
+        "provider": detect_provider(url),
+        "endpoint": completions_url(url),
+        "model": mdl,
+    }))
+}
+
+pub fn settings_test_llm(
+    env_path: &Path,
+    base_url: &str,
+    model: &str,
+    api_key_override: Option<&str>,
+) -> Result<Value, String> {
+    let env_map = parse_env_file(env_path);
+    let url = {
+        let u = base_url.trim();
+        if !u.is_empty() {
+            u.to_string()
+        } else {
+            let saved = env_pick(&env_map, &["BAIZE_LLM_URL", "AGINXBRAIN_URL", "OPENAI_BASE_URL"]);
+            if saved.is_empty() {
+                DEFAULT_BRAIN_URL.to_string()
+            } else {
+                saved
+            }
+        }
+    };
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("API 地址必须以 https:// 或 http:// 开头".into());
+    }
+    let mdl = {
+        let m = model.trim();
+        if !m.is_empty() {
+            m.to_string()
+        } else {
+            let saved = env_pick(&env_map, &["BAIZE_LLM_MODEL", "AGINXBRAIN_MODEL", "OPENAI_MODEL"]);
+            if saved.is_empty() { "opus".to_string() } else { saved }
+        }
+    };
+    let key = match api_key_override.map(str::trim).filter(|s| !s.is_empty() && *s != "__CLEAR__") {
+        Some(k) => k.to_string(),
+        None => {
+            if detect_provider(&url) == "aginxbrain" {
+                env_pick(&env_map, &["BAIZE_LLM_API_KEY", "AGINXBRAIN_API_KEY", "OPENAI_API_KEY"])
+            } else {
+                env_pick(&env_map, &["BAIZE_LLM_API_KEY", "OPENAI_API_KEY", "AGINXBRAIN_API_KEY"])
+            }
+        }
+    };
+    if key.is_empty() && !is_local_endpoint(&url) {
+        return Err("请先填入 API Key 再测试连接（本地 Ollama 无需 Key）".into());
+    }
+
+    let endpoint = completions_url(&url);
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+
+    let body = json!({
+        "model": mdl,
+        "messages": [{"role": "user", "content": "Reply with OK only."}],
+        "max_tokens": 16,
+        "stream": false
+    });
+    let started = Instant::now();
+    let mut req = client.post(&endpoint).json(&body);
+    if !key.is_empty() {
+        req = req.bearer_auth(&key);
+    }
+    let resp = req
+        .send()
+        .map_err(|e| format!("连接失败（{endpoint}）：{e}"))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status().as_u16();
+    let raw = resp.text().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        let snippet: String = raw.chars().take(240).collect();
+        return Err(format!("HTTP {status}：{snippet}"));
+    }
+    let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let reply = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("OK")
+        .chars()
+        .take(80)
+        .collect::<String>();
+
+    Ok(json!({
+        "ok": true,
+        "status": status,
+        "latency_ms": latency_ms,
+        "endpoint": endpoint,
+        "model": mdl,
+        "reply": reply,
+    }))
+}
+
+pub fn settings_save_voice(
+    home: &Path,
+    env_path: &Path,
+    asr_provider: &str,
+    siliconflow_key: Option<&str>,
+    groq_key: Option<&str>,
+) -> Result<Value, String> {
+    let provider = match asr_provider.trim() {
+        "" | "auto" => "auto",
+        "siliconflow" => "siliconflow",
+        "groq" => "groq",
+        "openai" => "openai",
+        "local" => "local",
+        other => return Err(format!("不支持的语音识别引擎：{other}")),
+    };
+
+    let mut updates: Vec<(&str, Option<&str>)> = Vec::new();
+    if let Some(k) = siliconflow_key {
+        let kt = k.trim();
+        if kt == "__CLEAR__" {
+            updates.push(("SILICONFLOW_API_KEY", None));
+        } else if !kt.is_empty() {
+            updates.push(("SILICONFLOW_API_KEY", Some(kt)));
+        }
+    }
+    if let Some(k) = groq_key {
+        let kt = k.trim();
+        if kt == "__CLEAR__" {
+            updates.push(("GROQ_API_KEY", None));
+        } else if !kt.is_empty() {
+            updates.push(("GROQ_API_KEY", Some(kt)));
+        }
+    }
+    if !updates.is_empty() {
+        update_env_file(env_path, &updates)?;
+    }
+
+    // Update only `asr_provider` in `/home/ui/voice.toml` (never store any API key there).
+    let voice_path = home.join("ui/voice.toml");
+    let mut table: toml::map::Map<String, toml::Value> = fs::read_to_string(&voice_path)
+        .ok()
+        .and_then(|s| s.parse::<toml::Value>().ok())
+        .and_then(|v| v.as_table().cloned())
+        .unwrap_or_default();
+    table.insert(
+        "asr_provider".into(),
+        toml::Value::String(provider.to_string()),
+    );
+    if let Some(parent) = voice_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let rendered = toml::to_string_pretty(&toml::Value::Table(table))
+        .map_err(|e| format!("序列化 voice.toml 失败：{e}"))?;
+    fs::write(&voice_path, rendered).map_err(|e| format!("保存 voice.toml 失败：{e}"))?;
+
+    if let Some(svc) = find_bin(&["/usr/bin/aginx-svc", "/var/bin/aginx-svc"]) {
+        let _ = Command::new(svc).args(["restart", "aginx-voice"]).status();
+    }
+    Ok(json!({ "saved": true, "asr_provider": provider }))
+}
+
+pub fn settings_update_check() -> Result<Value, String> {
+    let channel = fs::read_to_string(UPDATE_CHANNEL_PATH)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let ota_status = if let Some(upd) = find_bin(&["/var/bin/aginx-update", "/usr/bin/aginx-update"])
+    {
+        if channel.is_empty() {
+            json!({
+                "configured": false,
+                "message": "未配置签名 A/B OTA 频道（可在下方填写频道地址，或通过 GitHub Releases 升级通用平台包）"
+            })
+        } else {
+            match run_cmd_capture(&upd, &["check"]) {
+                Ok((code, out)) => json!({
+                    "configured": true,
+                    "exit_code": code,
+                    "update_available": out.contains("update-available"),
+                    "up_to_date": out.contains("up-to-date"),
+                    "message": out,
+                }),
+                Err(e) => json!({
+                    "configured": true,
+                    "error": e,
+                }),
+            }
+        }
+    } else {
+        json!({
+            "configured": !channel.is_empty(),
+            "message": "本机未安装 aginx-update（pmos-ride / 社区版可直接查看下方 GitHub 最新 Release）"
+        })
+    };
+
+    let github_latest = match reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .user_agent("baize-settings")
+        .build()
+        .and_then(|c| c.get(GITHUB_LATEST_RELEASE_URL).send())
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let v: Value = resp.json().unwrap_or(Value::Null);
+            let tag = v.get("tag_name").and_then(|x| x.as_str()).unwrap_or("");
+            let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let html_url = v.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
+            let published = v.get("published_at").and_then(|x| x.as_str()).unwrap_or("");
+            let bundle_url = v
+                .get("assets")
+                .and_then(|a| a.as_array())
+                .and_then(|arr| {
+                    arr.iter().find_map(|item| {
+                        let n = item.get("name")?.as_str()?;
+                        if n == "baize-platform-aarch64.tar.gz" {
+                            item.get("browser_download_url")?.as_str().map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            json!({
+                "ok": true,
+                "tag": tag,
+                "name": name,
+                "url": html_url,
+                "published_at": published,
+                "bundle_url": bundle_url,
+            })
+        }
+        Ok(resp) => json!({
+            "ok": false,
+            "error": format!("GitHub API HTTP {}", resp.status().as_u16()),
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "error": format!("无法连接 GitHub Releases：{e}"),
+        }),
+    };
+
+    Ok(json!({
+        "channel": channel,
+        "ota": ota_status,
+        "github": github_latest,
+    }))
+}
+
+pub fn settings_update_channel_save(channel_path: &Path, url: &str) -> Result<Value, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        let _ = fs::remove_file(channel_path);
+        return Ok(json!({ "saved": true, "channel": "" }));
+    }
+    if !trimmed.starts_with("https://") {
+        return Err("OTA 频道地址必须以 https:// 开头".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("OTA 频道地址不能包含空格或控制字符".into());
+    }
+    if let Some(parent) = channel_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    fs::write(channel_path, format!("{trimmed}\n")).map_err(|e| format!("写入频道失败：{e}"))?;
+    Ok(json!({ "saved": true, "channel": trimmed }))
+}
+
+pub fn settings_update_apply() -> Result<Value, String> {
+    let Some(upd) = find_bin(&["/var/bin/aginx-update", "/usr/bin/aginx-update"]) else {
+        return Err("未找到 aginx-update；社区 pmos-ride 机型请下载最新 baize-platform-aarch64.tar.gz 覆盖升级".into());
+    };
+    let channel = fs::read_to_string(UPDATE_CHANNEL_PATH)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if channel.is_empty() {
+        return Err("尚未配置 /etc/aginx/update-channel，无法执行 A/B 签名升级".into());
+    }
+    let (code, out) = run_cmd_capture(&upd, &["apply", &channel])?;
+    if code != 0 {
+        return Err(format!("升级未完成（exit={code}）：{out}"));
+    }
+    Ok(json!({ "ok": true, "output": out }))
+}
+
+pub fn settings_hwcheck() -> Result<Value, String> {
+    let Some(bin) = find_bin(&["/usr/bin/baize-hwcheck", "/var/bin/baize-hwcheck"]) else {
+        return Err("本机未安装 baize-hwcheck（请更新到 v0.1.1+ 通用平台包）".into());
+    };
+    let (code, out) = run_cmd_capture(&bin, &["--json"])?;
+    if let Ok(parsed) = serde_json::from_str::<Value>(&out) {
+        return Ok(parsed);
+    }
+    Err(format!("baize-hwcheck 输出解析失败（exit={code}）：{out}"))
+}
+
+pub fn settings_restart_service(name: &str) -> Result<Value, String> {
+    let trimmed = name.trim();
+    if !RESTARTABLE_SERVICES.contains(&trimmed) {
+        return Err(format!("安全拦截：不允许重启未知服务 '{trimmed}'"));
+    }
+    let Some(svc) = find_bin(&["/usr/bin/aginx-svc", "/var/bin/aginx-svc"]) else {
+        return Err("未找到 /usr/bin/aginx-svc".into());
+    };
+    let (code, out) = run_cmd_capture(&svc, &["restart", trimmed])?;
+    if code != 0 {
+        return Err(format!("重启 {trimmed} 失败：{out}"));
+    }
+    Ok(json!({ "ok": true, "service": trimmed, "output": out }))
+}
+
+pub fn settings_reboot(confirm: bool) -> Result<Value, String> {
+    if !confirm {
+        return Err("需要二次确认后才能重启设备".into());
+    }
+    let bin = find_bin(&["/usr/bin/aginx-reboot", "/sbin/reboot"])
+        .ok_or_else(|| "未找到重启命令".to_string())?;
+    let is_aginx = bin.to_string_lossy().contains("aginx-reboot");
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        let mut cmd = Command::new(bin);
+        if is_aginx {
+            cmd.arg("reboot");
+        }
+        let _ = cmd.status();
+    });
+    Ok(json!({ "ok": true, "rebooting": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_update_preserves_comments_and_unrelated_keys_and_masks_secrets() {
+        let dir = std::env::temp_dir().join(format!("baize-settings-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env_file = dir.join("env");
+        fs::write(
+            &env_file,
+            "# keep comment\nHOME=/home\nSILICONFLOW_API_KEY=sk-sf-1234567890\nBAIZE_LLM_MODEL=old\n",
+        )
+        .unwrap();
+
+        settings_save_llm(
+            &env_file,
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+            "",
+            Some("sk-ds-abcdef123456"),
+            false,
+        )
+        .unwrap();
+
+        let map = parse_env_file(&env_file);
+        assert_eq!(map.get("HOME").map(String::as_str), Some("/home"));
+        assert_eq!(
+            map.get("SILICONFLOW_API_KEY").map(String::as_str),
+            Some("sk-sf-1234567890")
+        );
+        assert_eq!(
+            map.get("BAIZE_LLM_URL").map(String::as_str),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(
+            map.get("BAIZE_LLM_MODEL").map(String::as_str),
+            Some("deepseek-chat")
+        );
+        assert_eq!(
+            map.get("BAIZE_LLM_API_KEY").map(String::as_str),
+            Some("sk-ds-abcdef123456")
+        );
+        let raw = fs::read_to_string(&env_file).unwrap();
+        assert!(raw.contains("# keep comment"));
+
+        // Saving again with empty api_key MUST preserve existing key
+        settings_save_llm(
+            &env_file,
+            "https://api.deepseek.com/v1",
+            "deepseek-reasoner",
+            "deepseek-chat",
+            Some(""),
+            false,
+        )
+        .unwrap();
+        let map2 = parse_env_file(&env_file);
+        assert_eq!(
+            map2.get("BAIZE_LLM_API_KEY").map(String::as_str),
+            Some("sk-ds-abcdef123456")
+        );
+        assert_eq!(
+            map2.get("BAIZE_FAST_MODEL").map(String::as_str),
+            Some("deepseek-chat")
+        );
+
+        // Masking never exposes full key
+        assert_eq!(mask_secret("sk-ds-abcdef123456"), "sk-d••••3456");
+        assert_eq!(mask_secret("short"), "••••");
+        assert_eq!(mask_secret(""), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_rejects_bad_urls_injection_and_unknown_services() {
+        let dir = std::env::temp_dir().join(format!("baize-settings-neg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let env_file = dir.join("env");
+
+        assert!(settings_save_llm(&env_file, "ftp://evil", "m", "", None, false).is_err());
+        assert!(settings_save_llm(&env_file, "https://ok.com\nEVIL=1", "m", "", None, false).is_err());
+        assert!(settings_save_llm(&env_file, "https://ok.com", "", "", None, false).is_err());
+        assert!(settings_save_llm(
+            &env_file,
+            "https://ok.com",
+            "m",
+            "",
+            Some("sk-good\nEVIL=1"),
+            false
+        )
+        .is_err());
+        assert!(settings_update_channel_save(&dir.join("ch"), "http://insecure").is_err());
+        assert!(settings_restart_service("sshd; rm -rf /").is_err());
+        assert!(settings_reboot(false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_detection_and_completions_url_cover_mainstream_backends() {
+        assert_eq!(detect_provider("https://api.deepseek.com/v1"), "deepseek");
+        assert_eq!(detect_provider("https://api.siliconflow.cn/v1"), "siliconflow");
+        assert_eq!(detect_provider("https://dashscope.aliyuncs.com/compatible-mode/v1"), "qwen");
+        assert_eq!(detect_provider("https://openrouter.ai/api/v1"), "openrouter");
+        assert_eq!(detect_provider("http://192.168.1.10:11434/v1"), "ollama");
+        assert_eq!(detect_provider("https://brain.aginx.net"), "aginxbrain");
+        assert_eq!(
+            completions_url("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            completions_url("https://brain.aginx.net"),
+            "https://brain.aginx.net/v1/chat/completions"
+        );
+    }
+}

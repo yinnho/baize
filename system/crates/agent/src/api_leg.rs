@@ -217,6 +217,7 @@ pub async fn try_execute_api_tool(
         .arg("--channel")
         .arg(&tool.channel)
         .env("AGINX_HOME", &ws.home_dir)
+        .env_remove("BAIZE_LLM_API_KEY")
         .env_remove("AGINXBRAIN_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY");

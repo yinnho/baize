@@ -20,6 +20,7 @@ const SHOP_TIMEOUT_SECS: u64 = 90;
 const SHOP_OUTPUT_CAP_BYTES: usize = 20 * 1024;
 
 const STRIPPED_VARS: &[&str] = &[
+    "BAIZE_LLM_API_KEY",
     "AGINXBRAIN_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
