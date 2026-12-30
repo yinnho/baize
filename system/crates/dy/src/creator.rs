@@ -1729,7 +1729,8 @@ pub fn submit_publish_task(
             "通过本机谛听上传视频文件",
         )?;
 
-        // Poll up to 90s in short steps (keeps every HTTP call well under IO_TIMEOUT=45s)
+        // Poll up to 90s in short steps until React has ACTUALLY mounted both the title input
+        // AND the action button ("发布" / "暂存离开") and upload is no longer in progress.
         let wait_deadline = now_secs() + 90;
         let mut ready = false;
         while now_secs() < wait_deadline {
@@ -1737,12 +1738,13 @@ pub fn submit_publish_task(
                 &sid,
                 r#"(() => {
                   const t = document.body ? (document.body.innerText || "") : "";
-                  const hasForm = location.href.includes("/post/video")
-                    || !!document.querySelector("input[placeholder*='标题']")
-                    || t.includes("暂存离开")
-                    || t.includes("存草稿");
+                  const hasTitle = !!document.querySelector("input[placeholder*='标题']");
+                  const hasBtn = Array.from(document.querySelectorAll("button")).some(b => {
+                    const txt = (b.innerText || "").trim();
+                    return (txt === "发布" || txt === "暂存离开" || txt === "存草稿") && !b.disabled;
+                  });
                   const busy = t.includes("上传中") && !t.includes("重新上传") && !t.includes("上传成功");
-                  return (hasForm && !busy) ? "ready" : "wait";
+                  return (hasTitle && hasBtn && !busy) ? "ready" : "wait";
                 })()"#,
                 8_000,
             ) && state_str.trim() == "ready"
@@ -1769,14 +1771,16 @@ pub fn submit_publish_task(
                 if full_desc.is_empty() {
                     full_desc = tag_str;
                 } else {
-                    full_desc.push('\n');
+                    full_desc.push(' ');
                     full_desc.push_str(&tag_str);
                 }
             }
         }
 
+        // Douyin title input caps at 30 chars; trim safely on char boundaries
+        let title_30: String = queue[idx].title.chars().take(30).collect();
         let fill_js = serde_json::to_string(&json!({
-            "title": queue[idx].title,
+            "title": title_30,
             "desc": full_desc,
             "mode": final_mode,
         }))?;
@@ -1785,6 +1789,9 @@ pub fn submit_publish_task(
             &format!(
                 r#"(async function(){{
                   const p = {fill_js};
+                  const know = Array.from(document.querySelectorAll("button")).find(b => (b.innerText || "").trim() === "我知道了");
+                  if (know) know.click();
+
                   const titleInp = document.querySelector("input[placeholder*='标题']") || document.querySelector("input[placeholder*='作品标题']");
                   if (titleInp && p.title) {{
                     const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
@@ -1792,6 +1799,7 @@ pub fn submit_publish_task(
                     titleInp.dispatchEvent(new Event("input", {{bubbles: true}}));
                     titleInp.dispatchEvent(new Event("change", {{bubbles: true}}));
                   }}
+
                   const ed = document.querySelector(".zone-container") || document.querySelector("[contenteditable='true']") || document.querySelector("textarea");
                   if (ed && p.desc) {{
                     ed.focus();
@@ -1800,29 +1808,53 @@ pub fn submit_publish_task(
                       setter.call(ed, p.desc);
                       ed.dispatchEvent(new Event("input", {{bubbles: true}}));
                     }} else {{
-                      document.execCommand("selectAll", false, null);
-                      document.execCommand("insertText", false, p.desc);
+                      // Douyin EditorKit (.zone-container) responds reliably to ClipboardEvent('paste')
+                      let applied = false;
+                      try {{
+                        const dt = new DataTransfer();
+                        dt.setData("text/plain", p.desc);
+                        ed.dispatchEvent(new ClipboardEvent("paste", {{clipboardData: dt, bubbles: true, cancelable: true}}));
+                        const cnt = ((document.body.innerText || "").match(/(\d+)\s*\/\s*1000/) || [])[1];
+                        if (cnt && Number(cnt) > 0) applied = true;
+                      }} catch (_) {{}}
+                      if (!applied) {{
+                        document.execCommand("selectAll", false, null);
+                        document.execCommand("insertText", false, p.desc);
+                      }}
                     }}
                   }}
-                  await new Promise(r => setTimeout(r, 1200));
+
+                  await new Promise(r => setTimeout(r, 1500));
                   const targets = p.mode === "publish" ? ["发布"] : ["暂存离开", "存草稿", "保存草稿"];
                   const btns = Array.from(document.querySelectorAll("button"));
                   let clicked = "";
                   for (const lbl of targets) {{
                     const b = btns.find(x => (x.innerText || "").trim() === lbl && !x.disabled);
-                    if (b) {{ b.click(); clicked = lbl; break; }}
+                    if (b) {{
+                      b.scrollIntoView({{block: "center"}});
+                      await new Promise(r => setTimeout(r, 250));
+                      b.click();
+                      clicked = lbl;
+                      break;
+                    }}
                   }}
                   if (!clicked) return JSON.stringify({{ok: false, err: "未找到投稿/存草稿按钮"}});
-                  await new Promise(r => setTimeout(r, 2500));
+                  await new Promise(r => setTimeout(r, 3500));
                   if (p.mode !== "publish") {{
                     const okBtn = Array.from(document.querySelectorAll("button")).find(b => ["确定","确认","保存并离开"].includes((b.innerText||"").trim()));
                     if (okBtn) okBtn.click();
                     await new Promise(r => setTimeout(r, 1500));
                   }}
-                  return JSON.stringify({{ok: true, clicked}});
+                  const toast = Array.from(document.querySelectorAll("[class*=semi-toast], [class*=toast], [role='alert']"))
+                    .map(e => (e.innerText || "").trim())
+                    .find(t => t && /失败|限制|验证|异常|错误|重试|请先|敏感|缺失/.test(t));
+                  if (toast) {{
+                    return JSON.stringify({{ok: false, err: "抖音提示：" + toast.slice(0, 100)}});
+                  }}
+                  return JSON.stringify({{ok: true, clicked, href: location.href}});
                 }})()"#
             ),
-            30_000,
+            35_000,
         )?;
         if clk.get("ok").and_then(|x| x.as_bool()) != Some(true) {
             let err = clk.get("err").and_then(|x| x.as_str()).unwrap_or("提交投稿失败");
