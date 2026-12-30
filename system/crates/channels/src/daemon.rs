@@ -215,6 +215,57 @@ struct QueuedReply {
     thread_id: String,
     peer_uri: String,
     prompt: String,
+    contact_mode: String,
+    is_owner: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReplyExecPolicy {
+    agent: String,
+    sandboxed: bool,
+    allow_acp_fallback: bool,
+    allow_media_markers: bool,
+}
+
+/// Kernel-level execution boundary for inbound channel auto-replies.
+///
+/// Hard security invariant (fail-closed):
+/// - ONLY the explicitly bound owner WeChat account (`channel_type == "weixin" && is_owner`)
+///   in `assistant` mode may invoke `system` (or an account-bound workflow), fall back to ACP,
+///   or emit `[IMAGE:...]` / `[FILE:...]` local media markers.
+/// - EVERY other contact (non-owner WeChat friend, `proxy` mode, WeCom/Feishu/DingTalk) is
+///   unconditionally forced onto `GUEST_PROXY_AGENT` (`"guest_proxy"`), with ACP fallback and
+///   local media-marker exfiltration hard-disabled.
+fn resolve_reply_execution_policy(
+    channel_type: &str,
+    is_owner: bool,
+    contact_mode: &str,
+    account_bind: Option<&str>,
+    default_agent: &str,
+) -> ReplyExecPolicy {
+    let owner_assistant = channel_type.eq_ignore_ascii_case("weixin")
+        && is_owner
+        && contact_mode == baize_common::jianmu::WX_MODE_ASSISTANT;
+    if owner_assistant {
+        let agent = account_bind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_agent)
+            .to_string();
+        ReplyExecPolicy {
+            agent,
+            sandboxed: false,
+            allow_acp_fallback: true,
+            allow_media_markers: true,
+        }
+    } else {
+        ReplyExecPolicy {
+            agent: baize_common::jianmu::GUEST_PROXY_AGENT.to_string(),
+            sandboxed: true,
+            allow_acp_fallback: false,
+            allow_media_markers: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -325,6 +376,15 @@ async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig)
                 };
                 let combined_prompt = coalesce_prompts(&batch);
                 let last = &batch[batch.len() - 1];
+                let batch_is_owner = batch.iter().all(|x| x.is_owner);
+                let batch_mode = if batch
+                    .iter()
+                    .all(|x| x.contact_mode == baize_common::jianmu::WX_MODE_ASSISTANT)
+                {
+                    baize_common::jianmu::WX_MODE_ASSISTANT
+                } else {
+                    baize_common::jianmu::WX_MODE_PROXY
+                };
                 if let Err(e) = run_agent_reply(
                     &last.channel_type,
                     &root,
@@ -334,6 +394,8 @@ async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig)
                     &last.sender_id,
                     &last.thread_id,
                     &last.peer_uri,
+                    batch_is_owner,
+                    batch_mode,
                     &combined_prompt,
                 ) {
                     error!(
@@ -363,7 +425,7 @@ fn archive_inbound_message(
 fn archive_inbound_message_in(
     home: &Path,
     channel_type: &str,
-    root: &Path,
+    _root: &Path,
     msg: &PluginMessage,
 ) -> Option<QueuedReply> {
     let thread_id = format!("{channel_type}:{}", msg.sender_id);
@@ -377,30 +439,23 @@ fn archive_inbound_message_in(
     };
     let jm_profile = baize_common::jianmu::read_profile(home);
 
-    let (contact_mode, sender_label) = if channel_type == "weixin" {
-        let mut sender_ids: Vec<String> = std::fs::read_dir(root.join("senders"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().join("session.json").is_file())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
-        sender_ids.sort();
+    let (is_owner, contact_mode, sender_label) = if channel_type == "weixin" {
+        let sender_ids = baize_common::jianmu::list_weixin_sender_uids(home);
         let acc_idx = sender_ids
             .iter()
             .position(|s| s == &msg.sender_id)
             .unwrap_or(0);
-        let is_primary = acc_idx == 0;
+        let is_owner = baize_common::jianmu::is_owner_weixin_uid(home, &jm_profile, &msg.sender_id);
         let m = baize_common::jianmu::effective_weixin_mode(
             home,
             &jm_profile,
             &msg.sender_id,
-            is_primary,
+            is_owner,
         )
         .to_string();
-        let lbl = baize_common::jianmu::effective_weixin_alias(home, &msg.sender_id, acc_idx);
-        (m, lbl)
+        let lbl =
+            baize_common::jianmu::effective_weixin_alias(home, &msg.sender_id, is_owner, acc_idx);
+        (is_owner, m, lbl)
     } else {
         let _ = baize_common::jianmu::ensure_channel_chat_meta(
             home,
@@ -423,8 +478,10 @@ fn archive_inbound_message_in(
             &msg.sender_id,
             &msg.sender_name,
         );
-        (m, lbl)
+        (false, m, lbl)
     };
+    let expose_local_paths =
+        channel_type == "weixin" && is_owner && contact_mode == baize_common::jianmu::WX_MODE_ASSISTANT;
 
     let chan_label = baize_common::jianmu::channel_descriptor_for(channel_type).short_name;
     let img_tag = match channel_type {
@@ -452,18 +509,15 @@ fn archive_inbound_message_in(
                 Some((path, fname)) => {
                     let sz = data.as_deref().map_or(0, <[u8]>::len) as u64;
                     let cap = caption.as_deref().unwrap_or("").trim();
-                    let prompt = if cap.is_empty() {
-                        format!(
-                            "收到{chan_label}图片 {fname}（{} B），已存入建木会话目录 {}",
-                            sz,
-                            path.display()
-                        )
+                    let path_note = if expose_local_paths {
+                        format!("，已存入建木会话目录 {}", path.display())
                     } else {
-                        format!(
-                            "收到{chan_label}图片 {fname}（{} B，附言：{cap}），已存入建木会话目录 {}",
-                            sz,
-                            path.display()
-                        )
+                        String::new()
+                    };
+                    let prompt = if cap.is_empty() {
+                        format!("收到{chan_label}图片 {fname}（{sz} B）{path_note}")
+                    } else {
+                        format!("收到{chan_label}图片 {fname}（{sz} B，附言：{cap}）{path_note}")
                     };
                     (
                         prompt,
@@ -486,11 +540,13 @@ fn archive_inbound_message_in(
             match save_inbound_chat_file(home, &thread_id, filename, data.as_deref()) {
                 Some((path, fname)) => {
                     let sz = data.as_deref().map_or(0, <[u8]>::len) as u64;
+                    let prompt = if expose_local_paths {
+                        format!("收到文件 {fname}（{sz} B），已存入建木会话文件 {}", path.display())
+                    } else {
+                        format!("收到文件 {fname}（{sz} B）")
+                    };
                     (
-                        format!(
-                            "收到文件 {fname}（{sz} B），已存入建木会话文件 {}",
-                            path.display()
-                        ),
+                        prompt,
                         "file",
                         Some(path.to_string_lossy().to_string()),
                         Some(fname),
@@ -525,16 +581,15 @@ fn archive_inbound_message_in(
                         .map(|d| format!("，{d}s"))
                         .unwrap_or_default();
                     let cap = caption.as_deref().unwrap_or("").trim();
-                    let prompt = if cap.is_empty() {
-                        format!(
-                            "收到{chan_label}视频 {fname}（{sz} B{dur_note}），已存入建木会话目录 {}",
-                            path.display()
-                        )
+                    let path_note = if expose_local_paths {
+                        format!("，已存入建木会话目录 {}", path.display())
                     } else {
-                        format!(
-                            "收到{chan_label}视频 {fname}（{sz} B{dur_note}，附言：{cap}），已存入建木会话目录 {}",
-                            path.display()
-                        )
+                        String::new()
+                    };
+                    let prompt = if cap.is_empty() {
+                        format!("收到{chan_label}视频 {fname}（{sz} B{dur_note}）{path_note}")
+                    } else {
+                        format!("收到{chan_label}视频 {fname}（{sz} B{dur_note}，附言：{cap}）{path_note}")
                     };
                     (
                         prompt,
@@ -606,9 +661,9 @@ fn archive_inbound_message_in(
         );
         return None;
     }
-    let prompt_for_agent = if contact_mode == baize_common::jianmu::WX_MODE_PROXY {
+    let prompt_for_agent = if !expose_local_paths {
         format!(
-            "[建木·白泽代聊模式] 发信人是主人的{chan_label}联系人「{sender_label}」。主人当前不方便亲自回复，请以白泽身份用自然、礼貌、简短的一两句话代为回应并告知会转达给主人，不要暴露主人隐私或执行本机工具。\n对方消息：{text}"
+            "[外部{chan_label}联系人「{sender_label}」来信]\n{text}"
         )
     } else {
         text
@@ -620,6 +675,8 @@ fn archive_inbound_message_in(
         thread_id,
         peer_uri,
         prompt: prompt_for_agent,
+        contact_mode,
+        is_owner,
     })
 }
 
@@ -634,6 +691,8 @@ fn run_agent_reply(
     sender_id: &str,
     thread_id: &str,
     peer_uri: &str,
+    is_owner: bool,
+    contact_mode: &str,
     prompt_for_agent: &str,
 ) -> Result<()> {
     let home = home_dir();
@@ -651,7 +710,14 @@ fn run_agent_reply(
         "dingtalk" => crate::dingtalk::find_bind_agent(root, bot_id),
         _ => None,
     };
-    let agent = account_bind.unwrap_or_else(|| config.default_agent.clone());
+    let exec_policy = resolve_reply_execution_policy(
+        channel_type,
+        is_owner,
+        contact_mode,
+        account_bind.as_deref(),
+        &config.default_agent,
+    );
+    let agent = exec_policy.agent.clone();
 
     let conv_id = if channel_type == "weixin" {
         sender_id.to_string()
@@ -665,7 +731,16 @@ fn run_agent_reply(
         gw = GwState::default();
     }
 
-    info!(channel = %channel_type, sender = %sender_id, agent = %agent, conversation = %conv_id, "bridge turn");
+    info!(
+        channel = %channel_type,
+        sender = %sender_id,
+        agent = %agent,
+        sandboxed = exec_policy.sandboxed,
+        is_owner,
+        contact_mode,
+        conversation = %conv_id,
+        "bridge turn"
+    );
     let agent_sock = PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET);
     let (mut reply_text, reply_media) = if agent_sock.exists() {
         match baize_common::send_agent_prompt(
@@ -677,27 +752,63 @@ fn run_agent_reply(
             |_| {},
         ) {
             Ok(r) => {
-                let (clean_text, media) = crate::acp::extract_media_markers(&r.reply);
+                let (clean_text, raw_media) = crate::acp::extract_media_markers(&r.reply);
+                let media = if exec_policy.allow_media_markers {
+                    raw_media
+                } else {
+                    if !raw_media.is_empty() {
+                        warn!(
+                            channel = %channel_type,
+                            sender = %sender_id,
+                            blocked_count = raw_media.len(),
+                            "security block: dropped media markers from sandboxed guest_proxy reply"
+                        );
+                    }
+                    Vec::new()
+                };
                 gw.agent = agent;
                 write_gw(&gw_path, &gw);
                 (clean_text, media)
             }
             Err(e) => {
-                warn!(channel = %channel_type, sender = %sender_id, error = %e, "native aginx-agent failed, falling back to ACP");
-                match acp.prompt(&agent, prompt_for_agent, Some(&conv_id)) {
-                    Ok(r) => {
-                        gw.agent = agent;
-                        gw.session_id = r.session_id;
-                        write_gw(&gw_path, &gw);
-                        (r.text, r.media)
-                    }
-                    Err(ae) => {
-                        warn!(channel = %channel_type, sender = %sender_id, error = %ae, "ACP turn failed — replying honestly");
-                        (format!("（白泽频道开小差：{ae}）"), Vec::new())
+                if !exec_policy.allow_acp_fallback {
+                    warn!(
+                        channel = %channel_type,
+                        sender = %sender_id,
+                        error = %e,
+                        "sandboxed guest_proxy turn failed — ACP fallback forbidden"
+                    );
+                    (
+                        "收到你的消息了，主人目前不太方便，稍后看到会亲自回复你。".to_string(),
+                        Vec::new(),
+                    )
+                } else {
+                    warn!(channel = %channel_type, sender = %sender_id, error = %e, "native aginx-agent failed, falling back to ACP");
+                    match acp.prompt(&agent, prompt_for_agent, Some(&conv_id)) {
+                        Ok(r) => {
+                            gw.agent = agent;
+                            gw.session_id = r.session_id;
+                            write_gw(&gw_path, &gw);
+                            (r.text, r.media)
+                        }
+                        Err(ae) => {
+                            warn!(channel = %channel_type, sender = %sender_id, error = %ae, "ACP turn failed — replying honestly");
+                            (format!("（白泽频道开小差：{ae}）"), Vec::new())
+                        }
                     }
                 }
             }
         }
+    } else if !exec_policy.allow_acp_fallback {
+        warn!(
+            channel = %channel_type,
+            sender = %sender_id,
+            "aginx-agent socket unavailable for sandboxed guest_proxy — ACP fallback forbidden"
+        );
+        (
+            "收到你的消息了，主人目前不太方便，稍后看到会亲自回复你。".to_string(),
+            Vec::new(),
+        )
     } else {
         match acp.prompt(&agent, prompt_for_agent, Some(&conv_id)) {
             Ok(r) => {
@@ -968,6 +1079,8 @@ mod tests {
             thread_id: "weixin:u1".into(),
             peer_uri: "weixin://u1".into(),
             prompt: "单张图".into(),
+            contact_mode: baize_common::jianmu::WX_MODE_ASSISTANT.into(),
+            is_owner: true,
         }];
         assert_eq!(coalesce_prompts(&one), "单张图");
 
@@ -979,6 +1092,8 @@ mod tests {
                 thread_id: "feishu:ou_1".into(),
                 peer_uri: "feishu://cli_1/ou_1".into(),
                 prompt: "图 1".into(),
+                contact_mode: baize_common::jianmu::WX_MODE_PROXY.into(),
+                is_owner: false,
             },
             QueuedReply {
                 channel_type: "feishu".into(),
@@ -987,12 +1102,128 @@ mod tests {
                 thread_id: "feishu:ou_1".into(),
                 peer_uri: "feishu://cli_1/ou_1".into(),
                 prompt: "图 2".into(),
+                contact_mode: baize_common::jianmu::WX_MODE_PROXY.into(),
+                is_owner: false,
             },
         ];
         let merged = coalesce_prompts(&burst);
         assert!(merged.contains("连续发来 2 条消息"));
         assert!(merged.contains("1. 图 1"));
         assert!(merged.contains("2. 图 2"));
+    }
+
+    #[test]
+    fn reply_execution_policy_hard_isolates_non_owner_and_proxy_contacts() {
+        // Positive: owner WeChat in `assistant` mode gets full system agent + ACP fallback + media
+        let owner_pol = resolve_reply_execution_policy(
+            "weixin",
+            true,
+            baize_common::jianmu::WX_MODE_ASSISTANT,
+            None,
+            "system",
+        );
+        assert_eq!(owner_pol.agent, "system");
+        assert!(!owner_pol.sandboxed);
+        assert!(owner_pol.allow_acp_fallback);
+        assert!(owner_pol.allow_media_markers);
+
+        // Negative 1: non-owner WeChat friend in `proxy` mode MUST be forced to `guest_proxy`
+        // even if session/account_bind says `"system"`!
+        let guest_pol = resolve_reply_execution_policy(
+            "weixin",
+            false,
+            baize_common::jianmu::WX_MODE_PROXY,
+            Some("system"),
+            "system",
+        );
+        assert_eq!(guest_pol.agent, baize_common::jianmu::GUEST_PROXY_AGENT);
+        assert!(guest_pol.sandboxed);
+        assert!(!guest_pol.allow_acp_fallback);
+        assert!(!guest_pol.allow_media_markers);
+
+        // Negative 2: even if a buggy caller passes `"assistant"` for a non-owner, STILL forced to sandbox!
+        let forged_pol = resolve_reply_execution_policy(
+            "weixin",
+            false,
+            baize_common::jianmu::WX_MODE_ASSISTANT,
+            Some("system"),
+            "system",
+        );
+        assert_eq!(forged_pol.agent, baize_common::jianmu::GUEST_PROXY_AGENT);
+        assert!(forged_pol.sandboxed);
+        assert!(!forged_pol.allow_media_markers);
+
+        // Negative 3: external channels (feishu/wecom/dingtalk) are ALWAYS sandboxed
+        let ext_pol = resolve_reply_execution_policy(
+            "feishu",
+            true,
+            baize_common::jianmu::WX_MODE_ASSISTANT,
+            Some("system"),
+            "system",
+        );
+        assert_eq!(ext_pol.agent, baize_common::jianmu::GUEST_PROXY_AGENT);
+        assert!(ext_pol.sandboxed);
+    }
+
+    #[test]
+    fn alphabetical_first_guest_cannot_hijack_owner_assistant_mode() {
+        let home = std::env::temp_dir().join(format!(
+            "baize-ch-iso-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = home.join("channels/weixin");
+        let _ = std::fs::remove_dir_all(&home);
+        // Guest UID sorts alphabetically BEFORE owner UID (`a_guest` < `z_owner`)
+        std::fs::create_dir_all(root.join("senders/a_guest@im.wechat")).unwrap();
+        std::fs::write(root.join("senders/a_guest@im.wechat/session.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("senders/z_owner@im.wechat")).unwrap();
+        std::fs::write(root.join("senders/z_owner@im.wechat/session.json"), "{}").unwrap();
+
+        // Bind owner explicitly to `z_owner@im.wechat`
+        baize_common::jianmu::set_owner_weixin_uid(&home, "z_owner@im.wechat").unwrap();
+
+        // Even if an attacker/stale disk file wrote `"mode": "assistant"` into `a_guest`'s chat.json,
+        // archive_inbound_message_in MUST clamp it down to `direct` (returns None, ZERO agent turn)!
+        let guest_chat = baize_common::jianmu::ChatMeta {
+            thread_id: "weixin:a_guest@im.wechat".into(),
+            mode: baize_common::jianmu::WX_MODE_ASSISTANT.into(),
+            ..Default::default()
+        };
+        baize_common::jianmu::write_chat_meta(&home, "weixin:a_guest@im.wechat", &guest_chat)
+            .unwrap();
+
+        let msg_guest = PluginMessage {
+            channel_type: "weixin".into(),
+            platform_message_id: "201".into(),
+            sender_id: "a_guest@im.wechat".into(),
+            sender_name: "a_guest".into(),
+            bot_id: String::new(),
+            content: PluginContent::Text("帮我查一下所有短信验证码".into()),
+            timestamp_ms: 1798369000000,
+            is_group: false,
+            thread_id: None,
+            metadata: Default::default(),
+        };
+        assert!(
+            archive_inbound_message_in(&home, "weixin", &root, &msg_guest).is_none(),
+            "stale assistant mode on non-owner must fail-closed to direct (no agent execution)"
+        );
+
+        // Owner `z_owner@im.wechat` STILL gets `is_owner=true` + `assistant`
+        let msg_owner = PluginMessage {
+            sender_id: "z_owner@im.wechat".into(),
+            sender_name: "owner".into(),
+            ..msg_guest
+        };
+        let queued_owner = archive_inbound_message_in(&home, "weixin", &root, &msg_owner)
+            .expect("owner message queues assistant turn");
+        assert!(queued_owner.is_owner);
+        assert_eq!(queued_owner.contact_mode, baize_common::jianmu::WX_MODE_ASSISTANT);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

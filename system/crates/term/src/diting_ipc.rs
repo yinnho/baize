@@ -99,6 +99,7 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     jianmuWeixinLogin: function(){ return h.call("jianmu_weixin_login", {}); },
     jianmuSetAutoReply: function(enabled){ return h.call("jianmu_set_auto_reply", { enabled: !!enabled }); },
     jianmuSetContact: function(uid, alias, mode, note, channelId){ return h.call("jianmu_set_contact", { uid: String(uid || ""), alias: String(alias || ""), mode: String(mode || "direct"), note: String(note || ""), channel_id: String(channelId || "weixin") }); },
+    jianmuSetOwnerWeixin: function(uid){ return h.call("jianmu_set_owner_weixin", { uid: String(uid || "") }); },
     jianmuRemoveContact: function(uid, channelId){ return h.call("jianmu_remove_contact", { uid: String(uid || ""), channel_id: String(channelId || "weixin") }); },
     jianmuMarkRead: function(threadId){ return h.call("jianmu_mark_read", { thread_id: String(threadId || "") }); },
     jianmuSetProfile: function(nickname, notifySound){ return h.call("jianmu_set_profile", { nickname: nickname === undefined ? null : String(nickname), notify_sound: notifySound === undefined ? null : !!notifySound }); },

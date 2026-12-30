@@ -262,6 +262,7 @@ pub(crate) fn read_generic_channel_peers(home: &Path, channel_id: &str, profile:
             "mode": mode,
             "connected": bot_connected,
             "expired": false,
+            "is_owner": false,
             "is_primary": false,
         }));
     }

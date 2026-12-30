@@ -516,6 +516,10 @@ impl DitingHost {
                 );
                 self.reply_result(&call, res);
             }
+            "jianmu_set_owner_weixin" => {
+                let res = crate::jianmu_host::set_owner_weixin_rpc(home_dir, pstr("uid", ""));
+                self.reply_result(&call, res);
+            }
             "jianmu_remove_contact" => {
                 let res = crate::jianmu_host::remove_channel_contact_rpc(
                     home_dir,

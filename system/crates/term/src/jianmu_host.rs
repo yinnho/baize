@@ -160,14 +160,15 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
             let expired = acc["expired"].as_bool().unwrap_or(false);
             let tid = format!("weixin:{uid}");
             let meta = jianmu::read_chat_meta(home, &tid);
-            let alias = jianmu::effective_weixin_alias(home, uid, i);
-            let mode = jianmu::effective_weixin_mode(home, &profile, uid, i == 0).to_string();
+            let is_owner = jianmu::is_owner_weixin_uid(home, &profile, uid);
+            let alias = jianmu::effective_weixin_alias(home, uid, is_owner, i);
+            let mode = jianmu::effective_weixin_mode(home, &profile, uid, is_owner).to_string();
             let note = meta.note.clone();
             let has_custom = jianmu::has_custom_weixin_meta(home, uid);
             let mode_sub = match mode.as_str() {
-                jianmu::WX_MODE_ASSISTANT => "微信专线 · 个人助手（自动应答）",
-                jianmu::WX_MODE_PROXY => "微信专线 · 白泽代聊",
-                _ => "微信专线 · 真人直聊",
+                jianmu::WX_MODE_ASSISTANT => "微信专线 · 个人助手（主人全权限）",
+                jianmu::WX_MODE_PROXY => "微信专线 · 白泽代聊（零工具沙箱）",
+                _ => "微信专线 · 本人直聊（无AI执行）",
             };
             let (prev, ts, unread) = thread_preview(
                 home,
@@ -175,11 +176,11 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                 if expired {
                     "会话已过期 · 点右上角「···」重扫续期"
                 } else if mode == jianmu::WX_MODE_DIRECT {
-                    "已连接 · 真人直聊（图/文件归档本会话）"
+                    "已连接 · 本人直聊（图/文件归档本会话）"
                 } else if mode == jianmu::WX_MODE_PROXY {
-                    "已连接 · 白泽代聊模式"
+                    "已连接 · 白泽代聊（零工具/零记忆沙箱）"
                 } else {
-                    "已连接 · 个人助手模式（白泽自动应答）"
+                    "已连接 · 个人助手模式（主人全权限应答）"
                 },
             );
             unread_total += unread;
@@ -187,6 +188,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
             if let Some(m) = acc_obj.as_object_mut() {
                 m.insert("alias".into(), json!(alias));
                 m.insert("mode".into(), json!(mode));
+                m.insert("is_owner".into(), json!(is_owner));
                 m.insert("note".into(), json!(note));
                 m.insert("has_custom".into(), json!(has_custom));
             }
@@ -204,6 +206,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                     "connected": !expired,
                     "expired": expired,
                     "uid": uid,
+                    "is_owner": is_owner,
                     "mode": mode,
                     "note": note,
                     "has_custom": has_custom,
@@ -227,7 +230,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
             let alias = jianmu::effective_channel_alias(home, chan_id, &meta.uid, &meta.uid);
             let mode_sub = match mode.as_str() {
                 jianmu::WX_MODE_ASSISTANT => format!("{} · 个人助手（自动应答）", desc.short_name),
-                jianmu::WX_MODE_PROXY => format!("{} · 白泽代聊", desc.short_name),
+                jianmu::WX_MODE_PROXY => format!("{} · 白泽代聊（零工具沙箱）", desc.short_name),
                 _ => format!("{} · 本人直聊", desc.short_name),
             };
             let (prev, ts, unread) = thread_preview(home, &meta.thread_id, &mode_sub);
@@ -245,6 +248,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                     "connected": bot_connected,
                     "expired": false,
                     "uid": meta.uid,
+                    "is_owner": false,
                     "mode": mode,
                     "note": meta.note,
                     "auto_reply": mode != jianmu::WX_MODE_DIRECT,
@@ -319,9 +323,9 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                     .count();
                 let list: Vec<Value> = enriched_wx
                     .iter()
-                    .enumerate()
-                    .map(|(idx, a)| {
+                    .map(|a| {
                         let uid = a["uid"].as_str().unwrap_or("");
+                        let is_owner = a["is_owner"].as_bool().unwrap_or(false);
                         json!({
                             "id": format!("weixin:{uid}"),
                             "uid": uid,
@@ -329,7 +333,8 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
                             "mode": a["mode"].as_str().unwrap_or(default_mode_label),
                             "connected": a["connected"].as_bool().unwrap_or(false),
                             "expired": a["expired"].as_bool().unwrap_or(false),
-                            "is_primary": idx == 0,
+                            "is_owner": is_owner,
+                            "is_primary": is_owner,
                         })
                     })
                     .collect();
@@ -381,6 +386,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         "channels": channels_json,
         "weixin_bound": weixin_active,
         "weixin_accounts": enriched_wx,
+        "owner_weixin_uid": profile.owner_weixin_uid,
         "auto_reply": profile.default_primary_auto_reply,
         "notify_sound": profile.notify_sound,
         "unread_total": unread_total,
@@ -544,6 +550,14 @@ pub fn set_channel_contact_rpc(
     Ok(json!({ "ok": true, "channel_id": cid, "uid": uid.trim(), "contact": meta }))
 }
 
+pub fn set_owner_weixin_rpc(home: &Path, uid: &str) -> Result<Value, String> {
+    let profile = jianmu::set_owner_weixin_uid(home, uid)?;
+    Ok(json!({
+        "ok": true,
+        "owner_weixin_uid": profile.owner_weixin_uid,
+    }))
+}
+
 pub fn remove_channel_contact_rpc(
     home: &Path,
     channel_id: &str,
@@ -562,6 +576,10 @@ pub fn remove_channel_contact_rpc(
         let session_file = home.join("channels/weixin/senders").join(uid).join("session.json");
         if session_file.is_file() {
             let _ = fs::remove_file(&session_file);
+        }
+        let profile = jianmu::read_profile(home);
+        if profile.owner_weixin_uid.trim() == uid {
+            let _ = jianmu::set_owner_weixin_uid(home, "");
         }
     }
     jianmu::delete_chat_dir(home, &format!("{cid}:{uid}"))?;
@@ -904,6 +922,36 @@ mod tests {
         // Negative: unknown or traversal channel ID must be rejected
         assert!(jianmu_channel_code(&h, "小白泽", "../etc", false).is_err());
         assert!(jianmu_channel_code(&h, "小白泽", "nonexistent_channel", false).is_err());
+
+        // Owner isolation in Jianmu host RPC & overview:
+        // Alphabetically-first guest (`a_guest`) MUST NOT get `is_owner: true` or `assistant`!
+        for uid in ["a_guest@im.wechat", "z_owner@im.wechat"] {
+            let dir = h.join("channels/weixin/senders").join(uid);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("session.json"),
+                format!(r#"{{"bot_token":"tok-{uid}","bot_id":"b","user_id":"{uid}"}}"#),
+            )
+            .unwrap();
+        }
+        set_owner_weixin_rpc(&h, "z_owner@im.wechat").unwrap();
+        assert!(
+            set_channel_contact_rpc(&h, "weixin", "a_guest@im.wechat", "外部好友", "assistant", "")
+                .is_err(),
+            "host RPC must forbid enabling assistant mode for non-owner peer"
+        );
+        set_channel_contact_rpc(&h, "weixin", "z_owner@im.wechat", "我的微信", "assistant", "")
+            .unwrap();
+        let ov_iso = jianmu_overview(&h, "小白泽");
+        assert_eq!(ov_iso["owner_weixin_uid"], "z_owner@im.wechat");
+        let wx_list = ov_iso["weixin_accounts"].as_array().unwrap();
+        let guest_acc = wx_list.iter().find(|a| a["uid"] == "a_guest@im.wechat").unwrap();
+        let owner_acc = wx_list.iter().find(|a| a["uid"] == "z_owner@im.wechat").unwrap();
+        assert_eq!(guest_acc["is_owner"], false);
+        assert_ne!(guest_acc["mode"], "assistant");
+        assert_eq!(owner_acc["is_owner"], true);
+        assert_eq!(owner_acc["mode"], "assistant");
+
         let _ = fs::remove_dir_all(&h);
     }
 }

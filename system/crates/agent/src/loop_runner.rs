@@ -122,6 +122,18 @@ where
             break;
         }
 
+        // Defense in depth: `guest_proxy` never receives tool definitions, and even if an
+        // upstream model hallucinates a raw tool_call payload, NEVER execute any tool.
+        if ws.is_guest_sandbox() {
+            stop_reason = "sandbox_blocked".to_string();
+            final_reply = if !resp.content.trim().is_empty() {
+                resp.content
+            } else {
+                "当前为访客代聊安全沙箱模式，我无法访问本机隐私或执行操作，已为你转告主人。".to_string()
+            };
+            break;
+        }
+
         let mut tripped = false;
         for tc in &resp.tool_calls {
             let key = (tc.function.name.clone(), tc.function.arguments.clone());
@@ -251,12 +263,15 @@ where
         final_reply = "（本轮执行完成但未生成正文回复，回复「继续」可让我接着处理。）".to_string();
     }
 
-    // Best-effort redacted trace for nightly reflection.
-    let _ = append_trace(&ws.home_dir, &ws.agent_id, user_message, &final_reply);
+    // Best-effort redacted trace for nightly reflection — strictly skipped for `guest_proxy`
+    // so external guest messages can NEVER poison owner traces or nightly knowledge evolution.
+    if !ws.is_guest_sandbox() {
+        let _ = append_trace(&ws.home_dir, &ws.agent_id, user_message, &final_reply);
+    }
 
     // Automatic negative experience capture on circuit breaker, max_steps, or repeated tool errors (D19).
     let turn_ok = stop_reason != "circuit_breaker" && stop_reason != "max_steps";
-    if !turn_ok || tool_errors >= 2 {
+    if !ws.is_guest_sandbox() && (!turn_ok || tool_errors >= 2) {
         let task_snippet: String = user_message.chars().take(60).collect();
         let detail = if failed_tools.is_empty() {
             format!("stop_reason={stop_reason}, steps={steps}")
@@ -375,6 +390,10 @@ pub fn choose_turn_model(ws: &Workspace, user_message: &str) -> Option<String> {
     let fast = ws.policy.fast_model.trim();
     if fast.is_empty() {
         return None;
+    }
+    // Guest sandbox is strictly 1-turn text reception — stay on fast model, never waste flagship tier.
+    if ws.is_guest_sandbox() {
+        return Some(fast.to_string());
     }
 
     let trimmed = user_message.trim();

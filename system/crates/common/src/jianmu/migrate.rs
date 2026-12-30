@@ -59,6 +59,7 @@ pub fn migrate_legacy_channels_jianmu(home: &Path) -> usize {
                         my_nickname: ls.my_nickname,
                         notify_sound: ls.notify_sound,
                         default_primary_auto_reply: ls.weixin_auto_reply,
+                        owner_weixin_uid: String::new(),
                     },
                 );
             }

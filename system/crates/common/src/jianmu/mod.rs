@@ -56,6 +56,10 @@ pub const WX_MODE_ASSISTANT: &str = "assistant";
 pub const WX_MODE_DIRECT: &str = "direct";
 pub const WX_MODE_PROXY: &str = "proxy";
 
+/// Built-in zero-tool, zero-private-memory sandbox agent id enforced by `aginx-agent`
+/// and `aginx-channels` for ALL non-owner / external-contact auto-replies (`proxy` mode).
+pub const GUEST_PROXY_AGENT: &str = "guest_proxy";
+
 pub(super) static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,9 +93,13 @@ pub struct JianmuProfile {
     /// Play a gentle chime when a new inbound friend/channel message arrives.
     #[serde(default = "default_true")]
     pub notify_sound: bool,
-    /// Default fallback for primary WeChat account when its `chat.json` has no explicit mode.
+    /// Default fallback for primary/external auto-reply when a contact's `chat.json` has no explicit mode.
     #[serde(default = "default_true")]
     pub default_primary_auto_reply: bool,
+    /// Explicit WeChat UID bound as the device owner (`assistant` full-privilege mode is ONLY
+    /// permitted for this exact UID; never inferred by alphabetical sort across multiple senders).
+    #[serde(default)]
+    pub owner_weixin_uid: String,
 }
 
 pub(super) fn default_true() -> bool {
@@ -104,6 +112,7 @@ impl Default for JianmuProfile {
             my_nickname: String::new(),
             notify_sound: true,
             default_primary_auto_reply: true,
+            owner_weixin_uid: String::new(),
         }
     }
 }
@@ -432,30 +441,99 @@ pub fn write_chat_meta(home: &Path, thread_id: &str, meta: &ChatMeta) -> Result<
     Ok(())
 }
 
+/// List all WeChat sender UIDs that currently hold a `session.json` under
+/// `<home>/channels/weixin/senders/<uid>/session.json`.
+pub fn list_weixin_sender_uids(home: &Path) -> Vec<String> {
+    let mut out: Vec<String> = fs::read_dir(home.join("channels/weixin/senders"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("session.json").is_file())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Determine whether `uid` is the explicitly designated owner WeChat account.
+///
+/// Security invariant (fail-closed):
+/// - If `profile.owner_weixin_uid` is non-empty, ONLY an exact match returns `true`.
+/// - If `profile.owner_weixin_uid` is empty (legacy single-account upgrade), ONLY when there
+///   is **exactly one** WeChat sender on disk and it equals `uid` does this return `true`.
+/// - When 0 or >= 2 senders exist with `owner_weixin_uid` unset, ALWAYS returns `false`
+///   (never guesses by alphabetical sort!).
+pub fn is_owner_weixin_uid(home: &Path, profile: &JianmuProfile, uid: &str) -> bool {
+    let target = uid.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let configured = profile.owner_weixin_uid.trim();
+    if !configured.is_empty() {
+        return target == configured;
+    }
+    let senders = list_weixin_sender_uids(home);
+    senders.len() == 1 && senders[0] == target
+}
+
+/// Explicitly bind (or clear with `""`) the owner WeChat UID in `/home/jianmu/profile.json`.
+///
+/// When ownership transfers away from a previous UID whose `chat.json` was set to `assistant`,
+/// that previous chat is immediately downgraded to `direct` so no stale full-privilege config remains.
+pub fn set_owner_weixin_uid(home: &Path, uid: &str) -> Result<JianmuProfile, String> {
+    let clean = uid.trim();
+    if clean.contains('/') || clean.contains('\\') || clean.contains('\0') || clean == "." || clean == ".." {
+        return Err("无效微信号标识".into());
+    }
+    let mut profile = read_profile(home);
+    let prev_owner = profile.owner_weixin_uid.trim().to_string();
+    profile.owner_weixin_uid = clean.to_string();
+    write_profile(home, &profile)?;
+
+    if !prev_owner.is_empty() && prev_owner != clean {
+        let prev_tid = format!("weixin:{prev_owner}");
+        let mut prev_meta = read_chat_meta(home, &prev_tid);
+        if prev_meta.mode.eq_ignore_ascii_case(WX_MODE_ASSISTANT) {
+            prev_meta.mode = WX_MODE_DIRECT.to_string();
+            let _ = write_chat_meta(home, &prev_tid, &prev_meta);
+        }
+    }
+    Ok(profile)
+}
+
 /// Resolve active reply mode (`assistant` | `proxy` | `direct`) for any channel contact.
 ///
-/// Safety & default policy:
-/// - Any explicit per-contact mode saved in `chat.json` is ALWAYS respected (owner can toggle freely).
-/// - When unset and global `default_primary_auto_reply` is enabled (the default):
-///   - Primary WeChat account (`channel_id == "weixin" && is_primary_account`) defaults to `assistant`.
-///   - Any other scanned friend or external channel peer defaults to `proxy` (白泽代聊 — privacy-isolated).
-/// - When global default auto-reply is turned off, unset contacts fall back to `direct` (本人直聊).
+/// Hard security invariant (fail-closed):
+/// - `WX_MODE_ASSISTANT` (full local `system` agent privilege) is ONLY allowed when
+///   `channel_id == "weixin" && is_owner_account`.
+/// - Even if a stale `chat.json` contains `"mode": "assistant"` for a non-owner or non-WeChat
+///   contact, it is strictly clamped down to `WX_MODE_DIRECT` (zero AI execution).
+/// - When unset and global `default_primary_auto_reply` is enabled:
+///   - Owner WeChat account defaults to `assistant`.
+///   - External contacts default to `proxy` (strictly isolated `guest_proxy` zero-tool sandbox).
+/// - When global default auto-reply is turned off, unset contacts fall back to `direct`.
 pub fn effective_channel_mode(
     home: &Path,
     profile: &JianmuProfile,
     channel_id: &str,
     uid: &str,
-    is_primary_account: bool,
+    is_owner_account: bool,
 ) -> &'static str {
+    let allow_assistant = channel_id.eq_ignore_ascii_case("weixin") && is_owner_account;
     let tid = format!("{}:{uid}", channel_id.trim().to_ascii_lowercase());
     let meta = read_chat_meta(home, &tid);
     if !meta.mode.trim().is_empty() {
-        return normalize_wx_mode(&meta.mode);
+        let normalized = normalize_wx_mode(&meta.mode);
+        if normalized == WX_MODE_ASSISTANT && !allow_assistant {
+            return WX_MODE_DIRECT;
+        }
+        return normalized;
     }
     if !profile.default_primary_auto_reply {
         return WX_MODE_DIRECT;
     }
-    if channel_id.eq_ignore_ascii_case("weixin") && is_primary_account {
+    if allow_assistant {
         WX_MODE_ASSISTANT
     } else {
         WX_MODE_PROXY
@@ -467,9 +545,9 @@ pub fn effective_weixin_mode(
     home: &Path,
     profile: &JianmuProfile,
     uid: &str,
-    is_primary_account: bool,
+    is_owner_account: bool,
 ) -> &'static str {
-    effective_channel_mode(home, profile, "weixin", uid, is_primary_account)
+    effective_channel_mode(home, profile, "weixin", uid, is_owner_account)
 }
 
 /// Resolve display remark for a non-WeChat external channel contact (`wecom`/`feishu`/`dingtalk`).
@@ -546,17 +624,17 @@ pub fn ensure_channel_chat_meta(
 }
 
 /// Resolve display remark for a WeChat `uid`.
-pub fn effective_weixin_alias(home: &Path, uid: &str, index: usize) -> String {
+pub fn effective_weixin_alias(home: &Path, uid: &str, is_owner: bool, index: usize) -> String {
     let tid = format!("weixin:{uid}");
     let meta = read_chat_meta(home, &tid);
     let a = meta.alias.trim();
     if !a.is_empty() {
         return a.to_string();
     }
-    if index == 0 {
+    if is_owner {
         "我的微信".to_string()
     } else {
-        format!("微信好友 #{}", index + 1)
+        format!("微信联系人 #{}", index + 1)
     }
 }
 
@@ -586,6 +664,14 @@ pub fn set_channel_contact(
     if uid.is_empty() || uid.contains('/') || uid.contains('\0') {
         return Err("无效联系人标识".into());
     }
+    let normalized_mode = normalize_wx_mode(mode);
+    if normalized_mode == WX_MODE_ASSISTANT {
+        let profile = read_profile(home);
+        let allowed = cid == "weixin" && is_owner_weixin_uid(home, &profile, uid);
+        if !allowed {
+            return Err("安全隔离：仅机主本人微信账号可开启「个人助手（全权限）」模式；外部联系人仅支持「本人直聊」或「白泽代聊（安全沙箱）」".into());
+        }
+    }
     let tid = format!("{cid}:{uid}");
     let mut meta = read_chat_meta(home, &tid);
     meta.thread_id = tid.clone();
@@ -595,7 +681,7 @@ pub fn set_channel_contact(
     }
     meta.uid = uid.to_string();
     meta.alias = alias.trim().chars().take(32).collect();
-    meta.mode = normalize_wx_mode(mode).to_string();
+    meta.mode = normalized_mode.to_string();
     meta.note = note.trim().chars().take(120).collect();
     if meta.created_at == 0 {
         meta.created_at = now_unix_secs();
@@ -849,6 +935,7 @@ mod tests {
                 my_nickname: "阿明".into(),
                 notify_sound: false,
                 default_primary_auto_reply: true,
+                owner_weixin_uid: "u1@im.wechat".into(),
             },
         )
         .unwrap();
@@ -867,7 +954,7 @@ mod tests {
         p_off.default_primary_auto_reply = false;
         assert_eq!(effective_weixin_mode(&h, &p_off, "u3@im.wechat", false), WX_MODE_DIRECT);
         assert_eq!(effective_weixin_mode(&h, &p_off, "u1@im.wechat", true), WX_MODE_ASSISTANT);
-        assert_eq!(effective_weixin_alias(&h, "u2@im.wechat", 1), "老王");
+        assert_eq!(effective_weixin_alias(&h, "u2@im.wechat", false, 1), "老王");
 
         // Save chat image, video & PDF into老王's isolated chat dir — MUST NOT pollute /home/photos or /home/files!
         let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
@@ -1067,6 +1154,78 @@ mod tests {
         let (unread, newest) = scan_all_chats_unread_and_latest_external(&h);
         assert_eq!(unread, 200);
         assert_eq!(newest.unwrap().id, "m-0499");
+
+        let _ = fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn owner_weixin_binding_prevents_alphabetical_hijack_and_clamps_stale_assistant() {
+        let h = tmp_home("owner-isolation");
+
+        // 1. Legacy single-sender device (owner_weixin_uid unset): sole sender is owner
+        let s1 = h.join("channels/weixin/senders/z_owner@im.wechat");
+        fs::create_dir_all(&s1).unwrap();
+        fs::write(s1.join("session.json"), "{}").unwrap();
+        let prof_empty = read_profile(&h);
+        assert!(is_owner_weixin_uid(&h, &prof_empty, "z_owner@im.wechat"));
+        assert!(!is_owner_weixin_uid(&h, &prof_empty, "a_guest@im.wechat"));
+
+        // 2. Multi-sender device with unset owner_weixin_uid: FAIL-CLOSED for ALL (even alphabetically first!)
+        let s2 = h.join("channels/weixin/senders/a_guest@im.wechat");
+        fs::create_dir_all(&s2).unwrap();
+        fs::write(s2.join("session.json"), "{}").unwrap();
+        assert!(
+            !is_owner_weixin_uid(&h, &prof_empty, "a_guest@im.wechat"),
+            "alphabetically first guest MUST NOT become owner when owner_weixin_uid is unset"
+        );
+        assert!(!is_owner_weixin_uid(&h, &prof_empty, "z_owner@im.wechat"));
+
+        // 3. Explicit owner binding locks privilege solely to z_owner@im.wechat
+        let prof = set_owner_weixin_uid(&h, "z_owner@im.wechat").unwrap();
+        assert!(is_owner_weixin_uid(&h, &prof, "z_owner@im.wechat"));
+        assert!(!is_owner_weixin_uid(&h, &prof, "a_guest@im.wechat"));
+
+        // 4. Setting assistant mode on non-owner or non-WeChat contact MUST return Err
+        assert!(
+            set_weixin_contact(&h, "a_guest@im.wechat", "外部好友", WX_MODE_ASSISTANT, "").is_err(),
+            "non-owner WeChat friend must be rejected from assistant mode"
+        );
+        assert!(
+            set_channel_contact(&h, "feishu", "ou_1", "飞书联系人", WX_MODE_ASSISTANT, "").is_err(),
+            "external channel contact must be rejected from assistant mode"
+        );
+        // Positive: owner WeChat CAN enable assistant; non-owner CAN set direct or proxy
+        set_weixin_contact(&h, "z_owner@im.wechat", "我的微信", WX_MODE_ASSISTANT, "").unwrap();
+        set_weixin_contact(&h, "a_guest@im.wechat", "外部好友", WX_MODE_PROXY, "").unwrap();
+
+        // 5. Defense in depth: even if a stale disk chat.json says "assistant" for a non-owner,
+        // effective_weixin_mode MUST clamp it down to WX_MODE_DIRECT!
+        write_chat_meta(
+            &h,
+            "weixin:a_guest@im.wechat",
+            &ChatMeta {
+                thread_id: "weixin:a_guest@im.wechat".into(),
+                mode: WX_MODE_ASSISTANT.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            effective_weixin_mode(&h, &prof, "a_guest@im.wechat", false),
+            WX_MODE_DIRECT,
+            "stale assistant mode on non-owner must clamp to direct"
+        );
+        assert_eq!(
+            effective_weixin_mode(&h, &prof, "z_owner@im.wechat", true),
+            WX_MODE_ASSISTANT
+        );
+
+        // 6. Transferring or clearing ownership immediately downgrades old owner's assistant chat to direct
+        set_owner_weixin_uid(&h, "").unwrap();
+        assert_eq!(
+            read_chat_meta(&h, "weixin:z_owner@im.wechat").mode,
+            WX_MODE_DIRECT
+        );
 
         let _ = fs::remove_dir_all(&h);
     }

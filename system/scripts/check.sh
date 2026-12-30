@@ -245,6 +245,11 @@ grep -q 'fn rpc_sms' "${ROOT}/crates/term/src/diting_rpc.rs" \
   || { echo "APP-SPEC: missing rpc_sms dispatch in diting_rpc.rs" >&2; exit 1; }
 grep -q 'pub fn dispatch_sms_forward_rules_with' "${ROOT}/crates/term/src/cellular_sms.rs" \
   || { echo "APP-SPEC: missing SMS auto-forward rule engine in cellular_sms.rs" >&2; exit 1; }
+grep -q 'pub const GUEST_PROXY_AGENT' "${ROOT}/crates/common/src/jianmu/mod.rs" \
+  && grep -q 'pub fn is_owner_weixin_uid' "${ROOT}/crates/common/src/jianmu/mod.rs" \
+  && grep -q 'pub fn is_guest_sandbox' "${ROOT}/crates/agent/src/workspace.rs" \
+  && grep -q 'fn resolve_reply_execution_policy' "${ROOT}/crates/channels/src/daemon.rs" \
+  || { echo "ISOLATION-SPEC: missing kernel-level guest_proxy / owner-binding isolation anchors" >&2; exit 1; }
 grep -q 'pub fn store_install' "${ROOT}/crates/term/src/store_host.rs" \
   || { echo "APP-SPEC: missing store_install in store_host.rs" >&2; exit 1; }
 grep -q 'rpc_store' "${ROOT}/crates/term/src/diting_rpc.rs" \

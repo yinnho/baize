@@ -1223,7 +1223,7 @@
   }
   function modeLabel(m) {
     if (m === "assistant") return "个人助手";
-    if (m === "proxy" || m === "agent_proxy") return "白泽代聊";
+    if (m === "proxy" || m === "agent_proxy") return "白泽代聊·沙箱";
     return "本人直聊";
   }
   function isExternalChannel(tr) {
@@ -1387,8 +1387,8 @@
         else if (t.transport === "feishu") badge += '<span class="t-badge" style="background:#3370ff">飞书</span>';
         else if (t.transport === "dingtalk") badge += '<span class="t-badge" style="background:#0089ff">钉钉</span>';
         if (!t.connected) badge += '<span class="t-badge warn">' + (t.expired ? "过期" : "扫码") + '</span>';
-        else if (t.mode === "assistant") badge += '<span class="t-badge">AI</span>';
-        else if (t.mode === "proxy") badge += '<span class="t-badge green">代聊</span>';
+        else if (t.mode === "assistant") badge += '<span class="t-badge">主人AI</span>';
+        else if (t.mode === "proxy") badge += '<span class="t-badge green">沙箱代聊</span>';
       } else if (t.transport === "agent_uri" && t.mode === "agent_proxy") {
         badge = '<span class="t-badge green">代聊</span>';
       }
@@ -1828,13 +1828,25 @@
 
     if (isExternalChannel(t.transport) && t.uid) {
       var curMode = t.mode || "proxy";
+      var cidPreview = channelIdForThread(t);
+      var isOwner = (cidPreview === "weixin" && !!t.is_owner);
+      var tierDesc = isOwner
+        ? "机主本人微信 · 已绑定主号，允许开启个人助手（全权限）"
+        : "外部联系人 · 内核级硬隔离（零本机工具、零私有记忆、禁止发本地文件）";
       html +=
+        '<div class="grp-label">安全权限级别</div><div class="grp"><div class="g-row"><div class="g-info"><div class="g-title">' + (isOwner ? "机主主号" : "外部沙箱隔离") + '</div><div class="g-sub">' + esc(tierDesc) + '</div></div></div></div>' +
         '<div class="grp-label">备注名</div><div class="grp"><div class="g-row"><div class="ci-edit-row"><input id="ciAliasInput" class="ci-input" type="text" placeholder="设置备注名" value="' + esc(t.title || "") + '" /><div class="ci-save-btn" id="ciSaveAlias">保存</div></div></div></div>' +
         '<div class="grp-label">会话模式</div><div class="grp">' +
-          '<div class="g-row" data-cimode="proxy"><div class="g-info"><div class="g-title">白泽代聊（默认）</div><div class="g-sub">忙时礼貌代为回复并转告，隔离本机隐私</div></div><div class="check-mark">' + (curMode === "proxy" ? "✓" : "") + '</div></div><div class="g-sep plain"></div>' +
-          '<div class="g-row" data-cimode="direct"><div class="g-info"><div class="g-title">本人直聊</div><div class="g-sub">由你亲自沟通，白泽不自动插嘴</div></div><div class="check-mark">' + (curMode === "direct" ? "✓" : "") + '</div></div><div class="g-sep plain"></div>' +
-          '<div class="g-row" data-cimode="assistant"><div class="g-info"><div class="g-title">个人助手</div><div class="g-sub">主力号专用，自动调白泽全能力应答</div></div><div class="check-mark">' + (curMode === "assistant" ? "✓" : "") + '</div></div>' +
-        '</div><div class="grp-spacer"></div><div class="grp"><div class="g-row" id="ciRescan"><div class="g-info"><div class="g-title">重扫续期 / 新增接入</div><div class="g-sub">令牌到期或新增渠道账号时重新扫码</div></div><div class="g-right">' + chevSvg() + '</div></div></div>';
+          '<div class="g-row" data-cimode="direct"><div class="g-info"><div class="g-title">本人直聊</div><div class="g-sub">由你亲自沟通，白泽不自动回复也不执行任何操作</div></div><div class="check-mark">' + (curMode === "direct" ? "✓" : "") + '</div></div><div class="g-sep plain"></div>' +
+          '<div class="g-row" data-cimode="proxy"><div class="g-info"><div class="g-title">白泽代聊（零工具沙箱）</div><div class="g-sub">隔离沙箱礼貌代回并转达，绝不读取本机隐私或执行命令</div></div><div class="check-mark">' + (curMode === "proxy" ? "✓" : "") + '</div></div>' +
+          (isOwner
+            ? '<div class="g-sep plain"></div><div class="g-row" data-cimode="assistant"><div class="g-info"><div class="g-title">个人助手（主人全权限）</div><div class="g-sub">仅机主本人微信可用，自动调用白泽本机全能力</div></div><div class="check-mark">' + (curMode === "assistant" ? "✓" : "") + '</div></div>'
+            : '') +
+        '</div>';
+      if (cidPreview === "weixin") {
+        html += '<div class="grp-spacer"></div><div class="grp"><div class="g-row" id="ciToggleOwner"><div class="g-info"><div class="g-title">' + (isOwner ? "取消主号权限绑定" : "设为主人本人微信") + '</div><div class="g-sub">' + (isOwner ? "取消后该微信号将降级为普通联系人" : "仅本机主本人微信号应开启，切勿授予他人") + '</div></div><div class="g-right">' + chevSvg() + '</div></div></div>';
+      }
+      html += '<div class="grp-spacer"></div><div class="grp"><div class="g-row" id="ciRescan"><div class="g-info"><div class="g-title">重扫续期 / 新增接入</div><div class="g-sub">令牌到期或新增渠道账号时重新扫码</div></div><div class="g-right">' + chevSvg() + '</div></div></div>';
     } else if (t.transport === "agent_uri" && t.peer_id) {
       var pMode = t.mode || "agent_proxy";
       html +=
@@ -1865,6 +1877,25 @@
           var nextMode = this.getAttribute("data-cimode") || "proxy";
           var alias = (document.getElementById("ciAliasInput").value || t.title || "").trim();
           window.baize.jianmuSetContact(uid, alias, nextMode, "", cidAct).then(function () { toast("已切换为「" + modeLabel(nextMode) + "」"); refreshOverview(openChatInfoPage); }).catch(function (e) { toast("切换失败：" + e); });
+        });
+      }
+      var ownerBtn = document.getElementById("ciToggleOwner");
+      if (ownerBtn) {
+        var ownerArmed = false;
+        ownerBtn.addEventListener("click", function () {
+          var isCurOwner = !!t.is_owner;
+          if (!ownerArmed) {
+            ownerArmed = true;
+            toast(isCurOwner ? "再次点击确认：取消主号权限" : "再次点击确认：仅授予机主本人微信全权限");
+            return;
+          }
+          var nextOwner = isCurOwner ? "" : uid;
+          if (window.baize && window.baize.jianmuSetOwnerWeixin) {
+            window.baize.jianmuSetOwnerWeixin(nextOwner).then(function () {
+              toast(nextOwner ? "已绑定为主人微信" : "已取消主号权限");
+              refreshOverview(openChatInfoPage);
+            }).catch(function (e) { toast("操作失败：" + e); });
+          }
         });
       }
       document.getElementById("ciRescan").addEventListener("click", function () { openChannelCodeModal(cidAct, true); });
@@ -2155,11 +2186,11 @@
     } else {
       var rows = [];
       for (var i = 0; i < peers.length; i++) {
-        var p = peers[i], m = p.mode || "proxy", isDirect = m === "direct";
-        var sub = p.expired ? "令牌已过期 · 请重扫续期" : (isDirect ? "本人直聊 · 白泽不插嘴" : (m === "assistant" ? "个人助手 · 主号自动应答" : "白泽代聊 · 隐私隔离接待"));
+        var p = peers[i], m = p.mode || "proxy", isDirect = m === "direct", isOwn = !!(p.is_owner || p.is_primary);
+        var sub = p.expired ? "令牌已过期 · 请重扫续期" : (isDirect ? "本人直聊 · 白泽不插嘴" : (m === "assistant" ? "个人助手 · 主人全权限" : "白泽代聊 · 零工具/零记忆沙箱"));
         rows.push(
           '<div class="chan-peer-row"><div class="chan-peer-meta" data-open-peer="' + esc(p.id) + '"><div class="chan-peer-name">' + esc(p.title || p.uid || p.id) + '</div><div class="chan-peer-sub">' + esc(sub) + '</div></div>' +
-          '<div class="mode-pill-btn' + (isDirect ? " direct" : "") + '" data-toggle-chan="' + esc(ch.id) + '" data-uid="' + esc(p.uid || p.peer_id || "") + '" data-title="' + esc(p.title || "") + '" data-mode="' + esc(m) + '" data-primary="' + (p.is_primary ? "1" : "0") + '">' + esc(modeLabel(m)) + ' ⇄</div></div>'
+          '<div class="mode-pill-btn' + (isDirect ? " direct" : "") + '" data-toggle-chan="' + esc(ch.id) + '" data-uid="' + esc(p.uid || p.peer_id || "") + '" data-title="' + esc(p.title || "") + '" data-mode="' + esc(m) + '" data-primary="' + (isOwn ? "1" : "0") + '">' + esc(modeLabel(m)) + ' ⇄</div></div>'
         );
       }
       list.innerHTML = rows.join("");

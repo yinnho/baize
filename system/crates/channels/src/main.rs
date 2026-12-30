@@ -191,6 +191,20 @@ fn cmd_login(args: &[String]) -> Result<()> {
     };
     match res {
         Ok((tenant, uid)) => {
+            // Auto-bind the very first WeChat account scanned on a fresh device as explicit owner.
+            // Any subsequent scanned friend NEVER overwrites `owner_weixin_uid`.
+            if name == "weixin" && !uid.trim().is_empty() {
+                let home = vocab::home_dir();
+                let mut profile = baize_common::jianmu::read_profile(&home);
+                let senders = baize_common::jianmu::list_weixin_sender_uids(&home);
+                if profile.owner_weixin_uid.trim().is_empty()
+                    && senders.len() == 1
+                    && senders[0] == uid.trim()
+                {
+                    profile.owner_weixin_uid = uid.trim().to_string();
+                    let _ = baize_common::jianmu::write_profile(&home, &profile);
+                }
+            }
             if let Some(ref sp) = qr_state {
                 write_qr_state(
                     sp,

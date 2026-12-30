@@ -47,6 +47,9 @@ pub struct ToolOutput {
 
 /// Return OpenAI `tools` JSON Schema definitions enabled for this workspace.
 pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
+    if ws.is_guest_sandbox() {
+        return Vec::new();
+    }
     let mut defs = vec![
         fn_schema(
             "file_read",
@@ -218,6 +221,9 @@ fn fn_schema(name: &str, description: &str, parameters: Value) -> Value {
 /// - `system` agent is restricted to `ws.home_dir` and `/tmp` (or system temp dir).
 /// - Sub-workflows are restricted to `ws.workspace_root` and `/tmp`.
 pub fn resolve_sandboxed_path(ws: &Workspace, raw: &str) -> Result<PathBuf> {
+    if ws.is_guest_sandbox() {
+        bail!("PermissionDenied: guest_proxy sandbox forbids all filesystem access");
+    }
     let candidate = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
@@ -308,6 +314,9 @@ fn canonicalize_allowing_missing_leaf(path: &Path) -> Result<PathBuf> {
 
 /// Dispatch a tool call by name.
 pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<ToolOutput> {
+    if ws.is_guest_sandbox() {
+        bail!("PermissionDenied: guest_proxy sandbox forbids tool execution (blocked '{name}')");
+    }
     match name {
         "file_read" => {
             let raw_path = args
@@ -948,5 +957,41 @@ mod tests {
         assert!(bad_bin.is_err(), "managed_bin outside <home>/apps/bin/ must be rejected");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guest_proxy_sandbox_exposes_zero_tools_and_blocks_all_executions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::write(home.join("MEMORY.md"), "TOP_SECRET_SMS_OTP_123456").unwrap();
+
+        let sys_ws = Workspace::load(home, "system");
+        assert!(!tool_definitions(&sys_ws).is_empty(), "system agent keeps tools");
+
+        let guest_ws = Workspace::load(home, baize_common::jianmu::GUEST_PROXY_AGENT);
+        assert!(
+            tool_definitions(&guest_ws).is_empty(),
+            "guest_proxy must expose ZERO tool definitions"
+        );
+        assert!(
+            resolve_sandboxed_path(&guest_ws, "MEMORY.md").is_err(),
+            "guest_proxy must block all filesystem resolution"
+        );
+        for (tool, args) in [
+            ("bash", json!({"command": "id"})),
+            ("file_read", json!({"path": "MEMORY.md"})),
+            ("file_write", json!({"path": "pwn.txt", "content": "x"})),
+            ("file_list", json!({"path": "."})),
+            ("knowledge_list", json!({})),
+            ("knowledge_read", json!({"name": "any"})),
+            ("ui_write", json!({"rel_path": "theme.toml", "content": "mode='dark'"})),
+            ("mail_list", json!({})),
+        ] {
+            let res = execute_tool(&guest_ws, tool, &args).await;
+            assert!(
+                res.is_err(),
+                "guest_proxy must hard-reject tool '{tool}', got {res:?}"
+            );
+        }
     }
 }
