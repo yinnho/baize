@@ -1839,6 +1839,38 @@ impl DitingHost {
                     )
                 });
             }
+            "settings_wifi_scan" => {
+                self.spawn_async_reply(&call, || {
+                    crate::settings_wifi::settings_wifi_scan(Path::new(
+                        crate::settings_wifi::WIFI_CONF_PATH,
+                    ))
+                });
+            }
+            "settings_wifi_connect" => {
+                let ssid = pstr("ssid", "");
+                let psk = pstr("psk", "");
+                let use_saved = call
+                    .params
+                    .get("use_saved")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.spawn_async_reply(&call, move || {
+                    crate::settings_wifi::settings_wifi_connect(
+                        Path::new(crate::settings_wifi::WIFI_CONF_PATH),
+                        &ssid,
+                        &psk,
+                        use_saved,
+                    )
+                });
+            }
+            "settings_wifi_forget" => {
+                let ssid = pstr("ssid", "");
+                let res = crate::settings_wifi::settings_wifi_forget(
+                    Path::new(crate::settings_wifi::WIFI_CONF_PATH),
+                    &ssid,
+                );
+                self.reply_result(&call, res);
+            }
             "settings_save_proxy" => {
                 let url = pstr("url", "");
                 let no_proxy = pstr("no_proxy", "");

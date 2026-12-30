@@ -47,6 +47,7 @@ mod recorder;
 mod research_host;
 mod settings_host;
 mod settings_update;
+mod settings_wifi;
 mod store_host;
 mod shop_host;
 mod term;
@@ -312,6 +313,20 @@ fn dismiss_eye_mode(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 && args[1] == "--wifi-scan" {
+        match settings_wifi::settings_wifi_scan(std::path::Path::new(
+            settings_wifi::WIFI_CONF_PATH,
+        )) {
+            Ok(v) => {
+                println!("{v}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("wifi-scan failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.len() > 1 && args[1] == "--ppm" {
         host_ppm(args.get(2).map(String::as_str).unwrap_or("/tmp/aginx-term.ppm"));
         return;

@@ -144,6 +144,28 @@
   .chk-id { font-size: 28px; font-weight: 600; color: var(--ink); }
   .chk-det { font-size: 24px; color: var(--ink2); word-break: break-all; margin-top: 4px; }
 
+  .sig-bars { display: inline-flex; align-items: flex-end; gap: 4px; height: 28px; vertical-align: middle; }
+  .sig-b { width: 6px; border-radius: 2px; background: #d4d4d8; }
+  .sig-b.on { background: #007aff; }
+  .sig-b.b1 { height: 8px; }
+  .sig-b.b2 { height: 14px; }
+  .sig-b.b3 { height: 20px; }
+  .sig-b.b4 { height: 26px; }
+  .wifi-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 22px 6px; border-bottom: 1px solid var(--line);
+  }
+  .wifi-row:last-child { border-bottom: none; padding-bottom: 6px; }
+  .wifi-row:first-child { padding-top: 6px; }
+  .wifi-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  .wifi-ssid { font-size: 33px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wifi-sub { font-size: 24px; color: var(--ink2); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .wifi-right { display: flex; align-items: center; gap: 14px; flex-shrink: 0; }
+  .wifi-dbm { font-size: 23px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .pwd-wrap { display: flex; gap: 12px; align-items: center; }
+  .pwd-wrap input.inp { flex: 1; }
+  .vscroll[data-scroll="wifi"] .vinner { padding-bottom: 680px; }
+
   .toast {
     position: fixed; left: 50%; bottom: 110px; transform: translateX(-50%);
     background: rgba(20, 22, 26, 0.92); color: #ffffff; padding: 20px 34px;
@@ -163,38 +185,25 @@
       <div class="nav-right"><div class="nav-btn" id="btn-refresh">刷新</div></div>
     </div>
     <div class="vscroll" data-scroll="home"><div class="vinner">
-      <div class="sec-label">模型与语音</div>
+      <div class="sec-label">无线与网络</div>
       <div class="card">
-        <div class="row-item" id="row-llm">
+        <div class="row-item" id="row-wifi">
           <div class="row-left">
-            <div class="row-ico" style="background:linear-gradient(135deg,#2563eb,#4f46e5)">
-              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 1 7 7c0 2.5-1.3 4.7-3.3 5.9L15 17H9l-.7-2.1A7 7 0 0 1 12 2z"/><path d="M9 21h6"/></svg>
+            <div class="row-ico" style="background:linear-gradient(135deg,#007aff,#38bdf8)">
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="#ffffff"/></svg>
             </div>
             <div class="row-meta">
-              <div class="row-name">大模型设置 (BYOK)</div>
-              <div class="row-desc" id="sum-llm">加载中…</div>
+              <div class="row-name">Wi-Fi 无线网络</div>
+              <div class="row-desc" id="sum-wifi">加载中…</div>
             </div>
           </div>
-          <div class="row-right"><span class="pill" id="pill-llm">--</span><span class="chev">›</span></div>
-        </div>
-
-        <div class="row-item" id="row-voice">
-          <div class="row-left">
-            <div class="row-ico" style="background:linear-gradient(135deg,#059669,#10b981)">
-              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5M8 22h8"/></svg>
-            </div>
-            <div class="row-meta">
-              <div class="row-name">语音识别 (ASR)</div>
-              <div class="row-desc" id="sum-voice">加载中…</div>
-            </div>
-          </div>
-          <div class="row-right"><span class="pill" id="pill-voice">--</span><span class="chev">›</span></div>
+          <div class="row-right"><span class="pill" id="pill-wifi">--</span><span class="chev">›</span></div>
         </div>
 
         <div class="row-item" id="row-proxy">
           <div class="row-left">
             <div class="row-ico" style="background:linear-gradient(135deg,#7c3aed,#6366f1)">
-              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
             </div>
             <div class="row-meta">
               <div class="row-name">网络代理</div>
@@ -207,7 +216,7 @@
         <div class="row-item" id="row-relay">
           <div class="row-left">
             <div class="row-ico" style="background:linear-gradient(135deg,#0d9488,#0284c7)">
-              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
             </div>
             <div class="row-meta">
               <div class="row-name">互联与中继 (agent://)</div>
@@ -215,6 +224,35 @@
             </div>
           </div>
           <div class="row-right"><span class="pill" id="pill-relay">--</span><span class="chev">›</span></div>
+        </div>
+      </div>
+
+      <div class="sec-label">模型与语音</div>
+      <div class="card">
+        <div class="row-item" id="row-llm">
+          <div class="row-left">
+            <div class="row-ico" style="background:linear-gradient(135deg,#2563eb,#4f46e5)">
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 1 7 7c0 2.5-1.3 4.7-3.3 5.9L15 17H9l-.7-2.1A7 7 0 0 1 12 2z"/><path d="M9 21h6"/></svg>
+            </div>
+            <div class="row-meta">
+              <div class="row-name">大模型设置 (BYOK)</div>
+              <div class="row-desc" id="sum-llm">加载中…</div>
+            </div>
+          </div>
+          <div class="row-right"><span class="pill" id="pill-llm">--</span><span class="chev">›</span></div>
+        </div>
+
+        <div class="row-item" id="row-voice">
+          <div class="row-left">
+            <div class="row-ico" style="background:linear-gradient(135deg,#059669,#10b981)">
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5M8 22h8"/></svg>
+            </div>
+            <div class="row-meta">
+              <div class="row-name">语音识别 (ASR)</div>
+              <div class="row-desc" id="sum-voice">加载中…</div>
+            </div>
+          </div>
+          <div class="row-right"><span class="pill" id="pill-voice">--</span><span class="chev">›</span></div>
         </div>
       </div>
 
@@ -250,6 +288,58 @@
       <div class="card">
         <div class="card-title">说明</div>
         <div class="card-sub">白泽采用「自带大模型（BYOK）」模式，开源系统包内不含任何私人密钥。填入任意 OpenAI 兼容接口（DeepSeek / Kimi / MiniMax / 小米 MiMo / 硅基流动 / 通义千问 / OpenRouter / OpenAI / 本地 Ollama）保存后立即生效，密钥仅保存在本机 <code>/etc/aginx/env</code>（0600 权限）。</div>
+      </div>
+    </div></div>
+  </div>
+
+  <!-- WIFI VIEW -->
+  <div id="view-wifi" class="view">
+    <div class="nav">
+      <div class="nav-left"><div class="nav-btn" data-back="home">‹ 返回</div></div>
+      <div class="nav-center"><div class="nav-title">Wi-Fi 无线网络</div></div>
+      <div class="nav-right"><div class="nav-btn" id="btn-wifi-scan">扫描</div></div>
+    </div>
+    <div class="vscroll" data-scroll="wifi"><div class="vinner">
+      <div class="card">
+        <div class="card-title">当前连接</div>
+        <div class="kv"><span class="kv-k">网络名称</span><span class="kv-v" id="wifi-cur-ssid">--</span></div>
+        <div class="kv"><span class="kv-k">实时信号强度</span><span class="kv-v" id="wifi-cur-sig">--</span></div>
+        <div class="kv"><span class="kv-k">频段 / 网卡</span><span class="kv-v" id="wifi-cur-band">--</span></div>
+        <div class="kv"><span class="kv-k">局域网 IP</span><span class="kv-v" id="wifi-cur-ip">--</span></div>
+      </div>
+
+      <div class="card" id="card-wifi-join" style="display:none">
+        <div class="card-title" id="wifi-join-title">输入 Wi-Fi 密码</div>
+        <div class="field">
+          <div class="label">Wi-Fi 名称（SSID）</div>
+          <input class="inp" id="inp-wifi-ssid" type="text" placeholder="输入 Wi-Fi 名称" />
+        </div>
+        <div class="field">
+          <div class="label">Wi-Fi 密码（8–63 位，开放网络留空）</div>
+          <div class="pwd-wrap">
+            <input class="inp" id="inp-wifi-psk" type="password" placeholder="输入密码（点击输入框调出键盘）" />
+            <div class="btn soft sm" id="btn-wifi-eye">显示</div>
+          </div>
+          <div class="hint" id="hint-wifi-join">密码仅写入本机 /etc/wifi.conf（0600 权限）；若密码错误将自动恢复原 Wi-Fi。</div>
+        </div>
+        <div class="status-box" id="box-wifi-status"></div>
+        <div class="btn-row">
+          <div class="btn soft" id="btn-wifi-cancel">取消</div>
+          <div class="btn primary" id="btn-wifi-connect">连接 Wi-Fi</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+          <div class="card-title">附近 Wi-Fi 信号</div>
+          <div class="btn soft sm" id="btn-wifi-manual">其他网络…</div>
+        </div>
+        <div id="wifi-scan-list"><div class="card-sub">正在扫描附近 Wi-Fi 信号…</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">已保存的网络（断网自动回退）</div>
+        <div id="wifi-saved-list"><div class="card-sub">暂无已保存网络</div></div>
       </div>
     </div></div>
   </div>
@@ -549,8 +639,8 @@
     { id: "relay",  label: "自定义中继服务器" }
   ];
 
-  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", curRelayMode: "off", proxyForLlm: true, rebootArmed: false };
-  var scrollY = { home: 0, llm: 0, voice: 0, proxy: 0, relay: 0, update: 0, device: 0 };
+  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", curRelayMode: "off", proxyForLlm: true, rebootArmed: false, wifiNetworks: [], wifiScanning: false, wifiJoinUseSaved: false, wifiPskShown: false };
+  var scrollY = { home: 0, wifi: 0, llm: 0, voice: 0, proxy: 0, relay: 0, update: 0, device: 0 };
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -601,10 +691,180 @@
   }
 
   function showView(name) {
-    ["home", "llm", "voice", "proxy", "relay", "update", "device"].forEach(function (v) {
+    ["home", "wifi", "llm", "voice", "proxy", "relay", "update", "device"].forEach(function (v) {
       $("view-" + v).classList.toggle("active", v === name);
     });
     setScroll(name, 0);
+  }
+
+  function renderSigBars(bars) {
+    var b = Number(bars || 0);
+    return '<span class="sig-bars">' +
+      '<span class="sig-b b1' + (b >= 1 ? ' on' : '') + '"></span>' +
+      '<span class="sig-b b2' + (b >= 2 ? ' on' : '') + '"></span>' +
+      '<span class="sig-b b3' + (b >= 3 ? ' on' : '') + '"></span>' +
+      '<span class="sig-b b4' + (b >= 4 ? ' on' : '') + '"></span>' +
+    '</span>';
+  }
+
+  function renderWifiStatus(w) {
+    w = w || {};
+    var connected = !!w.connected;
+    var ssid = w.ssid || "";
+    var dbm = (typeof w.signal_dbm === "number") ? (w.signal_dbm + " dBm") : "";
+    var bars = Number(w.signal_bars || 0);
+    $("sum-wifi").textContent = connected
+      ? ((ssid || "已连接") + (dbm ? (" · " + dbm) : "") + (w.ip ? (" · " + w.ip) : ""))
+      : "未连接 Wi-Fi（点击扫描并输入密码）";
+    var pw = $("pill-wifi");
+    if (connected) {
+      pw.textContent = dbm ? (bars + "格 " + dbm) : "已连接";
+      pw.className = "pill ok";
+    } else {
+      pw.textContent = "未连接";
+      pw.className = "pill warn";
+    }
+
+    $("wifi-cur-ssid").textContent = connected ? (ssid || "已连接") : "未连接";
+    $("wifi-cur-sig").innerHTML = connected
+      ? (renderSigBars(bars) + ' <span style="margin-left:8px">' + esc(dbm || (bars + "/4 格")) + '</span>')
+      : "--";
+    $("wifi-cur-band").textContent = (w.band ? (w.band + " · ") : "") + (w.interface || "wlan0");
+    $("wifi-cur-ip").textContent = w.ip || "未获取 IP";
+
+    var saved = w.saved || [];
+    var sEl = $("wifi-saved-list");
+    if (!saved.length) {
+      sEl.innerHTML = '<div class="card-sub">暂无已保存网络（连上新 Wi-Fi 后自动保存）</div>';
+    } else {
+      sEl.innerHTML = saved.map(function (item) {
+        var btns = item.is_current
+          ? '<span class="pill ok">当前使用</span>'
+          : '<span class="btn soft sm" data-wifi-switch="' + esc(item.ssid) + '">切换</span>' +
+            '<span class="btn danger sm" data-wifi-forget="' + esc(item.ssid) + '">忘记</span>';
+        return '<div class="wifi-row">' +
+          '<div class="wifi-meta"><div class="wifi-ssid">' + esc(item.ssid) + '</div>' +
+          '<div class="wifi-sub">' + (item.has_psk ? '已存密码（0600 加密保存）' : '开放网络') + '</div></div>' +
+          '<div class="wifi-right">' + btns + '</div></div>';
+      }).join("");
+      sEl.querySelectorAll("[data-wifi-switch]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          var s = b.getAttribute("data-wifi-switch");
+          connectWifiNow(s, "", true);
+        });
+      });
+      sEl.querySelectorAll("[data-wifi-forget]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          var s = b.getAttribute("data-wifi-forget");
+          rpc("settings_wifi_forget", { ssid: s }).then(function (r) {
+            toast("已忘记「" + s + "」");
+            if (r && r.status) renderWifiStatus(r.status);
+            loadOverview();
+          }).catch(function (e) { toast("忘记失败：" + e); });
+        });
+      });
+    }
+  }
+
+  function openWifiJoinPanel(ssid, opts) {
+    opts = opts || {};
+    state.wifiJoinUseSaved = !!opts.saved;
+    $("card-wifi-join").style.display = "";
+    $("wifi-join-title").textContent = ssid ? ("连接「" + ssid + "」") : "连接其他 / 隐藏网络";
+    $("inp-wifi-ssid").value = ssid || "";
+    $("inp-wifi-psk").value = "";
+    var box = $("box-wifi-status");
+    box.className = "status-box";
+    box.textContent = "";
+    if (opts.saved) {
+      $("hint-wifi-join").textContent = "已保存过此网络：密码留空可直接用已存密码连接，也可输入新密码覆盖保存。";
+    } else if (opts.secured === false) {
+      $("hint-wifi-join").textContent = "该网络为开放网络，密码留空直接点击「连接 Wi-Fi」即可。";
+    } else if (opts.sae_only) {
+      $("hint-wifi-join").textContent = "提示：检测到此热点仅广播 WPA3(SAE)，建议在路由器开启 WPA2/WPA3 兼容模式。";
+    } else {
+      $("hint-wifi-join").textContent = "请输入 Wi-Fi 密码（点击输入框调出键盘）；若密码错误将自动恢复原 Wi-Fi。";
+    }
+    setScroll("wifi", 120);
+  }
+
+  function renderWifiNetworks() {
+    var list = state.wifiNetworks || [];
+    var el = $("wifi-scan-list");
+    if (state.wifiScanning && !list.length) {
+      el.innerHTML = '<div class="card-sub">正在通过 nl80211 扫描附近 2.4G / 5G 信号（约 3 秒）…</div>';
+      return;
+    }
+    if (!list.length) {
+      el.innerHTML = '<div class="card-sub">暂未扫描到附近 Wi-Fi，请点击右上角「扫描」重试</div>';
+      return;
+    }
+    el.innerHTML = list.map(function (n, idx) {
+      var tags = [];
+      if (n.connected) tags.push('<span class="pill ok">已连接</span>');
+      else if (n.saved) tags.push('<span class="pill">已保存</span>');
+      if (n.band) tags.push('<span>' + esc(n.band) + '</span>');
+      tags.push('<span>' + esc(n.security || (n.secured ? 'WPA2' : '开放')) + '</span>');
+      return '<div class="wifi-row" data-wifi-idx="' + idx + '">' +
+        '<div class="wifi-meta">' +
+          '<div class="wifi-ssid">' + esc(n.ssid) + '</div>' +
+          '<div class="wifi-sub">' + tags.join(' · ') + '</div>' +
+        '</div>' +
+        '<div class="wifi-right">' +
+          '<span class="wifi-dbm">' + esc(n.signal_dbm) + ' dBm</span>' +
+          renderSigBars(n.signal_bars) +
+          '<span class="chev">›</span>' +
+        '</div></div>';
+    }).join("");
+    el.querySelectorAll("[data-wifi-idx]").forEach(function (row) {
+      row.addEventListener("click", function () {
+        var idx = Number(row.getAttribute("data-wifi-idx"));
+        var net = state.wifiNetworks[idx];
+        if (!net) return;
+        openWifiJoinPanel(net.ssid, { saved: !!net.saved, secured: !!net.secured, sae_only: !!net.sae_only });
+      });
+    });
+  }
+
+  function scanWifiNow() {
+    if (state.wifiScanning) return;
+    state.wifiScanning = true;
+    $("btn-wifi-scan").textContent = "扫描中…";
+    renderWifiNetworks();
+    rpc("settings_wifi_scan", {}).then(function (r) {
+      state.wifiScanning = false;
+      $("btn-wifi-scan").textContent = "扫描";
+      state.wifiNetworks = (r && r.networks) ? r.networks : [];
+      if (r && r.status) renderWifiStatus(r.status);
+      renderWifiNetworks();
+      toast("已发现 " + state.wifiNetworks.length + " 个附近 Wi-Fi");
+    }).catch(function (e) {
+      state.wifiScanning = false;
+      $("btn-wifi-scan").textContent = "扫描";
+      $("wifi-scan-list").innerHTML = '<div class="status-box show err">扫描失败：' + esc(e) + '</div>';
+    });
+  }
+
+  function connectWifiNow(ssid, psk, useSaved) {
+    var box = $("box-wifi-status");
+    $("card-wifi-join").style.display = "";
+    $("inp-wifi-ssid").value = ssid || $("inp-wifi-ssid").value;
+    box.className = "status-box show";
+    box.textContent = "正在连接「" + ssid + "」并获取 DHCP IP（约 5–12 秒）…";
+    toast("正在连接 Wi-Fi「" + ssid + "」…");
+    rpc("settings_wifi_connect", { ssid: ssid, psk: psk, use_saved: !!useSaved }).then(function (r) {
+      box.className = "status-box show ok";
+      box.textContent = "已连接「" + r.ssid + "」" + (r.ip ? (" · IP " + r.ip) : "") + "，已自动保存配置";
+      $("inp-wifi-psk").value = "";
+      if (r && r.status) renderWifiStatus(r.status);
+      toast("Wi-Fi 已连接");
+      loadOverview();
+      scanWifiNow();
+    }).catch(function (e) {
+      box.className = "status-box show err";
+      box.textContent = String(e);
+      toast("连接失败");
+    });
   }
 
   function renderRelayModes() {
@@ -689,7 +949,9 @@
 
   function renderOverview(d) {
     state.overview = d;
+    var wifi = d.wifi || {};
     var llm = d.llm || {};
+    renderWifiStatus(wifi);
     var voice = d.voice || {};
     var proxy = d.proxy || {};
     var relay = d.relay || {};
@@ -828,6 +1090,28 @@
   // Event wiring
   bindScrolls();
   $("btn-refresh").addEventListener("click", function () { toast("刷新中…"); loadOverview(); });
+  $("row-wifi").addEventListener("click", function () {
+    showView("wifi");
+    scanWifiNow();
+  });
+  $("btn-wifi-scan").addEventListener("click", scanWifiNow);
+  $("btn-wifi-manual").addEventListener("click", function () {
+    openWifiJoinPanel("", { saved: false, secured: true });
+  });
+  $("btn-wifi-cancel").addEventListener("click", function () {
+    $("card-wifi-join").style.display = "none";
+  });
+  $("btn-wifi-eye").addEventListener("click", function () {
+    state.wifiPskShown = !state.wifiPskShown;
+    $("inp-wifi-psk").setAttribute("type", state.wifiPskShown ? "text" : "password");
+    $("btn-wifi-eye").textContent = state.wifiPskShown ? "隐藏" : "显示";
+  });
+  $("btn-wifi-connect").addEventListener("click", function () {
+    var ssid = ($("inp-wifi-ssid").value || "").trim();
+    var psk = $("inp-wifi-psk").value || "";
+    if (!ssid) { toast("请输入 Wi-Fi 名称"); return; }
+    connectWifiNow(ssid, psk, state.wifiJoinUseSaved && !psk);
+  });
   $("row-llm").addEventListener("click", function () { showView("llm"); });
   $("row-voice").addEventListener("click", function () { showView("voice"); });
   $("row-proxy").addEventListener("click", function () { showView("proxy"); });
