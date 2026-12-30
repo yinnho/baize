@@ -584,6 +584,20 @@ impl DitingHost {
                     crate::jianmu_host::jianmu_card_action_blocking(&home_owned, &tid, &cid, &aid, &lbl)
                 });
             }
+            "jianmu_install_merchant_app" => {
+                let pid = pstr("peer_id", "").to_string();
+                let home_owned = home_dir.to_path_buf();
+                self.spawn_async_reply(&call, move || {
+                    crate::jianmu_host::install_merchant_app_rpc(&home_owned, &pid)
+                });
+            }
+            "jianmu_poll_merchants" => {
+                let home_owned = home_dir.to_path_buf();
+                self.spawn_async_reply(&call, move || {
+                    let added = crate::jianmu_host::poll_merchant_events_once(&home_owned);
+                    Ok(json!({ "ok": true, "added": added }))
+                });
+            }
             "jianmu_delete_peer" => {
                 let res = baize_common::jianmu::delete_peer(home_dir, pstr("id", ""))
                     .map(|()| json!({ "ok": true }));

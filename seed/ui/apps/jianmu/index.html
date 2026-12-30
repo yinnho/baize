@@ -1103,6 +1103,26 @@
   </div>
 </div>
 
+<!-- MODAL 5: Probe & Add 商号 (Merchant Agent · 一码双态) -->
+<div class="modal-bg" id="modalMerchant">
+  <div class="modal-box">
+    <div class="m-head">
+      <div class="m-title">接入商号（agent://）</div>
+      <div class="m-close" id="btnCloseMerchant">关闭</div>
+    </div>
+    <div class="qr-hint" style="text-align:left">输入商号协议地址（如 agents://sam.example.com/shop）先验明名片，再一键加入建木或固定桌面应用。</div>
+    <div class="ci-edit-row" style="margin:12px 0">
+      <input id="merchantUriInput" class="ci-input" type="text" placeholder="agents://域名/shop 或 agent://..." />
+      <div class="ci-save-btn" id="btnProbeMerchant">查验</div>
+    </div>
+    <div id="merchantPreviewBox" style="padding:18px;border-radius:16px;background:#f7f7f7;font-size:26px;color:#666;min-height:110px">输入地址点「查验」，或直接去通讯录点「扫一扫」扫商号码。</div>
+    <div class="btn-row" style="margin-top:16px">
+      <div class="btn-big" id="btnScanMerchantQr">扫码接入</div>
+      <div class="btn-big primary" id="btnConfirmAddMerchant">加入建木商号</div>
+    </div>
+  </div>
+</div>
+
 <script>
 (function () {
   var overview = null;
@@ -1419,7 +1439,9 @@
       '<div class="grp">' +
         '<div class="g-row" id="cInviteWx"><div class="g-ico" style="background:#f59e0b"><svg width="38" height="38" viewBox="0 0 24 24" fill="none"><circle cx="10" cy="8.5" r="3.4" fill="#FFFFFF"/><path d="M4 19 C4 15.8 6.7 14 10 14 C13.3 14 16 15.8 16 19 Z" fill="#FFFFFF"/><path d="M18.5 9.5 L18.5 14.5 M16 12 L21 12" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/></svg></div><div class="g-info"><div class="g-title">全渠道扫码加好友</div><div class="g-sub">微信 / 企微 / 飞书 / 钉钉 / 白泽号</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
         '<div class="g-sep"></div>' +
-        '<div class="g-row" id="cScanAgent"><div class="g-ico" style="background:#07c160"><svg width="36" height="36" viewBox="0 0 24 24" fill="none"><path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16 M5 12 L19 12" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/></svg></div><div class="g-info"><div class="g-title">扫一扫添加白泽好友</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
+        '<div class="g-row" id="cScanAgent"><div class="g-ico" style="background:#07c160"><svg width="36" height="36" viewBox="0 0 24 24" fill="none"><path d="M4 8 L4 5 L8 5 M16 5 L20 5 L20 8 M20 16 L20 19 L16 19 M8 19 L4 19 L4 16 M5 12 L19 12" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/></svg></div><div class="g-info"><div class="g-title">扫一扫添加好友 / 商号</div><div class="g-sub">支持白泽号名片与商号一码双态</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
+        '<div class="g-sep"></div>' +
+        '<div class="g-row" id="cAddMerchant"><div class="g-ico" style="background:#d97706"><svg width="36" height="36" viewBox="0 0 24 24" fill="none"><path d="M4 9 L6 4 H18 L20 9 M5 9 V19 H19 V9 M9 19 V13 H15 V19" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div class="g-info"><div class="g-title">输入地址接入商号</div><div class="g-sub">查验 agent:// / agents:// 商号名片</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
         '<div class="g-sep"></div>' +
         '<div class="g-row" id="cMyCard"><div class="g-ico" style="background:#2782d7"><svg width="36" height="36" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="14" y="4" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="4" y="14" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="14" y="14" width="6" height="6" rx="1" fill="#FFFFFF"/></svg></div><div class="g-info"><div class="g-title">我的白泽名片</div></div><div class="g-right">' + chevSvg() + '</div></div>' +
       '</div>' +
@@ -1457,6 +1479,7 @@
     box.innerHTML = html;
     document.getElementById("cInviteWx").addEventListener("click", function () { openChannelCodeModal("weixin", true); });
     document.getElementById("cScanAgent").addEventListener("click", function () { if (window.baize && window.baize.scanQr) window.baize.scanQr(); });
+    document.getElementById("cAddMerchant").addEventListener("click", function () { openMerchantModal(); });
     document.getElementById("cMyCard").addEventListener("click", function () { openChannelCodeModal("agent", false); });
     var wxRows = box.querySelectorAll("[data-cwx]");
     for (var k = 0; k < wxRows.length; k++) wxRows[k].addEventListener("click", function () { openThread("weixin:" + this.getAttribute("data-cwx")); });
@@ -1892,8 +1915,10 @@
     } else if (t.transport === "agent_uri" && t.peer_id && t.kind === "merchant") {
       html +=
         '<div class="grp-label">商号安全边界</div><div class="grp"><div class="g-row"><div class="g-info"><div class="g-title">单向最小授权商号</div><div class="g-sub">商号无法读取你的本地记忆、短信与照片；高危下单与隐私授权必须由你在本机卡片上亲自点击确认</div></div></div></div>';
-      if (t.app_manifest_url) {
-        html += '<div class="grp-spacer"></div><div class="grp"><div class="g-row" id="ciInstallMerchantApp"><div class="g-info"><div class="g-title">固定为桌面应用</div><div class="g-sub">该商号提供配套桌面图形 App，可一键安装到主屏</div></div><div class="g-right">' + chevSvg() + '</div></div></div>';
+      if (t.app_id) {
+        html += '<div class="grp-spacer"></div><div class="grp"><div class="g-row" id="ciOpenMerchantApp"><div class="g-info"><div class="g-title">打开配套桌面应用</div><div class="g-sub">已固定到桌面（一码双态：图形货架 + 建木对话互通）</div></div><div class="g-right">' + chevSvg() + '</div></div></div>';
+      } else if (t.app_manifest_url) {
+        html += '<div class="grp-spacer"></div><div class="grp"><div class="g-row" id="ciInstallMerchantApp"><div class="g-info"><div class="g-title">固定为桌面应用</div><div class="g-sub">下载并校验商号配套 baize.app.v1 应用包到主屏</div></div><div class="g-right">' + chevSvg() + '</div></div></div>';
       }
     } else if (t.transport === "agent_uri" && t.peer_id) {
       var pMode = t.mode || "agent_proxy";
@@ -1953,10 +1978,22 @@
       });
     } else if (t.transport === "agent_uri" && t.peer_id) {
       var pid = t.peer_id;
+      var openAppBtn = document.getElementById("ciOpenMerchantApp");
+      if (openAppBtn && t.app_id) {
+        openAppBtn.addEventListener("click", function () {
+          if (window.baize && window.baize.openApp) window.baize.openApp(t.app_id, t.title || "商号应用");
+        });
+      }
       var instBtn = document.getElementById("ciInstallMerchantApp");
       if (instBtn && t.app_manifest_url) {
         instBtn.addEventListener("click", function () {
-          toast("请前往桌面「应用商店」安装：" + t.app_manifest_url);
+          toast("正在校验并安装商号桌面应用…");
+          if (window.baize && window.baize.jianmuInstallMerchantApp) {
+            window.baize.jianmuInstallMerchantApp(pid).then(function (r) {
+              toast("已固定到桌面：" + (r && r.title || t.title));
+              refreshOverview(openChatInfoPage);
+            }).catch(function (e) { toast("安装失败：" + e); });
+          }
         });
       }
       var pmRows = body.querySelectorAll("[data-peermode]");
@@ -2343,6 +2380,50 @@
       if (cb) cb(ov);
     }).catch(function () {});
   }
+
+  function openMerchantModal() {
+    document.getElementById("merchantUriInput").value = "";
+    document.getElementById("merchantPreviewBox").innerHTML = "输入地址点「查验」，或直接点左下角「扫码接入」。";
+    document.getElementById("modalMerchant").className = "modal-bg open";
+  }
+  document.getElementById("btnCloseMerchant").addEventListener("click", function () {
+    try { document.getElementById("merchantUriInput").blur(); } catch (e) {}
+    document.getElementById("modalMerchant").className = "modal-bg";
+  });
+  document.getElementById("btnScanMerchantQr").addEventListener("click", function () {
+    document.getElementById("modalMerchant").className = "modal-bg";
+    if (window.baize && window.baize.scanQr) window.baize.scanQr();
+  });
+  document.getElementById("btnProbeMerchant").addEventListener("click", function () {
+    var uri = (document.getElementById("merchantUriInput").value || "").trim();
+    if (!uri) { toast("请先输入 agent:// 或 agents:// 地址"); return; }
+    var box = document.getElementById("merchantPreviewBox");
+    box.innerHTML = "正在连接商号网关验明名片…";
+    if (window.baize && window.baize.jianmuProbeAgent) {
+      window.baize.jianmuProbeAgent(uri).then(function (r) {
+        var c = r && r.card || {};
+        box.innerHTML =
+          '<div style="font-size:31px;font-weight:700;color:#191919;margin-bottom:6px">' + esc(c.title || c.agent || "未知商号") +
+          ' <span style="font-size:22px;padding:3px 10px;border-radius:8px;background:#fef3c7;color:#b45309">' + (c.kind === "merchant" ? "商号" : "白泽号") + '</span></div>' +
+          '<div style="color:#555;margin-bottom:8px">' + esc(c.tagline || "无简介") + '</div>' +
+          '<div style="font-size:24px;color:#07c160">✓ 单向最小授权 · 不可读本机记忆 · 鉴权模式：' + esc(c.authMode || "consent") + '</div>' +
+          (c.appManifestUrl ? '<div style="font-size:24px;color:#2782d7;margin-top:4px">✓ 附带配套桌面应用包（加入后可一键固定到桌面）</div>' : '');
+      }).catch(function (e) { box.innerHTML = '<span style="color:#dc2626">查验失败：' + esc(e) + '</span>'; });
+    }
+  });
+  document.getElementById("btnConfirmAddMerchant").addEventListener("click", function () {
+    var uri = (document.getElementById("merchantUriInput").value || "").trim();
+    if (!uri) { toast("请先输入商号地址"); return; }
+    toast("正在向商号领单户通行证…");
+    if (window.baize && window.baize.jianmuAddMerchant) {
+      window.baize.jianmuAddMerchant(uri, "baize-phone").then(function (r) {
+        document.getElementById("modalMerchant").className = "modal-bg";
+        var p = r && r.peer;
+        toast("已接入商号：" + (p && p.name || "商号"));
+        refreshOverview(function () { if (p && p.id) openThread("agent:" + p.id); });
+      }).catch(function (e) { toast("接入失败：" + e); });
+    }
+  });
 
   // === Event Wiring ===
   document.getElementById("tabbar").addEventListener("click", function (e) {

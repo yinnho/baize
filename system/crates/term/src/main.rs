@@ -419,6 +419,7 @@ fn main() {
 
     settings_cellular::spawn_boot_autoconnect();
     cellular_sms::spawn_ims_sms_daemon();
+    jianmu_host::spawn_merchant_event_poller(std::path::PathBuf::from("/home"));
     ensure_seed_app_present(std::path::Path::new("/home"), "sms");
 
     let font = font::font_init();

@@ -384,6 +384,34 @@ pub fn store_catalog(home_dir: &Path) -> Result<Value, String> {
     }))
 }
 
+/// Fetch and validate a 商号 companion `baize.app.v1` manifest JSON (`app_manifest_url`).
+/// Returns `(package_url, sha256_hex)` — strictly requires a 64-hex SHA-256 checksum (fail-closed).
+pub fn fetch_merchant_app_manifest(manifest_url: &str) -> Result<(String, String), String> {
+    let clean_url = validate_source_url(manifest_url)?;
+    let bytes = fetch_bytes_capped(&clean_url, MAX_CATALOG_BYTES, 15)?;
+    let doc: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("商号应用清单 JSON 解析失败: {e}"))?;
+    let pkg_url = doc
+        .get("package_url")
+        .or_else(|| doc.get("download_url"))
+        .or_else(|| doc.get("url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "商号应用清单缺少 package_url / download_url".to_string())?;
+    let clean_pkg = validate_source_url(pkg_url)?;
+    let sha = doc
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("安全拦截：商号应用清单缺少有效的 64 位 SHA-256 校验值".into());
+    }
+    Ok((clean_pkg, sha))
+}
+
 /// Download, SHA-256 verify, sandbox-check, and install a `.baizeapp.tar.gz` from the market.
 pub fn store_install(home_dir: &Path, url: &str, sha256: &str) -> Result<Value, String> {
     let clean_url = validate_source_url(url)?;

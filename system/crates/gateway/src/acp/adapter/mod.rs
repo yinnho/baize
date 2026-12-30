@@ -74,6 +74,7 @@ impl PromptAdapter {
         session_id: Option<&str>,
         cwd: Option<&str>,
         principal: &str,
+        card_action: Option<&baize_acp::CardActionReceipt>,
         tx: mpsc::Sender<String>,
         conversation: Option<ConversationTurnCtx>,
     ) {
@@ -86,6 +87,7 @@ impl PromptAdapter {
         let agent_id = self.agent_id.clone();
         let ledger = self.ledger.clone();
         let principal = principal.to_string();
+        let card_action_json = card_action.and_then(|c| serde_json::to_string(c).ok());
         // cwd resolution:
         // - Client-supplied `cwd` MUST be an existing directory inside `home_dir` (or the agent's own `working_dir`).
         // - Server-configured `self.working_dir` (from local trusted `aginx.toml` / `AGINX_DATA_DIR`,
@@ -165,6 +167,13 @@ impl PromptAdapter {
 
             for (k, v) in &env {
                 cmd.env(k, v);
+            }
+            // Inject verified caller identity & owner-confirmed card action receipt for 商号 backends.
+            cmd.env("BAIZE_PRINCIPAL", &principal);
+            cmd.env("BAIZE_AGENT_ID", &agent_id);
+            cmd.env("AGINX_DATA_DIR", crate::config::data_dir());
+            if let Some(ref ca) = card_action_json {
+                cmd.env("BAIZE_CARD_ACTION", ca);
             }
 
             match cmd.spawn() {

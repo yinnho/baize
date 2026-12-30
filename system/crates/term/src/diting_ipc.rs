@@ -108,6 +108,8 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     jianmuProbeAgent: function(uri){ return h.call("jianmu_probe_agent", { uri: String(uri || "") }); },
     jianmuAddMerchant: function(uri, clientName){ return h.call("jianmu_add_merchant", { uri: String(uri || ""), client_name: String(clientName || "baize-phone") }); },
     jianmuCardAction: function(threadId, cardId, actionId, label){ return h.call("jianmu_card_action", { thread_id: String(threadId || ""), card_id: String(cardId || ""), action_id: String(actionId || ""), label: String(label || "") }); },
+    jianmuInstallMerchantApp: function(peerId){ return h.call("jianmu_install_merchant_app", { peer_id: String(peerId || "") }); },
+    jianmuPollMerchants: function(){ return h.call("jianmu_poll_merchants", {}); },
     jianmuDeletePeer: function(id){ return h.call("jianmu_delete_peer", { id: String(id || "") }); },
     jianmuSaveToPhotos: function(path){ return h.call("jianmu_save_to_photos", { path: String(path || "") }); },
     jianmuSaveToFiles: function(path){ return h.call("jianmu_save_to_files", { path: String(path || "") }); },

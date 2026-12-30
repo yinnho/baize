@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>极速生鲜 · 商号应用</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #f5f5f7; color: #191919; font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding-bottom: 120px; }
+  .top { background: #ffffff; padding: 34px 36px 26px; border-bottom: 1px solid #e5e5ea; display: flex; align-items: center; justify-content: space-between; }
+  .title { font-size: 40px; font-weight: 700; }
+  .pill { background: #fef3c7; color: #b45309; font-size: 24px; font-weight: 600; padding: 8px 18px; border-radius: 999px; }
+  .sub { padding: 24px 36px 10px; font-size: 26px; color: #666; }
+  .grid { padding: 16px 28px; display: flex; flex-direction: column; gap: 22px; }
+  .card { background: #ffffff; border-radius: 24px; padding: 28px 30px; display: flex; align-items: center; justify-content: space-between; border: 1px solid #ebebef; }
+  .cname { font-size: 33px; font-weight: 600; margin-bottom: 8px; }
+  .cdesc { font-size: 25px; color: #76767a; }
+  .cprice { font-size: 34px; font-weight: 700; color: #d97706; margin-top: 10px; }
+  .btn { background: #07c160; color: #ffffff; font-size: 28px; font-weight: 600; padding: 18px 30px; border-radius: 16px; }
+  .foot { position: fixed; left: 0; right: 0; bottom: 0; background: #ffffff; border-top: 1px solid #e5e5ea; padding: 22px 32px; display: flex; align-items: center; justify-content: space-between; }
+  .fhint { font-size: 25px; color: #666; }
+  .fbtn { background: #191919; color: #ffffff; font-size: 28px; font-weight: 600; padding: 18px 34px; border-radius: 16px; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <div class="title">极速生鲜</div>
+    <div class="pill">商号双态应用</div>
+  </div>
+  <div class="sub">点「备单」将把商品清单发往建木商号，弹出原生确认卡由你拍板。</div>
+  <div class="grid" id="list"></div>
+  <div class="foot">
+    <div class="fhint" id="status">本地零隐私外泄 · 仅发送所选商品</div>
+    <div class="fbtn" id="btnJianmu">回建木商号</div>
+  </div>
+<script>
+(function () {
+  var items = [
+    { name: "有机鲜牛奶 2L", desc: "冷链 30 分钟极速达 · 现货", price: "¥39.90" },
+    { name: "原味瑞士卷 16枚", desc: "今日刚补货 · 限量", price: "¥59.80" },
+    { name: "烤牛肉卷 2支", desc: "热食现烤 · 极速达", price: "¥36.00" }
+  ];
+  var html = "";
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    html += '<div class="card"><div><div class="cname">' + it.name + '</div><div class="cdesc">' + it.desc + '</div><div class="cprice">' + it.price + '</div></div>' +
+      '<div class="btn" data-buy="' + it.name + '">去备单</div></div>';
+  }
+  document.getElementById("list").innerHTML = html;
+  document.getElementById("list").addEventListener("click", function (e) {
+    var b = e.target && e.target.closest ? e.target.closest("[data-buy]") : null;
+    if (!b) return;
+    var name = b.getAttribute("data-buy") || "";
+    document.getElementById("status").textContent = "已委托白泽向商号备单：" + name;
+    if (window.baize && window.baize.ask) {
+      window.baize.ask("请用 jianmu_merchant_call 帮我向极速生鲜示范商号备一单：" + name + "，不要代我确认下单，等我在建木卡片确认。");
+    }
+  });
+  document.getElementById("btnJianmu").addEventListener("click", function () {
+    if (window.baize && window.baize.openApp) window.baize.openApp("jianmu", "建木");
+  });
+})();
+</script>
+</body>
+</html>

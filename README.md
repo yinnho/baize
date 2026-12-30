@@ -1,7 +1,7 @@
 # baize · 白泽
 
-> **Pure-Rust Agent-Native Personal OS — No Android, No Chromium, No Electron.**  
-> **纯 Rust 打造的 Agent 原生个人操作系统：一台设备，一只白泽，自造界面、自管记忆、全渠道互联。**
+> **Pure-Rust Agent-Native Personal OS + `agent://` Protocol + Merchant Gateway (`aginx`).**  
+> **纯 Rust 打造的 Agent 原生个人操作系统：端 OS + `agent://` 协议栈 + 双端 `aginx` 把关网关 + 「商号」一码双态生态。**
 
 [![Rust 1.101](https://img.shields.io/badge/Rust-1.101%20(Edition%202024)-orange)](https://www.rust-lang.org/)
 [![Target](https://img.shields.io/badge/Target-aarch64--unknown--linux--musl-blue)](#硬件与形态)
@@ -42,21 +42,20 @@
   - **原生离线中文输入法 + 语音听写**：纯 Rust Viterbi 全句中文拼音引擎（内置 5 万词库 + 用户自学习词库），搭配微信风格 26 键键盘与一键语音听写（支持硅基流动 / Groq / 本地离线三级容灾）。
 - **原生运行任意 ARM64 musl / TUI 工具**：可直接安装 **Claude Code、Grok、Codex** 或任意 `aarch64-unknown-linux-musl` CLI 程序，桌面生成原生图标，点开即进自研 VT100/Truecolor 全屏终端（自带系统输入法与外网 SOCKS5 代理注入）。
 
-### 2. 建木（Jianmu）：5 大全渠道通信中枢 + 默认「白泽代聊」
-手机内置通信应用 **建木**（独立数据根 `/home/jianmu/`，按聊天对象严格隔离消息与图文，绝不污染系统相册与文件库，仅用户显式「保存到相册 / 另存到文件」才导出），支持 **5 大渠道零配置扫码接入**（纯出站长连接，手机无需公网 IP）：
+### 2. 建木（Jianmu）：全渠道通信 + 「商号」一码双态 + 内核级三层硬隔离
+手机内置通信应用 **建木**（独立数据根 `/home/jianmu/`，按聊天对象严格隔离消息与图文，绝不污染系统相册与文件库），由单仓原生协议栈（`baize-acp` + `aginx-gateway` + `agc` + `aginx-relay`）驱动，实现 **「机主 / 外部好友 / 商号」三域内核级硬隔离**：
 
-| 渠道 | 接入方式 | 长连接协议 | 安全默认策略 |
-|---|---|---|---|
-| **微信 (`weixin`)** | iLink 实时扫码（支持多号/多人） | iLink 长轮询 + CDN 加密媒体 | 新好友默认**白泽代聊**，可一键切**本人直聊** |
-| **企业微信 (`wecom`)** | SmartBot 实时扫码自动建号 | 纯出站 WebSocket + `aibot_gateway` | 默认**白泽代聊**，可随时切**本人直聊** |
-| **飞书 (`feishu`)** | Device-Auth 实时扫码自动建号 | 纯出站 WebSocket v2 (`pbbp2` Protobuf) | 默认**白泽代聊**，可随时切**本人直聊** |
-| **钉钉 (`dingtalk`)** | Stream 实时扫码自动建号 | 纯出站 Stream WebSocket | 默认**白泽代聊**，可随时切**本人直聊** |
-| **白泽互联 (`agent://`)** | 名片二维码扫一扫互加 | 公网中继端到端 `agent://` | 默认**白泽代聊**，可随时切**端到端直聊** |
+| 关系域 | 接入方式 | 安全与执行边界 |
+|---|---|---|
+| **机主主号** | 本机 Phone Shell 或显式绑定的 `owner_weixin_uid` | 全权限 `system` 内核；废除字母序猜主号，非主号强制降级 |
+| **外部好友**（微信 / 企微 / 飞书 / 钉钉 / 白泽号） | 纯出站扫码长连，零公网入站 | `本人直聊` 或 **`guest_proxy` 零工具/零私有记忆内核沙箱**（0 工具调用、0 私有记忆加载、禁止 `[FILE:...]` 外泄、不写入 `/home/traces/`） |
+| **商号**（`agent://` & `agents://` 服务，如零售/外卖/门店） | 一码双态：扫商号码经 `describeAgent` 验明名片 + `requestAccess` 领单户 `ac-` token | **一码双态**：0 秒接入建木对话/主动通知（`events/poll`），可由机主白泽（`jianmu_merchant_call`）脱敏代办备单，高危 `order_confirm` / `action_confirm` 卡片强制机主本机点击确认；若附带 `baize.app.v1` 清单可一键固定为桌面图形 App |
 
-> **几条渠道，就有几枚接入码**：在建木「我 → 我的渠道接入码」中自动按已装渠道动态生成对应二维码标签；默认由白泽在隐私隔离沙箱下礼貌代为接待，每位联系人均可随时一键切换为本人亲自直聊。
+> 完整协议规范见 [**`ACP.md`**](ACP.md)（v1.1 金样本互锁），5 分钟自建商号参考模板见 [**`examples/merchant-demo/`**](examples/merchant-demo/README.md)。
 
-### 3. 黑盒 / 终端形态 & 本地人格核
-- **无屏设备 / 服务器**：自动降级为零图形开销的统一终端形态（CLI / TUI + 全渠道 + `agent://` 公网远程接入），由 `aginx-agent` 原生内核驱动。
+### 3. 完整移动通信栈（Pixel 5 真机实测）+ 黑盒终端形态
+- **独立 4G LTE 蜂窝数据 + IMS 短信 + 电话底座**：纯 Rust 原生 QMI/QRTR 栈驱动移动流量、IMS 收发短信（「短信」独立桌面应用 + 用户可控 `/home/sms/rules.json` 规则转发引擎）与底部 4 固定 Dock（电话 · 短信 · 建木 · 邮件）。
+- **无屏设备 / 服务器**：自动降级为零图形开销的统一终端形态（CLI / TUI + 全渠道 + `aginx-gateway` 公网/中继接入），同一仓库亦可直接编译部署公网商号网关与自建 `aginx-relay`。
 - **人格记忆与夜巡进化**：纯 `sh` + `jq` 的极简人格核 `baize`（`day` / `night` / `harvest` / `gate` / `adopt` / `k`），每晚 `23:47` 自动收割当日对话、三关验收沉淀正典至 `home/knowledge/`，数据与隐私永不出本机。
 
 ---
@@ -70,6 +69,8 @@
 | [`PORTING.md`](PORTING.md) | **白泽支持机型清单与开放移植指南**：postmarketOS 主线推荐手机表、自动拉驱动合包（`pack-pmos-image.sh`）、4 步 `pmos-ride` 上机与 `baize-hwcheck` 收据规范 |
 | [`PORT-WITH-AI.md`](PORT-WITH-AI.md) | **零基础用 AI 移植指南**：5 段可复制提示词，让 Claude Code / Codex / Cursor / Antigravity 带你把旧手机刷成白泽 |
 | [`APP-SPEC.md`](APP-SPEC.md) | **白泽应用标准 (`baize.app.v1`)**：支持纯 HTML (`web`)、**HTML + 原生 Rust/Go/C 后端 (`hybrid`)** 与全屏终端 (`tui`)，通过 `.baizeapp.tar.gz` 独立打包、命令行或扫码安装 |
+| [`ACP.md`](ACP.md) | **Agent 通信与「商号」协议 (`agent://` & `agents://` v1.1)**：三层 wire 规范、Direct TLS、`describeAgent` 名片、`auto_approve_agents` 安全锁、`BaizeCard` 确认卡与 `events/poll`（与 Rust 金样本互锁） |
+| [`examples/merchant-demo/`](examples/merchant-demo/README.md) | **5 分钟开商号完整模板**：含 `aginx-gateway` 配置、处理 `BAIZE_CARD_ACTION` 与主动推送的业务脚本、以及配套 `baize.app.v1` 桌面微应用 |
 | `bin/baize*` | 人格核与工具命令：`baize <day\|night\|harvest\|gate\|adopt\|k\|app>`（纯 `sh` + `jq`） |
 | `seed/` | 新机出生底模（基础人格件与通用正典，不含任何个人隐私或密钥） |
 | [`manual/`](manual/README.md) | 主人使用手册与从零安装指南（[`manual/01-install.md`](manual/01-install.md)） |

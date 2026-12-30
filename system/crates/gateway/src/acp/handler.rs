@@ -1243,6 +1243,7 @@ impl Handler {
                 session_id_ref,
                 params.cwd.as_deref(),
                 &principal,
+                params.cardAction.as_ref(),
                 tx,
                 conv_ctx,
             )

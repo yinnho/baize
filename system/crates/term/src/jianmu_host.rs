@@ -576,6 +576,143 @@ pub fn add_merchant_rpc(home: &Path, raw_uri: &str, client_name: &str) -> Result
     }))
 }
 
+/// Install a 商号's paired `baize.app.v1` desktop app (一码双态) via the same SHA-256 +
+/// tar-jail + `diting ui-check` pipeline used by the App Store, then bind `peer.app_id`.
+pub fn install_merchant_app_rpc(home: &Path, peer_id: &str) -> Result<Value, String> {
+    let pid = peer_id.trim();
+    let mut peer = jianmu::list_peers(home)
+        .into_iter()
+        .find(|p| p.id == pid)
+        .ok_or_else(|| format!("未找到商号：{pid}"))?;
+    let manifest_url = peer.app_manifest_url.trim().to_string();
+    if manifest_url.is_empty() {
+        return Err("该商号暂未声明配套桌面应用包".into());
+    }
+    let (pkg_url, sha256) = crate::store_host::fetch_merchant_app_manifest(&manifest_url)?;
+    let installed = crate::store_host::store_install(home, &pkg_url, &sha256)?;
+    let app_id = installed
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let title = installed
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&peer.name)
+        .to_string();
+    if !app_id.is_empty() {
+        peer.app_id = app_id.clone();
+        let _ = jianmu::save_peer_entry(home, peer);
+    }
+    Ok(json!({
+        "ok": true,
+        "peer_id": pid,
+        "app_id": app_id,
+        "title": title,
+    }))
+}
+
+/// Poll proactive notifications (`events/poll`, zero inbound ports) from every registered 商号.
+/// Appends new messages/cards into `/home/jianmu/chats/agent-<id>/messages.jsonl` and advances
+/// `peer.events_cursor`. Returns the count of newly archived events.
+pub fn poll_merchant_events_once(home: &Path) -> usize {
+    let merchants: Vec<jianmu::PeerEntry> = jianmu::list_peers(home)
+        .into_iter()
+        .filter(|p| p.kind == "merchant")
+        .collect();
+    if merchants.is_empty() {
+        return 0;
+    }
+    let mut total_new = 0usize;
+    for mut peer in merchants {
+        let Ok(parsed) = baize_acp::AgentUrl::parse(&peer.uri) else {
+            continue;
+        };
+        let tok = (!peer.token.trim().is_empty()).then_some(peer.token.as_str());
+        let cursor = (!peer.events_cursor.trim().is_empty()).then_some(peer.events_cursor.as_str());
+        let Ok(res) = baize_acp::block_on_acp(baize_acp::poll_events(
+            &parsed,
+            tok,
+            cursor,
+            0,
+            std::time::Duration::from_secs(6),
+        )) else {
+            continue;
+        };
+        if res.events.is_empty() {
+            continue;
+        }
+        let tid = format!("agent:{}", peer.id);
+        for ev in &res.events {
+            let ts = if ev.ts > 0 { ev.ts } else { jianmu::now_unix_secs() };
+            if !ev.text.trim().is_empty() {
+                let _ = jianmu::append_message(
+                    home,
+                    &JianmuMessage {
+                        id: jianmu::new_msg_id(),
+                        thread_id: tid.clone(),
+                        transport: TRANSPORT_AGENT_URI.into(),
+                        peer_uri: peer.uri.clone(),
+                        direction: "in".into(),
+                        sender: peer.name.clone(),
+                        ts,
+                        kind: "text".into(),
+                        text: ev.text.clone(),
+                        saved_path: None,
+                        filename: None,
+                        size: None,
+                    },
+                );
+            }
+            if let Some(ref card) = ev.card
+                && let Ok(card_json) = serde_json::to_string(card)
+            {
+                let _ = jianmu::append_message(
+                    home,
+                    &JianmuMessage {
+                        id: jianmu::new_msg_id(),
+                        thread_id: tid.clone(),
+                        transport: TRANSPORT_AGENT_URI.into(),
+                        peer_uri: peer.uri.clone(),
+                        direction: "in".into(),
+                        sender: peer.name.clone(),
+                        ts,
+                        kind: "card".into(),
+                        text: card_json,
+                        saved_path: None,
+                        filename: None,
+                        size: None,
+                    },
+                );
+            }
+            total_new += 1;
+        }
+        if !res.cursor.trim().is_empty() && res.cursor != peer.events_cursor {
+            peer.events_cursor = res.cursor;
+            let _ = jianmu::save_peer_entry(home, peer);
+        }
+    }
+    total_new
+}
+
+/// Spawn a lightweight background poller for proactive 商号 notifications (`events/poll`).
+/// Performs zero network I/O when no `kind == "merchant"` peers exist.
+pub fn spawn_merchant_event_poller(home: std::path::PathBuf) {
+    std::thread::Builder::new()
+        .name("jianmu-merchant-poll".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(12));
+            loop {
+                let added = poll_merchant_events_once(&home);
+                if added > 0 && jianmu::read_profile(&home).notify_sound {
+                    play_notify_chime();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+        })
+        .ok();
+}
+
 /// Play a soft, pleasant two-tone jade notification chime (880Hz -> 1175Hz, ~180ms) via `/bin/snd-play`.
 /// Non-blocking fire-and-forget on a background thread; silently no-ops if audio hardware is absent.
 pub fn play_notify_chime() {

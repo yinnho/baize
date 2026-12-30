@@ -1,0 +1,9 @@
+{
+  "spec": "baize.app.v1",
+  "id": "fresh-demo",
+  "name": "极速生鲜",
+  "version": "0.1.0",
+  "kind": "web",
+  "entry": "index.html",
+  "description": "极速生鲜示范商号配套桌面应用（一码双态：视觉逛货架 + 建木商号下单确认）"
+}
