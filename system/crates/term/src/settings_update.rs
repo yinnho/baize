@@ -586,9 +586,9 @@ pub fn apply_platform_tarball_to_root(
                     updated_bins.push(name.to_string());
                 }
             }
-            // Refresh built-in Settings & SMS app UIs so users immediately receive new system features
+            // Refresh built-in Settings, SMS & Phone app UIs so users immediately receive new system features
             // while never touching user memory, knowledge, Jianmu, photos, files, SMS inbox, or custom apps.
-            for app_id in ["settings", "sms"] {
+            for app_id in ["settings", "sms", "phone"] {
                 let prefix = format!("usr/share/baize/seed/ui/apps/{app_id}/");
                 if let Some(fname) = rel.strip_prefix(&prefix) {
                     if fname == "index.html" || fname == "app.json" {

@@ -348,12 +348,12 @@
   .p-dot { width: 14px; height: 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.34); }
   .p-dot.on { width: 40px; background: #ffffff; }
 
-  /* === 4. Persistent Liquid-Glass 4-App Dock === */
+  /* === 4. Persistent Liquid-Glass 4-App Dock (电话 · 短信 · 建木 · 邮件) === */
   .ios-dock {
-    margin: 0 28px 34px;
-    height: 220px;
-    padding: 0 40px;
-    border-radius: 60px;
+    margin: 0 28px 30px;
+    height: 244px;
+    padding: 0 32px;
+    border-radius: 62px;
     background: rgba(255, 255, 255, 0.14);
     border: 1.5px solid rgba(255, 255, 255, 0.26);
     box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.30), 0 18px 38px rgba(0, 0, 0, 0.28);
@@ -363,9 +363,18 @@
     flex-shrink: 0;
   }
   .dock-item {
-    width: 166px;
-    height: 166px;
-    border-radius: 38px;
+    width: 176px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    position: relative;
+  }
+  .dock-icon {
+    width: 152px;
+    height: 152px;
+    border-radius: 36px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -373,19 +382,27 @@
     border: 1.5px solid rgba(255, 255, 255, 0.28);
     box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.38), 0 8px 20px rgba(0, 0, 0, 0.24);
   }
+  .dock-label {
+    font-size: 24px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.92);
+    line-height: 1.1;
+    letter-spacing: 0.4px;
+    white-space: nowrap;
+  }
   .dock-badge {
     display: none;
     position: absolute;
-    top: -14px;
-    right: -14px;
-    min-width: 54px;
-    height: 54px;
-    padding: 0 13px;
+    top: -12px;
+    right: -12px;
+    min-width: 50px;
+    height: 50px;
+    padding: 0 12px;
     border-radius: 999px;
     background: var(--hm-red);
     border: 3px solid rgba(255, 255, 255, 0.90);
     color: #ffffff;
-    font-size: 29px;
+    font-size: 27px;
     font-weight: 700;
     align-items: center;
     justify-content: center;
@@ -522,44 +539,48 @@
     <div class="pager" id="pager"></div>
   </div>
 
-  <!-- 4. Persistent 4-App Liquid-Glass Dock -->
+  <!-- 4. Persistent 4-App Liquid-Glass Dock (电话 · 短信 · 建木 · 邮件) -->
   <div class="ios-dock" id="iosDock">
-    <div class="dock-item" data-dock-id="jianmu" data-dock-title="建木" style="background:linear-gradient(180deg,#4ee86c 0%,#15b83b 100%)">
-      <span class="dock-badge" id="jmUnreadBadge">0</span>
-      <svg width="98" height="98" viewBox="0 0 64 64" fill="none">
-        <path d="M12 28 C12 18 21 11 32 11 C43 11 52 18 52 28 C52 38 43 45 32 45 C29 45 26.2 44.4 23.6 43.4 L14.5 48 L17.6 39.8 C14.1 36.8 12 32.7 12 28 Z" fill="#ffffff"/>
-        <circle cx="24" cy="28" r="3.4" fill="#15b83b"/>
-        <circle cx="32" cy="28" r="3.4" fill="#15b83b"/>
-        <circle cx="40" cy="28" r="3.4" fill="#15b83b"/>
-      </svg>
+    <div class="dock-item" data-dock-id="phone" data-dock-title="电话">
+      <div class="dock-icon" style="background:linear-gradient(180deg,#52ed70 0%,#14b83c 100%)">
+        <svg width="88" height="88" viewBox="0 0 64 64" fill="none">
+          <path d="M18.6 12.8 C20.4 11 23.3 11.1 24.9 13.1 L29.4 18.7 C30.8 20.5 30.6 23.1 29 24.7 L25.6 28.1 C27.8 32.5 31.5 36.2 35.9 38.4 L39.3 35 C40.9 33.4 43.5 33.2 45.3 34.6 L50.9 39.1 C52.9 40.7 53 43.6 51.2 45.4 L47.6 49 C44.5 52.1 39.8 53 35.6 51.3 C25.2 47.1 16.9 38.8 12.7 28.4 C11 24.2 11.9 19.5 15 16.4 Z" fill="#ffffff"/>
+        </svg>
+      </div>
+      <div class="dock-label">电话</div>
     </div>
-    <div class="dock-item" data-dock-id="camera" data-dock-title="相机" style="background:linear-gradient(180deg,#ececf2 0%,#b7b7c2 100%)">
-      <svg width="100" height="100" viewBox="0 0 64 64" fill="none">
-        <path d="M22 18 L25.5 13 L38.5 13 L42 18 L50 18 C53.3 18 56 20.7 56 24 L56 45 C56 48.3 53.3 51 50 51 L14 51 C10.7 51 8 48.3 8 45 L8 24 C8 20.7 10.7 18 14 18 Z" fill="#27272a"/>
-        <circle cx="32" cy="34.5" r="12.5" fill="#18181b" stroke="#9ca3af" stroke-width="2.6"/>
-        <circle cx="32" cy="34.5" r="7.2" fill="#0a2540"/>
-        <circle cx="29.5" cy="32" r="2.6" fill="#60a5fa"/>
-        <circle cx="47.5" cy="24.5" r="2.8" fill="#fbbf24"/>
-      </svg>
+    <div class="dock-item" data-dock-id="sms" data-dock-title="短信">
+      <div class="dock-icon" style="background:linear-gradient(180deg,#2ee6b5 0%,#089e7e 100%)">
+        <span class="dock-badge" id="smsDockBadge">0</span>
+        <svg width="90" height="90" viewBox="0 0 64 64" fill="none">
+          <path d="M12 27 C12 17.5 21 11 32 11 C43 11 52 17.5 52 27 C52 36.5 43 43 32 43 C29.2 43 26.6 42.5 24.2 41.6 L14 47.5 L17.4 38.6 C14 35.6 12 31.6 12 27 Z" fill="#ffffff"/>
+          <rect x="21" y="21.5" width="22" height="4.4" rx="2.2" fill="#089e7e"/>
+          <rect x="21" y="29.2" width="14" height="4.4" rx="2.2" fill="#089e7e"/>
+        </svg>
+      </div>
+      <div class="dock-label">短信</div>
     </div>
-    <div class="dock-item" data-dock-id="photos" data-dock-title="相册" style="background:linear-gradient(180deg,#ffffff 0%,#f2f4f8 100%)">
-      <svg width="108" height="108" viewBox="0 0 64 64" fill="none">
-        <rect x="27" y="7" width="10" height="21" rx="5" fill="#ff9500" opacity="0.92"/>
-        <rect x="27" y="36" width="10" height="21" rx="5" fill="#007aff" opacity="0.92"/>
-        <rect x="7" y="27" width="21" height="10" rx="5" fill="#ff2d55" opacity="0.92"/>
-        <rect x="36" y="27" width="21" height="10" rx="5" fill="#34c759" opacity="0.92"/>
-        <rect x="13" y="13" width="10" height="21" rx="5" transform="rotate(-45 18 23.5)" fill="#ff3b30" opacity="0.84"/>
-        <rect x="41" y="13" width="10" height="21" rx="5" transform="rotate(45 46 23.5)" fill="#ffcc00" opacity="0.88"/>
-        <rect x="13" y="30" width="10" height="21" rx="5" transform="rotate(45 18 40.5)" fill="#af52de" opacity="0.84"/>
-        <rect x="41" y="30" width="10" height="21" rx="5" transform="rotate(-45 46 40.5)" fill="#30b0c7" opacity="0.86"/>
-      </svg>
+    <div class="dock-item" data-dock-id="jianmu" data-dock-title="建木">
+      <div class="dock-icon" style="background:linear-gradient(180deg,#818cf8 0%,#4f46e5 100%)">
+        <span class="dock-badge" id="jmUnreadBadge">0</span>
+        <svg width="92" height="92" viewBox="0 0 64 64" fill="none">
+          <path d="M23 13 C33.5 13 42 19.6 42 27.8 C42 36 33.5 42.6 23 42.6 C20.4 42.6 18 42.1 15.8 41.3 L8.8 45.6 L11.3 38.4 C8.6 35.6 7 31.9 7 27.8 C7 19.6 13.8 13 23 13 Z" fill="#ffffff"/>
+          <circle cx="17.5" cy="27.8" r="2.7" fill="#4f46e5"/>
+          <circle cx="24.5" cy="27.8" r="2.7" fill="#4f46e5"/>
+          <circle cx="31.5" cy="27.8" r="2.7" fill="#4f46e5"/>
+          <path d="M44.5 24.5 C51.6 25.3 57 30.2 57 36.2 C57 39.4 55.6 42.3 53.3 44.4 L55.4 50 L49.6 46.8 C47.6 47.6 45.4 48 43 48 C36.2 48 30.5 44.3 29.2 39.4" fill="rgba(255,255,255,0.72)"/>
+        </svg>
+      </div>
+      <div class="dock-label">建木</div>
     </div>
-    <div class="dock-item" data-dock-id="files" data-dock-title="文件" style="background:linear-gradient(180deg,#ffffff 0%,#f2f4f8 100%)">
-      <svg width="102" height="102" viewBox="0 0 64 64" fill="none">
-        <path d="M9 19 C9 15.7 11.7 13 15 13 L25.5 13 C27.4 13 29.2 13.9 30.3 15.4 L32.5 18.5 L49 18.5 C52.3 18.5 55 21.2 55 24.5 L55 46 C55 49.3 52.3 52 49 52 L15 52 C11.7 52 9 49.3 9 46 Z" fill="#007aff"/>
-        <rect x="9" y="22.5" width="46" height="29.5" rx="6" fill="#2ea2ff"/>
-        <rect x="9" y="22.5" width="46" height="6" rx="3" fill="#70c7ff"/>
-      </svg>
+    <div class="dock-item" data-dock-id="mail" data-dock-title="邮件">
+      <div class="dock-icon" style="background:linear-gradient(180deg,#38bdf8 0%,#007aff 100%)">
+        <svg width="92" height="92" viewBox="0 0 64 64" fill="none">
+          <rect x="8" y="15" width="48" height="34" rx="7" fill="#ffffff"/>
+          <path d="M11 19 L32 35 L53 19" stroke="#007aff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="dock-label">邮件</div>
     </div>
   </div>
 </div>
@@ -580,7 +601,7 @@
 
 <script>
 (function () {
-  var DOCK_IDS = { jianmu: 1, camera: 1, photos: 1, files: 1 };
+  var DOCK_IDS = { phone: 1, sms: 1, jianmu: 1, mail: 1 };
   var APPS_PER_PAGE = 16;
   var curPage = 0;
   var editMode = false;
@@ -623,7 +644,12 @@
     if (key.indexOf("sysmon") >= 0) return ["#22d3ee", "#0891b2", "#ffffff"];
     if (key.indexOf("pomodoro") >= 0) return ["#f87171", "#dc2626", "#ffffff"];
     if (key.indexOf("settings") >= 0) return ["#64748b", "#334155", "#ffffff"];
-    if (key === "sms" || key.indexOf("sms") >= 0) return ["#5bf076", "#16b83e", "#ffffff"];
+    if (key === "phone" || key.indexOf("phone") >= 0) return ["#52ed70", "#14b83c", "#ffffff"];
+    if (key === "camera" || key.indexOf("camera") >= 0) return ["#ececf2", "#b7b7c2", "#27272a"];
+    if (key === "photos" || key.indexOf("photo") >= 0) return ["#ffffff", "#f2f4f8", "#007aff"];
+    if (key === "files" || key.indexOf("file") >= 0) return ["#ffffff", "#f2f4f8", "#007aff"];
+    if (key === "sms" || key.indexOf("sms") >= 0) return ["#2ee6b5", "#089e7e", "#ffffff"];
+    if (key.indexOf("jianmu") >= 0) return ["#818cf8", "#4f46e5", "#ffffff"];
     if (key.indexOf("mail") >= 0) return ["#38bdf8", "#007aff", "#ffffff"];
     if (key.indexOf("gzh") >= 0 || key.indexOf("wechat") >= 0) return ["#34d399", "#07c160", "#ffffff"];
     if (key.indexOf("douyin") >= 0 || key === "dy") return ["#262635", "#111118", "#ffffff"];
@@ -670,13 +696,39 @@
         '<circle cx="32" cy="32" r="10" stroke="#ffffff" stroke-width="5"/>' +
         '<path d="M32 10 V17 M32 47 V54 M10 32 H17 M47 32 H54 M16.4 16.4 L21.4 21.4 M42.6 42.6 L47.6 47.6 M47.6 16.4 L42.6 21.4 M21.4 42.6 L16.4 47.6" stroke="#ffffff" stroke-width="5.2" stroke-linecap="round"/></svg>';
     }
+    if (id === "phone" || id.indexOf("phone") >= 0 || title.indexOf("电话") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M18.6 12.8 C20.4 11 23.3 11.1 24.9 13.1 L29.4 18.7 C30.8 20.5 30.6 23.1 29 24.7 L25.6 28.1 C27.8 32.5 31.5 36.2 35.9 38.4 L39.3 35 C40.9 33.4 43.5 33.2 45.3 34.6 L50.9 39.1 C52.9 40.7 53 43.6 51.2 45.4 L47.6 49 C44.5 52.1 39.8 53 35.6 51.3 C25.2 47.1 16.9 38.8 12.7 28.4 C11 24.2 11.9 19.5 15 16.4 Z" fill="#ffffff"/></svg>';
+    }
+    if (id === "camera" || title.indexOf("相机") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M22 18 L25.5 13 L38.5 13 L42 18 L50 18 C53.3 18 56 20.7 56 24 L56 45 C56 48.3 53.3 51 50 51 L14 51 C10.7 51 8 48.3 8 45 L8 24 C8 20.7 10.7 18 14 18 Z" fill="#27272a"/>' +
+        '<circle cx="32" cy="34.5" r="12.5" fill="#18181b" stroke="#9ca3af" stroke-width="2.6"/>' +
+        '<circle cx="32" cy="34.5" r="7.2" fill="#0a2540"/><circle cx="29.5" cy="32" r="2.6" fill="#60a5fa"/><circle cx="47.5" cy="24.5" r="2.8" fill="#fbbf24"/></svg>';
+    }
+    if (id === "photos" || title.indexOf("相册") >= 0) {
+      return '<svg width="' + (sz + 8) + '" height="' + (sz + 8) + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="27" y="7" width="10" height="21" rx="5" fill="#ff9500" opacity="0.92"/>' +
+        '<rect x="27" y="36" width="10" height="21" rx="5" fill="#007aff" opacity="0.92"/>' +
+        '<rect x="7" y="27" width="21" height="10" rx="5" fill="#ff2d55" opacity="0.92"/>' +
+        '<rect x="36" y="27" width="21" height="10" rx="5" fill="#34c759" opacity="0.92"/>' +
+        '<rect x="13" y="13" width="10" height="21" rx="5" transform="rotate(-45 18 23.5)" fill="#ff3b30" opacity="0.84"/>' +
+        '<rect x="41" y="13" width="10" height="21" rx="5" transform="rotate(45 46 23.5)" fill="#ffcc00" opacity="0.88"/>' +
+        '<rect x="13" y="30" width="10" height="21" rx="5" transform="rotate(45 18 40.5)" fill="#af52de" opacity="0.84"/>' +
+        '<rect x="41" y="30" width="10" height="21" rx="5" transform="rotate(-45 46 40.5)" fill="#30b0c7" opacity="0.86"/></svg>';
+    }
+    if (id === "files" || title.indexOf("文件") >= 0) {
+      return '<svg width="' + (sz + 4) + '" height="' + (sz + 4) + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M9 19 C9 15.7 11.7 13 15 13 L25.5 13 C27.4 13 29.2 13.9 30.3 15.4 L32.5 18.5 L49 18.5 C52.3 18.5 55 21.2 55 24.5 L55 46 C55 49.3 52.3 52 49 52 L15 52 C11.7 52 9 49.3 9 46 Z" fill="#007aff"/>' +
+        '<rect x="9" y="22.5" width="46" height="29.5" rx="6" fill="#2ea2ff"/><rect x="9" y="22.5" width="46" height="6" rx="3" fill="#70c7ff"/></svg>';
+    }
     if (id === "sms" || id.indexOf("sms") >= 0 || title.indexOf("短信") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
         '<path d="M12 27 C12 17.5 21 11 32 11 C43 11 52 17.5 52 27 C52 36.5 43 43 32 43 C29.2 43 26.6 42.5 24.2 41.6 L14 47.5 L17.4 38.6 C14 35.6 12 31.6 12 27 Z" fill="#ffffff"/>' +
-        '<rect x="21" y="21.5" width="22" height="4.4" rx="2.2" fill="#16b83e"/>' +
-        '<rect x="21" y="29.2" width="14" height="4.4" rx="2.2" fill="#16b83e"/></svg>';
+        '<rect x="21" y="21.5" width="22" height="4.4" rx="2.2" fill="#089e7e"/>' +
+        '<rect x="21" y="29.2" width="14" height="4.4" rx="2.2" fill="#089e7e"/></svg>';
     }
-    if (id.indexOf("mail") >= 0 || title.indexOf("邮箱") >= 0) {
+    if (id.indexOf("mail") >= 0 || title.indexOf("邮箱") >= 0 || title.indexOf("邮件") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
         '<rect x="8" y="15" width="48" height="34" rx="7" fill="#ffffff"/>' +
         '<path d="M11 19 L32 35 L53 19" stroke="#007aff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -866,6 +918,15 @@
     }
 
     var smsU = Number(sysState.sms_unread || 0);
+    var smsDockB = document.getElementById("smsDockBadge");
+    if (smsDockB) {
+      if (smsU > 0) {
+        smsDockB.textContent = smsU > 99 ? "99+" : String(smsU);
+        smsDockB.className = "dock-badge show";
+      } else {
+        smsDockB.className = "dock-badge";
+      }
+    }
     var smsB = document.getElementById("smsTileBadge");
     if (smsB) {
       if (smsU > 0) {
@@ -877,12 +938,7 @@
     }
     var shelfSmsB = document.getElementById("shelfSmsBadge");
     if (shelfSmsB) {
-      if (curPage === 0 && smsU > 0) {
-        shelfSmsB.textContent = "短信 " + (smsU > 99 ? "99+" : smsU);
-        shelfSmsB.className = "pill-badge show";
-      } else {
-        shelfSmsB.className = "pill-badge";
-      }
+      shelfSmsB.className = "pill-badge";
     }
   }
 
@@ -899,13 +955,7 @@
       : "‹ 返回首屏";
     var shelfSmsB = document.getElementById("shelfSmsBadge");
     if (shelfSmsB) {
-      var smsU = Number(sysState.sms_unread || 0);
-      if (curPage === 0 && smsU > 0) {
-        shelfSmsB.textContent = "短信 " + (smsU > 99 ? "99+" : smsU);
-        shelfSmsB.className = "pill-badge show";
-      } else {
-        shelfSmsB.className = "pill-badge";
-      }
+      shelfSmsB.className = "pill-badge";
     }
 
     var pager = document.getElementById("pager");
@@ -1032,7 +1082,9 @@
     if (!window.baize) {
       apps = [
         { id: "store", title: "应用商店", icon: "store", kind: "web", system: true },
-        { id: "sms", title: "短信", icon: "sms", kind: "web", system: true },
+        { id: "camera", title: "相机", icon: "camera", kind: "web", system: true },
+        { id: "photos", title: "相册", icon: "photos", kind: "web", system: true },
+        { id: "files", title: "文件", icon: "files", kind: "web", system: true },
         { id: "settings", title: "设置", icon: "settings", kind: "web", system: true },
         { id: "morning-report", title: "晨报", icon: "morning-report", kind: "flow" },
         { id: "grok", title: "Grok", icon: "grok", kind: "tui" },

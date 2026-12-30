@@ -232,6 +232,15 @@ test -f "${ROOT}/../seed/ui/apps/sms/index.html" \
   || { echo "APP-SPEC: missing built-in seed/ui/apps/sms/index.html" >&2; exit 1; }
 test -f "${ROOT}/../seed/ui/apps/sms/app.json" \
   || { echo "APP-SPEC: missing built-in seed/ui/apps/sms/app.json" >&2; exit 1; }
+test -f "${ROOT}/../seed/ui/apps/phone/index.html" \
+  || { echo "APP-SPEC: missing built-in seed/ui/apps/phone/index.html" >&2; exit 1; }
+test -f "${ROOT}/../seed/ui/apps/phone/app.json" \
+  || { echo "APP-SPEC: missing built-in seed/ui/apps/phone/app.json" >&2; exit 1; }
+grep -q 'data-dock-id="phone"' "${ROOT}/../seed/ui/home/index.html" \
+  && grep -q 'data-dock-id="sms"' "${ROOT}/../seed/ui/home/index.html" \
+  && grep -q 'data-dock-id="jianmu"' "${ROOT}/../seed/ui/home/index.html" \
+  && grep -q 'data-dock-id="mail"' "${ROOT}/../seed/ui/home/index.html" \
+  || { echo "APP-SPEC: home dock must pin phone/sms/jianmu/mail" >&2; exit 1; }
 grep -q 'fn rpc_sms' "${ROOT}/crates/term/src/diting_rpc.rs" \
   || { echo "APP-SPEC: missing rpc_sms dispatch in diting_rpc.rs" >&2; exit 1; }
 grep -q 'pub fn store_install' "${ROOT}/crates/term/src/store_host.rs" \

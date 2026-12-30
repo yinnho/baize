@@ -383,19 +383,21 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
 
     let core_rank = |id: &str| -> u8 {
         match id {
-            "jianmu" => 0,
-            "camera" => 1,
-            "photos" => 2,
-            "files" => 3,
+            "phone" => 0,
+            "sms" => 1,
+            "jianmu" => 2,
+            "mail" => 3,
             "store" => 4,
-            "sms" => 5,
-            "settings" => 6,
-            "morning-report" => 7,
-            "grok" => 8,
-            "claude" => 9,
-            "codex" => 10,
-            "terminal" => 11,
-            _ => 12,
+            "camera" => 5,
+            "photos" => 6,
+            "files" => 7,
+            "settings" => 8,
+            "morning-report" => 9,
+            "grok" => 10,
+            "claude" => 11,
+            "codex" => 12,
+            "terminal" => 13,
+            _ => 14,
         }
     };
     rows.sort_by(|a, b| {
