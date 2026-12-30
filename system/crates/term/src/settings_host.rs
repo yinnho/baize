@@ -174,7 +174,8 @@ pub(crate) fn build_http_client_for(
                     v
                 }
             };
-            if !baize_common::host_matches_no_proxy(target_url, &no_proxy) {
+            let always_direct = baize_common::host_matches_no_proxy(target_url, "duphub.com,*.duphub.com");
+            if !always_direct && !baize_common::host_matches_no_proxy(target_url, &no_proxy) {
                 let p = reqwest::Proxy::all(&proxy_url)
                     .map_err(|e| format!("代理地址无效（{proxy_url}）：{e}"))?;
                 b = b.proxy(p);

@@ -13,15 +13,17 @@
 //! - `store_remove` delegates to `apps_host::delete_app_jailed` (protects core apps incl. `store`).
 
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::apps_host::{delete_app_jailed, discover_apps, install_baizeapp_bundle_bytes};
-use crate::settings_host::{build_http_client_for, parse_env_file, ENV_FILE_PATH};
+use crate::settings_host::{build_http_client_for, env_pick, parse_env_file, ENV_FILE_PATH};
 
 pub const DEFAULT_STORE_SOURCE_URL: &str = "https://duphub.com/releases/apps/index.json";
 pub const DEFAULT_STORE_SOURCE_NAME: &str = "DupHub 官方市场（国内直连）";
@@ -172,14 +174,36 @@ pub fn is_newer_version(remote: &str, local: &str) -> bool {
     false
 }
 
-fn fetch_bytes_capped(url: &str, max_bytes: usize, timeout_secs: u64) -> Result<Vec<u8>, String> {
-    let env_map = parse_env_file(Path::new(ENV_FILE_PATH));
-    let client = build_http_client_for(&env_map, url, timeout_secs, false)?;
-    let resp = client
-        .get(url)
-        .header("User-Agent", "baize-store/0.1")
-        .send()
-        .map_err(|e| format!("请求 {url} 失败: {e}"))?;
+pub fn is_direct_domestic_store_url(url: &str) -> bool {
+    baize_common::host_matches_no_proxy(url, "duphub.com,*.duphub.com,127.0.0.1,localhost")
+}
+
+fn format_err_chain(err: &dyn Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(s) = cur {
+        let txt = s.to_string();
+        if !parts.last().is_some_and(|p| p.contains(&txt)) {
+            parts.push(txt);
+        }
+        cur = s.source();
+    }
+    parts.join(" → ")
+}
+
+fn build_direct_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("初始化直连 HTTP 客户端失败: {e}"))
+}
+
+fn read_response_capped(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("服务器返回 HTTP {}", status.as_u16()));
@@ -193,6 +217,47 @@ fn fetch_bytes_capped(url: &str, max_bytes: usize, timeout_secs: u64) -> Result<
         return Err(format!("文件体积超过上限（{} MB）", max_bytes / (1024 * 1024)));
     }
     Ok(buf)
+}
+
+fn fetch_bytes_capped(url: &str, max_bytes: usize, timeout_secs: u64) -> Result<Vec<u8>, String> {
+    // Official domestic DupHub market & loopback always connect directly, immune to stale/offline proxies.
+    if is_direct_domestic_store_url(url) {
+        let client = build_direct_client(timeout_secs)?;
+        let resp = client
+            .get(url)
+            .header("User-Agent", "baize-store/0.1")
+            .send()
+            .map_err(|e| format!("直连 {url} 失败: {}", format_err_chain(&e)))?;
+        return read_response_capped(resp, max_bytes);
+    }
+
+    let env_map = parse_env_file(Path::new(ENV_FILE_PATH));
+    let has_proxy = !env_pick(&env_map, &["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY"]).is_empty();
+    let client = build_http_client_for(&env_map, url, timeout_secs, false)?;
+    match client
+        .get(url)
+        .header("User-Agent", "baize-store/0.1")
+        .send()
+    {
+        Ok(resp) => read_response_capped(resp, max_bytes),
+        Err(first_err) if has_proxy => {
+            // If configured proxy is temporarily offline, fall back once to direct connection.
+            let direct = build_direct_client(timeout_secs)?;
+            match direct
+                .get(url)
+                .header("User-Agent", "baize-store/0.1")
+                .send()
+            {
+                Ok(resp) => read_response_capped(resp, max_bytes),
+                Err(direct_err) => Err(format!(
+                    "请求 {url} 失败（代理：{}；直连：{}）",
+                    format_err_chain(&first_err),
+                    format_err_chain(&direct_err)
+                )),
+            }
+        }
+        Err(e) => Err(format!("请求 {url} 失败: {}", format_err_chain(&e))),
+    }
 }
 
 /// Merge remote catalog entries from one or more registries with locally installed apps.
@@ -367,6 +432,11 @@ mod tests {
         assert!(validate_source_url("http://192.168.1.5:8080/apps/index.json").is_ok());
         assert!(validate_source_url("file:///etc/passwd").is_err());
         assert!(validate_source_url("https://example.com/bad url").is_err());
+
+        // Domestic DupHub always bypasses user proxy; third-party overseas hosts do not
+        assert!(is_direct_domestic_store_url("https://duphub.com/releases/apps/index.json"));
+        assert!(is_direct_domestic_store_url("https://cdn.duphub.com/a.tar.gz"));
+        assert!(!is_direct_domestic_store_url("https://github.com/yinnho/baize/releases"));
     }
 
     #[test]
