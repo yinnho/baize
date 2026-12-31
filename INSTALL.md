@@ -179,20 +179,23 @@ command -v adb      >/dev/null 2>&1 && echo "--- adb ---"      && adb devices -l
 
 ---
 
-## §3. 开机后必做：联网与 BYOK 大模型配置
+## §3. 开机后必做：由 Agent 代劳联网与 BYOK 大模型配置
 
-1. **手机有屏版（路线 1 / 路线 2）**：
-   - 在手机桌面点开 **「设置」** App → **大模型设置**，一键选择 **DeepSeek / Kimi / MiniMax / 小米 MiMo / 硅基流动 / 通义千问 / OpenRouter / OpenAI / Claude / Gemini / 本地 Ollama**，填入用户自己的 API Key，点「测试连接 → 保存并生效」。
-   - 如需访问外网模型或安装 Codex / Claude Code 等 CLI，在 **「设置 → 网络代理」** 配置 HTTP/SOCKS5 代理即可（国内地址自动直连）。
-   - 若通过 USB 配 Wi-Fi（Pixel 5）：经 `adb` 写入 `/etc/wifi.conf`（首行 SSID，次行密码，`chmod 600`）并触发 `aginx-net-join` 或重启。
-2. **无屏黑盒/服务器版（路线 3）**：
-   - 引导用户在目标机写入 `/etc/aginx/env`（或 `/baize/etc/aginx/env`，`chmod 600`）：
+> **核心原则（Agent 代劳配置）**：白泽系统的初始配置（Wi-Fi、大模型 API Key、代理、渠道等）**原则上全部由 AI Agent 通过 SSH / ADB 直接帮人类写入设备本机并实测连通性**，人类只需要递出 Wi-Fi 密码或大模型 API Key（绝不把一堆手点步骤甩给用户）；手机桌面内置的 **「设置」App** 是留给人平时随手微调的可视化备用入口。
+
+1. **Agent 代劳配置 Wi-Fi（有屏手机 / 路线 1 & 路线 2）**：
+   - 先问用户目标 Wi-Fi 名称与密码（**严禁写入仓库或回显明文**）：
+   - **路线 2（Nura / `pmos-ride`）**：通过 `ssh root@172.16.42.1` 直接调宿主机 `nmcli dev wifi connect "<SSID>" password "<PSK>"` 并验证 `ping 223.5.5.5` 与 chroot 内 HTTPS 畅通。
+   - **路线 1（Pixel 5 / `redfin`）**：经 `adb` 写入 `/etc/wifi.conf`（`ssid=` / `psk=`，`chmod 600`）并触发 `/usr/libexec/aginx/net-rejoin` 实测获取 IP。
+2. **Agent 代劳配置 BYOK 大模型与可选代理（所有路线通用）**：
+   - 向用户索取所选模型提供商的 API Key（支持 DeepSeek / Kimi / MiniMax / 小米 MiMo / 硅基流动 / 通义千问 / OpenRouter / OpenAI / Claude / Gemini / 本地 Ollama 等任意 OpenAI 兼容接口），由 Agent 直接写入设备本机 `/etc/aginx/env`（`pmos-ride` 为 `/baize/etc/aginx/env`，权限 `chmod 600`，零回显）：
      ```sh
      OPENAI_BASE_URL=https://api.deepseek.com/v1
      OPENAI_API_KEY=<用户自己的 Key>
      OPENAI_MODEL=deepseek-chat
      ```
-   - 启动/重启 `aginx-agent`，验证 `aginx-agent` 健康响应正常。
+   - 写入后由 Agent 自动执行 `aginx-svc restart aginx-agent`（`pmos-ride` 加 `chroot /baize`）并发一条实测对话 `aginx-agent run --conv install-verify "你好，请报一下当前在线状态"`，确认真实返回大模型回复才算验收通过！
+   - 若用户不方便贴给 Agent，也可引导其直接在手机桌面 **「设置 → Wi-Fi / 大模型设置 / 网络代理」** 里可视化填写并点「测试连接 → 保存并生效」。
 
 ---
 

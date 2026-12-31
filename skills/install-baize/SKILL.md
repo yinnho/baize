@@ -38,5 +38,5 @@ You are installing **baize** (`https://github.com/yinnho/baize`) onto a user's p
 
 ## Post-Install & Receipt
 
-- Guide the user to open the phone's **Settings** app (or edit `chmod 600` `/etc/aginx/env` on headless boxes) to configure their own LLM API Key (BYOK) and optional HTTP/SOCKS5 proxy.
-- Report a 5-line receipt: device + route, SHA-256 verified, version + service status, `baize-hwcheck` verdict, and stock recovery command (if flashed).
+- **Agent-driven configuration principle**: Do NOT dump manual setup steps on the human! Ask the human only for their Wi-Fi credentials / LLM API Key (BYOK), write them directly on-device (`nmcli` / `chmod 600` `/etc/aginx/env` or `/baize/etc/aginx/env`, zero echo), restart `aginx-agent`, and verify a live LLM reply (`aginx-agent run`). The on-device **Settings** app remains available if the user prefers entering secrets directly on screen.
+- Report a 5-line receipt: device + route, SHA-256 verified, version + service status, `baize-hwcheck` verdict + live LLM reply check, and stock recovery command (if flashed).
