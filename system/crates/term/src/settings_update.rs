@@ -586,34 +586,18 @@ pub fn apply_platform_tarball_to_root(
                     updated_bins.push(name.to_string());
                 }
             }
-            // Refresh built-in first-party system app UIs so users immediately receive
-            // security, multi-resolution & theme updates on OTA while never touching user
-            // memory, knowledge, Jianmu chats, photos, files, SMS inbox, or custom apps.
-            for app_id in [
-                "settings",
-                "sms",
-                "phone",
-                "jianmu",
-                "mail",
-                "gzh",
-                "douyin",
-                "shop",
-                "store",
-                "camera",
-                "photos",
-                "video",
-                "music",
-                "files",
-                "morning-report",
-            ] {
-                let prefix = format!("usr/share/baize/seed/ui/apps/{app_id}/");
-                if let Some(fname) = rel.strip_prefix(&prefix) {
-                    if fname == "index.html" || fname == "app.json" {
-                        let ui_dst = home_dir.join("ui/apps").join(app_id).join(fname);
-                        if atomic_write_file(&ui_dst, &data, 0o644).is_ok() && app_id == "settings" {
-                            settings_ui_synced = true;
-                        }
-                    }
+            // Dynamically refresh EVERY built-in first-party system app UI shipped in the
+            // platform tarball (`usr/share/baize/seed/ui/apps/<app_id>/{index.html,app.json}`)
+            // so future newly introduced system apps are always installed on OTA while never
+            // touching user memory, knowledge, chats, photos, files, SMS inbox, or custom apps.
+            if let Some(rest) = rel.strip_prefix("usr/share/baize/seed/ui/apps/")
+                && let Some((app_id, fname)) = rest.split_once('/')
+                && baize_common::is_valid_app_id(app_id)
+                && (fname == "index.html" || fname == "app.json")
+            {
+                let ui_dst = home_dir.join("ui/apps").join(app_id).join(fname);
+                if atomic_write_file(&ui_dst, &data, 0o644).is_ok() && app_id == "settings" {
+                    settings_ui_synced = true;
                 }
             }
             // Refresh default Home desktop only when absent or still the stock baize template

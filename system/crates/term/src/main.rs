@@ -473,8 +473,10 @@ fn main() {
     cellular_sms::spawn_ims_sms_daemon();
     cellular_voice::spawn_voice_watcher(std::path::PathBuf::from("/home"));
     jianmu_host::spawn_merchant_event_poller(std::path::PathBuf::from("/home"));
-    ensure_seed_app_present(std::path::Path::new("/home"), "sms");
-    ensure_seed_app_present(std::path::Path::new("/home"), "phone");
+    sync_seed_ui_on_boot(
+        std::path::Path::new("/home"),
+        std::path::Path::new("/usr/share/baize/seed/ui"),
+    );
 
     let font = font::font_init();
     release_panel_off_holder();
@@ -2392,25 +2394,68 @@ fn main() {
     }
 }
 
-/// Ensure built-in system web app seed files exist in `/home/ui/apps/<id>/` on boot
-/// without ever overwriting user-customized files or touching user data.
-fn ensure_seed_app_present(home_dir: &std::path::Path, app_id: &str) {
-    let dst_dir = home_dir.join("ui/apps").join(app_id);
-    if dst_dir.join("index.html").is_file() {
-        return;
+/// Ensure every built-in first-party system web app shipped under `/usr/share/baize/seed/ui/apps/`
+/// exists in `/home/ui/apps/<id>/` on boot (critical when an older `aginx-term` performed an OTA
+/// that extracted newly added system apps like `video`/`music` into `seed/` before restarting into
+/// this newer binary), and refresh the stock Home desktop template when untouched by the user.
+/// Never overwrites user-customized files or touches user data.
+fn sync_seed_ui_on_boot(home_dir: &std::path::Path, seed_ui_dir: &std::path::Path) {
+    let seed_apps = seed_ui_dir.join("apps");
+    if let Ok(rd) = std::fs::read_dir(&seed_apps) {
+        for ent in rd.flatten() {
+            let src_dir = ent.path();
+            if !src_dir.is_dir() {
+                continue;
+            }
+            let Some(app_id) = ent.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !baize_common::is_valid_app_id(&app_id) || !src_dir.join("index.html").is_file() {
+                continue;
+            }
+            let dst_dir = home_dir.join("ui/apps").join(&app_id);
+            let need_index = !dst_dir.join("index.html").is_file();
+            let need_meta = src_dir.join("app.json").is_file() && !dst_dir.join("app.json").is_file();
+            if !need_index && !need_meta {
+                continue;
+            }
+            if std::fs::create_dir_all(&dst_dir).is_err() {
+                continue;
+            }
+            for (fname, needed) in [("app.json", need_meta), ("index.html", need_index)] {
+                if !needed {
+                    continue;
+                }
+                let src = src_dir.join(fname);
+                let dst = dst_dir.join(fname);
+                if src.is_file() && !dst.exists() {
+                    let _ = std::fs::copy(&src, &dst);
+                }
+            }
+        }
     }
-    let src_dir = std::path::Path::new("/usr/share/baize/seed/ui/apps").join(app_id);
-    if !src_dir.join("index.html").is_file() {
-        return;
-    }
-    if std::fs::create_dir_all(&dst_dir).is_err() {
-        return;
-    }
-    for fname in ["app.json", "index.html"] {
-        let src = src_dir.join(fname);
-        let dst = dst_dir.join(fname);
-        if src.is_file() && !dst.exists() {
-            let _ = std::fs::copy(&src, &dst);
+
+    // Refresh stock Home screen template (adds new first-party icon SVGs like video/music)
+    // ONLY when absent or still the untouched stock `<title>baize · 白泽桌面</title>` template.
+    let seed_home = seed_ui_dir.join("home/index.html");
+    if let Ok(seed_bytes) = std::fs::read(&seed_home) {
+        let dst_home = home_dir.join("ui/home/index.html");
+        let cur = std::fs::read(&dst_home).ok();
+        let should_update = match cur {
+            None => true,
+            Some(ref cur_bytes) => {
+                cur_bytes != &seed_bytes
+                    && String::from_utf8_lossy(cur_bytes).contains("<title>baize · 白泽桌面</title>")
+            }
+        };
+        if should_update {
+            if let Some(parent) = dst_home.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = dst_home.with_extension("html.tmp");
+            if std::fs::write(&tmp, &seed_bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &dst_home);
+            }
         }
     }
 }
@@ -2424,5 +2469,73 @@ mod tests {
         let c = clock_from_parts(9, 5, 12, 27, 0);
         assert_eq!(c.time, "9:05");
         assert_eq!(c.date, "12月27日 周日");
+    }
+
+    #[test]
+    fn sync_seed_ui_on_boot_installs_new_builtin_apps_and_preserves_custom_files() {
+        let root = std::env::temp_dir().join(format!("baize-boot-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seed_ui = root.join("seed/ui");
+        let home = root.join("home");
+
+        // Seed contains new built-in apps (video, music) + updated stock home template
+        for (id, html) in [
+            ("video", "<html><title>视频</title></html>"),
+            ("music", "<html><title>音乐</title></html>"),
+            ("photos", "<html><title>新版相册</title></html>"),
+        ] {
+            let d = seed_ui.join("apps").join(id);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("index.html"), html).unwrap();
+            std::fs::write(d.join("app.json"), format!(r#"{{"name":"{id}"}}"#)).unwrap();
+        }
+        std::fs::create_dir_all(seed_ui.join("home")).unwrap();
+        std::fs::write(
+            seed_ui.join("home/index.html"),
+            "<html><title>baize · 白泽桌面</title><!-- v0.1.9 video+music icons --></html>",
+        )
+        .unwrap();
+
+        // Simulate a v0.1.7 phone: has existing photos + old stock home, lacks video & music
+        std::fs::create_dir_all(home.join("ui/apps/photos")).unwrap();
+        std::fs::write(home.join("ui/apps/photos/index.html"), "USER_CUSTOM_PHOTOS").unwrap();
+        std::fs::create_dir_all(home.join("ui/home")).unwrap();
+        std::fs::write(
+            home.join("ui/home/index.html"),
+            "<html><title>baize · 白泽桌面</title><!-- old v0.1.7 --></html>",
+        )
+        .unwrap();
+
+        sync_seed_ui_on_boot(&home, &seed_ui);
+
+        // Positive: newly added video & music are auto-installed, stock home refreshed
+        assert!(home.join("ui/apps/video/index.html").is_file());
+        assert!(home.join("ui/apps/video/app.json").is_file());
+        assert!(home.join("ui/apps/music/index.html").is_file());
+        assert!(home.join("ui/apps/music/app.json").is_file());
+        assert!(
+            std::fs::read_to_string(home.join("ui/home/index.html"))
+                .unwrap()
+                .contains("v0.1.9")
+        );
+        // Existing app index.html is never clobbered on boot
+        assert_eq!(
+            std::fs::read_to_string(home.join("ui/apps/photos/index.html")).unwrap(),
+            "USER_CUSTOM_PHOTOS"
+        );
+
+        // Negative: user-customized home screen (different <title>) MUST NEVER be overwritten
+        std::fs::write(
+            home.join("ui/home/index.html"),
+            "<html><title>我的自定义桌面</title></html>",
+        )
+        .unwrap();
+        sync_seed_ui_on_boot(&home, &seed_ui);
+        assert_eq!(
+            std::fs::read_to_string(home.join("ui/home/index.html")).unwrap(),
+            "<html><title>我的自定义桌面</title></html>"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

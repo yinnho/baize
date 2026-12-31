@@ -14,9 +14,9 @@
 
 ---
 
-## 🆕 `v0.1.8` 最新进展（建议已刷机用户直接热更新）
+## 🆕 `v0.1.9` 最新进展（建议已刷机用户直接热更新）
 
-> **已经刷好白泽的手机无需重刷**：打开桌面 **「设置 → 系统与 diting 更新」** 一键 2 秒热更新即可升至 [`v0.1.8`](https://github.com/yinnho/baize/releases/tag/v0.1.8)（`/home` 记忆、聊天、短信、相册与密钥配置原位不动）。
+> **已经刷好白泽的手机无需重刷**：打开桌面 **「设置 → 系统与 diting 更新」** 一键 2 秒热更新即可升至 [`v0.1.9`](https://github.com/yinnho/baize/releases/tag/v0.1.9)（`/home` 记忆、聊天、短信、相册与密钥配置原位不动）。
 
 - **纯 Rust + Linux V4L2 硬解 + DRM Atomic 零拷贝「视频」播放器**：零第三方 C/FFmpeg 依赖自研 MP4/MOV + **MKV/WebM** 解封装器与 **Stateful V4L2-M2M** 硬解驱动（自动发现高通 Venus/Iris 等所有主线 SoC 硬解节点，支持 **H.264 / H.265(HEVC) / VP9**），通过 PRIME DMA-BUF 直通 **DRM Atomic 多平面 `NV12` 零拷贝覆盖层 + 透明 `ARGB8888` HUD**；支持音频主时钟精准音画同步、**双向帧级 Seek**、**90° 横屏全屏旋转**与 V4L2/NEON/`openh264` 三层自动降级。小米 8（SDM845）实测 **4K H.265 零拷贝播放整机 CPU 仅 4.1%**、1080p60 H.265 MKV 实测 **59.3 fps**。
 - **原生高解析「音乐」播放器**：黑胶舞台深色交互界面，支持 **FLAC / M4A / MP3 / WAV / OGG** 硬件音频播放、进度拖拽、循环/随机、音量/静音与真后台浮窗播放；`baize-host-entry` 新增开机 ALSA UCM2 HiFi 扬声器/麦克风自动初始化与 STMicroelectronics `stmfts` 触控识别。
@@ -35,9 +35,9 @@
 
 | 识别到的设备 | AI 自动走的路线 | 预计耗时 |
 |---|---|---|
-| **Google Pixel 5 (`redfin`)** | 下载 [`redfin-v0.2.0`](https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0) 满配手机版（含驱动 + Turnip GPU + `diting`），刷完在手机「设置」一键热更至 `v0.1.8` | **3 分钟** |
-| **20+ 款主线旧手机**（一加 6/6T、小米 8、Pixel 3a、K20、POCO F1/X3、三星 S9 等） | 自动调 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 拉 Nura 开源主线驱动 + `v0.1.8` 平台包 + `diting`，离线注入 `/baize` 一步直刷 | **10 分钟** |
-| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.8`](https://github.com/yinnho/baize/releases/tag/v0.1.8) 通用平台包（国内直连 `duphub.com` / 海外 GitHub 同 SHA-256）免刷机部署至 `/baize` | **2 分钟** |
+| **Google Pixel 5 (`redfin`)** | 下载 [`redfin-v0.2.0`](https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0) 满配手机版（含驱动 + Turnip GPU + `diting`），刷完在手机「设置」一键热更至 `v0.1.9` | **3 分钟** |
+| **20+ 款主线旧手机**（一加 6/6T、小米 8、Pixel 3a、K20、POCO F1/X3、三星 S9 等） | 自动调 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 拉 Nura 开源主线驱动 + `v0.1.9` 平台包 + `diting`，离线注入 `/baize` 一步直刷 | **10 分钟** |
+| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.9`](https://github.com/yinnho/baize/releases/tag/v0.1.9) 通用平台包（国内直连 `duphub.com` / 海外 GitHub 同 SHA-256）免刷机部署至 `/baize` | **2 分钟** |
 
 > 完整安全门禁与步骤见 [**`INSTALL.md`**](INSTALL.md)，标准 Agent Skill 见 [**`skills/install-baize/SKILL.md`**](skills/install-baize/SKILL.md)。  
 > **说明**：iPhone（安全启动锁死且无开源基带/GPU 驱动）及无法解锁 Bootloader 的机型暂不支持，请选用可解 BL 锁的 64 位 ARM64 旧机。
