@@ -193,15 +193,15 @@ impl DeviceTelemetry {
         if let Some(m) = read_active_model_label() {
             t.model_tag = m;
         }
-        if let Ok(cap) = fs::read_to_string("/sys/class/power_supply/battery/capacity")
-            && let Ok(v) = cap.trim().parse::<u8>()
-        {
-            t.battery_pct = Some(v.min(100));
-        }
-        if let Ok(st) = fs::read_to_string("/sys/class/power_supply/battery/status") {
-            let s = st.trim();
-            t.charging = s.eq_ignore_ascii_case("charging") || s.eq_ignore_ascii_case("full");
-        }
+        let configured_ps = hwd::from_path(&hwd::default_path())
+            .ok()
+            .map(|d| d.paths.power_supply.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let (bat_pct, charging) =
+            sample_battery_from(Path::new("/sys/class/power_supply"), configured_ps.as_deref());
+        t.battery_pct = bat_pct;
+        t.charging = charging;
         if let Ok(up) = fs::read_to_string("/proc/uptime")
             && let Some(secs) = up
                 .split_whitespace()
@@ -230,6 +230,199 @@ impl DeviceTelemetry {
     }
 }
 
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_capacity_u8(dir: &Path) -> Option<u8> {
+    read_trimmed(&dir.join("capacity"))?
+        .parse::<u8>()
+        .ok()
+        .map(|v| v.min(100))
+}
+
+fn is_system_battery_dir(dir: &Path) -> bool {
+    let Some(ty) = read_trimmed(&dir.join("type")) else {
+        return false;
+    };
+    if !ty.eq_ignore_ascii_case("battery") {
+        return false;
+    }
+    if let Some(pres) = read_trimmed(&dir.join("present"))
+        && pres == "0"
+    {
+        return false;
+    }
+    if let Some(scope) = read_trimmed(&dir.join("scope"))
+        && scope.eq_ignore_ascii_case("device")
+    {
+        return false;
+    }
+    read_capacity_u8(dir).is_some()
+}
+
+fn resolve_battery_dir(sys_root: &Path, configured: Option<&Path>) -> Option<PathBuf> {
+    // 1. Honor device.toml [paths].power_supply when present and readable.
+    if let Some(cfg) = configured
+        && read_capacity_u8(cfg).is_some()
+    {
+        return Some(cfg.to_path_buf());
+    }
+    // 2. Auto-discover any present system Battery node under /sys/class/power_supply/
+    //    (handles mainline fuel gauges like bq27411-0, qcom-battery, max17042, rk817-battery).
+    if let Ok(rd) = fs::read_dir(sys_root) {
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        // Prefer canonical "battery" if it's a valid Battery node, otherwise first sorted match.
+        if let Some(canon) = entries.iter().find(|p| {
+            p.file_name().and_then(|n| n.to_str()) == Some("battery") && is_system_battery_dir(p)
+        }) {
+            return Some(canon.clone());
+        }
+        if let Some(found) = entries.into_iter().find(|p| is_system_battery_dir(p)) {
+            return Some(found);
+        }
+    }
+    // 3. Legacy direct fallback when type file is absent.
+    let legacy = sys_root.join("battery");
+    if read_capacity_u8(&legacy).is_some() {
+        return Some(legacy);
+    }
+    None
+}
+
+fn any_charger_active(sys_root: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(sys_root) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(ty) = read_trimmed(&p.join("type")) else {
+            continue;
+        };
+        if !(ty.eq_ignore_ascii_case("usb")
+            || ty.eq_ignore_ascii_case("mains")
+            || ty.eq_ignore_ascii_case("wireless"))
+        {
+            continue;
+        }
+        let online = read_trimmed(&p.join("online")).as_deref() == Some("1");
+        let chg_status = read_trimmed(&p.join("status"))
+            .map(|s| s.eq_ignore_ascii_case("charging") || s.eq_ignore_ascii_case("full"))
+            .unwrap_or(false);
+        if online && chg_status {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read battery percentage (`0..=100`) and charging flag from sysfs `power_supply`.
+/// Honors `device.toml` `[paths].power_supply` first, then auto-discovers mainline battery nodes.
+/// External USB/Mains/Wireless chargers reporting `online=1` and `status=Charging` also count as
+/// charging so 500mA USB load spikes (where a fuel gauge briefly sees net discharge) do not flicker
+/// the indicator back to "电池供电".
+pub fn sample_battery_from(sys_root: &Path, configured: Option<&Path>) -> (Option<u8>, bool) {
+    let Some(bat_dir) = resolve_battery_dir(sys_root, configured) else {
+        return (None, false);
+    };
+    let pct = read_capacity_u8(&bat_dir);
+    let bat_charging = read_trimmed(&bat_dir.join("status"))
+        .map(|s| s.eq_ignore_ascii_case("charging") || s.eq_ignore_ascii_case("full"))
+        .unwrap_or(false);
+    let charging = bat_charging || any_charger_active(sys_root);
+    (pct, charging)
+}
+
 fn read_active_model_label() -> Option<String> {
     crate::settings_host::active_model_badge()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ps(root: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let d = root.join(name);
+        fs::create_dir_all(&d).unwrap();
+        for (k, v) in files {
+            fs::write(d.join(k), v).unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn battery_sampling_reads_configured_mainline_gauge_and_autodiscovers_when_stale() {
+        let root = std::env::temp_dir().join(format!("baize-term-ps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // OnePlus 6 layout: bq27411-0 (Battery) + pmi8998-charger (USB), no /battery dir
+        let bq = mk_ps(
+            &root,
+            "bq27411-0",
+            &[
+                ("type", "Battery\n"),
+                ("present", "1\n"),
+                ("capacity", "89\n"),
+                ("status", "Charging\n"),
+            ],
+        );
+        mk_ps(
+            &root,
+            "pmi8998-charger",
+            &[
+                ("type", "USB\n"),
+                ("online", "1\n"),
+                ("status", "Charging\n"),
+            ],
+        );
+        // Peripheral Bluetooth device battery must be ignored in favor of main battery
+        mk_ps(
+            &root,
+            "aaa-bt-headset",
+            &[
+                ("type", "Battery\n"),
+                ("scope", "Device\n"),
+                ("capacity", "12\n"),
+                ("status", "Discharging\n"),
+            ],
+        );
+
+        // Positive 1: explicit device.toml [paths].power_supply works directly
+        assert_eq!(sample_battery_from(&root, Some(&bq)), (Some(89), true));
+
+        // Positive 2: stale/missing configured path falls back to auto-discovering bq27411-0
+        // and skips scope=Device peripheral batteries
+        let missing = root.join("battery");
+        assert_eq!(sample_battery_from(&root, Some(&missing)), (Some(89), true));
+
+        // Positive 3: 500mA USB load spike (gauge briefly Discharging while USB charger online+Charging)
+        // must stay charging=true (no UI flicker)
+        fs::write(bq.join("status"), "Discharging\n").unwrap();
+        assert_eq!(sample_battery_from(&root, Some(&bq)), (Some(89), true));
+
+        // Positive 4: truly unplugged (USB charger online=0, gauge Discharging) -> charging=false
+        fs::write(root.join("pmi8998-charger/online"), "0\n").unwrap();
+        assert_eq!(sample_battery_from(&root, Some(&bq)), (Some(89), false));
+
+        // Positive 5: charger plugged back in while gauge Unknown -> charging=true
+        fs::write(root.join("pmi8998-charger/online"), "1\n").unwrap();
+        fs::write(bq.join("status"), "Unknown\n").unwrap();
+        assert_eq!(sample_battery_from(&root, Some(&bq)), (Some(89), true));
+
+        // Negative: DC-only board with only USB/Mains supplies returns (None, false)
+        let dc_root = root.join("dc-only");
+        mk_ps(
+            &dc_root,
+            "pmi8998-charger",
+            &[("type", "USB\n"), ("online", "1\n"), ("status", "Charging\n")],
+        );
+        assert_eq!(sample_battery_from(&dc_root, None), (None, false));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

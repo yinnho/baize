@@ -2,8 +2,19 @@
 # aginx:summary=系统状态：日期时间、电池电量、wlan0 地址
 # aginx:group=sys
 date '+%Y-%m-%d %H:%M'
-if [ -r /sys/class/power_supply/battery/capacity ]; then
-  printf '电池 %s%%\n' "$(cat /sys/class/power_supply/battery/capacity)"
+BATT_PSY=$(sed -n 's/^[[:space:]]*power_supply[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/aginx/device.toml 2>/dev/null | head -n 1)
+if [ -z "$BATT_PSY" ] || [ ! -r "$BATT_PSY/capacity" ]; then
+  BATT_PSY=""
+  for _ps in /sys/class/power_supply/battery /sys/class/power_supply/*; do
+    [ -r "$_ps/capacity" ] || continue
+    [ "$(cat "$_ps/type" 2>/dev/null)" = "Battery" ] || [ "$_ps" = "/sys/class/power_supply/battery" ] || continue
+    [ "$(cat "$_ps/scope" 2>/dev/null)" = "Device" ] && continue
+    BATT_PSY="$_ps"
+    break
+  done
+fi
+if [ -n "$BATT_PSY" ] && [ -r "$BATT_PSY/capacity" ]; then
+  printf '电池 %s%%\n' "$(cat "$BATT_PSY/capacity")"
 else
   echo '电池：未知'
 fi

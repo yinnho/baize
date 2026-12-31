@@ -151,9 +151,24 @@ heal() {
 
 log() { echo "$(date +%m%d-%H:%M:%S) $*" >>"$LOG"; }
 
-# ---- 电量腿（2026-10-11）----
+# ---- 电量腿（2026-10-11；D14 支持 device.toml + 主线电量计自动发现）----
 HOST=$(hostname)
-BATT_PSY=/sys/class/power_supply/battery
+resolve_batt_psy() {
+  _cfg=$(sed -n 's/^[[:space:]]*power_supply[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/aginx/device.toml 2>/dev/null | head -n 1)
+  if [ -n "$_cfg" ] && [ -r "$_cfg/capacity" ]; then
+    printf '%s' "$_cfg"
+    return 0
+  fi
+  for _ps in /sys/class/power_supply/battery /sys/class/power_supply/*; do
+    [ -r "$_ps/capacity" ] || continue
+    [ "$(cat "$_ps/type" 2>/dev/null)" = "Battery" ] || [ "$_ps" = "/sys/class/power_supply/battery" ] || continue
+    [ "$(cat "$_ps/scope" 2>/dev/null)" = "Device" ] && continue
+    printf '%s' "$_ps"
+    return 0
+  done
+  printf '/sys/class/power_supply/battery'
+}
+BATT_PSY=$(resolve_batt_psy)
 BATT_WARN=${BATT_WARN:-20}
 BATT_CRIT=${BATT_CRIT:-10}
 BATT_CLEAR=${BATT_CLEAR:-30}
