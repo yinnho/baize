@@ -107,6 +107,10 @@ pub struct PromptParams {
     /// Optional explicit owner-confirmed card action receipt (ACP v1.1 §10.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cardAction: Option<CardActionReceipt>,
+    /// Optional non-reversible per-end-user hash sent by a Seed Operator (`directory_concierge`)
+    /// so merchant gateways can rate-limit individual abusive guests & deduplicate CPA without PII.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guestHash: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

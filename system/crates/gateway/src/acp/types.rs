@@ -95,6 +95,9 @@ pub struct PromptParams {
     /// ACP v1.1 机主确认卡片动作回执（由手机建木宿主在机主点击确认后附带）
     #[serde(default)]
     pub cardAction: Option<baize_acp::CardActionReceipt>,
+    /// 运营商/黄页代客点单时携带的匿名脱敏访客哈希（用于单客限流与独立新客 CPA 去重）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guestHash: Option<String>,
 }
 
 // ============================================================================

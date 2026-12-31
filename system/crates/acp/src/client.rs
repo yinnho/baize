@@ -302,6 +302,20 @@ pub async fn prompt_agent(
     card_action: Option<CardActionReceipt>,
     timeout: Duration,
 ) -> Result<AcpPromptOutput> {
+    prompt_agent_with_guest(url, token, message, conversation, card_action, None, timeout).await
+}
+
+/// Execute one streaming ACP `prompt` turn with optional anonymous `guestHash` (used by Seed Operators
+/// so merchants can apply per-guest rate limits & unique-customer CPA without exposing guest PII).
+pub async fn prompt_agent_with_guest(
+    url: &AgentUrl,
+    token: Option<&str>,
+    message: &str,
+    conversation: Option<&str>,
+    card_action: Option<CardActionReceipt>,
+    guest_hash: Option<&str>,
+    timeout: Duration,
+) -> Result<AcpPromptOutput> {
     let agent = url
         .agent
         .as_deref()
@@ -321,6 +335,9 @@ pub async fn prompt_agent(
     }
     if let Some(action) = card_action {
         params["cardAction"] = serde_json::to_value(action)?;
+    }
+    if let Some(gh) = guest_hash.map(str::trim).filter(|s| !s.is_empty()) {
+        params["guestHash"] = json!(gh);
     }
 
     conn.send_value(&json!({
@@ -417,6 +434,50 @@ pub async fn prompt_agent(
         session_id,
         stop_reason,
     })
+}
+
+/// P2P-first multi-endpoint dialer: orders endpoints (0-hop direct global IPv6 > direct domain >
+/// crowdsourced relay) and transparently falls back if direct IPv6/NAT is unreachable.
+/// Returns `(winning_canonical_uri, AcpPromptOutput)`.
+pub async fn prompt_agent_multi_endpoint(
+    raw_endpoints: &[String],
+    token: Option<&str>,
+    message: &str,
+    conversation: Option<&str>,
+    card_action: Option<CardActionReceipt>,
+    guest_hash: Option<&str>,
+    timeout: Duration,
+) -> Result<(String, AcpPromptOutput)> {
+    let ordered = crate::url::order_endpoints_p2p_first(raw_endpoints);
+    if ordered.is_empty() {
+        bail!("未提供任何合法的 agent:// 端点");
+    }
+    let mut last_err = anyhow!("all endpoints failed");
+    for (idx, ep) in ordered.iter().enumerate() {
+        // Use tighter per-attempt connect timeout for non-final direct candidates so fallback is snappy
+        let attempt_timeout = if idx + 1 < ordered.len() && ep.relay_target.is_none() {
+            timeout.min(Duration::from_secs(6))
+        } else {
+            timeout
+        };
+        match prompt_agent_with_guest(
+            ep,
+            token,
+            message,
+            conversation,
+            card_action.clone(),
+            guest_hash,
+            attempt_timeout,
+        )
+        .await
+        {
+            Ok(out) => return Ok((ep.canonical_base(), out)),
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// Outbound merchant proactive notification poll (`events/poll`, zero inbound ports).

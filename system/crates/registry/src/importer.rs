@@ -284,20 +284,111 @@ fn parse_json_catalog(raw: &str, platform: SourcePlatform) -> Result<(Option<Str
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let arr: Vec<Value> = if let Some(a) = v.as_array() {
-        a.clone()
+    let mut arr: Vec<Value> = Vec::new();
+    if let Some(a) = v.as_array() {
+        arr = a.clone();
+    } else if let Some(tags) = v.get("food_spu_tags").and_then(|x| x.as_array()) {
+        // Meituan Waimai merchant/H5 nested category structure: food_spu_tags[].spus[]
+        for tag in tags {
+            let cat = tag.get("name").and_then(|x| x.as_str()).unwrap_or("热销推荐");
+            if let Some(spus) = tag.get("spus").and_then(|x| x.as_array()) {
+                for spu in spus {
+                    let mut cloned = spu.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.entry("category").or_insert_with(|| json!(cat));
+                        let extracted = obj.get("skus").and_then(|x| x.as_array()).and_then(|skus| {
+                            if skus.is_empty() {
+                                return None;
+                            }
+                            let specs: Vec<String> = skus
+                                .iter()
+                                .filter_map(|s| s.get("spec").and_then(|x| x.as_str()).map(str::trim))
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect();
+                            let first_price = skus[0].get("price").cloned();
+                            Some((specs, first_price))
+                        });
+                        if let Some((specs, first_price)) = extracted {
+                            if !specs.is_empty() {
+                                obj.entry("specs").or_insert_with(|| json!(specs));
+                            }
+                            if obj.get("min_price").is_none()
+                                && obj.get("price").is_none()
+                                && let Some(p) = first_price
+                            {
+                                obj.insert("price".into(), p);
+                            }
+                        }
+                    }
+                    arr.push(cloned);
+                }
+            }
+        }
+    } else if let Some(menus) = v.get("menu").and_then(|x| x.as_array())
+        && menus.iter().any(|m| m.get("foods").and_then(|f| f.as_array()).is_some())
+    {
+        // Ele.me nested category structure: menu[].foods[].specfoods[]
+        for cat_obj in menus {
+            let cat = cat_obj.get("name").and_then(|x| x.as_str()).unwrap_or("热销推荐");
+            if let Some(foods) = cat_obj.get("foods").and_then(|x| x.as_array()) {
+                for food in foods {
+                    let mut cloned = food.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.entry("category").or_insert_with(|| json!(cat));
+                        let extracted = obj.get("specfoods").and_then(|x| x.as_array()).and_then(|sfs| {
+                            if sfs.is_empty() {
+                                return None;
+                            }
+                            let specs: Vec<String> = sfs
+                                .iter()
+                                .filter_map(|s| s.get("specs_name").or_else(|| s.get("name")).and_then(|x| x.as_str()))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect();
+                            let first_price = sfs[0].get("price").cloned();
+                            Some((specs, first_price))
+                        });
+                        if let Some((specs, first_price)) = extracted {
+                            if specs.len() >= 2 {
+                                obj.entry("specs").or_insert_with(|| json!(specs));
+                            }
+                            if obj.get("price").is_none()
+                                && let Some(p) = first_price
+                            {
+                                obj.insert("price".into(), p);
+                            }
+                        }
+                    }
+                    arr.push(cloned);
+                }
+            }
+        }
     } else {
-        let mut found = Vec::new();
-        for key in ["items", "menu", "products", "goods", "skus", "list", "data", "spus"] {
+        for key in [
+            "items",
+            "menu",
+            "products",
+            "product_list",
+            "groupon_list",
+            "goods",
+            "wareList",
+            "auctionList",
+            "itemList",
+            "skus",
+            "list",
+            "data",
+            "spus",
+        ] {
             if let Some(a) = v.get(key).and_then(|x| x.as_array()) {
-                found = a.clone();
+                arr = a.clone();
                 break;
             }
         }
-        found
-    };
+    }
     if arr.is_empty() {
-        bail!("JSON 中未找到商品数组（支持数组根或 items/menu/products/goods/skus 字段）");
+        bail!("JSON 中未找到商品数组（支持数组根、美团 food_spu_tags、饿了么 menu.foods、淘宝 auctionList、京东 wareList、抖音 product_list 等）");
     }
 
     let mut out = Vec::new();
@@ -352,6 +443,9 @@ fn value_to_menu_item(v: &Value, seq: usize, platform: SourcePlatform) -> Option
             "skuName",
             "goodsName",
             "itemName",
+            "wareName",
+            "auctionTitle",
+            "product_name",
             "商品名称",
             "菜品名称",
             "名称",
@@ -368,7 +462,9 @@ fn value_to_menu_item(v: &Value, seq: usize, platform: SourcePlatform) -> Option
             "price_yuan",
             "priceYuan",
             "price",
+            "min_price",
             "minPrice",
+            "jdPrice",
             "salePrice",
             "currentPrice",
             "售价",
@@ -376,7 +472,12 @@ fn value_to_menu_item(v: &Value, seq: usize, platform: SourcePlatform) -> Option
             "价格",
             "单价",
         ],
-    )?;
+    )
+    .or_else(|| {
+        // Douyin Laike / Taobao API integer cents (分 -> 元)
+        pick_price(v, &["sale_price_fen", "price_fen", "actual_amount_fen", "origin_price_fen"])
+            .map(|fen| (fen / 100.0 * 100.0).round() / 100.0)
+    })?;
 
     let original_price_yuan = pick_price(
         v,
@@ -869,12 +970,54 @@ pub async fn import_from_menu_photo(
     parse_json_catalog(stripped, SourcePlatform::Generic)
 }
 
+/// Incremental merge helper: updates existing SKUs by `(source_sku_id | name)` and appends new ones,
+/// avoiding duplicates when re-importing refreshed catalogs from merchant backends.
+pub fn merge_menu_items(existing: Vec<MenuItem>, incoming: Vec<MenuItem>) -> Vec<MenuItem> {
+    let mut out = existing;
+    for mut item in incoming {
+        let matched = out.iter_mut().find(|e| {
+            (!item.source_sku_id.is_empty() && e.source_sku_id == item.source_sku_id)
+                || e.name.eq_ignore_ascii_case(&item.name)
+        });
+        if let Some(ex) = matched {
+            ex.price_yuan = item.price_yuan;
+            if item.original_price_yuan.is_some() {
+                ex.original_price_yuan = item.original_price_yuan;
+            }
+            if !item.specs.is_empty() {
+                ex.specs = item.specs;
+            }
+            if !item.description.is_empty() {
+                ex.description = item.description;
+            }
+            if !item.image_url.is_empty() {
+                ex.image_url = item.image_url;
+            }
+            ex.stock = item.stock;
+        } else {
+            item.id = format!("sku_{:03}", out.len() + 1);
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// Write the complete ready-to-serve Baize merchant storefront bundle into `shop_dir`:
-/// `SHOP.md`, `menu.json`, `app/app.json`, `app/index.html`, `gateway-merchant.toml`, `poster.html`.
+/// `SHOP.md`, `menu.json`, `app/app.json`, `app/index.html`, `gateway-merchant.toml`, `manifest.json`, `poster.html`.
 pub fn write_shop_bundle(
     shop_dir: &Path,
     profile: &StoreProfile,
     items: &[MenuItem],
+) -> Result<ShopBundleReport> {
+    write_shop_bundle_with_options(shop_dir, profile, items, false, false)
+}
+
+pub fn write_shop_bundle_with_options(
+    shop_dir: &Path,
+    profile: &StoreProfile,
+    items: &[MenuItem],
+    merge_existing: bool,
+    auto_ipv6: bool,
 ) -> Result<ShopBundleReport> {
     if profile.title.trim().is_empty() {
         bail!("商号名称 title 不能为空");
@@ -884,6 +1027,17 @@ pub fn write_shop_bundle(
     }
     std::fs::create_dir_all(shop_dir.join("app"))?;
     let mut files_written = Vec::new();
+
+    let final_items: Vec<MenuItem> = if merge_existing {
+        let existing: Vec<MenuItem> = std::fs::read_to_string(shop_dir.join("menu.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        merge_menu_items(existing, items.to_vec())
+    } else {
+        items.to_vec()
+    };
+    let items = final_items.as_slice();
 
     // 1. menu.json (consumed directly by merchant_clerk shop_read_menu)
     let menu_path = shop_dir.join("menu.json");
@@ -1036,12 +1190,23 @@ pub fn write_shop_bundle(
         };
         if m_priv.len() == 64 {
             let now = chrono::Utc::now().timestamp();
+            let mut endpoints = Vec::new();
+            if auto_ipv6 {
+                let agent_seg = baize_acp::AgentUrl::parse(&profile.agent_uri)
+                    .ok()
+                    .and_then(|u| u.agent)
+                    .unwrap_or_else(|| "merchant_clerk".to_string());
+                for v6 in baize_acp::detect_local_global_ipv6_addrs() {
+                    endpoints.push(format!("agent://[{v6}]:8443/{agent_seg}"));
+                }
+            }
+            endpoints.push(profile.agent_uri.clone());
             let mut manifest = baize_acp::MerchantManifest {
                 version: 1,
                 merchant_id: String::new(),
                 merchant_pubkey: m_pub,
                 agent_uri: profile.agent_uri.clone(),
-                endpoints: vec![profile.agent_uri.clone()],
+                endpoints,
                 title: profile.title.clone(),
                 tagline: profile.tagline.clone(),
                 category: profile.category.clone(),
@@ -1459,5 +1624,36 @@ mod tests {
         std::fs::write(&empty, "").unwrap();
         assert!(import_from_file(&empty, None).is_err());
         assert!(write_shop_bundle(&shop_dir, &profile, &[]).is_err());
+
+        // 5. Top-5 Platform deep JSON extractors (Meituan food_spu_tags + Douyin sale_price_fen + incremental merge!)
+        let mt_json = tmp.path().join("meituan_backend.json");
+        std::fs::write(
+            &mt_json,
+            r#"{"shopName":"川渝老灶","food_spu_tags":[{"name":"招牌热菜","spus":[{"id":"spu1","name":"毛血旺","skus":[{"spec":"中份","price":48.0},{"spec":"大份","price":68.0}]}]}]}"#,
+        )
+        .unwrap();
+        let (mt_title, mt_plat, mt_items) = import_from_file(&mt_json, None).unwrap();
+        assert_eq!(mt_title.as_deref(), Some("川渝老灶"));
+        assert_eq!(mt_plat, SourcePlatform::Meituan);
+        assert_eq!(mt_items.len(), 1);
+        assert_eq!(mt_items[0].price_yuan, 48.0);
+        assert_eq!(mt_items[0].specs, vec!["中份", "大份"]);
+
+        let dy_json = tmp.path().join("douyin_laike.json");
+        std::fs::write(
+            &dy_json,
+            r#"{"product_list":[{"id":"dy_1","product_name":"双人烤鱼套餐","sale_price_fen":9990}]}"#,
+        )
+        .unwrap();
+        let (_, dy_plat, dy_items) = import_from_file(&dy_json, None).unwrap();
+        assert_eq!(dy_plat, SourcePlatform::Douyin);
+        assert_eq!(dy_items[0].price_yuan, 99.9);
+
+        // Incremental merge updates price without duplicating SKU
+        let mut updated = mt_items.clone();
+        updated[0].price_yuan = 52.0;
+        let merged = merge_menu_items(mt_items, updated);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].price_yuan, 52.0);
     }
 }

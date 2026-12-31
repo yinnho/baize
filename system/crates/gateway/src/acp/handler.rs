@@ -84,6 +84,10 @@ pub struct Handler {
     /// 商户侧拉黑的坏黄页 ID（带这些 referrerDirectory 的请求直接挡住并推荐同类优质黄页）
     blocked_directories: Vec<String>,
     recommended_directories: Vec<String>,
+    /// 单客匿名哈希滑动窗口限流：(principal, guest_hash) -> recent prompt unix timestamps（60s 内上限 15 次）
+    guest_hash_rate: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<i64>>>,
+    /// 首次拉新独立客去重集合：(referrer_directory, guest_hash) -> 永不重复计次 CPA
+    cpa_seen: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 /// Admin methods: Bound (owner device) only. Visitors holding Authorized
@@ -116,7 +120,79 @@ impl Handler {
             consumed_cards: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             blocked_directories: Vec::new(),
             recommended_directories: Vec::new(),
+            guest_hash_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cpa_seen: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// Per-guestHash rate limit (15 prompts / 60s): isolates one spammy WeChat guest without
+    /// ever impacting honest guests sharing the same Seed Operator principal (fixes P2-2!).
+    fn allow_guest_hash_prompt(&self, principal: &str, guest_hash: &str) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        let cutoff = now - 60;
+        let mut map = self.guest_hash_rate.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = map
+            .entry((principal.to_string(), guest_hash.to_string()))
+            .or_default();
+        bucket.retain(|&ts| ts >= cutoff);
+        if bucket.len() >= 15 {
+            return false;
+        }
+        bucket.push(now);
+        true
+    }
+
+    /// Record first-touch unique-customer CPA attribution `(referrer_directory, guest_hash)`
+    /// into `<AGINX_DATA_DIR>/cpa_ledger.jsonl` (strictly once per unique guest; zero repeat fee!).
+    fn record_unique_guest_cpa(
+        &self,
+        referrer_dir: &str,
+        client_id: &str,
+        guest_hash: &str,
+        agent: &str,
+    ) -> bool {
+        let key = (referrer_dir.to_string(), guest_hash.to_string());
+        let mut seen = self.cpa_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&key) {
+            return false;
+        }
+        let dir = crate::config::data_dir();
+        let ledger = dir.join("cpa_ledger.jsonl");
+        if seen.is_empty() {
+            if let Ok(raw) = std::fs::read_to_string(&ledger) {
+                for line in raw.lines() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        if let (Some(rd), Some(gh)) = (
+                            v.get("referrerDirectory").and_then(|x| x.as_str()),
+                            v.get("guestHash").and_then(|x| x.as_str()),
+                        ) {
+                            seen.insert((rd.to_string(), gh.to_string()));
+                        }
+                    }
+                }
+            }
+            if seen.contains(&key) {
+                return false;
+            }
+        }
+        seen.insert(key);
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ledger)
+        {
+            use std::io::Write;
+            let rec = serde_json::json!({
+                "ts": chrono::Utc::now().timestamp(),
+                "referrerDirectory": referrer_dir,
+                "clientId": client_id,
+                "guestHash": guest_hash,
+                "agent": agent,
+            });
+            let _ = writeln!(f, "{}", rec);
+        }
+        true
     }
 
     pub fn with_directory_gate(
@@ -1055,6 +1131,29 @@ impl Handler {
             );
         }
 
+        // Per-guestHash anti-abuse throttle & deduplicated unique-customer CPA ledger (P2-2):
+        // isolates individual abusive WeChat guests on a Seed Operator without hurting honest guests.
+        if let Some(gh) = params
+            .guestHash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+        {
+            if !self.allow_guest_hash_prompt(&principal, gh) {
+                tracing::warn!(principal = %principal, guest_hash = %gh, "per-guestHash rate limit hit");
+                return AcpResponse::error(
+                    request.id,
+                    -32600,
+                    "Guest rate limit exceeded (other users on this operator remain unaffected)",
+                );
+            }
+            if let Some(AuthLevel::Authorized(ref client)) = auth {
+                if let Some(ref rdir) = client.referrer_directory {
+                    let _ = self.record_unique_guest_cpa(rdir, &client.id, gh, &resolved_agent);
+                }
+            }
+        }
+
         // G6: 原生三代 `baize-uds` 后端直连 `/run/aginx-agent.sock`（零冷启动子进程 + 可选入站归档建木）
         if agent_info.agent_type == "baize-uds" || agent_info.uds_socket.is_some() {
             let sock = std::path::PathBuf::from(
@@ -1799,4 +1898,30 @@ fn read_agent_events(
         .map(|e| e.event_id.clone())
         .unwrap_or_else(|| cursor.to_string());
     (next_cursor, filtered)
+}
+
+#[cfg(test)]
+mod guest_hash_tests {
+    use super::*;
+    use crate::config::AccessMode;
+
+    #[test]
+    fn guest_hash_throttles_single_abusive_guest_without_affecting_other_guests_and_dedups_cpa() {
+        let h = Handler::with_access(
+            AccessMode::Private,
+            true,
+            AgentManager::from_config(&crate::config::Config::default()),
+        );
+        for _ in 0..15 {
+            assert!(h.allow_guest_hash_prompt("op-seed-1", "u_spam"));
+        }
+        assert!(!h.allow_guest_hash_prompt("op-seed-1", "u_spam"));
+        assert!(h.allow_guest_hash_prompt("op-seed-1", "u_honest"));
+
+        let tag_a = format!("u_cpa_a_{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        let tag_b = format!("u_cpa_b_{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        assert!(h.record_unique_guest_cpa("sz-food", "c1", &tag_a, "merchant_clerk"));
+        assert!(!h.record_unique_guest_cpa("sz-food", "c1", &tag_a, "merchant_clerk"));
+        assert!(h.record_unique_guest_cpa("sz-food", "c1", &tag_b, "merchant_clerk"));
+    }
 }

@@ -284,6 +284,100 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Returns true iff `addr` is a globally routable IPv6 unicast address (`2000::/3`,
+/// excluding loopback `::1`, link-local `fe80::/10`, and ULA `fc00::/7`).
+pub fn is_global_unicast_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+/// Detect local globally routable IPv6 addresses (zero external C deps, Linux `/proc/net/if_inet6`
+/// + cross-platform UDP route probe fallback) so 4G/5G phones and home broadband Baize boxes
+/// can advertise 0-hop direct IPv6 P2P endpoints ahead of crowdsourced relays!
+pub fn detect_local_global_ipv6_addrs() -> Vec<String> {
+    let mut out = Vec::new();
+    // 1. Linux `/proc/net/if_inet6` (instant, no network packets, ideal on Pixel 5 / ARM boxes)
+    if let Ok(raw) = std::fs::read_to_string("/proc/net/if_inet6") {
+        for line in raw.lines() {
+            let Some(hex_ip) = line.split_whitespace().next() else {
+                continue;
+            };
+            if hex_ip.len() != 32 {
+                continue;
+            }
+            let mut segs = [0u16; 8];
+            let mut ok = true;
+            for i in 0..8 {
+                if let Ok(v) = u16::from_str_radix(&hex_ip[i * 4..(i + 1) * 4], 16) {
+                    segs[i] = v;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let ip = std::net::Ipv6Addr::from(segs);
+                if is_global_unicast_ipv6(ip) {
+                    let s = ip.to_string();
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+    }
+    // 2. Cross-platform UDP route table lookup fallback (no packet leaves the host)
+    if out.is_empty()
+        && let Ok(sock) = std::net::UdpSocket::bind("[::]:0")
+        && sock.connect("[2001:4860:4860::8888]:80").is_ok()
+        && let Ok(std::net::SocketAddr::V6(v6)) = sock.local_addr()
+        && is_global_unicast_ipv6(*v6.ip())
+    {
+        out.push(v6.ip().to_string());
+    }
+    out
+}
+
+/// Order candidate `agent://` endpoints P2P-first:
+/// 0 = 0-hop direct global IPv6 P2P > 1 = direct domain/IPv4 TLS > 2 = crowdsourced relay fallback.
+pub fn order_endpoints_p2p_first(raw_endpoints: &[String]) -> Vec<AgentUrl> {
+    let mut parsed: Vec<AgentUrl> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in raw_endpoints {
+        if let Ok(u) = AgentUrl::parse(raw) {
+            let key = u.canonical_base();
+            if seen.insert(key) {
+                parsed.push(u);
+            }
+        }
+    }
+    parsed.sort_by_key(|u| u.endpoint_priority());
+    parsed
+}
+
+impl AgentUrl {
+    /// True iff this endpoint is a 0-hop direct globally routable IPv6 P2P target.
+    pub fn is_direct_global_ipv6(&self) -> bool {
+        if self.relay_target.is_some() {
+            return false;
+        }
+        let h = self.tls_domain.trim().trim_start_matches('[').trim_end_matches(']');
+        h.parse::<std::net::Ipv6Addr>()
+            .map(is_global_unicast_ipv6)
+            .unwrap_or(false)
+    }
+
+    /// Lower number = preferred P2P transport (0: direct global IPv6, 1: direct domain/IPv4, 2: relay).
+    pub fn endpoint_priority(&self) -> u8 {
+        if self.is_direct_global_ipv6() {
+            0
+        } else if self.relay_target.is_none() {
+            1
+        } else {
+            2
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +429,21 @@ mod tests {
         // Negative: deprecated `agents://` and non-agent schemes MUST be rejected
         assert!(AgentUrl::parse("agents://sam.example.com/shop").is_err());
         assert!(AgentUrl::parse("https://example.com/shop").is_err());
+
+        // P2P endpoint priority: 0-hop global IPv6 > direct domain > crowdsourced relay
+        let ordered = order_endpoints_p2p_first(&[
+            "agent://m1.relay.community.net/merchant_clerk".into(),
+            "agent://shop.example.com:8443/merchant_clerk".into(),
+            "agent://[240e:390:1234::88]:8443/merchant_clerk".into(),
+        ]);
+        assert_eq!(ordered.len(), 3);
+        assert!(ordered[0].is_direct_global_ipv6());
+        assert_eq!(ordered[0].endpoint_priority(), 0);
+        assert_eq!(ordered[1].endpoint_priority(), 1);
+        assert_eq!(ordered[2].endpoint_priority(), 2);
+        // Link-local fe80:: and ULA fd00:: are NOT global unicast
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fd00::1".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("2409:8a55::1".parse().unwrap()));
     }
 }

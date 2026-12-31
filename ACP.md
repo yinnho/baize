@@ -727,7 +727,10 @@ materials 体量超限统一报内层 -32002。台账 JSONL 只记
      - **多根联邦（`root_pubkeys` / `--federated-roots` / `--peer-roots`）**：彻底消除单一根注册局单点依赖，支持密钥平滑轮换与根间 Gossip；
      - **密码学作弊证据（`DirectoryFraudProof`）+ 鉴权写接口**：黄页订阅/友链强制校验 `X-Directory-Token` 或黄页私钥 `SignedDirectoryEndorsement`；禁止裸报 `untrusted`（防一发秒杀竞争对手），拉黑必须提交黄页私钥签名的 `POST /api/v1/root/directories/fraud-proof` 由各方 1ms 数学自验；
      - **P2P 签名友链漫游（`GET /api/v1/directory/peers`）**：即使全部根 DNS 离线，白泽仍可沿黄页签名友链自发现同类好榜；
-     - **众包中继 HTTP/HTTPS 反向隧道（`aginx-relay --http-port` + `operator --relay`）**：NAT 后无公网 IP 的白泽机零入站端口即可暴露 `/join` 与 `/shop/app/*`。
+     - **众包中继 HTTP/HTTPS 反向隧道（`aginx-relay --http-port` + `operator --relay`）**：NAT 后无公网 IP 的白泽机零入站端口即可暴露 `/join` 与 `/shop/app/*`；
+     - **0-hop IPv6 直连优先 + 多端点回落（`order_endpoints_p2p_first` / `--auto-ipv6`）**：自动探测本机公网 IPv6 置顶写入自证 `MerchantManifest`，直连不通时秒级自动回落众包中继；
+     - **单客匿名 `guestHash` 限流与去重 CPA 账本**：网关按单客哈希限流绝不连坐同运营商其他客人，并按 `(referrerDirectory, guestHash)` 去重记入 `cpa_ledger.jsonl`；
+     - **订单出餐实时回推微信 & 好友 P2P 互荐**：`merchant_clerk` 统一写入 `events/poll` 广播队列由 `aginx-channels` 实时推给微信客人（兼 24h iLink 临期提醒）；建木好友间可通过 `merchant_p2p_share` / `merchant_p2p_import` 零中心交换自证 `MerchantManifest` 与高口碑黄页。
 2. **商号机四通道一键搬店（`baize-registry import-shop`）**：
    - 面向美团、饿了么、淘宝/天猫（千牛）、京东（京麦）、抖音（来客/抖店）及纸质菜单提供四条无死角导入通道：① 商家自扫后台的本地 `diting` 会话（`--diting-session`，0 风控全量读取）；② 公开店铺链接抓取（`--from-diting`，遇登录墙/滑块如实报错引导，绝不绕过验证码）；③ 后台导出 CSV/TSV/JSON 通用表格导入（`--from-file`，中英列名自动映射）；④ 文本菜单或墙面价目表拍照结构化导入（`--from-text` / `--from-menu-photo`）。
    - 一键输出完整商号套件至 `/home/shop/`：`SHOP.md`、`menu.json`、自动生成的 **`baize.app.v1`** 视觉点单微应用（`app/{app.json,index.html}`）、强制 TLS 网关模板（`gateway-merchant.toml`）、打印级前台双码桌贴（`poster.html`：左码微信进黄页 `/join`、右码白泽手机扫 `agent://`），并支持 `--register-root` 一步注册至根注册局推入黄页。

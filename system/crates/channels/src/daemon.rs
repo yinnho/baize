@@ -331,6 +331,11 @@ async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig)
                 anyhow::bail!("weixin SessionWatcher failed to start: {e}");
             }
             _weixin_watcher = Some(watcher);
+            // Background concierge order-status poller (events/poll -> WeChat push) + iLink 24h expiry monitor
+            let mon_root = root.clone();
+            tokio::spawn(async move {
+                concierge_monitor_loop(mon_root).await;
+            });
         }
         "wecom" => {
             let w = crate::wecom::WecomSessionWatcher::new(root.clone());
@@ -1220,6 +1225,149 @@ fn consume_concierge_daily_quota(home: &Path, sender_id: &str, daily_limit: usiz
         let _ = std::fs::rename(&tmp, &qp);
     }
     true
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveOrderWatch {
+    agent_uri: String,
+    merchant_name: String,
+    token: String,
+    sender_id: String,
+    #[serde(default)]
+    bot_id: String,
+    #[serde(default)]
+    cursor: String,
+    expires_at: i64,
+}
+
+/// Background monitor for Seed Operator WeChat iLink nodes (zero inbound ports):
+/// 1) Polls `events/poll` on active merchant orders and pushes live status updates ("已出餐/骑手出发") to WeChat guests;
+/// 2) Detects concierge iLink sessions nearing 24h expiry (<2h) and records operator alerts + sends gentle re-scan notice.
+async fn concierge_monitor_loop(weixin_root: PathBuf) {
+    let mut warned_expiries: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(20));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        ticker.tick().await;
+        let cfg = ChannelConfig::load(&weixin_root);
+        if !cfg.policy.concierge_mode {
+            continue;
+        }
+        let home = home_dir();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        // 1. Outbound `events/poll` on active concierge orders -> push directly to WeChat guest
+        let watch_path = home.join("directory").join("active_order_watches.json");
+        if let Ok(raw) = std::fs::read_to_string(&watch_path)
+            && let Ok(mut watches) = serde_json::from_str::<Vec<ActiveOrderWatch>>(&raw)
+        {
+            let before = watches.len();
+            watches.retain(|w| w.expires_at > now);
+            let mut dirty = watches.len() != before;
+
+            for w in &mut watches {
+                let Ok(parsed) = baize_acp::AgentUrl::parse(&w.agent_uri) else {
+                    continue;
+                };
+                let cur = (!w.cursor.trim().is_empty()).then_some(w.cursor.as_str());
+                let tok = (!w.token.trim().is_empty()).then_some(w.token.as_str());
+                if let Ok(poll) = baize_acp::poll_events(
+                    &parsed,
+                    tok,
+                    cur,
+                    1,
+                    std::time::Duration::from_secs(6),
+                )
+                .await
+                {
+                    if poll.cursor != w.cursor && !poll.cursor.is_empty() {
+                        w.cursor = poll.cursor;
+                        dirty = true;
+                    }
+                    for ev in poll.events {
+                        let body = if !ev.text.trim().is_empty() {
+                            ev.text.clone()
+                        } else if let Some(ref c) = ev.card {
+                            format!("{}：{}", c.title, c.summary)
+                        } else {
+                            continue;
+                        };
+                        let push_txt = format!("【{} · 订单动态】{}", w.merchant_name, body);
+                        let watcher = crate::weixin::SessionWatcher::new();
+                        let _ = watcher.send(&w.bot_id, &w.sender_id, &push_txt);
+                    }
+                }
+            }
+            if dirty
+                && let Ok(s) = serde_json::to_string_pretty(&watches)
+            {
+                let tmp = watch_path.with_extension("json.tmp");
+                if std::fs::write(&tmp, s).is_ok() {
+                    let _ = std::fs::rename(&tmp, &watch_path);
+                }
+            }
+        }
+
+        // 2. iLink 24h expiry monitor for hosted concierge sessions (alerts operator + notifies guest once)
+        if let Ok(rd) = std::fs::read_dir(weixin_root.join("senders")) {
+            let alerts_path = home.join("operator").join("alerts.jsonl");
+            for entry in rd.flatten() {
+                let p = entry.path().join("session.json");
+                let Ok(raw) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                if v.get("bind_agent").and_then(|x| x.as_str())
+                    != Some(baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT)
+                {
+                    continue;
+                }
+                let exp = v.get("expires_at").and_then(|x| x.as_i64()).unwrap_or(0);
+                let uid = v.get("user_id").and_then(|x| x.as_str()).unwrap_or("");
+                let bid = v.get("bot_id").and_then(|x| x.as_str()).unwrap_or("");
+                if uid.is_empty() || exp <= 0 {
+                    continue;
+                }
+                let rem = exp - now;
+                let warn_key = format!("{uid}:{exp}");
+                if rem > 0 && rem < 7200 && warned_expiries.insert(warn_key) {
+                    if let Some(par) = alerts_path.parent() {
+                        let _ = std::fs::create_dir_all(par);
+                    }
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&alerts_path)
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(
+                            f,
+                            "{}",
+                            serde_json::json!({
+                                "ts": now,
+                                "kind": "ilink_expiring_soon",
+                                "userId": uid,
+                                "remainingSecs": rem,
+                            })
+                        );
+                    }
+                    let watcher = crate::weixin::SessionWatcher::new();
+                    let _ = watcher.send(
+                        bid,
+                        uid,
+                        "【温馨提示】当前微信连接即将在 2 小时内到期，如后续收不到回复，重新扫码本白泽站的 /join 入口即可秒续连（您的口味偏好会自动保留）。",
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

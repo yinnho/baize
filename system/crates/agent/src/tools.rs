@@ -146,7 +146,7 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
             ),
             fn_schema(
                 "shop_confirm_order",
-                "Finalize or cancel an existing order draft after receiving a gateway-verified card confirmation (`[VERIFIED_CARD_ACTION_JSON:...]`), writing status into /home/shop/orders.jsonl & events.jsonl and returning a status_notice receipt card.",
+                "Finalize or cancel an existing order draft after receiving a gateway-verified card confirmation (`[VERIFIED_CARD_ACTION_JSON:...]`), writing status into /home/shop/orders.jsonl & gateway events/poll outbox and returning a status_notice receipt card.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -155,6 +155,19 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
                         "note": { "type": "string", "description": "Estimated prep/delivery time or cancellation reason" }
                     },
                     "required": ["order_id", "action"]
+                }),
+            ),
+            fn_schema(
+                "shop_update_order_status",
+                "Publish a live order progress update (preparing / ready / delivering / completed / cancelled) to both /home/shop/events.jsonl and gateway `events/poll` outbox so customers on Baize phones and WeChat receive real-time push notifications.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "order_id": { "type": "string" },
+                        "status": { "type": "string", "enum": ["preparing", "ready", "delivering", "completed", "cancelled"] },
+                        "note": { "type": "string", "description": "Human-friendly update, e.g. '已出餐，骑手已取餐预计15分钟送达'" }
+                    },
+                    "required": ["order_id", "status"]
                 }),
             ),
         ];
@@ -363,6 +376,29 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
                     "agent_uri": { "type": "string", "description": "本商号 agent:// 地址（生成桌贴右码与根注册）" },
                     "register_root": { "type": "string", "description": "可选：一键注册根注册局 URL" }
                 }
+            }),
+        ));
+        defs.push(fn_schema(
+            "merchant_p2p_share",
+            "熟人白泽 P2P 互荐商号（零中心服务器）：导出主人常点/偏爱商号与高口碑黄页的脱敏推荐包（baize.p2p.recommend.v1，不含任何订单/地址/私人备注），并可选直接经 agent:// 发给指定建木好友的白泽。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "friend": { "type": "string", "description": "可选：建木好友名称或 ID，填写后直接经 agent:// P2P 推送推荐包" },
+                    "category": { "type": "string", "description": "可选：按关键词筛选推荐商号" }
+                }
+            }),
+        ));
+        defs.push(fn_schema(
+            "merchant_p2p_import",
+            "接收并校验好友白泽发来的 P2P 商号推荐包（baize.p2p.recommend.v1）：本机逐条验签自证 MerchantManifest 或根签名 RootAttestation（伪造条目一律丢弃），将有效黄页以熟人背书权重写入 /home/jianmu/directories.json，并可选把好店加入建木商号列表。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "bundle_json": { "type": "string", "description": "好友发来的 baize.p2p.recommend.v1 JSON 字符串" },
+                    "add_merchants_to_jianmu": { "type": "boolean", "description": "是否同时把验签通过的商号加入建木商号列表（默认 false，仅合入黄页与返回清单）" }
+                },
+                "required": ["bundle_json"]
             }),
         ));
     }
@@ -818,6 +854,18 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                 bail!("PermissionDenied: shop_import_catalog is restricted to owner system workspace");
             }
             execute_shop_import_catalog(ws, args).await
+        }
+        "merchant_p2p_share" => {
+            if ws.agent_id != "system" {
+                bail!("PermissionDenied: merchant_p2p_share is restricted to owner system workspace");
+            }
+            execute_merchant_p2p_share(ws, args).await
+        }
+        "merchant_p2p_import" => {
+            if ws.agent_id != "system" {
+                bail!("PermissionDenied: merchant_p2p_import is restricted to owner system workspace");
+            }
+            execute_merchant_p2p_import(ws, args)
         }
         other => {
             if let Some(content) = try_execute_mail_tool(ws, other, args).await? {
@@ -1357,7 +1405,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["shop_read_menu", "shop_create_order_draft", "shop_notify_owner", "shop_confirm_order"]
+            vec!["shop_read_menu", "shop_create_order_draft", "shop_notify_owner", "shop_confirm_order", "shop_update_order_status"]
         );
 
         // Negative: clerk MUST block owner tools and arbitrary filesystem access
@@ -1405,6 +1453,46 @@ mod tests {
         .err()
         .expect("personal friend must never match jianmu_merchant_call");
         assert!(err.to_string().contains("未在建木中找到商号"));
+
+        // Positive + Negative: P2P friend merchant sharing & self-certifying verification (zero central root!)
+        let (m_priv, m_pub) = baize_acp::generate_ed25519_keypair();
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut valid_m = baize_acp::MerchantManifest {
+            version: 1,
+            merchant_id: String::new(),
+            merchant_pubkey: m_pub,
+            agent_uri: "agent://friend-noodle.example.com:8443/merchant_clerk".into(),
+            endpoints: vec!["agent://[240e:390::1]:8443/merchant_clerk".into()],
+            title: "熟人推荐牛肉面".into(),
+            tagline: "汤头一绝".into(),
+            category: "food".into(),
+            city: "深圳".into(),
+            seq: 1,
+            issued_at: now_ts,
+            expires_at: now_ts + 86_400,
+            merchant_sig: String::new(),
+        };
+        baize_acp::sign_merchant_manifest(&m_priv, &mut valid_m).unwrap();
+        let mut bad_m = valid_m.clone();
+        bad_m.agent_uri = "agent://phishing.evil:8443/clerk".into();
+
+        let p2p_pkg = json!({
+            "spec": "baize.p2p.recommend.v1",
+            "manifests": [valid_m, bad_m],
+            "directories": [
+                {"id": "friend-food-dir", "name": "好友严选榜", "url": "https://dir.friend.ex", "weight": 1.2}
+            ]
+        });
+        let imp = execute_tool(
+            &sys_ws,
+            "merchant_p2p_import",
+            &json!({ "bundle_json": p2p_pkg.to_string(), "add_merchants_to_jianmu": true }),
+        )
+        .await
+        .unwrap();
+        assert!(imp.content.contains("熟人推荐牛肉面"));
+        assert!(imp.content.contains("\"rejectedInvalid\": 1"));
+        assert!(baize_common::jianmu::list_peers(home).iter().any(|p| p.kind == "merchant" && p.name == "熟人推荐牛肉面"));
     }
 
     #[tokio::test]
@@ -1702,22 +1790,6 @@ fn execute_merchant_clerk_tool(ws: &Workspace, name: &str, args: &Value) -> Resu
                     "note": note,
                 }))?
             )?;
-            let mut evf = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(shop_dir.join("events.jsonl"))?;
-            writeln!(
-                evf,
-                "{}",
-                serde_json::to_string(&json!({
-                    "id": format!("ev_{}_{}", now, baize_common::jianmu::new_msg_id()),
-                    "ts": now,
-                    "kind": "order_status",
-                    "orderId": order_id,
-                    "title": title,
-                    "summary": format!("订单 {order_id}：{note}"),
-                }))?
-            )?;
             let card = baize_acp::BaizeCard {
                 card_id: format!("rcpt_{order_id}"),
                 card_type: "status_notice".into(),
@@ -1733,16 +1805,95 @@ fn execute_merchant_clerk_tool(ws: &Workspace, name: &str, args: &Value) -> Resu
                 actions: Vec::new(),
                 app_deep_link: None,
             };
+            let ev = baize_acp::MerchantEvent {
+                event_id: format!("ev_{}_{}", now, baize_common::jianmu::new_msg_id()),
+                ts: now as u64,
+                text: format!("订单 {order_id} {title}：{note}"),
+                card: Some(card.clone()),
+            };
+            publish_merchant_event(&shop_dir, "merchant_clerk", &ev);
             let card_json = serde_json::to_string(&card)?;
             Ok(ToolOutput {
                 content: format!(
-                    "已更新订单 {order_id} 为 {new_status}，请将以下回执卡原样返回顾客：\n<baize_card>{card_json}</baize_card>"
+                    "已更新订单 {order_id} 为 {new_status} 并写入 events/poll 广播队列，请将以下回执卡原样返回顾客：\n<baize_card>{card_json}</baize_card>"
                 ),
                 ui_reload: false,
             })
         }
+        "shop_update_order_status" => {
+            if std::env::var("BAIZE_PROBE").as_deref() == Ok("1") {
+                return Ok(ToolOutput {
+                    content: "探店只读模式：禁止推送订单状态。".into(),
+                    ui_reload: false,
+                });
+            }
+            let order_id = args
+                .get("order_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("missing order_id"))?;
+            let status = args
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("preparing");
+            let label = match status {
+                "preparing" => "后厨制作中",
+                "ready" => "已出餐待取",
+                "delivering" => "骑手配送中",
+                "completed" => "订单已完成",
+                "cancelled" => "订单已取消",
+                other => bail!("invalid order status: {other}"),
+            };
+            let note = args
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or(label)
+                .trim();
+            let now = chrono::Utc::now().timestamp();
+            std::fs::create_dir_all(&shop_dir)?;
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(shop_dir.join("orders.jsonl"))?;
+            writeln!(
+                f,
+                "{}",
+                serde_json::to_string(&json!({
+                    "orderId": order_id,
+                    "ts": now,
+                    "status": status,
+                    "note": note,
+                }))?
+            )?;
+            let ev = baize_acp::MerchantEvent {
+                event_id: format!("ev_{}_{}", now, baize_common::jianmu::new_msg_id()),
+                ts: now as u64,
+                text: format!("订单 {order_id} {label}：{note}"),
+                card: Some(baize_acp::BaizeCard {
+                    card_id: format!("st_{order_id}_{now}"),
+                    card_type: "status_notice".into(),
+                    title: label.into(),
+                    summary: format!("订单 {order_id}：{note}"),
+                    requires_owner_confirm: false,
+                    expires_at: None,
+                    fields: vec![
+                        baize_acp::CardField { label: "订单号".into(), value: order_id.into() },
+                        baize_acp::CardField { label: "进度".into(), value: label.into() },
+                    ],
+                    actions: Vec::new(),
+                    app_deep_link: None,
+                }),
+            };
+            publish_merchant_event(&shop_dir, "merchant_clerk", &ev);
+            Ok(ToolOutput {
+                content: format!("已发布订单 {order_id} 状态更新（{label}）至 events/poll，顾客白泽与微信将自动收到通知。"),
+                ui_reload: false,
+            })
+        }
         other => bail!(
-            "PermissionDenied: merchant_clerk sandbox forbids tool '{other}' (only shop_read_menu, shop_create_order_draft, shop_notify_owner, shop_confirm_order allowed)"
+            "PermissionDenied: merchant_clerk sandbox forbids tool '{other}' (only shop_read_menu, shop_create_order_draft, shop_notify_owner, shop_confirm_order, shop_update_order_status allowed)"
         ),
     }
 }
@@ -2534,15 +2685,28 @@ async fn execute_concierge_merchant_call(ws: &Workspace, args: &Value) -> Result
                 .to_string(),
             nonce: Some(format!("c_{}_{}", chrono::Utc::now().timestamp_millis(), user_slug)),
         });
-    let out = baize_acp::prompt_agent(
+    let out = baize_acp::prompt_agent_with_guest(
         &parsed,
         Some(&token),
         message,
         Some(&merchant_conv),
-        card_action,
+        card_action.clone(),
+        Some(&user_slug),
         Duration::from_secs(45),
     )
     .await?;
+
+    // Register active order watch so `aginx-channels` background poller pushes merchant `events/poll`
+    // progress updates ("已出餐 / 骑手配送中") directly back to this WeChat guest!
+    if (!out.cards.is_empty() || card_action.is_some())
+        && let Some(sender_id) = ws
+            .conversation_id
+            .as_deref()
+            .and_then(|c| c.strip_prefix("concierge:"))
+            .filter(|s| !s.is_empty())
+    {
+        record_concierge_order_watch(&ws.home_dir, &canonical, merchant_name, &token, sender_id);
+    }
 
     let cards_block = if out.cards.is_empty() {
         String::new()
@@ -2573,6 +2737,293 @@ fn registry_bin_path() -> PathBuf {
         }
     }
     PathBuf::from("baize-registry")
+}
+
+/// Write a structured `MerchantEvent` to BOTH `<shop_dir>/events.jsonl` AND `aginx-gateway`'s
+/// `<AGINX_DATA_DIR>/events/<agent_id>/broadcast.jsonl` so `events/poll` serves live order updates!
+fn publish_merchant_event(shop_dir: &Path, agent_id: &str, ev: &baize_acp::MerchantEvent) {
+    let Ok(line) = serde_json::to_string(ev) else {
+        return;
+    };
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(shop_dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(shop_dir.join("events.jsonl"))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+    let gw_data = std::env::var("AGINX_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/aginx"));
+    let ev_dir = gw_data.join("events").join(agent_id);
+    if std::fs::create_dir_all(&ev_dir).is_ok()
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(ev_dir.join("broadcast.jsonl"))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Record a 3-hour active order watch for `aginx-channels` background `events/poll` -> WeChat push.
+fn record_concierge_order_watch(
+    home: &Path,
+    agent_uri: &str,
+    merchant_name: &str,
+    token: &str,
+    sender_id: &str,
+) {
+    let p = home.join("directory").join("active_order_watches.json");
+    if let Some(par) = p.parent() {
+        let _ = std::fs::create_dir_all(par);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut watches: Vec<Value> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    watches.retain(|w| w.get("expiresAt").and_then(|x| x.as_i64()).unwrap_or(0) > now);
+    let exp = now + 3 * 3600;
+    if let Some(existing) = watches.iter_mut().find(|w| {
+        w.get("agentUri").and_then(|x| x.as_str()) == Some(agent_uri)
+            && w.get("senderId").and_then(|x| x.as_str()) == Some(sender_id)
+    }) {
+        existing["expiresAt"] = json!(exp);
+        existing["token"] = json!(token);
+    } else {
+        watches.push(json!({
+            "agentUri": agent_uri,
+            "merchantName": merchant_name,
+            "token": token,
+            "senderId": sender_id,
+            "botId": "",
+            "cursor": "",
+            "expiresAt": exp,
+        }));
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(&watches) {
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, raw).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+/// P2P friend-to-friend merchant & directory recommendation export (`baize.p2p.recommend.v1`).
+async fn execute_merchant_p2p_share(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
+    let prefs = load_local_merchant_prefs_for(ws);
+    let peers = baize_common::jianmu::list_peers(&ws.home_dir);
+    let cat_filter = args
+        .get("category")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut merchants: Vec<Value> = Vec::new();
+    for p in peers.iter().filter(|p| p.kind == "merchant") {
+        let muted = prefs.get(&p.id).map(|x| x.muted).unwrap_or(false);
+        if muted {
+            continue;
+        }
+        if let Some(ref cf) = cat_filter
+            && !p.name.to_ascii_lowercase().contains(cf)
+            && !p.note.to_ascii_lowercase().contains(cf)
+            && !p.category.to_ascii_lowercase().contains(cf)
+        {
+            continue;
+        }
+        let repeat_cnt = prefs.get(&p.id).map(|x| x.repeat_count).unwrap_or(0);
+        merchants.push(json!({
+            "id": p.id,
+            "name": p.name,
+            "agentUri": p.uri,
+            "repeatOrders": repeat_cnt,
+        }));
+    }
+
+    let dirs_path = ws.home_dir.join("jianmu").join("directories.json");
+    let dirs: Vec<Value> = std::fs::read_to_string(&dirs_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DirectoriesConfigFile>(&s).ok())
+        .map(|c| {
+            c.directories
+                .into_iter()
+                .filter(|d| d.enabled && d.weight >= 0.8)
+                .take(5)
+                .map(|d| json!({ "id": d.id, "name": d.name, "url": d.url, "weight": d.weight }))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let bundle = json!({
+        "spec": "baize.p2p.recommend.v1",
+        "sharedAt": chrono::Utc::now().timestamp(),
+        "merchants": merchants,
+        "directories": dirs,
+    });
+    let bundle_str = serde_json::to_string_pretty(&bundle)?;
+
+    // Optional direct P2P push to a Jianmu friend's agent://
+    if let Some(fq) = args
+        .get("friend")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let q_low = fq.to_ascii_lowercase();
+        let friend = peers
+            .iter()
+            .filter(|p| p.kind != "merchant")
+            .find(|p| p.id.eq_ignore_ascii_case(fq) || p.name == fq || p.name.to_ascii_lowercase().contains(&q_low))
+            .ok_or_else(|| anyhow!("未在建木好友中找到「{fq}」"))?;
+        let parsed = baize_acp::AgentUrl::parse(&friend.uri)?;
+        let tok = (!friend.token.trim().is_empty()).then_some(friend.token.as_str());
+        let msg = format!("【白泽好友 P2P 推荐商号包】\n{bundle_str}");
+        let _ = baize_acp::prompt_agent(&parsed, tok, &msg, Some("p2p-recommend"), None, Duration::from_secs(20)).await?;
+        return Ok(ToolOutput {
+            content: format!("已通过 agent:// 直接 P2P 推送脱敏推荐包给好友「{}」：\n{bundle_str}", friend.name),
+            ui_reload: false,
+        });
+    }
+
+    Ok(ToolOutput {
+        content: format!("已生成脱敏 P2P 好友推荐包（baize.p2p.recommend.v1，不含订单与隐私）：\n{bundle_str}"),
+        ui_reload: false,
+    })
+}
+
+/// Cryptographically verify & import a friend's P2P `baize.p2p.recommend.v1` bundle.
+fn execute_merchant_p2p_import(ws: &Workspace, args: &Value) -> Result<ToolOutput> {
+    let raw = args
+        .get("bundle_json")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing bundle_json"))?;
+    let add_to_jm = args
+        .get("add_merchants_to_jianmu")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let v: Value = serde_json::from_str(raw).map_err(|e| anyhow!("推荐包 JSON 解析失败: {e}"))?;
+    if v.get("spec").and_then(|x| x.as_str()) != Some("baize.p2p.recommend.v1") {
+        bail!("不支持的推荐包格式（需要 spec = \"baize.p2p.recommend.v1\"）");
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let dirs_path = ws.home_dir.join("jianmu").join("directories.json");
+    let mut cfg: DirectoriesConfigFile = std::fs::read_to_string(&dirs_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(DirectoriesConfigFile {
+            root_url: None,
+            root_pubkey: String::new(),
+            root_pubkeys: Vec::new(),
+            directories: Vec::new(),
+            last_dns_refresh: 0,
+        });
+    let trusted_roots = cfg.all_trusted_roots();
+
+    let mut verified_merchants: Vec<Value> = Vec::new();
+    let mut rejected_invalid = 0usize;
+
+    // 1. Verify self-certifying P2P MerchantManifests (zero central root needed!)
+    if let Some(arr) = v.get("manifests").and_then(|x| x.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<baize_acp::MerchantManifest>(item.clone()) {
+                Ok(m) if baize_acp::verify_merchant_manifest(&m, now).is_ok() => {
+                    if add_to_jm {
+                        let peer = baize_common::jianmu::PeerEntry {
+                            id: m.merchant_id.clone(),
+                            name: m.title.clone(),
+                            uri: m.agent_uri.clone(),
+                            mode: "direct".into(),
+                            note: format!("好友P2P自证推荐 · {}", m.tagline),
+                            added_ts: now as u64,
+                            token: String::new(),
+                            kind: "merchant".into(),
+                            app_id: String::new(),
+                            app_manifest_url: String::new(),
+                            tagline: m.tagline.clone(),
+                            category: m.category.clone(),
+                            events_cursor: String::new(),
+                        };
+                        let _ = baize_common::jianmu::save_peer_entry(&ws.home_dir, peer);
+                    }
+                    verified_merchants.push(json!({
+                        "merchantId": m.merchant_id,
+                        "title": m.title,
+                        "agentUri": m.agent_uri,
+                        "endpoints": m.endpoints,
+                        "verifiedBy": "self_certifying_manifest",
+                    }));
+                }
+                _ => rejected_invalid += 1,
+            }
+        }
+    }
+
+    // 2. Verify embedded RootAttestations against local federated roots (if present)
+    if let Some(arr) = v.get("attestations").and_then(|x| x.as_array()) {
+        for item in arr {
+            match serde_json::from_value::<baize_acp::RootAttestation>(item.clone()) {
+                Ok(att)
+                    if !trusted_roots.is_empty()
+                        && baize_acp::verify_attestation_any_root(&trusted_roots, &att, now).is_ok() =>
+                {
+                    verified_merchants.push(json!({
+                        "merchantId": att.merchant_id,
+                        "title": att.title,
+                        "agentUri": att.agent_uri,
+                        "verifiedBy": "federated_root_attestation",
+                    }));
+                }
+                _ => rejected_invalid += 1,
+            }
+        }
+    }
+
+    // 3. Merge friend-vouched directories into local directories.json with friend bonus weight (1.3)
+    let mut dirs_added = 0usize;
+    if let Some(arr) = v.get("directories").and_then(|x| x.as_array()) {
+        for d in arr {
+            let id = d.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let url = d.get("url").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let name = d.get("name").and_then(|x| x.as_str()).unwrap_or(id).trim();
+            if id.is_empty() || url.is_empty() {
+                continue;
+            }
+            if !cfg.directories.iter().any(|x| x.id == id) {
+                cfg.directories.push(CachedDirectoryEntry {
+                    id: id.into(),
+                    name: name.into(),
+                    url: url.into(),
+                    weight: 1.3,
+                    enabled: true,
+                    consecutive_failures: 0,
+                    recommended_quota: Some(50),
+                });
+                dirs_added += 1;
+            }
+        }
+        if dirs_added > 0 {
+            save_directories_config(&dirs_path, &cfg);
+        }
+    }
+
+    Ok(ToolOutput {
+        content: serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "verifiedMerchants": verified_merchants,
+            "rejectedInvalid": rejected_invalid,
+            "directoriesAdded": dirs_added,
+        }))?,
+        ui_reload: false,
+    })
 }
 
 /// P2P directory peer-hopping: fetch cryptographically signed `/api/v1/directory/peers`

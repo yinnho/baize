@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+baize-acp = { path = "../acp" }
 baize-common = { path = "../common" }
 qrcodegen = "1"
 thiserror = { workspace = true }

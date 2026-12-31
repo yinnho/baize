@@ -14,7 +14,7 @@ use baize_registry::directory::{CurateRequest, DirectorySearchParams, DirectoryS
 use baize_registry::http::{self, HttpRequest, HttpResponse};
 use baize_registry::importer::{
     import_from_diting, import_from_file, import_from_menu_photo, import_from_text,
-    register_shop_with_root, write_shop_bundle, SourcePlatform, StoreProfile,
+    register_shop_with_root, write_shop_bundle_with_options, SourcePlatform, StoreProfile,
 };
 use baize_registry::operator::{import_guest_seed_file, OperatorConfig, OperatorService};
 use baize_registry::root::{
@@ -161,6 +161,12 @@ enum Cmd {
         /// 可选：导入完成后一键向白泽根注册局注册并自动推送给优质黄页
         #[arg(long)]
         register_root: Option<String>,
+        /// 增量合并已有 menu.json（按商品 ID/名称更新价格库存，不重复建项）
+        #[arg(long)]
+        merge: bool,
+        /// 自动探测本机公网 IPv6 地址并置顶写入自证 MerchantManifest.endpoints（0-hop P2P 直连优先）
+        #[arg(long)]
+        auto_ipv6: bool,
     },
     /// 独立种子运营商模式：任何一台白泽机（无需自建黄页）一键开放微信 iLink `/join` 接客、私域管理与客人偏好「携号转网」导出
     Operator {
@@ -951,6 +957,8 @@ async fn main() -> anyhow::Result<()> {
             agent_uri,
             app_manifest_url,
             register_root,
+            merge,
+            auto_ipv6,
         } => {
             let (detected_title, detected_plat, items) = if let Some(ref fpath) = from_file {
                 import_from_file(fpath, platform.as_deref())?
@@ -1003,7 +1011,8 @@ async fn main() -> anyhow::Result<()> {
                 app_manifest_url,
             };
 
-            let mut report = write_shop_bundle(&shop_dir, &profile, &items)?;
+            let mut report =
+                write_shop_bundle_with_options(&shop_dir, &profile, &items, merge, auto_ipv6)?;
             if let Some(ref rurl) = register_root {
                 let mid = register_shop_with_root(rurl, &profile, &shop_dir).await?;
                 report.registered_merchant_id = Some(mid);
