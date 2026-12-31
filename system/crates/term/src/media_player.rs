@@ -3171,6 +3171,13 @@ fn run_v4l2_decode_loop(
                     if use_zc {
                         // Pace BEFORE handing DMA-BUF to DRM so frame lands within ±3ms of Audio Clock!
                         if displayed_since_seek > 0 {
+                            let mut last_clk = current_av_clock_ms(
+                                audio_clock,
+                                origin,
+                                wall_base_pts,
+                                paused_total,
+                            );
+                            let mut clk_stalled_since = Instant::now();
                             loop {
                                 if stop_flag.load(Ordering::Relaxed)
                                     || paused_flag.load(Ordering::Relaxed)
@@ -3184,8 +3191,15 @@ fn run_v4l2_decode_loop(
                                     wall_base_pts,
                                     paused_total,
                                 );
+                                if cur_clk != last_clk {
+                                    last_clk = cur_clk;
+                                    clk_stalled_since = Instant::now();
+                                }
                                 let ahead = pts_ms.saturating_sub(cur_clk);
-                                if ahead <= 3 || ahead > 2500 {
+                                if ahead <= 3
+                                    || (ahead > 15_000
+                                        && clk_stalled_since.elapsed() > Duration::from_secs(3))
+                                {
                                     break;
                                 }
                                 sleep_interruptible(
@@ -3248,6 +3262,13 @@ fn run_v4l2_decode_loop(
                         let _ = hw.recycle_frame(frame.buf_idx);
 
                         if displayed_since_seek > 0 {
+                            let mut last_clk = current_av_clock_ms(
+                                audio_clock,
+                                origin,
+                                wall_base_pts,
+                                paused_total,
+                            );
+                            let mut clk_stalled_since = Instant::now();
                             loop {
                                 if stop_flag.load(Ordering::Relaxed)
                                     || paused_flag.load(Ordering::Relaxed)
@@ -3261,8 +3282,15 @@ fn run_v4l2_decode_loop(
                                     wall_base_pts,
                                     paused_total,
                                 );
+                                if cur_clk != last_clk {
+                                    last_clk = cur_clk;
+                                    clk_stalled_since = Instant::now();
+                                }
                                 let ahead = pts_ms.saturating_sub(cur_clk);
-                                if ahead <= 3 || ahead > 2500 {
+                                if ahead <= 3
+                                    || (ahead > 15_000
+                                        && clk_stalled_since.elapsed() > Duration::from_secs(3))
+                                {
                                     break;
                                 }
                                 sleep_interruptible(
@@ -3446,6 +3474,9 @@ fn run_sw_h264_decode_loop(
             let yuv_elapsed_ns = t_yuv.elapsed().as_nanos() as u64;
 
             if displayed_since_seek > 0 {
+                let mut last_clk =
+                    current_av_clock_ms(audio_clock, origin, wall_base_pts, paused_total);
+                let mut clk_stalled_since = Instant::now();
                 loop {
                     if stop_flag.load(Ordering::Relaxed)
                         || paused_flag.load(Ordering::Relaxed)
@@ -3455,8 +3486,14 @@ fn run_sw_h264_decode_loop(
                     }
                     let cur_clk =
                         current_av_clock_ms(audio_clock, origin, wall_base_pts, paused_total);
+                    if cur_clk != last_clk {
+                        last_clk = cur_clk;
+                        clk_stalled_since = Instant::now();
+                    }
                     let ahead = pts_ms.saturating_sub(cur_clk);
-                    if ahead <= 3 || ahead > 2500 {
+                    if ahead <= 3
+                        || (ahead > 15_000 && clk_stalled_since.elapsed() > Duration::from_secs(3))
+                    {
                         break;
                     }
                     sleep_interruptible(
@@ -3510,16 +3547,22 @@ fn run_sw_h264_decode_loop(
             if pkt.is_empty() {
                 continue;
             }
-            pending_pts.push(sample_pts_ms);
             let t_dec = Instant::now();
             let decoded = dec.decode(&pkt);
             let dec_ns = t_dec.elapsed().as_nanos() as u64;
-            if let Ok(Some(yuv)) = decoded {
-                let disp_pts = pending_pts.pop_min().unwrap_or(sample_pts_ms);
-                if seek_ms > 0 && disp_pts.saturating_add(40) < seek_ms {
-                    continue;
+            match decoded {
+                Ok(Some(yuv)) => {
+                    pending_pts.push(sample_pts_ms);
+                    let disp_pts = pending_pts.pop_min().unwrap_or(sample_pts_ms);
+                    if seek_ms > 0 && disp_pts.saturating_add(40) < seek_ms {
+                        continue;
+                    }
+                    present_yuv(&yuv, disp_pts, dec_ns, paused_total);
                 }
-                present_yuv(&yuv, disp_pts, dec_ns, paused_total);
+                Ok(None) => {
+                    pending_pts.push(sample_pts_ms);
+                }
+                Err(_) => {}
             }
         }
         if !stop_flag.load(Ordering::Relaxed)

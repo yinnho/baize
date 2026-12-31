@@ -152,10 +152,10 @@ command -v adb      >/dev/null 2>&1 && echo "--- adb ---"      && adb devices -l
    ```sh
    mkdir -p /tmp/baize-dl && cd /tmp/baize-dl
    # 国内直连镜像（同 SHA-256）：
-   curl -fL -O https://duphub.com/releases/baize/v0.1.10/baize-platform-aarch64.tar.gz
-   curl -fL -O https://duphub.com/releases/baize/v0.1.10/baize-platform-aarch64.tar.gz.sha256
-   curl -fL -O https://duphub.com/releases/baize/v0.1.10/baize-hwcheck-aarch64
-   curl -fL -O https://duphub.com/releases/baize/v0.1.10/baize-hwcheck-aarch64.sha256
+   curl -fL -O https://duphub.com/releases/baize/v0.1.11/baize-platform-aarch64.tar.gz
+   curl -fL -O https://duphub.com/releases/baize/v0.1.11/baize-platform-aarch64.tar.gz.sha256
+   curl -fL -O https://duphub.com/releases/baize/v0.1.11/baize-hwcheck-aarch64
+   curl -fL -O https://duphub.com/releases/baize/v0.1.11/baize-hwcheck-aarch64.sha256
    # 海外 / GitHub 源：https://github.com/yinnho/baize/releases/latest/download/baize-platform-aarch64.tar.gz
    sha256sum -c baize-platform-aarch64.tar.gz.sha256 baize-hwcheck-aarch64.sha256
    chmod +x baize-hwcheck-aarch64

@@ -14,9 +14,11 @@
 
 ---
 
-## 🆕 `v0.1.10` 最新进展（建议已刷机用户直接热更新）
+## 🆕 `v0.1.11` 最新进展（建议已刷机用户直接热更新）
 
-> **已经刷好白泽的手机无需重刷**：打开桌面 **「设置 → 系统与 diting 更新」** 一键 2 秒热更新即可升至 [`v0.1.10`](https://github.com/yinnho/baize/releases/tag/v0.1.10)（`/home` 记忆、聊天、短信、相册与密钥配置原位不动）。
+> **已经刷好白泽的手机无需重刷**：打开桌面 **「设置 → 系统与 diting 更新」** 一键 2 秒热更新即可升至 [`v0.1.11`](https://github.com/yinnho/baize/releases/tag/v0.1.11)（`/home` 记忆、聊天、短信、相册与密钥配置原位不动）。
+
+- **在线视频嗅探直连优先 + 防失效代理卡死 + 音画防脱轨**（`v0.1.11` 紧急补丁）：媒体流探测与 Range/HLS 拉流全面改为 **直连优先 + 350ms TCP 探活可达代理兜底**（手机残留旧网段失效代理或开着海外代理时，国内影视 CDN 照样秒嗅探、满速直连）；补齐 `XMLHttpRequest` 嗅探与 HTTP 4xx/5xx 清晰报错；修复 High-Profile H.264 软解与 Seek 时视频超前丢锁快进问题（Pixel 5 实测《新聊斋》在线直链 `seek 5:00` 偏差 `av=-44ms`、`drop=0`）。
 
 - **全机型系统级电源管理（D14 零硬编码）**：新增「**设置 → 显示与电量**」页面，自动发现 `/sys/class/backlight/*` 支持 10%–100% 实时亮度调节与开机恢复；桌面/小程序/暂停视频默认 90 秒（可配 30 秒 / 90 秒 / 5 分钟 / 常亮）自动息屏并冻结后台网页 CSS 动画与高频率轮询（后台音乐照常播），播放视频/通话/相机/扫码/语音/录屏期间自动常亮；USB Type-C 双角色口自动优先 `sink` 防止反向给电脑供电；未充电 `≤10%` 低电提醒、连续 `≤3%` 优雅关机防过放。
 - **「视频」App 在线网页播剧 + 硬件音量键 + 手势调音量**：输入任意影视网页链接（基于本机 `diting` 通用解析+嗅探，零站点硬编码），自动抓取高清海报封面、多线路与全集列表并持久化断点续播历史；内置纯 Rust `HttpRangeReader` + HLS/AES-128/MPEG-TS 引擎；全机型自动发现物理音量键 + 全屏右半屏上下滑动无极调音量。
@@ -35,9 +37,9 @@
 
 | 识别到的设备 | AI 自动走的路线 | 预计耗时 |
 |---|---|---|
-| **Google Pixel 5 (`redfin`)** | 下载 [`redfin-v0.2.0`](https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0) 满配手机版（含驱动 + Turnip GPU + `diting`），刷完在手机「设置」一键热更至 `v0.1.10` | **3 分钟** |
-| **20+ 款主线旧手机**（一加 6/6T、小米 8、Pixel 3a、K20、POCO F1/X3、三星 S9 等） | 自动调 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 拉 Nura 开源主线驱动 + `v0.1.10` 平台包 + `diting`，离线注入 `/baize` 一步直刷 | **10 分钟** |
-| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.10`](https://github.com/yinnho/baize/releases/tag/v0.1.10) 通用平台包（国内直连 `duphub.com` / 海外 GitHub 同 SHA-256）免刷机部署至 `/baize` | **2 分钟** |
+| **Google Pixel 5 (`redfin`)** | 下载 [`redfin-v0.2.0`](https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0) 满配手机版（含驱动 + Turnip GPU + `diting`），刷完在手机「设置」一键热更至 `v0.1.11` | **3 分钟** |
+| **20+ 款主线旧手机**（一加 6/6T、小米 8、Pixel 3a、K20、POCO F1/X3、三星 S9 等） | 自动调 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 拉 Nura 开源主线驱动 + `v0.1.11` 平台包 + `diting`，离线注入 `/baize` 一步直刷 | **10 分钟** |
+| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.11`](https://github.com/yinnho/baize/releases/tag/v0.1.11) 通用平台包（国内直连 `duphub.com` / 海外 GitHub 同 SHA-256）免刷机部署至 `/baize` | **2 分钟** |
 
 > 完整安全门禁与步骤见 [**`INSTALL.md`**](INSTALL.md)，标准 Agent Skill 见 [**`skills/install-baize/SKILL.md`**](skills/install-baize/SKILL.md)。  
 > **说明**：iPhone（安全启动锁死且无开源基带/GPU 驱动）及无法解锁 Bootloader 的机型暂不支持，请选用可解 BL 锁的 64 位 ARM64 旧机。

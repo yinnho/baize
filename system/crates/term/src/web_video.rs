@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::media_http::{
-    apply_media_headers, build_media_http_client, fetch_url_bytes, parse_content_range_total,
-    resolve_relative_url, DEFAULT_MEDIA_UA,
+    apply_media_headers, fetch_url_bytes, media_client_candidates, parse_content_range_total,
+    remember_host_proxy_pref, resolve_relative_url, DEFAULT_MEDIA_UA,
 };
 
 const DITING_HTTP_BASE: &str = "http://127.0.0.1:8089";
@@ -595,11 +595,20 @@ pub fn parse_video_page_html(page_url: &str, html: &str) -> Result<WebVideoPage,
         }
     }
 
-    // Single-video play page fallback (page directly contains <video>, .m3u8/.mp4, or player <iframe>)
+    // Single-video play page fallback (page directly contains <video>, .m3u8/.mp4, player <iframe>, or JS player)
     if sources.is_empty() {
         let has_inline = !extract_inline_media_urls(html, page_url).is_empty();
         let has_iframe = !extract_player_iframes(html, page_url).is_empty();
-        if has_inline || has_iframe {
+        let lo = html.to_ascii_lowercase();
+        let has_js_player = lo.contains("<video")
+            || lo.contains("artplayer")
+            || lo.contains("dplayer")
+            || lo.contains("hls.min.js")
+            || lo.contains("hls.js")
+            || lo.contains("xgplayer")
+            || lo.contains("ckplayer")
+            || lo.contains("video.min.js");
+        if has_inline || has_iframe || has_js_player {
             sources.push(WebSource {
                 name: "默认线路".into(),
                 episodes: vec![WebEpisode {
@@ -730,6 +739,11 @@ pub fn resolve_web_page(home_dir: &Path, raw_url: &str) -> Result<WebVideoPage, 
         }),
         25,
     )?;
+    if let Some(st) = resp.get("status").and_then(|v| v.as_u64())
+        && st >= 400
+    {
+        return Err(format!("目标网页暂时不可用（HTTP {st}）"));
+    }
     let final_url = resp
         .get("url")
         .and_then(|v| v.as_str())
@@ -755,90 +769,122 @@ pub fn resolve_web_page(home_dir: &Path, raw_url: &str) -> Result<WebVideoPage, 
     Ok(upsert_web_history(home_dir, page))
 }
 
-/// Probe a candidate stream URL via 1 KiB `Range: bytes=0-1023` to verify reachability, determine
-/// exact stream type (`"hls"` vs `"http_range"`), content-type, total size, and whether `Referer`
-/// is required.
+/// Probe a candidate stream URL via direct-first HTTP (with reachable-proxy failover) to verify
+/// reachability, determine exact stream type (`"hls"` vs `"http_range"`), content-type, total
+/// size, and whether `Referer` is required.
 fn probe_candidate_stream(
     url: &str,
     referer: &str,
+    fallback_referer: &str,
 ) -> Result<ResolvedStream, String> {
-    let header_sets: Vec<Vec<(String, String)>> = if referer.is_empty() {
-        vec![vec![("User-Agent".into(), DEFAULT_MEDIA_UA.into())]]
-    } else {
-        // Try clean no-referer first (many CDNs enforce no-referrer), fallback to Referer if 403
-        vec![
-            vec![("User-Agent".into(), DEFAULT_MEDIA_UA.into())],
-            vec![
-                ("User-Agent".into(), DEFAULT_MEDIA_UA.into()),
-                ("Referer".into(), referer.to_string()),
-            ],
-        ]
-    };
+    let mut header_sets: Vec<Vec<(String, String)>> = vec![vec![(
+        "User-Agent".into(),
+        DEFAULT_MEDIA_UA.into(),
+    )]];
+    if !referer.is_empty() {
+        header_sets.push(vec![
+            ("User-Agent".into(), DEFAULT_MEDIA_UA.into()),
+            ("Referer".into(), referer.to_string()),
+        ]);
+    }
+    if !fallback_referer.is_empty() && fallback_referer != referer {
+        header_sets.push(vec![
+            ("User-Agent".into(), DEFAULT_MEDIA_UA.into()),
+            ("Referer".into(), fallback_referer.to_string()),
+        ]);
+    }
 
+    let is_likely_hls = classify_direct_media_ext(url) == Some("hls");
+    let clients = media_client_candidates(url, 12)?;
     let mut last_err = String::new();
-    for hdrs in header_sets {
-        let Ok(client) = build_media_http_client(url, 15) else {
-            continue;
-        };
-        let req = apply_media_headers(client.get(url).header("Range", "bytes=0-1023"), &hdrs);
-        match req.send() {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                if status != 200 && status != 206 {
-                    last_err = format!("HTTP {status}");
-                    continue;
+
+    for (via_proxy, client) in clients {
+        for hdrs in &header_sets {
+            let mut try_range = !is_likely_hls;
+            for _attempt in 0..2 {
+                let mut rb = client.get(url);
+                if try_range {
+                    rb = rb.header("Range", "bytes=0-1023");
                 }
-                let final_url = resp.url().to_string();
-                let ct = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let size_bytes = if status == 206 {
-                    resp.headers()
-                        .get(reqwest::header::CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_content_range_total)
-                        .or_else(|| resp.content_length())
-                        .unwrap_or(0)
-                } else {
-                    resp.content_length().unwrap_or(0)
-                };
-                let mut head = Vec::with_capacity(1024);
-                let _ = resp.take(1024).read_to_end(&mut head);
-                let ct_l = ct.to_ascii_lowercase();
-                let head_str = String::from_utf8_lossy(&head);
-                let is_m3u8 = head_str.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U")
-                    || ct_l.contains("mpegurl")
-                    || classify_direct_media_ext(&final_url) == Some("hls");
-                if is_m3u8 {
-                    return Ok(ResolvedStream {
-                        stream_url: final_url,
-                        stream_kind: "hls".into(),
-                        headers: hdrs,
-                        content_type: ct,
-                        size_bytes,
-                        probe_label: "HLS".into(),
-                    });
+                let req = apply_media_headers(rb, hdrs);
+                match req.send() {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        if status == 416 && try_range {
+                            try_range = false;
+                            continue;
+                        }
+                        if status != 200 && status != 206 {
+                            last_err = format!("HTTP {status}");
+                            break;
+                        }
+                        let final_url = resp.url().to_string();
+                        let ct = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let size_bytes = if status == 206 {
+                            resp.headers()
+                                .get(reqwest::header::CONTENT_RANGE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(parse_content_range_total)
+                                .or_else(|| resp.content_length())
+                                .unwrap_or(0)
+                        } else {
+                            resp.content_length().unwrap_or(0)
+                        };
+                        let read_cap = if is_likely_hls { 4096 } else { 1024 };
+                        let mut head = Vec::with_capacity(read_cap);
+                        let _ = resp.take(read_cap as u64).read_to_end(&mut head);
+                        let ct_l = ct.to_ascii_lowercase();
+                        let head_str = String::from_utf8_lossy(&head);
+                        let is_m3u8 = head_str
+                            .trim_start_matches('\u{feff}')
+                            .trim_start()
+                            .starts_with("#EXTM3U")
+                            || ct_l.contains("mpegurl")
+                            || classify_direct_media_ext(&final_url) == Some("hls");
+                        if is_m3u8 {
+                            if via_proxy {
+                                remember_host_proxy_pref(&final_url, true);
+                            }
+                            return Ok(ResolvedStream {
+                                stream_url: final_url,
+                                stream_kind: "hls".into(),
+                                headers: hdrs.clone(),
+                                content_type: ct,
+                                size_bytes,
+                                probe_label: "HLS".into(),
+                            });
+                        }
+                        let is_mp4_magic = head.len() >= 8 && &head[4..8] == b"ftyp";
+                        let is_mkv_magic = head.len() >= 4 && head[0..4] == [0x1A, 0x45, 0xDF, 0xA3];
+                        let is_video_ct = ct_l.starts_with("video/") || ct_l.contains("octet-stream");
+                        if is_mp4_magic || is_mkv_magic || (is_video_ct && size_bytes > 65536) {
+                            if via_proxy {
+                                remember_host_proxy_pref(&final_url, true);
+                            }
+                            let probe_label = if is_mkv_magic { "MKV" } else { "MP4" };
+                            return Ok(ResolvedStream {
+                                stream_url: final_url,
+                                stream_kind: "http_range".into(),
+                                headers: hdrs.clone(),
+                                content_type: ct,
+                                size_bytes,
+                                probe_label: probe_label.into(),
+                            });
+                        }
+                        last_err = format!("非视频内容（Content-Type: {ct}）");
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                        break;
+                    }
                 }
-                let is_mp4_magic = head.len() >= 8 && &head[4..8] == b"ftyp";
-                let is_mkv_magic = head.len() >= 4 && head[0..4] == [0x1A, 0x45, 0xDF, 0xA3];
-                let is_video_ct = ct_l.starts_with("video/") || ct_l.contains("octet-stream");
-                if is_mp4_magic || is_mkv_magic || (is_video_ct && size_bytes > 65536) {
-                    let probe_label = if is_mkv_magic { "MKV" } else { "MP4" };
-                    return Ok(ResolvedStream {
-                        stream_url: final_url,
-                        stream_kind: "http_range".into(),
-                        headers: hdrs,
-                        content_type: ct,
-                        size_bytes,
-                        probe_label: probe_label.into(),
-                    });
-                }
-                last_err = format!("非视频内容（Content-Type: {ct}）");
             }
-            Err(e) => last_err = e.to_string(),
         }
     }
     Err(format!("探测流媒体失败（{last_err}）"))
@@ -902,6 +948,37 @@ const PRELOAD_MEDIA_SNIFF_JS: &str = r#"(function(){
         });
       };
     }
+    if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function(method, u) {
+        try {
+          if (typeof u === 'string' && (u.indexOf('.m3u8') >= 0 || u.indexOf('.mp4') >= 0 || u.indexOf('.mkv') >= 0)) pushUrl(u);
+        } catch(_) {}
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function() {
+        try {
+          this.addEventListener('load', function() {
+            try {
+              var txt = this.responseText;
+              if (txt && txt.length < 32768) {
+                var m = txt.match(/https?:\/\/[^"'\s<>\\]+/g);
+                if (m) {
+                  for (var i = 0; i < m.length; i++) {
+                    var cand = m[i].replace(/\\u0026/g, '&');
+                    if (cand.indexOf('.m3u8') >= 0 || cand.indexOf('.mp4') >= 0 || cand.indexOf('sign') >= 0 || cand.indexOf('tos-') >= 0 || cand.indexOf('vkey=') >= 0 || cand.indexOf('video') >= 0) {
+                      pushUrl(cand);
+                    }
+                  }
+                }
+              }
+            } catch(_) {}
+          });
+        } catch(_) {}
+        return origSend.apply(this, arguments);
+      };
+    }
   } catch(_) {}
 })();"#;
 
@@ -912,7 +989,7 @@ pub fn resolve_episode_stream(play_url: &str, page_url: &str) -> Result<Resolved
 
     // 1. Direct media URL short-circuit
     if classify_direct_media_ext(&url).is_some() {
-        return probe_candidate_stream(&url, page_url);
+        return probe_candidate_stream(&url, page_url, "");
     }
 
     // 2. Walk up to 2 iframe hops via `diting /fetch` to reach the innermost player page
@@ -922,6 +999,7 @@ pub fn resolve_episode_stream(play_url: &str, page_url: &str) -> Result<Resolved
     } else {
         page_url.trim().to_string()
     };
+    let mut last_probe_err: Option<String> = None;
     for _hop in 0..2 {
         let resp = diting_post(
             "/fetch",
@@ -947,8 +1025,12 @@ pub fn resolve_episode_stream(play_url: &str, page_url: &str) -> Result<Resolved
 
         // Check if HTML directly exposes a playable `<video>` / `.m3u8` / `.mp4` URL
         for cand in extract_inline_media_urls(html, &final_u) {
-            if let Ok(stream) = probe_candidate_stream(&cand, &final_u) {
-                return Ok(stream);
+            match probe_candidate_stream(&cand, &final_u, &referer) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    eprintln!("aginx-term: web_video inline probe failed ({e}): {cand}");
+                    last_probe_err = Some(e);
+                }
             }
         }
         let iframes = extract_player_iframes(html, &final_u);
@@ -997,11 +1079,19 @@ pub fn resolve_episode_stream(play_url: &str, page_url: &str) -> Result<Resolved
                     continue;
                 }
                 let err = r.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                let ct = r
+                    .get("content_type")
+                    .or_else(|| r.get("mime_type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 let size = r.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                let is_oversize_stream = err.contains("exceeded maximum allowed size");
+                let is_oversize_stream =
+                    err.contains("exceeded maximum") || err.contains("too large");
                 let is_media_ext = classify_direct_media_ext(u).is_some();
+                let is_media_ct = ct.starts_with("video/") || ct.contains("mpegurl");
                 let is_large_fetch = size > 512 * 1024;
-                if is_oversize_stream || is_media_ext || is_large_fetch {
+                if is_oversize_stream || is_media_ext || is_media_ct || is_large_fetch {
                     candidates.push(u.to_string());
                 }
             }
@@ -1029,13 +1119,20 @@ pub fn resolve_episode_stream(play_url: &str, page_url: &str) -> Result<Resolved
             if !tried.insert(cand.clone()) {
                 continue;
             }
-            if let Ok(stream) = probe_candidate_stream(&cand, &cur_url) {
-                return Ok(stream);
+            match probe_candidate_stream(&cand, &cur_url, &referer) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    eprintln!("aginx-term: web_video sniff probe failed ({e}): {cand}");
+                    last_probe_err = Some(e);
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(350));
     }
 
+    if let Some(err) = last_probe_err {
+        return Err(format!("已嗅探到视频地址但拉流失败（{err}），请切换线路或检查网络"));
+    }
     Err("未能在播放页中嗅探到可用视频流（可能线路失效或需切换其它线路）".into())
 }
 

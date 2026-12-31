@@ -7,13 +7,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use symphonia::core::io::MediaSource;
 
-use crate::settings_host::{build_http_client_for, parse_env_file, ENV_FILE_PATH};
+use crate::settings_host::{build_http_client_for, env_pick, parse_env_file, ENV_FILE_PATH};
 
 pub const DEFAULT_MEDIA_UA: &str = "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36";
 
@@ -22,20 +23,180 @@ const MAX_CACHED_CHUNKS: usize = 20; // ~20 MiB bounded RAM cache
 const INITIAL_PROBE_LEN: usize = CHUNK_SIZE; // Pre-warm full chunk 0 on open (zero wasted fetch!)
 const PREFETCH_AHEAD: u64 = 3; // Prefetch next 3 MiB sequentially in background
 
-/// Build a blocking HTTP client respecting `/etc/aginx/env` proxy rules (with direct fallback
-/// when proxy is unset or unreachable for domestic CDNs).
-pub fn build_media_http_client(url: &str, timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
-    let env_map = parse_env_file(std::path::Path::new(ENV_FILE_PATH));
-    if let Ok(c) = build_http_client_for(&env_map, url, timeout_secs, false) {
-        return Ok(c);
+static PROXY_PROBE_CACHE: OnceLock<Mutex<Option<(String, bool, Instant)>>> = OnceLock::new();
+static HOST_PROXY_PREF: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+
+fn extract_host_lower(url: &str) -> String {
+    let s = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let authority = s.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.to_ascii_lowercase()
+}
+
+/// Extract `host:port` from a proxy URL (`socks5h://192.168.1.5:7891`, `http://user:pass@127.0.0.1:7890`, etc.).
+pub(crate) fn extract_proxy_host_port(proxy_url: &str) -> Option<(String, u16)> {
+    let raw = proxy_url.trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
+    if host_port.is_empty() {
+        return None;
     }
+    let default_port: u16 = match scheme.to_ascii_lowercase().as_str() {
+        "socks5" | "socks5h" | "socks4" | "socks4a" => 1080,
+        "https" => 443,
+        _ => 8080,
+    };
+    if let Some(after_l) = host_port.strip_prefix('[') {
+        let (h, after_r) = after_l.split_once(']')?;
+        if h.is_empty() {
+            return None;
+        }
+        let port = after_r
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return Some((h.to_string(), port));
+    }
+    if let Some((h, p_str)) = host_port.rsplit_once(':')
+        && !h.is_empty()
+        && let Ok(port) = p_str.parse::<u16>()
+    {
+        return Some((h.to_string(), port));
+    }
+    Some((host_port.to_string(), default_port))
+}
+
+/// Fast (<=350ms) TCP reachability probe for a configured proxy URL so stale/offline LAN proxies
+/// (e.g. `192.168.1.5:7891` when the phone is on `192.168.0.x` Wi-Fi) never stall media playback.
+pub(crate) fn probe_proxy_tcp_reachable(proxy_url: &str, timeout: Duration) -> bool {
+    let Some((host, port)) = extract_proxy_host_port(proxy_url) else {
+        return false;
+    };
+    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs.take(2) {
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn cached_proxy_reachable(proxy_url: &str) -> bool {
+    let cell = PROXY_PROBE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cell.lock()
+        && let Some((ref u, ok, at)) = *g
+        && u == proxy_url
+        && at.elapsed() < Duration::from_secs(20)
+    {
+        return ok;
+    }
+    let ok = probe_proxy_tcp_reachable(proxy_url, Duration::from_millis(350));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some((proxy_url.to_string(), ok, Instant::now()));
+    }
+    ok
+}
+
+pub fn remember_host_proxy_pref(url: &str, via_proxy: bool) {
+    let host = extract_host_lower(url);
+    if host.is_empty() {
+        return;
+    }
+    let cell = HOST_PROXY_PREF.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = cell.lock() {
+        if g.len() > 64 {
+            g.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
+        }
+        g.insert(host, (via_proxy, Instant::now()));
+    }
+}
+
+fn host_prefers_proxy(url: &str) -> bool {
+    let host = extract_host_lower(url);
+    if host.is_empty() {
+        return false;
+    }
+    let cell = HOST_PROXY_PREF.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cell.lock()
+        && let Some(&(pref, at)) = g.get(&host)
+        && at.elapsed() < Duration::from_secs(600)
+    {
+        return pref;
+    }
+    false
+}
+
+/// Build a direct (`no_proxy`) blocking HTTP client for high-bandwidth video/audio streaming.
+pub fn build_direct_media_http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(6))
         .redirect(reqwest::redirect::Policy::limited(8))
         .build()
-        .map_err(|e| format!("初始化媒体 HTTP 客户端失败：{e}"))
+        .map_err(|e| format!("初始化直连媒体 HTTP 客户端失败：{e}"))
+}
+
+fn build_reachable_proxy_media_client(
+    url: &str,
+    timeout_secs: u64,
+) -> Option<reqwest::blocking::Client> {
+    let env_map = parse_env_file(std::path::Path::new(ENV_FILE_PATH));
+    let proxy_url = env_pick(&env_map, &["BAIZE_PROXY_URL", "HTTPS_PROXY", "ALL_PROXY"]);
+    if proxy_url.is_empty() || baize_common::should_bypass_lan_proxy(&proxy_url) {
+        return None;
+    }
+    let no_proxy = {
+        let v = env_pick(&env_map, &["BAIZE_NO_PROXY", "NO_PROXY"]);
+        if v.is_empty() {
+            baize_common::DEFAULT_NO_PROXY.to_string()
+        } else {
+            v
+        }
+    };
+    if baize_common::host_matches_no_proxy(url, &no_proxy) {
+        return None;
+    }
+    if !cached_proxy_reachable(&proxy_url) {
+        return None;
+    }
+    build_http_client_for(&env_map, url, timeout_secs, false).ok()
+}
+
+/// Return ordered `(via_proxy, Client)` candidates for media streaming:
+/// always tries direct first (zero proxy bottleneck & immune to stale LAN proxies),
+/// falling back to a verified TCP-reachable configured proxy if direct fails.
+/// Once a host succeeds via proxy, subsequent chunks prefer the proxy immediately.
+pub fn media_client_candidates(
+    url: &str,
+    timeout_secs: u64,
+) -> Result<Vec<(bool, reqwest::blocking::Client)>, String> {
+    let direct = build_direct_media_http_client(timeout_secs)?;
+    let proxy = build_reachable_proxy_media_client(url, timeout_secs);
+    let mut out = Vec::with_capacity(2);
+    if host_prefers_proxy(url) {
+        if let Some(p) = proxy {
+            out.push((true, p));
+        }
+        out.push((false, direct));
+    } else {
+        out.push((false, direct));
+        if let Some(p) = proxy {
+            out.push((true, p));
+        }
+    }
+    Ok(out)
 }
 
 /// Apply standard browser-like media headers (`User-Agent`, optional `Referer` / `Origin`).
@@ -60,48 +221,56 @@ pub fn apply_media_headers(
     req
 }
 
-/// Fetch a complete small HTTP body (playlist `.m3u8`, `.ts` segment, key, etc.) with retries.
+/// Fetch a complete small HTTP body (playlist `.m3u8`, `.ts` segment, key, cover, etc.) with
+/// direct-first + reachable-proxy failover and retries.
 pub fn fetch_url_bytes(
     url: &str,
     headers: &[(String, String)],
     timeout_secs: u64,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, String, String), String> {
-    let client = build_media_http_client(url, timeout_secs)?;
+    let clients = media_client_candidates(url, timeout_secs)?;
     let mut last_err = String::new();
-    for attempt in 0..3 {
-        let req = apply_media_headers(client.get(url), headers);
-        match req.send() {
-            Ok(resp) => {
-                let status = resp.status();
-                let final_url = resp.url().to_string();
-                let ct = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                if !status.is_success() {
-                    last_err = format!("HTTP {}", status.as_u16());
-                    if status.as_u16() >= 500 || status.as_u16() == 429 {
-                        std::thread::sleep(Duration::from_millis(250 * (attempt + 1) as u64));
-                        continue;
+    for (via_proxy, client) in clients {
+        for attempt in 0..2 {
+            let req = apply_media_headers(client.get(url), headers);
+            match req.send() {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let final_url = resp.url().to_string();
+                    let ct = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if !status.is_success() {
+                        last_err = format!("HTTP {}", status.as_u16());
+                        if status.as_u16() >= 500 || status.as_u16() == 429 {
+                            std::thread::sleep(Duration::from_millis(200 * (attempt + 1) as u64));
+                            continue;
+                        }
+                        break;
                     }
-                    return Err(format!("请求失败（{last_err}）：{url}"));
+                    let mut out = Vec::new();
+                    let mut limited = resp.take((max_bytes as u64).saturating_add(1));
+                    limited
+                        .read_to_end(&mut out)
+                        .map_err(|e| format!("读取响应体失败：{e}"))?;
+                    if out.len() > max_bytes {
+                        return Err(format!("响应体超过上限（>{max_bytes} 字节）"));
+                    }
+                    if via_proxy {
+                        remember_host_proxy_pref(url, true);
+                    }
+                    return Ok((out, final_url, ct));
                 }
-                let mut out = Vec::new();
-                let mut limited = resp.take((max_bytes as u64).saturating_add(1));
-                limited
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("读取响应体失败：{e}"))?;
-                if out.len() > max_bytes {
-                    return Err(format!("响应体超过上限（>{max_bytes} 字节）"));
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(180));
+                    }
                 }
-                return Ok((out, final_url, ct));
-            }
-            Err(e) => {
-                last_err = e.to_string();
-                std::thread::sleep(Duration::from_millis(250 * (attempt + 1) as u64));
             }
         }
     }
@@ -303,16 +472,40 @@ pub struct HttpRangeReader {
 }
 
 impl HttpRangeReader {
-    /// Open an HTTP(S) media resource via a fast 64 KiB initial `Range: bytes=0-65535` probe.
-    /// Pre-warms the start of the stream (`ftyp` + `moov` for faststart MP4) in 1 RTT.
+    /// Open an HTTP(S) media resource via a fast initial `Range` probe (direct-first with
+    /// reachable-proxy failover). Pre-warms chunk 0 (`ftyp` + `moov`) in 1 RTT.
     pub fn open(url: &str, headers: &[(String, String)]) -> Result<Self, String> {
-        let client = build_media_http_client(url, 30)?;
+        let candidates = media_client_candidates(url, 30)?;
         let probe_range = format!("bytes=0-{}", INITIAL_PROBE_LEN - 1);
-        let req = apply_media_headers(
-            client.get(url).header("Range", &probe_range),
-            headers,
-        );
-        let resp = req.send().map_err(|e| format!("连接在线视频失败：{e}"))?;
+        let mut last_err = String::new();
+        let mut opened: Option<(reqwest::blocking::Client, reqwest::blocking::Response)> = None;
+        for (via_proxy, client) in candidates {
+            let req = apply_media_headers(
+                client.get(url).header("Range", &probe_range),
+                headers,
+            );
+            match req.send() {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    if st == 206 || st == 200 {
+                        if via_proxy {
+                            remember_host_proxy_pref(url, true);
+                        }
+                        opened = Some((client, resp));
+                        break;
+                    }
+                    last_err = format!("在线视频服务器返回 HTTP {st}");
+                }
+                Err(e) => last_err = format!("连接在线视频失败：{e}"),
+            }
+        }
+        let (client, resp) = opened.ok_or_else(|| {
+            if last_err.is_empty() {
+                "连接在线视频失败".into()
+            } else {
+                last_err
+            }
+        })?;
         let status = resp.status().as_u16();
         let final_url = resp.url().to_string();
         let content_type = resp
@@ -321,9 +514,6 @@ impl HttpRangeReader {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        if status != 206 && status != 200 {
-            return Err(format!("在线视频服务器返回 HTTP {status}"));
-        }
 
         let total_len = if status == 206 {
             resp.headers()
@@ -626,5 +816,37 @@ mod tests {
         r1.close_shared();
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn proxy_url_parsing_and_tcp_reachability_positive_and_negative() {
+        assert_eq!(
+            extract_proxy_host_port("socks5h://192.168.1.5:7891"),
+            Some(("192.168.1.5".into(), 7891))
+        );
+        assert_eq!(
+            extract_proxy_host_port("http://user:pass@127.0.0.1:7890/"),
+            Some(("127.0.0.1".into(), 7890))
+        );
+        assert_eq!(
+            extract_proxy_host_port("http://[::1]:8800"),
+            Some(("::1".into(), 8800))
+        );
+        assert_eq!(extract_proxy_host_port("not-a-proxy-url"), None);
+
+        // Positive: bound loopback TCP listener is detected reachable
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(probe_proxy_tcp_reachable(
+            &format!("socks5h://127.0.0.1:{port}"),
+            Duration::from_millis(250),
+        ));
+        drop(listener);
+
+        // Negative: closed/unbound loopback port is immediately detected unreachable
+        assert!(!probe_proxy_tcp_reachable(
+            &format!("socks5h://127.0.0.1:{port}"),
+            Duration::from_millis(250),
+        ));
     }
 }
