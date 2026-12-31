@@ -1398,10 +1398,16 @@ fn main() {
                     } else if let Some(t) = power_down.take()
                         && t.elapsed() < POWER_HOLD
                     {
-                        blanked = !blanked;
-                        d.dpms(!blanked);
-                        if !blanked {
+                        if !blanked && cellular_voice::is_ringing_in() {
+                            let _ = cellular_voice::phone_silence_ringtone("");
+                            diting.show_toast("来电已静音");
                             redraw = true;
+                        } else {
+                            blanked = !blanked;
+                            d.dpms(!blanked);
+                            if !blanked {
+                                redraw = true;
+                            }
                         }
                     }
                 }
@@ -1800,11 +1806,61 @@ fn main() {
                 blanked = false;
                 d.dpms(true);
             }
-            media_audio::bg_audio_set_volume(vol);
-            match &mut mode {
-                Mode::VideoPlayer(vid) => vid.set_volume(vol),
-                _ => diting.show_toast(format!("音量 {vol}%")),
+            if cellular_voice::is_ringing_in() {
+                let _ = cellular_voice::phone_silence_ringtone("");
+                diting.show_toast("来电已静音");
+            } else {
+                media_audio::bg_audio_set_volume(vol);
+                match &mut mode {
+                    Mode::VideoPlayer(vid) => vid.set_volume(vol),
+                    _ => diting.show_toast(format!("音量 {vol}%")),
+                }
             }
+            redraw = true;
+        }
+        // Keep OLED awake while ringing or in an active voice call, and pop up the Phone app
+        // automatically whenever a new incoming cellular call arrives (even from sleep/other apps).
+        if cellular_voice::is_call_in_progress() {
+            last_input = Instant::now();
+        }
+        if let Some(incoming) = cellular_voice::take_incoming_call_alert() {
+            last_input = Instant::now();
+            if blanked {
+                blanked = false;
+                d.dpms(true);
+            }
+            match mode {
+                Mode::Eye => {
+                    dismiss_eye_mode(
+                        &mut term_eye,
+                        &mut eye_for_app_install,
+                        &mut eye_scan_return,
+                        &mut mode_before_eye,
+                        &mut mode,
+                        &mut diting,
+                        &phone_shell,
+                        &mut canvas,
+                        pitch,
+                        w,
+                        h,
+                        &mut term,
+                        &mut kb_dirty,
+                        &mut redraw,
+                    );
+                    mode = Mode::Desktop;
+                }
+                Mode::VideoPlayer(_) | Mode::TuiApp(_) => {
+                    mode = Mode::Desktop;
+                }
+                Mode::Desktop => {}
+            }
+            let _ = diting.open_app("phone", "电话", &phone_shell.home_dir, w, h, &phone_shell.cfg);
+            let who = if incoming.number.trim().is_empty() {
+                "未知号码"
+            } else {
+                incoming.number.trim()
+            };
+            diting.show_toast(format!("来电：{who}"));
             redraw = true;
         }
         if matches!(mode, Mode::Desktop) {

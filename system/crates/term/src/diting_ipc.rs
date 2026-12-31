@@ -225,6 +225,7 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     phoneDial: function(number, aiMode){ return h.call("phone_dial", { number: String(number || ""), ai_mode: !!aiMode }); },
     phoneAnswer: function(callId){ return h.call("phone_answer", { call_id: String(callId || "") }); },
     phoneHangup: function(callId){ return h.call("phone_hangup", { call_id: String(callId || "") }); },
+    phoneSilence: function(callId){ return h.call("phone_silence", { call_id: String(callId || "") }); },
     phoneDtmf: function(callId, tone){ return h.call("phone_dtmf", { call_id: String(callId || ""), tone: String(tone || "") }); },
     phoneRecents: function(limit){ return h.call("phone_recents", { limit: Number(limit || 50) }); }
   };

@@ -2238,6 +2238,12 @@ impl DitingHost {
                     crate::cellular_voice::phone_hangup(&home, &cid)
                 });
             }
+            "phone_silence" => {
+                let cid = pstr("call_id");
+                self.spawn_async_reply(&call, move || {
+                    Ok(crate::cellular_voice::phone_silence_ringtone(&cid))
+                });
+            }
             "phone_dtmf" => {
                 let cid = pstr("call_id");
                 let tone = pstr("tone");

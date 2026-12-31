@@ -184,6 +184,15 @@
     background: rgba(52, 211, 153, 0.18); color: #6ee7b7;
     font-size: 26px; font-weight: 700;
   }
+  .co-tag.incoming {
+    background: rgba(22, 184, 62, 0.28); color: #86efac;
+    border: 1.5px solid rgba(134, 239, 172, 0.45);
+  }
+  @keyframes ringPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55), 0 14px 36px rgba(20, 184, 60, 0.45); }
+    50% { box-shadow: 0 0 0 26px rgba(34, 197, 94, 0), 0 14px 36px rgba(20, 184, 60, 0.45); }
+  }
+  .co-btn.answer.ringing { animation: ringPulse 1.5s infinite; }
   .co-num { font-size: 72px; font-weight: 700; letter-spacing: 2px; color: #ffffff; }
   .co-state { font-size: 34px; color: #cbd5e1; font-variant-numeric: tabular-nums; }
   .co-dtmf-grid {
@@ -322,6 +331,7 @@
     <div class="co-actions">
       <div class="co-tools">
         <div class="co-tool" id="btnToggleDtmf">拨号键盘</div>
+        <div class="co-tool" id="btnSilenceRing" style="display:none">静音铃声</div>
       </div>
       <div class="co-btns">
         <div class="co-btn answer" id="btnAnswer" style="display:none">接听</div>
@@ -466,30 +476,68 @@
 
     activeCall = st.active_call || null;
     var overlay = document.getElementById("callOverlay");
+    var coTag = document.getElementById("coTag");
+    var ansBtn = document.getElementById("btnAnswer");
+    var hangBtn = document.getElementById("btnHangup");
+    var dtmfBtn = document.getElementById("btnToggleDtmf");
+    var silBtn = document.getElementById("btnSilenceRing");
     if (activeCall) {
+      var isIncoming = (activeCall.state === "ringing-in" || activeCall.state === "waiting");
       overlay.className = "call-overlay show";
-      document.getElementById("coTag").textContent = activeCall.ai_mode ? "白泽 AI 实时通话" : (st.volte_ready ? "4G VoLTE 高清语音" : "移动语音通话");
-      document.getElementById("coNum").textContent = formatNum(activeCall.number || digits);
+      coTag.className = isIncoming ? "co-tag incoming" : "co-tag";
+      coTag.textContent = isIncoming
+        ? (st.volte_ready ? "4G VoLTE 来电" : "语音来电")
+        : (activeCall.ai_mode ? "白泽 AI 实时通话" : (st.volte_ready ? "4G VoLTE 高清语音" : "移动语音通话"));
+      document.getElementById("coNum").textContent = formatNum(activeCall.number || digits || "未知号码");
       var stateLine = activeCall.state_label || "连接中…";
       if (activeCall.state === "active") {
         stateLine = "通话中  " + formatDur(activeCall.duration_secs);
+      } else if (isIncoming) {
+        stateLine = activeCall.ringtone_silenced ? "来电响铃（已静音）" : "来电响铃中…";
       }
       document.getElementById("coState").textContent = stateLine;
-      var ansBtn = document.getElementById("btnAnswer");
-      ansBtn.style.display = (activeCall.state === "ringing-in" || activeCall.state === "waiting") ? "flex" : "none";
+      ansBtn.style.display = isIncoming ? "flex" : "none";
+      ansBtn.className = isIncoming ? "co-btn answer ringing" : "co-btn answer";
+      hangBtn.textContent = isIncoming ? "拒接" : "挂断";
+      dtmfBtn.style.display = isIncoming ? "none" : "inline-flex";
+      silBtn.style.display = isIncoming ? "inline-flex" : "none";
+      silBtn.textContent = activeCall.ringtone_silenced ? "已静音" : "静音铃声";
+      silBtn.className = activeCall.ringtone_silenced ? "co-tool on" : "co-tool";
+      if (isIncoming) {
+        dtmfOpen = false;
+        document.getElementById("coDtmfGrid").className = "co-dtmf-grid";
+      }
     } else {
       overlay.className = "call-overlay";
       dtmfOpen = false;
       document.getElementById("coDtmfGrid").className = "co-dtmf-grid";
-      document.getElementById("btnToggleDtmf").className = "co-tool";
+      dtmfBtn.className = "co-tool";
+      dtmfBtn.style.display = "inline-flex";
+      silBtn.style.display = "none";
+      hangBtn.textContent = "挂断";
+      ansBtn.className = "co-btn answer";
     }
 
     if (st.recents) renderRecents(st.recents);
   }
 
+  var pollTimer = null;
+  function schedulePoll() {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollStatus, activeCall ? 600 : 1500);
+  }
+
   function pollStatus() {
-    if (!window.baize || !window.baize.phoneStatus) return;
-    window.baize.phoneStatus().then(renderPhoneStatus).catch(function () {});
+    if (!window.baize || !window.baize.phoneStatus) {
+      schedulePoll();
+      return;
+    }
+    window.baize.phoneStatus().then(function (st) {
+      renderPhoneStatus(st);
+      schedulePoll();
+    }).catch(function () {
+      schedulePoll();
+    });
   }
 
   function doDial(num) {
@@ -571,6 +619,14 @@
       showToast("接听失败：" + (err && err.message ? err.message : String(err)));
     });
   });
+  document.getElementById("btnSilenceRing").addEventListener("click", function () {
+    if (!window.baize || !window.baize.phoneSilence) return;
+    var cid = activeCall ? activeCall.id : "";
+    window.baize.phoneSilence(cid).then(function () {
+      showToast("来电铃声已静音");
+      pollStatus();
+    }).catch(function () {});
+  });
   document.getElementById("btnToggleDtmf").addEventListener("click", function () {
     dtmfOpen = !dtmfOpen;
     document.getElementById("coDtmfGrid").className = dtmfOpen ? "co-dtmf-grid show" : "co-dtmf-grid";
@@ -590,7 +646,6 @@
   renderAiMode();
   renderRecents([]);
   pollStatus();
-  setInterval(pollStatus, 1500);
 })();
 </script>
 </body>

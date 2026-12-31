@@ -12,7 +12,8 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -69,11 +70,297 @@ fn recents_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+// ---------------- Incoming Call Alert & Ringtone Controller ----------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingCallAlert {
+    pub call_id: String,
+    pub number: String,
+    pub state: String,
+}
+
+#[derive(Debug, Default)]
+struct IncomingWatchState {
+    pending_alert: Option<IncomingCallAlert>,
+    last_alerted_call_id: String,
+    current_ring_call_id: String,
+    silenced_call_id: String,
+}
+
+fn incoming_watch_lock() -> &'static Mutex<IncomingWatchState> {
+    static LOCK: OnceLock<Mutex<IncomingWatchState>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(IncomingWatchState::default()))
+}
+
+static CALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static RINGING_IN: AtomicBool = AtomicBool::new(false);
+
+/// True while a cellular call is ringing, dialing, held, or active (keeps OLED awake).
+pub fn is_call_in_progress() -> bool {
+    CALL_IN_PROGRESS.load(Ordering::Relaxed)
+}
+
+/// True while an incoming call is actively ringing (volume/power keys silence ringtone).
+pub fn is_ringing_in() -> bool {
+    RINGING_IN.load(Ordering::Relaxed)
+}
+
+/// Consume the next unshown incoming call popup event (called by `main.rs` DRM loop).
+pub fn take_incoming_call_alert() -> Option<IncomingCallAlert> {
+    incoming_watch_lock()
+        .lock()
+        .ok()
+        .and_then(|mut st| st.pending_alert.take())
+}
+
+fn is_ringtone_silenced(call_id: &str) -> bool {
+    incoming_watch_lock()
+        .lock()
+        .map(|st| !call_id.is_empty() && st.silenced_call_id == call_id)
+        .unwrap_or(false)
+}
+
+/// Synthesize a crisp dual-pulse harmonic phone ringtone burst (~1.1s, 16-bit signed LE PCM).
+/// Pure host-testable generator used with `/bin/snd-play`.
+pub fn build_ringtone_pcm(rate: usize, chans: usize) -> Vec<u8> {
+    let rate = rate.max(8_000);
+    let chans = chans.max(1);
+    let dur_ms = 1100usize;
+    let total_frames = rate * dur_ms / 1000;
+    let mut pcm = Vec::with_capacity(total_frames * chans * 2);
+    // Two 420ms chime pulses separated by 160ms silence: [0..420ms], [580..1000ms]
+    for i in 0..total_frames {
+        let t = i as f32 / rate as f32;
+        let ms = (i * 1000) / rate;
+        let (active, local_ms) = if ms < 420 {
+            (true, ms)
+        } else if (580..1000).contains(&ms) {
+            (true, ms - 580)
+        } else {
+            (false, 0)
+        };
+        let sample = if active {
+            let env = if local_ms < 18 {
+                local_ms as f32 / 18.0
+            } else if local_ms > 380 {
+                (420 - local_ms) as f32 / 40.0
+            } else {
+                1.0
+            };
+            // Warm triad chord (C5 + E5 + G5) with gentle 18Hz phone warble
+            let warble = 0.85 + 0.15 * (2.0 * std::f32::consts::PI * 18.0 * t).sin();
+            let wave = 0.45 * (2.0 * std::f32::consts::PI * 523.25 * t).sin()
+                + 0.35 * (2.0 * std::f32::consts::PI * 659.25 * t).sin()
+                + 0.20 * (2.0 * std::f32::consts::PI * 783.99 * t).sin();
+            (wave * env * warble * 16_000.0).clamp(-30_000.0, 30_000.0) as i16
+        } else {
+            0i16
+        };
+        let le = sample.to_le_bytes();
+        for _ in 0..chans {
+            pcm.extend_from_slice(&le);
+        }
+    }
+    pcm
+}
+
+struct RingtoneRunner {
+    stop: Arc<AtomicBool>,
+    child_pid: Arc<AtomicI32>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    call_id: String,
+}
+
+fn ringtone_lock() -> &'static Mutex<Option<RingtoneRunner>> {
+    static LOCK: OnceLock<Mutex<Option<RingtoneRunner>>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "linux")]
+fn start_ringtone_for_call(call_id: &str) {
+    if call_id.is_empty() || is_ringtone_silenced(call_id) {
+        return;
+    }
+    if !Path::new("/bin/snd-play").is_file() {
+        return;
+    }
+    let mut guard = ringtone_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref cur) = *guard
+        && cur.call_id == call_id
+        && !cur.stop.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    if let Some(prev) = guard.take() {
+        prev.stop.store(true, Ordering::SeqCst);
+        let pid = prev.child_pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_pid = Arc::new(AtomicI32::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let pid_bg = Arc::clone(&child_pid);
+    *guard = Some(RingtoneRunner {
+        stop,
+        child_pid,
+        call_id: call_id.to_string(),
+    });
+    drop(guard);
+
+    let _ = std::thread::Builder::new()
+        .name("baize-ringtone".into())
+        .spawn(move || {
+            let Ok(dev) = hwd::from_path(&hwd::default_path()) else {
+                return;
+            };
+            let rate = dev.audio.rate.max(16_000) as usize;
+            let chans = dev.audio.playback_channels.max(1) as usize;
+            let raw_path = "/tmp/aginx-phone-ring.raw";
+            let pcm = build_ringtone_pcm(rate, chans);
+            let cached_ok = fs::metadata(raw_path).is_ok_and(|m| m.len() == pcm.len() as u64);
+            if !cached_ok {
+                let _ = fs::write(raw_path, &pcm);
+            }
+            let rate_s = rate.to_string();
+            let ch_s = chans.to_string();
+            while !stop_bg.load(Ordering::SeqCst) {
+                let mut cmd = std::process::Command::new("/bin/snd-play");
+                cmd.arg(raw_path)
+                    .arg(&rate_s)
+                    .arg(&ch_s)
+                    .arg("68")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                if let Ok(mut child) = cmd.spawn() {
+                    pid_bg.store(child.id() as i32, Ordering::SeqCst);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) => {
+                                if stop_bg.load(Ordering::SeqCst) {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(40));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    pid_bg.store(0, Ordering::SeqCst);
+                } else {
+                    break;
+                }
+                // 1.6s quiet gap between rings, waking within 40ms if answered/hung up
+                for _ in 0..40 {
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+            pid_bg.store(0, Ordering::SeqCst);
+        });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_ringtone_for_call(_call_id: &str) {}
+
+/// Stop any playing ringtone immediately and wait briefly for `/bin/snd-play` to release PCM
+/// so `baize-call-audio on` never collides with the speaker device.
+pub fn stop_ringtone() {
+    let runner = ringtone_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(r) = runner {
+        r.stop.store(true, Ordering::SeqCst);
+        let pid = r.child_pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            for _ in 0..15 {
+                if r.child_pid.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Silence the incoming call ringtone without rejecting the call (UI button or volume/power key).
+pub fn phone_silence_ringtone(call_id: &str) -> Value {
+    if let Ok(mut st) = incoming_watch_lock().lock() {
+        let target = if !call_id.trim().is_empty() {
+            call_id.trim().to_string()
+        } else {
+            st.current_ring_call_id.clone()
+        };
+        if !target.is_empty() {
+            st.silenced_call_id = target;
+        }
+    }
+    stop_ringtone();
+    json!({ "ok": true, "silenced": true })
+}
+
+/// Reconcile live call state into wake/ring/auto-popup state (host-testable state machine).
+fn reconcile_call_watch_state(live: Option<&ParsedMmcliCall>) {
+    match live {
+        Some(c) if c.state == "ringing-in" || c.state == "waiting" => {
+            CALL_IN_PROGRESS.store(true, Ordering::Relaxed);
+            RINGING_IN.store(true, Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            crate::media_audio::bg_audio_stop();
+            let mut should_ring = false;
+            if let Ok(mut st) = incoming_watch_lock().lock() {
+                st.current_ring_call_id = c.id.clone();
+                if st.last_alerted_call_id != c.id {
+                    st.last_alerted_call_id = c.id.clone();
+                    st.pending_alert = Some(IncomingCallAlert {
+                        call_id: c.id.clone(),
+                        number: c.number.clone(),
+                        state: c.state.clone(),
+                    });
+                }
+                should_ring = st.silenced_call_id != c.id;
+            }
+            if should_ring {
+                start_ringtone_for_call(&c.id);
+            }
+        }
+        Some(_) => {
+            stop_ringtone();
+            CALL_IN_PROGRESS.store(true, Ordering::Relaxed);
+            RINGING_IN.store(false, Ordering::Relaxed);
+        }
+        None => {
+            stop_ringtone();
+            CALL_IN_PROGRESS.store(false, Ordering::Relaxed);
+            RINGING_IN.store(false, Ordering::Relaxed);
+            if let Ok(mut st) = incoming_watch_lock().lock() {
+                st.pending_alert = None;
+                st.last_alerted_call_id.clear();
+                st.current_ring_call_id.clear();
+                st.silenced_call_id.clear();
+            }
+        }
+    }
 }
 
 pub fn phone_recents_path(home_dir: &Path) -> PathBuf {
@@ -383,6 +670,7 @@ pub fn phone_status_json(home_dir: &Path) -> Value {
         let calls = mmcli_list_live_calls(&m_idx);
         let live = calls.iter().find(|c| c.state != "terminated").cloned();
         mmcli_cleanup_terminated(&m_idx, &calls);
+        reconcile_call_watch_state(live.as_ref());
 
         if let Some(c) = live {
             let now = now_epoch_secs();
@@ -420,6 +708,7 @@ pub fn phone_status_json(home_dir: &Path) -> Value {
                 if matches!(c.state.as_str(), "dialing" | "ringing-out" | "active")
                     && !meta.audio_enabled
                 {
+                    stop_ringtone();
                     set_call_audio(true);
                     meta.audio_enabled = true;
                 }
@@ -438,6 +727,7 @@ pub fn phone_status_json(home_dir: &Path) -> Value {
                 "state_reason": c.state_reason,
                 "duration_secs": duration_secs,
                 "ai_mode": ai_mode,
+                "ringtone_silenced": is_ringtone_silenced(&c.id),
             });
         } else {
             // No live call: finalize previous call metadata and restore HiFi audio if needed.
@@ -574,6 +864,9 @@ pub fn phone_answer(home_dir: &Path, call_id: &str) -> Result<Value, String> {
                 .map(|c| c.id)
                 .ok_or("当前没有等待接听的来电")?
         };
+        // Stop ringtone synchronously so /bin/snd-play releases speaker PCM before Voice Call UCM.
+        stop_ringtone();
+        RINGING_IN.store(false, Ordering::Relaxed);
         set_call_audio(true);
         let out = std::process::Command::new("mmcli")
             .args(["-o", &cid, "--accept"])
@@ -607,6 +900,8 @@ pub fn phone_hangup(home_dir: &Path, call_id: &str) -> Result<Value, String> {
         }
         let m_idx = crate::settings_cellular::mmcli_find_first_modem()
             .ok_or("未检测到可用的移动网络调制解调器")?;
+        stop_ringtone();
+        RINGING_IN.store(false, Ordering::Relaxed);
         let clean_id = call_id.trim();
         if !clean_id.is_empty() && clean_id.chars().all(|c| c.is_ascii_digit()) {
             let _ = std::process::Command::new("mmcli")
@@ -702,7 +997,7 @@ pub fn spawn_voice_watcher(home_dir: PathBuf) {
                 let st = phone_status_json(&home_dir);
                 !st.get("active_call").map(Value::is_null).unwrap_or(true)
             };
-            std::thread::sleep(Duration::from_secs(if has_active { 1 } else { 4 }));
+            std::thread::sleep(Duration::from_millis(if has_active { 500 } else { 1000 }));
         }
     });
     #[cfg(not(target_os = "linux"))]
@@ -779,5 +1074,73 @@ call.properties.state-reason : accepted
         assert_eq!(loaded[0].status, "answered");
         assert_eq!(loaded[0].duration_secs, 14);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incoming_call_alert_silence_and_ringtone_pcm_work_end_to_end() {
+        // 1. Ringtone PCM generator sanity (48kHz stereo, 1.1s = 211,200 bytes)
+        let pcm = build_ringtone_pcm(48_000, 2);
+        assert_eq!(pcm.len(), 48_000 * 1100 / 1000 * 2 * 2);
+        let peak = pcm
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 5_000, "ringtone peak too quiet: {peak}");
+
+        // 2. Clean slate -> outgoing dialing must NOT emit incoming alert
+        reconcile_call_watch_state(None);
+        assert!(!is_call_in_progress());
+        assert!(!is_ringing_in());
+        let outgoing = ParsedMmcliCall {
+            id: "1".into(),
+            number: "10000".into(),
+            direction: "outgoing".into(),
+            state: "dialing".into(),
+            state_reason: String::new(),
+        };
+        reconcile_call_watch_state(Some(&outgoing));
+        assert!(is_call_in_progress());
+        assert!(!is_ringing_in());
+        assert!(take_incoming_call_alert().is_none());
+
+        // 3. Incoming ringing-in emits alert ONCE, allows silencing without dropping call
+        let incoming = ParsedMmcliCall {
+            id: "2".into(),
+            number: "13800138000".into(),
+            direction: "incoming".into(),
+            state: "ringing-in".into(),
+            state_reason: "incoming-new".into(),
+        };
+        reconcile_call_watch_state(Some(&incoming));
+        assert!(is_call_in_progress());
+        assert!(is_ringing_in());
+        let alert = take_incoming_call_alert().expect("must emit incoming call alert");
+        assert_eq!(alert.call_id, "2");
+        assert_eq!(alert.number, "13800138000");
+
+        // Re-polling same ringing call must not re-fire duplicate popups
+        reconcile_call_watch_state(Some(&incoming));
+        assert!(take_incoming_call_alert().is_none());
+
+        // Silencing ringtone marks silenced while keeping call ringing
+        assert!(!is_ringtone_silenced("2"));
+        let sil = phone_silence_ringtone("");
+        assert_eq!(sil["silenced"], true);
+        assert!(is_ringtone_silenced("2"));
+        assert!(is_ringing_in());
+
+        // Answering (active) clears ringing_in while keeping call_in_progress
+        let mut active = incoming.clone();
+        active.state = "active".into();
+        reconcile_call_watch_state(Some(&active));
+        assert!(is_call_in_progress());
+        assert!(!is_ringing_in());
+
+        // Hangup clears everything cleanly so the next incoming call triggers fresh popup
+        reconcile_call_watch_state(None);
+        assert!(!is_call_in_progress());
+        assert!(!is_ringing_in());
+        assert!(!is_ringtone_silenced("2"));
     }
 }
