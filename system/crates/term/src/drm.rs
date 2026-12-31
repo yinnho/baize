@@ -331,6 +331,10 @@ struct AtomicPlane {
     prop_zpos: u32,
     prop_rotation: u32,
     prop_alpha: u32,
+    alpha_max: u64, // 0xFFFF on mainline DRM, 255 on Qualcomm SDE KMS
+    prop_blend_op: u32,
+    blend_opaque_val: Option<u64>,
+    blend_coverage_val: Option<u64>,
     prop_color_encoding: u32,
     rot_0_val: u64,
     rot_90_val: u64,
@@ -354,7 +358,8 @@ struct AtomicOverlayState {
     hud_map_len: usize,
     hud_cur: usize,
     active: bool,
-    tested_ok: bool,
+    tested_rot0_ok: bool,
+    tested_rot90_ok: bool,
 }
 
 pub struct Drm {
@@ -972,8 +977,9 @@ impl Drm {
             sw,
             sh,
             Some(0),
+            if ov.primary.rot_0_val != 0 { Some(ov.primary.rot_0_val) } else { None },
             None,
-            None,
+            ov.primary.blend_opaque_val,
         );
         // 2. Video plane -> zero-copy NV12 DMA-BUF at zpos=1
         let rot_val = if rotate_90 && ov.video.rot_90_val != 0 {
@@ -1003,6 +1009,7 @@ impl Drm {
             Some(1),
             rot_val,
             color_val,
+            ov.video.blend_opaque_val,
         );
         // 3. Optional transparent ARGB8888 HUD overlay plane at zpos=2
         if let Some(ref hud) = ov.hud {
@@ -1022,16 +1029,27 @@ impl Drm {
                     Some(2),
                     if hud.rot_0_val != 0 { Some(hud.rot_0_val) } else { None },
                     None,
+                    hud.blend_coverage_val,
                 );
             } else {
                 builder.push_plane_disable(hud);
             }
         }
 
-        // First commit: pre-flight TEST_ONLY so unsupported driver combos fall back cleanly
-        if !ov.tested_ok {
+        // First commit per orientation: pre-flight TEST_ONLY so unsupported driver combos
+        // (e.g. inline rotate-90 on linear NV12) fall back cleanly without disturbing scanout
+        let already_tested = if rotate_90 {
+            ov.tested_rot90_ok
+        } else {
+            ov.tested_rot0_ok
+        };
+        if !already_tested {
             builder.commit(fd, DRM_MODE_ATOMIC_TEST_ONLY, 0)?;
-            ov.tested_ok = true;
+            if rotate_90 {
+                ov.tested_rot90_ok = true;
+            } else {
+                ov.tested_rot0_ok = true;
+            }
         }
 
         // Submit non-blocking atomic page flip (fall back to synchronous atomic commit if refused)
@@ -1090,6 +1108,7 @@ impl Drm {
                 None
             },
             None,
+            ov.primary.blend_opaque_val,
         );
         builder.push_plane_disable(&ov.video);
         if let Some(ref hud) = ov.hud {
@@ -1391,6 +1410,10 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
         value: 1,
     };
     if unsafe { libc::ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP as _, &cap_u) } != 0 {
+        eprintln!(
+            "aginx-term: DRM Atomic overlay skipped (UNIVERSAL_PLANES failed: {})",
+            std::io::Error::last_os_error()
+        );
         return None;
     }
     let cap_a = drm_set_client_cap {
@@ -1398,6 +1421,10 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
         value: 1,
     };
     if unsafe { libc::ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP as _, &cap_a) } != 0 {
+        eprintln!(
+            "aginx-term: DRM Atomic overlay skipped (ATOMIC cap failed: {})",
+            std::io::Error::last_os_error()
+        );
         return None;
     }
 
@@ -1407,7 +1434,7 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
     {
         return None;
     }
-    let count = pres.count_planes.min(32) as usize;
+    let count = (pres.count_planes as usize).min(64);
     let mut plane_ids = vec![0u32; count];
     pres.plane_id_ptr = plane_ids.as_mut_ptr() as u64;
     pres.count_planes = count as u32;
@@ -1421,11 +1448,10 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
         if pid == 0 {
             continue;
         }
-        let mut fmts = [0u32; 64];
+        // Pass 1: query exact format count (Qualcomm SDE ViG planes expose 60–100+ formats;
+        // Linux drm_mode_getplane skips copy_to_user completely if buffer < format_count!)
         let mut gp = drm_mode_get_plane {
             plane_id: pid,
-            count_format_types: fmts.len() as u32,
-            format_type_ptr: fmts.as_mut_ptr() as u64,
             ..Default::default()
         };
         if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPLANE as _, &mut gp) } != 0 {
@@ -1434,41 +1460,76 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
         if (gp.possible_crtcs & crtc_mask) == 0 {
             continue;
         }
-        let nfmt = (gp.count_format_types as usize).min(fmts.len());
+        let nfmt = (gp.count_format_types as usize).min(256);
+        let mut fmts = vec![0u32; nfmt];
+        if nfmt > 0 {
+            gp.count_format_types = nfmt as u32;
+            gp.format_type_ptr = fmts.as_mut_ptr() as u64;
+            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPLANE as _, &mut gp) } != 0 {
+                continue;
+            }
+        }
         let mut ap = AtomicPlane {
             id: pid,
-            supports_nv12: fmts[..nfmt].contains(&DRM_FORMAT_NV12),
-            supports_ar24: fmts[..nfmt].contains(&DRM_FORMAT_ARGB8888),
+            alpha_max: 0xFFFF,
+            supports_nv12: fmts.contains(&DRM_FORMAT_NV12),
+            supports_ar24: fmts.contains(&DRM_FORMAT_ARGB8888),
             ..Default::default()
         };
 
-        let mut p_ids = [0u32; 40];
-        let mut p_vals = [0u64; 40];
+        // Pass 1: query exact property count (Qualcomm SDE planes expose 40–70+ properties)
         let mut ogp = drm_mode_obj_get_properties {
-            props_ptr: p_ids.as_mut_ptr() as u64,
-            prop_values_ptr: p_vals.as_mut_ptr() as u64,
-            count_props: p_ids.len() as u32,
             obj_id: pid,
             obj_type: DRM_MODE_OBJECT_PLANE,
-            pad: 0,
+            ..Default::default()
         };
         if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES as _, &mut ogp) } != 0 {
             continue;
         }
-        let nprops = (ogp.count_props as usize).min(p_ids.len());
+        let nprops = (ogp.count_props as usize).min(128);
+        if nprops == 0 {
+            continue;
+        }
+        let mut p_ids = vec![0u32; nprops];
+        let mut p_vals = vec![0u64; nprops];
+        ogp.props_ptr = p_ids.as_mut_ptr() as u64;
+        ogp.prop_values_ptr = p_vals.as_mut_ptr() as u64;
+        ogp.count_props = nprops as u32;
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES as _, &mut ogp) } != 0 {
+            continue;
+        }
         for i in 0..nprops {
-            let mut enums = [drm_mode_property_enum::default(); 16];
             let mut pr = drm_mode_get_property {
                 prop_id: p_ids[i],
-                enum_blob_ptr: enums.as_mut_ptr() as u64,
-                count_enum_blobs: enums.len() as u32,
                 ..Default::default()
             };
             if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY as _, &mut pr) } != 0 {
                 continue;
             }
-            let name = cstr_name(&pr.name);
-            let nenum = (pr.count_enum_blobs as usize).min(enums.len());
+            let name_buf = pr.name;
+            let name = cstr_name(&name_buf);
+            let mut vals = Vec::new();
+            let mut enums = Vec::new();
+            if matches!(name, "alpha" | "rotation" | "COLOR_ENCODING" | "blend_op")
+                && (pr.count_values > 0 || pr.count_enum_blobs > 0)
+            {
+                let nval = (pr.count_values as usize).min(64);
+                let nenum = (pr.count_enum_blobs as usize).min(64);
+                vals.resize(nval, 0u64);
+                enums.resize(nenum, drm_mode_property_enum::default());
+                let mut pr2 = drm_mode_get_property {
+                    prop_id: p_ids[i],
+                    values_ptr: if nval > 0 { vals.as_mut_ptr() as u64 } else { 0 },
+                    enum_blob_ptr: if nenum > 0 { enums.as_mut_ptr() as u64 } else { 0 },
+                    count_values: nval as u32,
+                    count_enum_blobs: nenum as u32,
+                    ..Default::default()
+                };
+                if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY as _, &mut pr2) } != 0 {
+                    vals.clear();
+                    enums.clear();
+                }
+            }
             match name {
                 "type" => ap.plane_type = p_vals[i],
                 "FB_ID" => ap.prop_fb_id = p_ids[i],
@@ -1482,10 +1543,25 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
                 "CRTC_W" => ap.prop_crtc_w = p_ids[i],
                 "CRTC_H" => ap.prop_crtc_h = p_ids[i],
                 "zpos" => ap.prop_zpos = p_ids[i],
-                "alpha" => ap.prop_alpha = p_ids[i],
+                "alpha" => {
+                    ap.prop_alpha = p_ids[i];
+                    if vals.len() >= 2 && vals[1] > 0 {
+                        ap.alpha_max = vals[1];
+                    }
+                }
+                "blend_op" => {
+                    ap.prop_blend_op = p_ids[i];
+                    for e in &enums {
+                        match cstr_name(&e.name) {
+                            "opaque" => ap.blend_opaque_val = Some(e.value),
+                            "coverage" => ap.blend_coverage_val = Some(e.value),
+                            _ => {}
+                        }
+                    }
+                }
                 "rotation" => {
                     ap.prop_rotation = p_ids[i];
-                    for e in &enums[..nenum] {
+                    for e in &enums {
                         match cstr_name(&e.name) {
                             "rotate-0" => ap.rot_0_val = 1u64.checked_shl(e.value as u32).unwrap_or(1),
                             "rotate-90" => ap.rot_90_val = 1u64.checked_shl(e.value as u32).unwrap_or(0),
@@ -1495,7 +1571,7 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
                 }
                 "COLOR_ENCODING" => {
                     ap.prop_color_encoding = p_ids[i];
-                    for e in &enums[..nenum] {
+                    for e in &enums {
                         let en = cstr_name(&e.name);
                         if en.contains("601") {
                             ap.color_bt601_val = Some(e.value);
@@ -1512,24 +1588,51 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
         }
     }
 
-    let primary = planes.iter().copied().find(|p| p.plane_type == 1)?;
-    // Prefer an NV12 Overlay plane with hardware rotate-90 if available, otherwise any NV12 Overlay
-    let video = planes
+    let Some(primary) = planes.iter().copied().find(|p| p.plane_type == 1) else {
+        eprintln!(
+            "aginx-term: DRM Atomic overlay skipped (no primary plane among {} planes)",
+            planes.len()
+        );
+        return None;
+    };
+    // Prefer an NV12 Overlay plane (`plane_type == 0`), or on Qualcomm SDE KMS (where both ViG
+    // NV12 planes are registered as `plane_type == 1` across CRTCs) a second distinct Primary plane
+    let Some(video) = planes
         .iter()
         .copied()
         .find(|p| p.plane_type == 0 && p.supports_nv12 && p.rot_90_val != 0)
-        .or_else(|| planes.iter().copied().find(|p| p.plane_type == 0 && p.supports_nv12))?;
+        .or_else(|| planes.iter().copied().find(|p| p.plane_type == 0 && p.supports_nv12))
+        .or_else(|| {
+            planes
+                .iter()
+                .copied()
+                .find(|p| p.id != primary.id && p.plane_type != 2 && p.supports_nv12 && p.rot_90_val != 0)
+        })
+        .or_else(|| {
+            planes
+                .iter()
+                .copied()
+                .find(|p| p.id != primary.id && p.plane_type != 2 && p.supports_nv12)
+        })
+    else {
+        eprintln!(
+            "aginx-term: DRM Atomic overlay skipped (no NV12 plane among {} planes)",
+            planes.len()
+        );
+        return None;
+    };
     // Pick a distinct ARGB8888 Overlay plane for transparent HUD compositing
     let hud = planes
         .iter()
         .copied()
-        .find(|p| p.plane_type == 0 && p.id != video.id && p.supports_ar24);
+        .find(|p| p.plane_type == 0 && p.id != video.id && p.id != primary.id && p.supports_ar24);
 
     eprintln!(
-        "aginx-term: DRM Atomic overlay ready: primary={} video_nv12={} (hw_rot90={}) hud_ar24={:?}",
+        "aginx-term: DRM Atomic overlay ready: primary={} video_nv12={} (hw_rot90={}, alpha_max={}) hud_ar24={:?}",
         primary.id,
         video.id,
         video.rot_90_val != 0,
+        video.alpha_max,
         hud.map(|h| h.id)
     );
     Some(AtomicOverlayState {
@@ -1545,7 +1648,8 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
         hud_map_len: 0,
         hud_cur: 0,
         active: false,
-        tested_ok: false,
+        tested_rot0_ok: false,
+        tested_rot90_ok: false,
     })
 }
 
@@ -1583,6 +1687,7 @@ impl AtomicCommitBuilder {
         zpos: Option<u64>,
         rotation: Option<u64>,
         color_encoding: Option<u64>,
+        blend_op: Option<u64>,
     ) {
         let start = self.props.len();
         let mut add = |pid: u32, v: u64| {
@@ -1610,8 +1715,11 @@ impl AtomicCommitBuilder {
         if let Some(c) = color_encoding {
             add(p.prop_color_encoding, c);
         }
+        if let Some(b) = blend_op {
+            add(p.prop_blend_op, b);
+        }
         if p.prop_alpha != 0 {
-            add(p.prop_alpha, 0xFFFF);
+            add(p.prop_alpha, p.alpha_max);
         }
         let n = (self.props.len() - start) as u32;
         if n > 0 {

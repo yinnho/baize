@@ -1693,10 +1693,19 @@ impl VideoSession {
                                 return true;
                             }
                             Err(e) => {
-                                eprintln!("aginx-term: Zero-Copy NV12 overlay refused ({e}), falling back to NEON");
-                                self.zero_copy_flag.store(false, Ordering::Release);
-                                self.drm_can_nv12 = false;
-                                self.release_drm_resources(drm);
+                                if rotate_90 && self.drm_can_hw_rot90 {
+                                    eprintln!("aginx-term: HW rotate-90 NV12 overlay refused ({e}), falling back to NEON for landscape only");
+                                    self.drm_can_hw_rot90 = false;
+                                    self.zero_copy_flag.store(false, Ordering::Release);
+                                    drm.disable_video_overlays();
+                                    self.zero_copy_live = false;
+                                    self.clear_bars_left = 2;
+                                } else {
+                                    eprintln!("aginx-term: Zero-Copy NV12 overlay refused ({e}), falling back to NEON");
+                                    self.zero_copy_flag.store(false, Ordering::Release);
+                                    self.drm_can_nv12 = false;
+                                    self.release_drm_resources(drm);
+                                }
                             }
                         }
                     }
@@ -2484,6 +2493,7 @@ pub fn bench_video(path: &Path, max_frames: usize) {
                         if pkt.is_empty() {
                             continue;
                         }
+                        let mut stalled = false;
                         while !hw.queue_packet(&pkt, pts).unwrap_or(false) {
                             while let Ok(Some(f)) = hw.try_dequeue_frame() {
                                 dmabuf_ok |= f.y_dmabuf_fd >= 0;
@@ -2496,10 +2506,17 @@ pub fn bench_video(path: &Path, max_frames: usize) {
                                     break;
                                 }
                             }
-                            if decoded >= limit {
+                            if decoded >= limit
+                                || total_t0.elapsed() > Duration::from_secs(15)
+                                || last_frame_at.elapsed() > Duration::from_secs(3)
+                            {
+                                stalled = decoded < limit;
                                 break;
                             }
                             hw.poll_wait(10);
+                        }
+                        if stalled {
+                            break;
                         }
                         fed += 1;
                     }
@@ -2757,7 +2774,6 @@ fn run_video_decode_thread(
         }
     };
 
-    let init_seek_ms = seek_target_ms.load(Ordering::Acquire);
     let mut demux = match source {
         VideoSource::LocalFile(ref path) => match VideoDemuxer::open(path) {
             Ok(d) => d,
@@ -2831,14 +2847,17 @@ fn run_video_decode_thread(
                             title,
                             current_media_vol(),
                         );
-                        if init_seek_ms > 0 {
-                            a.seek(init_seek_ms);
-                        }
                         let clk = a.clock_handle();
                         if let Ok(mut cg) = audio_clock.lock() {
                             *cg = Some(clk);
                         }
+                        // Re-read `seek_target_ms` UNDER `audio_slot` lock so a Seek arriving
+                        // while `HttpRangeReader::open` was connecting can never be missed!
                         if let Ok(mut ag) = audio_slot.lock() {
+                            let cur_seek_ms = seek_target_ms.load(Ordering::Acquire);
+                            if cur_seek_ms > 0 {
+                                a.seek(cur_seek_ms);
+                            }
                             *ag = Some(a);
                         }
                         match VideoDemuxer::open_reader(Box::new(reader), total_len, ext) {
@@ -3333,7 +3352,7 @@ fn run_v4l2_decode_loop(
                     if hw.is_eos() || (eof_fed && last_hw_activity.elapsed() > Duration::from_millis(450)) {
                         break;
                     }
-                    hw.poll_wait(12);
+                    hw.poll_wait(5);
                 }
                 Err(e) => {
                     if let Ok(mut st) = state.lock() {
