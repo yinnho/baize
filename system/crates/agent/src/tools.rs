@@ -78,7 +78,9 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
                         "agent_uri": { "type": "string", "description": "由 merchant_directory_search 返回的根验签商号 agent:// 地址" },
                         "merchant_name": { "type": "string", "description": "商号名称" },
                         "message": { "type": "string", "description": "代用户发送给商号的询价或备单消息" },
-                        "directory_id": { "type": "string", "description": "可选：本黄页 directoryId（默认从 /home/directory/directories.json 读取）" }
+                        "directory_id": { "type": "string", "description": "可选：本黄页 directoryId（默认从 /home/directory/directories.json 读取）" },
+                        "confirm_card_id": { "type": "string", "description": "仅当微信用户本轮明确回复确认/取消某张待确认订单卡时填入该 cardId" },
+                        "confirm_action_id": { "type": "string", "enum": ["confirm_order", "cancel_order"], "description": "配合 confirm_card_id 转发用户的明确确认或取消指令" }
                     },
                     "required": ["agent_uri", "message"]
                 }),
@@ -140,6 +142,19 @@ pub fn tool_definitions(ws: &Workspace) -> Vec<Value> {
                         "summary": { "type": "string" }
                     },
                     "required": ["title", "summary"]
+                }),
+            ),
+            fn_schema(
+                "shop_confirm_order",
+                "Finalize or cancel an existing order draft after receiving a gateway-verified card confirmation (`[VERIFIED_CARD_ACTION_JSON:...]`), writing status into /home/shop/orders.jsonl & events.jsonl and returning a status_notice receipt card.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "order_id": { "type": "string", "description": "Order/Card ID to confirm or cancel" },
+                        "action": { "type": "string", "enum": ["confirm_order", "cancel_order"] },
+                        "note": { "type": "string", "description": "Estimated prep/delivery time or cancellation reason" }
+                    },
+                    "required": ["order_id", "action"]
                 }),
             ),
         ];
@@ -1342,7 +1357,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["shop_read_menu", "shop_create_order_draft", "shop_notify_owner"]
+            vec!["shop_read_menu", "shop_create_order_draft", "shop_notify_owner", "shop_confirm_order"]
         );
 
         // Negative: clerk MUST block owner tools and arbitrary filesystem access
@@ -1643,8 +1658,91 @@ fn execute_merchant_clerk_tool(ws: &Workspace, name: &str, args: &Value) -> Resu
                 ui_reload: false,
             })
         }
+        "shop_confirm_order" => {
+            if std::env::var("BAIZE_PROBE").as_deref() == Ok("1") {
+                return Ok(ToolOutput {
+                    content: "探店只读模式：禁止变更订单状态。".into(),
+                    ui_reload: false,
+                });
+            }
+            let order_id = args
+                .get("order_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("missing order_id"))?;
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("confirm_order");
+            let note = args
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or("已接单，正在现做")
+                .trim();
+            let now = chrono::Utc::now().timestamp();
+            let (new_status, title) = if action == "cancel_order" {
+                ("cancelled", "订单已取消")
+            } else {
+                ("confirmed", "商号已接单确认")
+            };
+            std::fs::create_dir_all(&shop_dir)?;
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(shop_dir.join("orders.jsonl"))?;
+            writeln!(
+                f,
+                "{}",
+                serde_json::to_string(&json!({
+                    "orderId": order_id,
+                    "ts": now,
+                    "status": new_status,
+                    "note": note,
+                }))?
+            )?;
+            let mut evf = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(shop_dir.join("events.jsonl"))?;
+            writeln!(
+                evf,
+                "{}",
+                serde_json::to_string(&json!({
+                    "id": format!("ev_{}_{}", now, baize_common::jianmu::new_msg_id()),
+                    "ts": now,
+                    "kind": "order_status",
+                    "orderId": order_id,
+                    "title": title,
+                    "summary": format!("订单 {order_id}：{note}"),
+                }))?
+            )?;
+            let card = baize_acp::BaizeCard {
+                card_id: format!("rcpt_{order_id}"),
+                card_type: "status_notice".into(),
+                title: title.into(),
+                summary: format!("订单 {order_id} {title}（{note}）"),
+                requires_owner_confirm: false,
+                expires_at: None,
+                fields: vec![
+                    baize_acp::CardField { label: "订单号".into(), value: order_id.into() },
+                    baize_acp::CardField { label: "状态".into(), value: title.into() },
+                    baize_acp::CardField { label: "说明".into(), value: note.into() },
+                ],
+                actions: Vec::new(),
+                app_deep_link: None,
+            };
+            let card_json = serde_json::to_string(&card)?;
+            Ok(ToolOutput {
+                content: format!(
+                    "已更新订单 {order_id} 为 {new_status}，请将以下回执卡原样返回顾客：\n<baize_card>{card_json}</baize_card>"
+                ),
+                ui_reload: false,
+            })
+        }
         other => bail!(
-            "PermissionDenied: merchant_clerk sandbox forbids tool '{other}' (only shop_read_menu, shop_create_order_draft, shop_notify_owner allowed)"
+            "PermissionDenied: merchant_clerk sandbox forbids tool '{other}' (only shop_read_menu, shop_create_order_draft, shop_notify_owner, shop_confirm_order allowed)"
         ),
     }
 }
@@ -1673,11 +1771,31 @@ fn default_true() -> bool { true }
 struct DirectoriesConfigFile {
     #[serde(default)]
     root_url: Option<String>,
+    #[serde(default)]
     root_pubkey: String,
+    /// Federated Multi-Root pubkeys (optional; combined with `root_pubkey` for multi-root & key rollover).
+    #[serde(default)]
+    root_pubkeys: Vec<String>,
     #[serde(default)]
     directories: Vec<CachedDirectoryEntry>,
     #[serde(default)]
     last_dns_refresh: i64,
+}
+
+impl DirectoriesConfigFile {
+    fn all_trusted_roots(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.root_pubkey.trim().len() == 64 {
+            out.push(self.root_pubkey.trim().to_ascii_lowercase());
+        }
+        for pk in &self.root_pubkeys {
+            let p = pk.trim().to_ascii_lowercase();
+            if p.len() == 64 && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
 }
 
 fn save_directories_config(path: &Path, cfg: &DirectoriesConfigFile) {
@@ -1786,8 +1904,9 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
     })?;
     let mut cfg: DirectoriesConfigFile =
         serde_json::from_str(&raw).map_err(|e| anyhow!("解析 directories.json 失败: {e}"))?;
-    if cfg.root_pubkey.trim().len() != 64 {
-        bail!("directories.json 缺少有效的 64 位根注册局 Ed25519 公钥 (rootPubkey)");
+    let trusted_roots = cfg.all_trusted_roots();
+    if trusted_roots.is_empty() {
+        bail!("directories.json 缺少有效的 64 位根注册局 Ed25519 公钥 (rootPubkey / rootPubkeys)");
     }
 
     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1967,19 +2086,58 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
                         && let Ok(list) = serde_json::from_value::<Vec<baize_acp::CuratedListing>>(arr.clone())
                     {
                         // Check if this specific directory tried to smuggle untrusted/forged entries!
-                        let untrusted_here = list
-                            .iter()
-                            .filter(|item| {
-                                baize_acp::verify_attestation(&cfg.root_pubkey, &item.attestation, now)
-                                    .is_err()
+                        let dir_pub = v
+                            .get("directoryPubkey")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let signed_at = v.get("signedAt").and_then(|x| x.as_i64()).unwrap_or(now);
+                        let sigs: Vec<String> = v
+                            .get("listingSigs")
+                            .and_then(|x| x.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .map(|x| x.as_str().unwrap_or("").to_string())
+                                    .collect()
                             })
-                            .count();
+                            .unwrap_or_default();
+                        let mut untrusted_here = 0usize;
+                        for (li, item) in list.iter().enumerate() {
+                            if baize_acp::verify_attestation_any_root(
+                                &trusted_roots,
+                                &item.attestation,
+                                now,
+                            )
+                            .is_err()
+                            {
+                                untrusted_here += 1;
+                                // Submit cryptographic Fraud Proof (self-proving, zero trust in reporter!)
+                                if untrusted_here == 1
+                                    && !dir_pub.is_empty()
+                                    && let Some(sig) = sigs.get(li).filter(|s| !s.is_empty())
+                                    && let Some(ref rurl) = cfg.root_url
+                                {
+                                    let proof = baize_acp::DirectoryFraudProof {
+                                        directory_id: entry.id.clone(),
+                                        directory_pubkey: dir_pub.clone(),
+                                        signed_at,
+                                        listing: item.clone(),
+                                        directory_sig: sig.clone(),
+                                        reason: "invalid root attestation".into(),
+                                    };
+                                    let fp_url = format!(
+                                        "{}/api/v1/root/directories/fraud-proof",
+                                        rurl.trim_end_matches('/')
+                                    );
+                                    let _ = client.post(&fp_url).json(&proof).send().await;
+                                }
+                            }
+                        }
                         if untrusted_here > 0 {
                             cfg.directories[idx].enabled = false;
                             cfg.directories[idx].weight = 0.0;
                             banned_dirs.push(entry.id.clone());
                             any_dir_failed_or_untrusted = true;
-                            send_dns_feedback(&client, &cfg.root_url, &entry.id, "untrusted").await;
                         } else {
                             cfg.directories[idx].consecutive_failures = 0;
                         }
@@ -2032,9 +2190,9 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
 
         let user_geo = lat.zip(lng);
         let local_prefs = load_local_merchant_prefs_for(ws);
-        let merged = baize_acp::merge_and_verify_listings_with_prefs(
+        let merged = baize_acp::merge_and_verify_listings_multi_root(
             batches,
-            &cfg.root_pubkey,
+            &trusted_roots,
             user_geo,
             max_km,
             only_online,
@@ -2046,17 +2204,29 @@ async fn execute_merchant_directory_search(ws: &Workspace, args: &Value) -> Resu
             record_concierge_verified_merchants(&ws.home_dir, &merged.merchants);
         }
 
-        // If cached directories returned nothing (or misbehaved/timed out), fall back to Root DNS!
-        if merged.merchants.is_empty()
-            && any_dir_failed_or_untrusted
-            && attempt == 0
-            && !refreshed_from_dns
-            && cfg.root_url.is_some()
-        {
-            let _ = refresh_directories_from_dns(&client, &mut cfg, city, category).await;
-            save_directories_config(&cfg_path, &cfg);
-            refreshed_from_dns = true;
-            continue;
+        // Fallback when cached directories returned nothing / misbehaved:
+        // 1) Try Root DNS refresh if configured;
+        // 2) P2P Peer-Directory Hopping: crawl signed `/api/v1/directory/peers` from known directories
+        //    so discovery keeps working even if EVERY central Root DNS server is offline!
+        if merged.merchants.is_empty() && attempt == 0 {
+            let mut discovered_any = false;
+            if any_dir_failed_or_untrusted && !refreshed_from_dns && cfg.root_url.is_some() {
+                if refresh_directories_from_dns(&client, &mut cfg, city, category)
+                    .await
+                    .unwrap_or(0)
+                    > 0
+                {
+                    discovered_any = true;
+                }
+                refreshed_from_dns = true;
+            }
+            if !discovered_any {
+                discovered_any = hop_p2p_directory_peers(&client, &mut cfg).await > 0;
+            }
+            if discovered_any {
+                save_directories_config(&cfg_path, &cfg);
+                continue;
+            }
         }
         final_merged = Some(merged);
         break;
@@ -2350,12 +2520,26 @@ async fn execute_concierge_merchant_call(ws: &Workspace, args: &Value) -> Result
     // Strict per-WeChat-user conversation isolation on the merchant side too!
     let user_slug = concierge_user_slug(ws);
     let merchant_conv = format!("dir:{}:{}", dir_id.as_deref().unwrap_or("pub"), user_slug);
+    let card_action = args
+        .get("confirm_card_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|cid| baize_acp::CardActionReceipt {
+            card_id: cid.to_string(),
+            action_id: args
+                .get("confirm_action_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("confirm_order")
+                .to_string(),
+            nonce: Some(format!("c_{}_{}", chrono::Utc::now().timestamp_millis(), user_slug)),
+        });
     let out = baize_acp::prompt_agent(
         &parsed,
         Some(&token),
         message,
         Some(&merchant_conv),
-        None,
+        card_action,
         Duration::from_secs(45),
     )
     .await?;
@@ -2389,6 +2573,52 @@ fn registry_bin_path() -> PathBuf {
         }
     }
     PathBuf::from("baize-registry")
+}
+
+/// P2P directory peer-hopping: fetch cryptographically signed `/api/v1/directory/peers`
+/// from cached directories so discovery survives even if all central Root DNS servers are down!
+async fn hop_p2p_directory_peers(
+    client: &reqwest::Client,
+    cfg: &mut DirectoriesConfigFile,
+) -> usize {
+    let urls: Vec<String> = cfg
+        .directories
+        .iter()
+        .filter(|d| !d.url.trim().is_empty())
+        .map(|d| d.url.trim_end_matches('/').to_string())
+        .collect();
+    let mut added = 0usize;
+    for base in urls {
+        let purl = format!("{base}/api/v1/directory/peers");
+        if let Ok(resp) = client.get(&purl).send().await
+            && resp.status().is_success()
+            && let Ok(doc) = resp.json::<baize_acp::SignedDirectoryEndorsement>().await
+            && baize_acp::verify_directory_endorsement(&doc).is_ok()
+        {
+            for peer in doc.peers {
+                if peer.public_url.trim().is_empty() {
+                    continue;
+                }
+                if !cfg
+                    .directories
+                    .iter()
+                    .any(|d| d.url.trim_end_matches('/') == peer.public_url.trim_end_matches('/'))
+                {
+                    cfg.directories.push(CachedDirectoryEntry {
+                        id: peer.directory_id,
+                        name: if peer.name.is_empty() { "P2P盟友黄页".into() } else { peer.name },
+                        url: peer.public_url,
+                        weight: 0.9,
+                        enabled: true,
+                        consecutive_failures: 0,
+                        recommended_quota: Some(50),
+                    });
+                    added += 1;
+                }
+            }
+        }
+    }
+    added
 }
 
 /// Owner-only one-click merchant store importer delegating to `baize-registry import-shop`.

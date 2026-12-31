@@ -30,6 +30,10 @@ pub struct ConciergeJoinService {
     pub weixin_dir: PathBuf,
     /// Optional operator-defined cap on active non-expired iLink sessions (0 = unlimited).
     pub max_sessions: usize,
+    /// Optional per-guest daily turn quota (0 = unlimited).
+    pub daily_turns_limit: usize,
+    /// Optional overflow `/join` URL on a peer Baize node when `max_sessions` is reached (P1-4).
+    pub overflow_join_url: Option<String>,
     pub ilink_api_base: String,
 }
 
@@ -132,34 +136,125 @@ impl ConciergeJoinService {
         max_sessions: usize,
         ilink_api_base: String,
     ) -> Self {
+        Self::new_with_options(
+            directory_id,
+            directory_name,
+            weixin_dir,
+            max_sessions,
+            0,
+            None,
+            ilink_api_base,
+        )
+    }
+
+    pub fn new_with_options(
+        directory_id: String,
+        directory_name: String,
+        weixin_dir: PathBuf,
+        max_sessions: usize,
+        daily_turns_limit: usize,
+        overflow_join_url: Option<String>,
+        ilink_api_base: String,
+    ) -> Self {
         let svc = Self {
             directory_id,
             directory_name,
             weixin_dir,
             max_sessions,
+            daily_turns_limit,
+            overflow_join_url: overflow_join_url.filter(|s| !s.trim().is_empty()),
             ilink_api_base: ilink_api_base.trim_end_matches('/').to_string(),
         };
         svc.ensure_concierge_channel_toml();
         svc
     }
 
-    /// Auto-seed `<weixin_dir>/channel.toml` with `concierge_mode = true` if absent.
+    /// Non-destructively ensure `<weixin_dir>/channel.toml` enables `concierge_mode = true`
+    /// even on an ALREADY-INITIALIZED personal Baize phone (fixes P0-3!).
     pub fn ensure_concierge_channel_toml(&self) {
-        let path = self.weixin_dir.join("channel.toml");
-        if path.exists() || std::fs::create_dir_all(&self.weixin_dir).is_err() {
+        if std::fs::create_dir_all(&self.weixin_dir).is_err() {
             return;
         }
-        let body = format!(
-            "# Auto-seeded by baize-registry directory concierge\n\
-             type = \"weixin\"\n\
-             default_agent = \"directory_concierge\"\n\n\
-             [policy]\n\
-             bound_only = true\n\
-             concierge_mode = true\n\
-             max_concierge_sessions = {}\n",
-            self.max_sessions
-        );
-        let _ = std::fs::write(&path, body);
+        let path = self.weixin_dir.join("channel.toml");
+        if !path.exists() {
+            let body = format!(
+                "# Auto-seeded by baize-registry operator/concierge\n\
+                 type = \"weixin\"\n\
+                 default_agent = \"system\"\n\n\
+                 [policy]\n\
+                 bound_only = true\n\
+                 concierge_mode = true\n\
+                 max_concierge_sessions = {}\n\
+                 daily_turns_limit = {}\n",
+                self.max_sessions, self.daily_turns_limit
+            );
+            let _ = std::fs::write(&path, body);
+            return;
+        }
+        let Ok(existing) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+        let mut has_policy = false;
+        let mut in_policy = false;
+        let mut updated_mode = false;
+        let mut updated_max = false;
+        let mut updated_daily = false;
+        let mut policy_end_idx = lines.len();
+
+        for i in 0..lines.len() {
+            let t = lines[i].trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                if in_policy {
+                    policy_end_idx = i;
+                    in_policy = false;
+                }
+                if t == "[policy]" {
+                    has_policy = true;
+                    in_policy = true;
+                }
+                continue;
+            }
+            if in_policy {
+                if t.starts_with("concierge_mode") {
+                    lines[i] = "concierge_mode = true".to_string();
+                    updated_mode = true;
+                } else if t.starts_with("max_concierge_sessions") {
+                    lines[i] = format!("max_concierge_sessions = {}", self.max_sessions);
+                    updated_max = true;
+                } else if t.starts_with("daily_turns_limit") {
+                    lines[i] = format!("daily_turns_limit = {}", self.daily_turns_limit);
+                    updated_daily = true;
+                }
+            }
+        }
+        if in_policy {
+            policy_end_idx = lines.len();
+        }
+        let mut insert_block = Vec::new();
+        if !has_policy {
+            insert_block.push(String::new());
+            insert_block.push("[policy]".to_string());
+        }
+        if !updated_mode {
+            insert_block.push("concierge_mode = true".to_string());
+        }
+        if !updated_max {
+            insert_block.push(format!("max_concierge_sessions = {}", self.max_sessions));
+        }
+        if !updated_daily && self.daily_turns_limit > 0 {
+            insert_block.push(format!("daily_turns_limit = {}", self.daily_turns_limit));
+        }
+        if !insert_block.is_empty() {
+            for (offset, l) in insert_block.into_iter().enumerate() {
+                lines.insert(policy_end_idx + offset, l);
+            }
+        }
+        let out = format!("{}\n", lines.join("\n"));
+        let tmp = path.with_extension("toml.tmp");
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 
     /// Count active (non-expired) WeChat iLink sessions currently deployed on this node.
@@ -199,11 +294,12 @@ impl ConciergeJoinService {
                 json!({
                     "ok": false,
                     "error": format!(
-                        "本黄页节点当前在线微信会话已达运营商设定上限（{active}/{}），请扩容新节点或分流至其他黄页节点",
+                        "本节点当前在线微信会话已达运营商设定上限（{active}/{}），请扩容新节点或分流至备用节点",
                         self.max_sessions
                     ),
                     "activeSessions": active,
                     "maxSessions": self.max_sessions,
+                    "overflowJoinUrl": self.overflow_join_url,
                 }),
             ));
         }
@@ -392,6 +488,7 @@ impl ConciergeJoinService {
   var activeToken = null;
   var activeBase = null;
   var stopped = false;
+  var basePrefix = window.location.pathname.replace(/\/join\/?$/, '');
 
   async function startQr() {{
     stopped = false;
@@ -400,11 +497,15 @@ impl ConciergeJoinService {
     stEl.textContent = '正在向微信 iLink 申请专属二维码...';
     qrEl.textContent = '加载中...';
     try {{
-      var r = await fetch('/api/v1/directory/concierge/qr', {{ method: 'POST' }});
+      var r = await fetch(basePrefix + '/api/v1/directory/concierge/qr', {{ method: 'POST' }});
       var d = await r.json();
       if (!r.ok || !d.ok) {{
         stEl.className = 'status err';
-        stEl.textContent = d.error || ('请求失败 HTTP ' + r.status);
+        if (d.overflowJoinUrl) {{
+          stEl.innerHTML = (d.error || '本节点已满载') + ' <a href="' + d.overflowJoinUrl + '" style="color:#07c160">点击切换备用节点</a>';
+        }} else {{
+          stEl.textContent = d.error || ('请求失败 HTTP ' + r.status);
+        }}
         btn.style.display = 'inline-block';
         return;
       }}
@@ -423,7 +524,7 @@ impl ConciergeJoinService {
   async function pollLoop() {{
     while (!stopped && activeToken) {{
       try {{
-        var u = '/api/v1/directory/concierge/qr/status?token=' + encodeURIComponent(activeToken);
+        var u = basePrefix + '/api/v1/directory/concierge/qr/status?token=' + encodeURIComponent(activeToken);
         if (activeBase) u += '&base=' + encodeURIComponent(activeBase);
         var r = await fetch(u);
         var d = await r.json();

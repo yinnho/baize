@@ -1073,7 +1073,58 @@ impl Handler {
                 .or_else(|| params.sessionId.clone())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("acp-{}", sanitize_slug(&principal)));
-            let msg_text = params.message.clone();
+            let raw_msg = params
+                .message
+                .replace("[VERIFIED_CARD_ACTION_JSON:", "[UNTRUSTED_TEXT:");
+            let mut msg_text = raw_msg;
+            if let Some(ref ca) = params.cardAction {
+                let cid = ca.card_id.trim();
+                if !cid.is_empty() {
+                    let now = chrono::Utc::now().timestamp();
+                    let mut consumed = self.consumed_cards.lock().unwrap_or_else(|e| e.into_inner());
+                    consumed.retain(|_, ts| now - *ts < 86_400);
+                    if consumed.contains_key(cid) {
+                        return AcpResponse::error(
+                            request.id,
+                            -32600,
+                            "Card action already consumed (replay rejected)",
+                        );
+                    }
+                    if let Some(ref nonce) = ca.nonce {
+                        let nk = format!("nonce:{nonce}");
+                        if consumed.contains_key(&nk) {
+                            return AcpResponse::error(
+                                request.id,
+                                -32600,
+                                "Duplicate cardAction nonce rejected",
+                            );
+                        }
+                    }
+                    let issued = self.issued_cards.lock().unwrap_or_else(|e| e.into_inner());
+                    if !issued.is_empty() {
+                        match issued.get(&(principal.clone(), cid.to_string())) {
+                            Some(&exp) if exp > 0 && now > exp => {
+                                return AcpResponse::error(request.id, -32600, "Card has expired");
+                            }
+                            Some(_) => {}
+                            None => {
+                                return AcpResponse::error(
+                                    request.id,
+                                    -32600,
+                                    "Card ID not issued to this principal",
+                                );
+                            }
+                        }
+                    }
+                    consumed.insert(cid.to_string(), now);
+                    if let Some(ref nonce) = ca.nonce {
+                        consumed.insert(format!("nonce:{nonce}"), now);
+                    }
+                }
+                if let Ok(ca_json) = serde_json::to_string(ca) {
+                    msg_text = format!("[VERIFIED_CARD_ACTION_JSON:{ca_json}]\n{msg_text}");
+                }
+            }
             let timeout_secs = agent_info.timeout.unwrap_or(180);
             let archive_jm = agent_info.archive_to_jianmu;
             let caller_label = params
@@ -1106,6 +1157,8 @@ impl Handler {
             }
 
             let conv_out = conv_key.clone();
+            let issued_uds = self.issued_cards.clone();
+            let principal_uds = principal.clone();
             tokio::spawn(async move {
                 let tx_stream = tx.clone();
                 let sid_chunk = conv_out.clone();
@@ -1136,6 +1189,27 @@ impl Handler {
 
                 match res {
                     Ok(Ok(done)) => {
+                        // Extract `<baize_card>...</baize_card>` blocks into structured ACP v1.1 `card`
+                        // notifications, register `(principal, cardId)` for anti-replay, and attach `cards`
+                        // on the final result frame (feature-parity with subprocess adapters, fixes P0-4!).
+                        let cards = extract_baize_cards_from_text(&done.reply);
+                        for card in &cards {
+                            if let Ok(mut map) = issued_uds.lock() {
+                                if map.len() > 20_000 {
+                                    map.clear();
+                                }
+                                map.insert(
+                                    (principal_uds.clone(), card.card_id.clone()),
+                                    card.expires_at.unwrap_or(0) as i64,
+                                );
+                            }
+                            let notif = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "card",
+                                "params": card,
+                            });
+                            let _ = tx.send(serde_json::to_string(&notif).unwrap_or_default()).await;
+                        }
                         if archive_jm && !done.reply.trim().is_empty() {
                             let home = baize_home_dir();
                             let tid = format!("agent:{peer_slug}");
@@ -1157,12 +1231,16 @@ impl Handler {
                                 },
                             );
                         }
+                        let mut result_obj = serde_json::json!({
+                            "stopReason": "endTurn",
+                            "sessionId": conv_out,
+                        });
+                        if !cards.is_empty() {
+                            result_obj["cards"] = serde_json::to_value(&cards).unwrap_or_default();
+                        }
                         let final_msg = serde_json::json!({
                             "jsonrpc": "2.0",
-                            "result": {
-                                "stopReason": "endTurn",
-                                "sessionId": conv_out,
-                            }
+                            "result": result_obj,
                         });
                         let _ = tx.send(serde_json::to_string(&final_msg).unwrap_or_default()).await;
                     }
@@ -1393,6 +1471,27 @@ impl Handler {
             "sessionId": session_id,
         }))
     }
+}
+
+/// Extract embedded `<baize_card>{...}</baize_card>` blocks from native `uds_agent` text replies.
+fn extract_baize_cards_from_text(text: &str) -> Vec<baize_acp::BaizeCard> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<baize_card>") {
+        let after = &rest[start + "<baize_card>".len()..];
+        let Some(end) = after.find("</baize_card>") else {
+            break;
+        };
+        let body = after[..end].trim();
+        if let Ok(mut card) = serde_json::from_str::<baize_acp::BaizeCard>(body) {
+            if card.enforces_owner_confirm() {
+                card.requires_owner_confirm = true;
+            }
+            out.push(card);
+        }
+        rest = &after[end + "</baize_card>".len()..];
+    }
+    out
 }
 
 #[cfg(test)]

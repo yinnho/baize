@@ -351,9 +351,25 @@ async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig)
     let queues: Arc<Mutex<HashMap<String, Arc<Mutex<SenderReplyQueue>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let root = Arc::new(root);
-    let config = Arc::new(config);
+    let mut config = Arc::new(config);
+    let cfg_file = root.join("channel.toml");
+    let mut last_cfg_mtime = std::fs::metadata(&cfg_file).and_then(|m| m.modified()).ok();
 
     while let Some(msg) = rx.recv().await {
+        // Hot-reload `<root>/channel.toml` by mtime so enabling `concierge_mode = true` or
+        // updating `daily_turns_limit` on a running Baize phone takes effect immediately (fixes P0-3!).
+        let cur_mtime = std::fs::metadata(&cfg_file).and_then(|m| m.modified()).ok();
+        if cur_mtime != last_cfg_mtime {
+            last_cfg_mtime = cur_mtime;
+            let reloaded = ChannelConfig::load(&root);
+            info!(
+                channel = %channel_type,
+                concierge_mode = reloaded.policy.concierge_mode,
+                daily_turns_limit = reloaded.policy.daily_turns_limit,
+                "hot-reloaded channel.toml"
+            );
+            config = Arc::new(reloaded);
+        }
         // 入站门（仅 weixin 沿用 bound_only：ilink 绑定账号才放行；
         // wecom/feishu/dingtalk 为企业/工作机器人，默认按「白泽代聊」隐私隔离接待所有来信联系人）。
         if channel_type == "weixin"

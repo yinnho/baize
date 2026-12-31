@@ -272,6 +272,7 @@ name = "aginx-relay"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "rand 0.8.8",
@@ -572,6 +573,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "urlencoding",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

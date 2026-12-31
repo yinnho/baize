@@ -30,6 +30,10 @@ pub struct DirectorySubscriber {
     /// Public search base URL (e.g. `https://foodie.example.com`) advertised by Root DNS.
     #[serde(default)]
     pub public_url: String,
+    /// Directory's own Ed25519 public key (64 hex chars) used to sign served listings & P2P friend-links
+    /// so Fraud Proofs can be cryptographically verified without trusting reporters.
+    #[serde(default)]
+    pub directory_pubkey: String,
     #[serde(default)]
     pub city: String,
     #[serde(default)]
@@ -86,6 +90,9 @@ struct RootStateFile {
     seq: u64,
     merchants: HashMap<String, RootMerchantRecord>,
     subscribers: HashMap<String, DirectorySubscriber>,
+    /// Per-directory sha256(directoryToken) auth map (never serialized in public DirectorySubscriber).
+    #[serde(default)]
+    subscriber_tokens: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -134,7 +141,11 @@ pub struct RootService {
     root_pub_hex: String,
     root_key_id: String,
     skip_live_probe: bool,
+    /// Additional trusted federated root Ed25519 pubkeys (multi-root federation & key rollover).
+    federated_root_pubkeys: Vec<String>,
     state: std::sync::Mutex<RootStateFile>,
+    /// Per-(source_key, directory_id) sliding window timestamps for anti-flood feedback rate limiting.
+    feedback_rate: std::sync::Mutex<HashMap<String, Vec<i64>>>,
 }
 
 fn sha256_hex(s: &str) -> String {
@@ -204,8 +215,57 @@ impl RootService {
             root_pub_hex,
             root_key_id,
             skip_live_probe,
+            federated_root_pubkeys: Vec::new(),
             state: std::sync::Mutex::new(state),
+            feedback_rate: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn with_federated_roots(mut self, extra_pubkeys: Vec<String>) -> Self {
+        self.federated_root_pubkeys = extra_pubkeys
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        self
+    }
+
+    pub fn all_trusted_root_pubkeys(&self) -> Vec<String> {
+        let mut all = vec![self.root_pub_hex.clone()];
+        for pk in &self.federated_root_pubkeys {
+            if !all.iter().any(|x| x.eq_ignore_ascii_case(pk)) {
+                all.push(pk.clone());
+            }
+        }
+        all
+    }
+
+    /// Mirror a signed attestation from a trusted federated peer Root Registry.
+    pub fn ingest_federated_attestation(&self, att: RootAttestation) -> Result<bool> {
+        let now = Utc::now().timestamp();
+        let trusted = self.all_trusted_root_pubkeys();
+        baize_acp::verify_attestation_any_root(&trusted, &att, now)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dominated = st
+            .merchants
+            .get(&att.merchant_id)
+            .map(|existing| existing.attestation.seq >= att.seq)
+            .unwrap_or(false);
+        if dominated {
+            return Ok(false);
+        }
+        st.seq += 1;
+        let mid = att.merchant_id.clone();
+        st.merchants.insert(
+            mid,
+            RootMerchantRecord {
+                attestation: att,
+                token_hash: String::new(),
+                last_heartbeat: now,
+            },
+        );
+        save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
+        Ok(true)
     }
 
     pub fn root_pubkey(&self) -> &str {
@@ -385,7 +445,15 @@ impl RootService {
         Ok((att, targets))
     }
 
-    pub fn subscribe_directory(&self, mut sub: DirectorySubscriber) -> Result<DirectorySubscriber> {
+    /// Subscribe or update a directory.
+    /// - First registration issues a high-entropy `directoryToken` (`dr_...`) stored as sha256 hash.
+    /// - Updating an existing `directoryId` REQUIRES matching `provided_token` so attackers cannot
+    ///   hijack a rival directory's `publicUrl` or `ingestUrl` (fixes P0-1!).
+    pub fn subscribe_directory(
+        &self,
+        mut sub: DirectorySubscriber,
+        provided_token: Option<&str>,
+    ) -> Result<(DirectorySubscriber, Option<String>)> {
         if sub.directory_id.trim().is_empty() || sub.ingest_url.trim().is_empty() {
             bail!("directoryId 和 ingestUrl 不能为空");
         }
@@ -397,8 +465,22 @@ impl RootService {
                 .to_string();
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // Preserve earned reputation, friend-links, active usage, and PageRank if re-subscribing
+        let mut issued_token = None;
         if let Some(prev) = st.subscribers.get(&sub.directory_id) {
+            if let Some(expected_hash) = st.subscriber_tokens.get(&sub.directory_id) {
+                let tok = provided_token
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "安全拦截：更新已有黄页 '{}' 必须提供 X-Directory-Token（防止劫持）",
+                            sub.directory_id
+                        )
+                    })?;
+                if sha256_hex(tok) != *expected_hash {
+                    bail!("安全拦截：X-Directory-Token 校验失败，拒绝修改黄页 '{}'", sub.directory_id);
+                }
+            }
             sub.reputation_score = prev.reputation_score;
             sub.pagerank_weight = prev.pagerank_weight;
             sub.untrusted_incidents = prev.untrusted_incidents;
@@ -408,15 +490,23 @@ impl RootService {
             sub.recommended_quota = prev.recommended_quota;
             sub.blocked = prev.blocked;
             sub.block_reason = prev.block_reason.clone();
+            if sub.directory_pubkey.trim().is_empty() {
+                sub.directory_pubkey = prev.directory_pubkey.clone();
+            }
             if sub.endorsed_directories.is_empty() {
                 sub.endorsed_directories = prev.endorsed_directories.clone();
             }
+        } else {
+            let tok = format!("dr_{}", random_hex(24));
+            st.subscriber_tokens
+                .insert(sub.directory_id.clone(), sha256_hex(&tok));
+            issued_token = Some(tok);
         }
         st.subscribers.insert(sub.directory_id.clone(), sub.clone());
         recompute_subscribers_pagerank(&mut st);
         let saved = st.subscribers.get(&sub.directory_id).cloned().unwrap_or(sub);
         save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
-        Ok(saved)
+        Ok((saved, issued_token))
     }
 
     /// Gatekeeper check (`GET /api/v1/root/directories/check?id=...`):
@@ -547,31 +637,69 @@ impl RootService {
 
     /// Update a directory's friend-link endorsements (`endorsed_directories`) and recompute
     /// Trust-Seeded PageRank across all directories in Root DNS.
+    /// Authenticated via EITHER `X-Directory-Token` OR Ed25519 `SignedDirectoryEndorsement` (fixes P0-1!).
     pub fn set_directory_endorsements(
         &self,
         directory_id: &str,
         endorsed: Vec<String>,
+        provided_token: Option<&str>,
+        signed_doc: Option<&baize_acp::SignedDirectoryEndorsement>,
     ) -> Result<DirectorySubscriber> {
+        let did = directory_id.trim();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let registered_pk = st
+            .subscribers
+            .get(did)
+            .map(|s| s.directory_pubkey.clone())
+            .ok_or_else(|| anyhow!("黄页中心不存在: {did}"))?;
+
+        let mut authed = false;
+        if let Some(doc) = signed_doc {
+            if doc.directory_id.trim() != did {
+                bail!("签名友链 directoryId 与目标不一致");
+            }
+            if !registered_pk.is_empty()
+                && !registered_pk.eq_ignore_ascii_case(doc.directory_pubkey.trim())
+            {
+                bail!("签名友链公钥与已登记黄页公钥不匹配");
+            }
+            baize_acp::verify_directory_endorsement(doc)?;
+            authed = true;
+        }
+        if !authed
+            && let Some(expected_hash) = st.subscriber_tokens.get(did)
+            && let Some(tok) = provided_token.map(str::trim).filter(|s| !s.is_empty())
+            && sha256_hex(tok) == *expected_hash
+        {
+            authed = true;
+        }
+        if !authed {
+            bail!(
+                "安全拦截：修改黄页 '{}' 友链必须提供有效 X-Directory-Token 或黄页私钥签名 (signedEndorsement)",
+                did
+            );
+        }
+
         let clean: Vec<String> = endorsed
             .into_iter()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != directory_id.trim())
+            .filter(|s| !s.is_empty() && s != did)
             .take(20)
             .collect();
-        {
-            let sub = st
-                .subscribers
-                .get_mut(directory_id.trim())
-                .ok_or_else(|| anyhow!("黄页中心不存在: {directory_id}"))?;
+        if let Some(sub) = st.subscribers.get_mut(did) {
             sub.endorsed_directories = clean;
+            if sub.directory_pubkey.is_empty()
+                && let Some(doc) = signed_doc
+            {
+                sub.directory_pubkey = doc.directory_pubkey.clone();
+            }
         }
         recompute_subscribers_pagerank(&mut st);
         let saved = st
             .subscribers
-            .get(directory_id.trim())
+            .get(did)
             .cloned()
-            .ok_or_else(|| anyhow!("黄页中心不存在: {directory_id}"))?;
+            .ok_or_else(|| anyhow!("黄页中心不存在: {did}"))?;
         save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
         Ok(saved)
     }
@@ -626,20 +754,45 @@ impl RootService {
         dirs
     }
 
-    /// Anonymous behavioral retention & trust feedback from Baize clients:
-    /// - `repeat_order`: verified repeat-buyer retention (+0.12, strongest positive signal!)
-    /// - `good`: valid fast response (+0.05)
-    /// - `silent_drop`: owner tried once & chose not to reorder (-0.05)
-    /// - `bad`: timeouts / broken listings (-0.15)
-    /// - `untrusted`: smuggled forged/unregistered merchant (-0.50 + untrusted flag, penalizing friend-link colluders!)
-    pub fn record_directory_feedback(&self, directory_id: &str, outcome: &str) -> Result<(f64, f64)> {
+    /// Rate-limited anonymous behavioral retention feedback from Baize clients.
+    /// - `repeat_order` / `good` / `silent_drop` / `bad` are strictly rate-limited per `(source, dir)`
+    ///   (max 6 events per hour) to stop quota-pumping & DoS loops (fixes P0-1!).
+    /// - Unverified `"untrusted"` claims are REJECTED here: banning a directory for serving forged
+    ///   listings requires a mathematically verified `DirectoryFraudProof` via `submit_fraud_proof()`.
+    pub fn record_directory_feedback(
+        &self,
+        directory_id: &str,
+        outcome: &str,
+        source_key: &str,
+    ) -> Result<(f64, f64)> {
+        let did = directory_id.trim();
+        let out_low = outcome.trim().to_ascii_lowercase();
+        if out_low == "untrusted" {
+            bail!(
+                "安全拦截：禁止裸报 untrusted（防竞争对手一发秒杀）；请提交黄页签名作弊证据至 POST /api/v1/root/directories/fraud-proof"
+            );
+        }
+
+        // Per-source sliding window rate limit: max 6 feedbacks per (source, dir) per 3600s
+        let now = Utc::now().timestamp();
+        {
+            let mut rl = self.feedback_rate.lock().unwrap_or_else(|e| e.into_inner());
+            let key = format!("{}:{did}", source_key.trim());
+            let bucket = rl.entry(key).or_default();
+            bucket.retain(|&ts| ts >= now - 3600);
+            if bucket.len() >= 6 {
+                bail!("频控拦截：同一来源每小时对同一黄页最多上报 6 次反馈（防刷配额/刷差评）");
+            }
+            bucket.push(now);
+        }
+
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         {
             let sub = st
                 .subscribers
-                .get_mut(directory_id.trim())
-                .ok_or_else(|| anyhow!("黄页中心不存在: {directory_id}"))?;
-            match outcome.trim().to_ascii_lowercase().as_str() {
+                .get_mut(did)
+                .ok_or_else(|| anyhow!("黄页中心不存在: {did}"))?;
+            match out_low.as_str() {
                 "repeat_order" => {
                     sub.good_feedback += 1;
                     sub.active_users = sub.active_users.saturating_add(1);
@@ -662,21 +815,61 @@ impl RootService {
                         sub.block_reason = "连续可用性/口碑评分跌破红线，自动停用".to_string();
                     }
                 }
-                "untrusted" => {
-                    sub.bad_feedback += 1;
-                    sub.untrusted_incidents += 1;
-                    sub.reputation_score = (sub.reputation_score - 0.50).max(0.0);
-                    sub.blocked = true;
-                    sub.block_reason = "夹带未验签/篡改商号，已自动拉黑拦截".to_string();
-                }
-                other => bail!("invalid outcome '{other}': expected repeat_order | good | silent_drop | bad | untrusted"),
+                other => bail!("invalid outcome '{other}': expected repeat_order | good | silent_drop | bad"),
             }
         }
         recompute_subscribers_pagerank(&mut st);
         let sub = st
             .subscribers
-            .get(directory_id.trim())
-            .ok_or_else(|| anyhow!("黄页中心不存在: {directory_id}"))?;
+            .get(did)
+            .ok_or_else(|| anyhow!("黄页中心不存在: {did}"))?;
+        let out = (sub.reputation_score, sub.pagerank_weight);
+        save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
+        Ok(out)
+    }
+
+    /// Cryptographically verify a self-proving `DirectoryFraudProof` before blocking a directory.
+    /// Zero trust in the reporter: anyone can verify the directory's Ed25519 signature over the
+    /// forged listing in <1ms, making false rival-framing mathematically impossible!
+    pub fn submit_fraud_proof(&self, proof: &baize_acp::DirectoryFraudProof) -> Result<(f64, f64)> {
+        let did = proof.directory_id.trim();
+        let now = Utc::now().timestamp();
+        let trusted_roots = self.all_trusted_root_pubkeys();
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let registered_pk = st
+            .subscribers
+            .get(did)
+            .map(|s| s.directory_pubkey.clone())
+            .ok_or_else(|| anyhow!("黄页中心不存在: {did}"))?;
+        if registered_pk.trim().is_empty() {
+            bail!(
+                "黄页 '{did}' 未登记 directoryPubkey，无法校验签名作弊证据（请升级支持签名榜单）"
+            );
+        }
+
+        baize_acp::verify_directory_fraud_proof(
+            proof,
+            Some(&registered_pk),
+            &trusted_roots,
+            now,
+        )?;
+
+        if let Some(sub) = st.subscribers.get_mut(did) {
+            sub.bad_feedback += 1;
+            sub.untrusted_incidents += 1;
+            sub.reputation_score = (sub.reputation_score - 0.50).max(0.0);
+            sub.blocked = true;
+            sub.block_reason = format!(
+                "密码学作弊证据核实（夹带未验签商号 {}），已全网拦截",
+                proof.listing.attestation.merchant_id
+            );
+        }
+        recompute_subscribers_pagerank(&mut st);
+        let sub = st
+            .subscribers
+            .get(did)
+            .ok_or_else(|| anyhow!("黄页中心不存在: {did}"))?;
         let out = (sub.reputation_score, sub.pagerank_weight);
         save_json_atomic(&self.data_dir.join("root_state.json"), &*st)?;
         Ok(out)

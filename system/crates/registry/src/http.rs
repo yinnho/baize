@@ -241,3 +241,188 @@ where
         });
     }
 }
+
+/// Outbound crowdsourced `aginx-relay` HTTP/HTTPS tunnel client (fixes P0-2!):
+/// Lets ANY NAT-ed Baize device (e.g. Pixel 5 on 4G / home Wi-Fi) serve `/join`, `/shop/app/*`,
+/// and `/api/v1/directory/*` via ANY community `aginx-relay` with ZERO inbound ports!
+pub async fn serve_via_relay<F, Fut>(
+    relay_addr: &str,
+    tls_domain: Option<&str>,
+    node_id: &str,
+    relay_secret: &str,
+    insecure_loopback: bool,
+    handler: F,
+) -> Result<()>
+where
+    F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = HttpResponse> + Send + 'static,
+{
+    let host_part = relay_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(relay_addr);
+    let use_tls = !(insecure_loopback && baize_acp::is_loopback_host(host_part));
+    if !use_tls && !baize_acp::is_loopback_host(host_part) {
+        bail!("安全拦截：连接非回环中继 {relay_addr} 必须启用 TLS");
+    }
+
+    let handler = Arc::new(handler);
+    loop {
+        match run_relay_tunnel_once(
+            relay_addr,
+            tls_domain.unwrap_or(host_part),
+            node_id,
+            relay_secret,
+            use_tls,
+            handler.clone(),
+        )
+        .await
+        {
+            Ok(()) => tracing::warn!("relay HTTP tunnel closed, reconnecting in 3s..."),
+            Err(e) => tracing::warn!("relay HTTP tunnel error ({e}), reconnecting in 3s..."),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+async fn run_relay_tunnel_once<F, Fut>(
+    relay_addr: &str,
+    sni_domain: &str,
+    node_id: &str,
+    relay_secret: &str,
+    use_tls: bool,
+    handler: Arc<F>,
+) -> Result<()>
+where
+    F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = HttpResponse> + Send + 'static,
+{
+    let tcp = tokio::net::TcpStream::connect(relay_addr).await?;
+    if use_tls {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        let server_name = rustls::pki_types::ServerName::try_from(sni_domain.to_string())
+            .map_err(|_| anyhow!("invalid TLS SNI domain: {sni_domain}"))?;
+        let tls = connector.connect(server_name, tcp).await?;
+        drive_relay_tunnel_stream(tls, node_id, relay_secret, handler).await
+    } else {
+        drive_relay_tunnel_stream(tcp, node_id, relay_secret, handler).await
+    }
+}
+
+async fn drive_relay_tunnel_stream<S, F, Fut>(
+    stream: S,
+    node_id: &str,
+    relay_secret: &str,
+    handler: Arc<F>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = HttpResponse> + Send + 'static,
+{
+    use base64::Engine;
+
+    let (r, w) = tokio::io::split(stream);
+    let mut reader = BufReader::new(r);
+    let writer = Arc::new(tokio::sync::Mutex::new(w));
+
+    let reg = serde_json::json!({
+        "type": "register",
+        "id": node_id,
+        "key": relay_secret,
+        "token": relay_secret,
+        "http_tunnel": true,
+    });
+    {
+        let mut wl = writer.lock().await;
+        wl.write_all(reg.to_string().as_bytes()).await?;
+        wl.write_all(b"\n").await?;
+        wl.flush().await?;
+    }
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+            "registered" => {
+                tracing::info!(
+                    node = %node_id,
+                    url = %v.get("url").and_then(|x| x.as_str()).unwrap_or(""),
+                    "connected to crowdsourced relay HTTP/HTTPS tunnel"
+                );
+            }
+            "ping" => {
+                let mut wl = writer.lock().await;
+                let _ = wl.write_all(b"{\"type\":\"pong\"}\n").await;
+                let _ = wl.flush().await;
+            }
+            "error" => {
+                bail!(
+                    "relay rejected registration: {}",
+                    v.get("message").and_then(|x| x.as_str()).unwrap_or("unknown")
+                );
+            }
+            "http_req" => {
+                let req_id = v.get("req_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("GET").to_string();
+                let raw_target = v.get("target").and_then(|x| x.as_str()).unwrap_or("/").to_string();
+                let (path, query) = match raw_target.split_once('?') {
+                    Some((p, q)) => (p.to_string(), parse_query(q)),
+                    None => (raw_target, HashMap::new()),
+                };
+                let headers: HashMap<String, String> = v
+                    .get("headers")
+                    .and_then(|x| serde_json::from_value(x.clone()).ok())
+                    .unwrap_or_default();
+                let body = v
+                    .get("body_b64")
+                    .and_then(|x| x.as_str())
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .unwrap_or_default();
+                let req = HttpRequest {
+                    method,
+                    path,
+                    query,
+                    headers,
+                    body,
+                };
+                let h = handler.clone();
+                let wr = writer.clone();
+                tokio::spawn(async move {
+                    let resp = h(req).await;
+                    let resp_frame = serde_json::json!({
+                        "type": "http_resp",
+                        "req_id": req_id,
+                        "status": resp.status,
+                        "content_type": resp.content_type,
+                        "body_b64": base64::engine::general_purpose::STANDARD.encode(&resp.body),
+                    });
+                    let mut wl = wr.lock().await;
+                    let _ = wl.write_all(resp_frame.to_string().as_bytes()).await;
+                    let _ = wl.write_all(b"\n").await;
+                    let _ = wl.flush().await;
+                });
+            }
+            _ => {}
+        }
+    }
+}

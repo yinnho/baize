@@ -16,7 +16,7 @@ use baize_registry::importer::{
     import_from_diting, import_from_file, import_from_menu_photo, import_from_text,
     register_shop_with_root, write_shop_bundle, SourcePlatform, StoreProfile,
 };
-use baize_registry::operator::{OperatorConfig, OperatorService};
+use baize_registry::operator::{import_guest_seed_file, OperatorConfig, OperatorService};
 use baize_registry::root::{
     push_attestation_to_subscribers, push_heartbeat_to_subscribers, DirectorySubscriber,
     RegisterMerchantRequest, RootService,
@@ -48,6 +48,12 @@ enum Cmd {
         /// 仅限本地离线联调：跳过向商号 agent:// 发起的反向 TLS 活体 describeAgent 校验
         #[arg(long)]
         skip_live_probe: bool,
+        /// 分布式多根联邦：信任的其他独立根注册局 Ed25519 公钥（逗号分隔，支持密钥轮换与多公证）
+        #[arg(long, value_delimiter = ',')]
+        federated_roots: Vec<String>,
+        /// 分布式多根联邦：定时增量 Gossip 同步的盟友根注册局地址（逗号分隔）
+        #[arg(long, value_delimiter = ',')]
+        peer_roots: Vec<String>,
     },
     /// 启动策展黄页中心（多 Alexa 模式：仅收录带有效根签名的商号，支持栏目审核与权重排序）
     Directory {
@@ -59,9 +65,12 @@ enum Cmd {
         directory_id: String,
         #[arg(long)]
         directory_name: String,
-        /// 固定的根注册局 Ed25519 公钥（64 位 hex）；无此根签名的商号一律 403 拒收
+        /// 固定的根注册局 Ed25519 公钥（64 位 hex）；无受信任根签名的商号一律 403 拒收
         #[arg(long)]
         root_pubkey: String,
+        /// 可选：多根联邦额外信任的其他根注册局公钥（逗号分隔）
+        #[arg(long, value_delimiter = ',')]
+        extra_root_pubkeys: Vec<String>,
         /// 栏目审核员管理令牌（通过 X-Curator-Token 请求头校验）
         #[arg(long)]
         curator_token: String,
@@ -181,13 +190,39 @@ enum Cmd {
         /// 可选：每名微信客人每日免费对话轮次上限（0 = 不限，方便机主防刷爆额度或做会员分层）
         #[arg(long, default_value_t = 0)]
         daily_turns_limit: usize,
+        /// 可选：本机满载时自动分流跳转至备用白泽节点的 /join 地址
+        #[arg(long)]
+        overflow_join_url: Option<String>,
+        /// 可选：同时对外提供 /shop/app/{app.json,index.html} 只读静态托管（供商号配套小程序使用）
+        #[arg(long)]
+        shop_app_dir: Option<PathBuf>,
         /// 可选：覆盖微信 iLink API 地址（测试可指向本地 mock）
         #[arg(long, default_value = DEFAULT_ILINK_API_BASE)]
         ilink_api_base: String,
+        /// 可选：通过任意众包 aginx-relay 出站反向隧道暴露 /join 与 /shop/app/*（NAT 后零公网 IP 零入站端口！）
+        #[arg(long)]
+        relay: Option<String>,
+        #[arg(long)]
+        relay_id: Option<String>,
+        #[arg(long)]
+        relay_secret: Option<String>,
+        #[arg(long)]
+        relay_tls_domain: Option<String>,
+        #[arg(long)]
+        relay_insecure_loopback: bool,
         #[arg(long)]
         tls_cert: Option<PathBuf>,
         #[arg(long)]
         tls_key: Option<PathBuf>,
+    },
+    /// 携号转网一键导入：将从种子运营商导出的 `baize.seed.export.v1` 迁移包导入新白泽手机（合并偏好与黄页源）
+    ImportSeed {
+        /// 导出的迁移包 JSON 路径
+        #[arg(long)]
+        file: PathBuf,
+        /// 目标新白泽机家目录（默认 /home）
+        #[arg(long, default_value = "/home")]
+        home_dir: PathBuf,
     },
 }
 
@@ -209,11 +244,15 @@ struct SubscribeBody {
     #[serde(default)]
     public_url: String,
     #[serde(default)]
+    directory_pubkey: String,
+    #[serde(default)]
     city: String,
     #[serde(default)]
     categories: Vec<String>,
     #[serde(default)]
     endorsed_directories: Vec<String>,
+    #[serde(default)]
+    directory_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -227,7 +266,12 @@ struct DirectoryFeedbackBody {
 #[serde(rename_all = "camelCase")]
 struct DirectoryEndorseBody {
     directory_id: String,
+    #[serde(default)]
     endorsed_directories: Vec<String>,
+    #[serde(default)]
+    directory_token: Option<String>,
+    #[serde(default)]
+    signed_endorsement: Option<baize_acp::SignedDirectoryEndorsement>,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +293,7 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
             "ok": true,
             "rootPubkey": svc.root_pubkey(),
             "rootKeyId": svc.root_key_id(),
+            "trustedRootPubkeys": svc.all_trusted_root_pubkeys(),
         })),
         ("POST", "/api/v1/root/register") => {
             let body: RegisterMerchantRequest = match serde_json::from_slice(&req.body) {
@@ -299,12 +344,18 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
                 Ok(b) => b,
                 Err(e) => return HttpResponse::err(400, &format!("invalid JSON: {e}")),
             };
+            let provided_tok = req
+                .headers
+                .get("x-directory-token")
+                .map(String::as_str)
+                .or(body.directory_token.as_deref());
             let sub = DirectorySubscriber {
                 directory_id: body.directory_id,
                 name: body.name,
                 ingest_url: body.ingest_url,
                 heartbeat_url: body.heartbeat_url,
                 public_url: body.public_url,
+                directory_pubkey: body.directory_pubkey,
                 city: body.city,
                 categories: body.categories,
                 reputation_score: 1.0,
@@ -319,9 +370,18 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
                 block_reason: String::new(),
                 subscribed_at: chrono::Utc::now().timestamp(),
             };
-            match svc.subscribe_directory(sub) {
-                Ok(saved) => HttpResponse::ok(serde_json::json!({ "ok": true, "subscriber": saved })),
-                Err(e) => HttpResponse::err(400, &e.to_string()),
+            match svc.subscribe_directory(sub, provided_tok) {
+                Ok((saved, issued_token)) => {
+                    let mut resp = serde_json::json!({ "ok": true, "subscriber": saved });
+                    if let Some(tok) = issued_token {
+                        resp["directoryToken"] = serde_json::json!(tok);
+                    }
+                    HttpResponse::ok(resp)
+                }
+                Err(e) => {
+                    let status = if e.to_string().contains("安全拦截") { 403 } else { 400 };
+                    HttpResponse::err(status, &e.to_string())
+                }
             }
         }
         ("POST", "/api/v1/root/directories/endorse") => {
@@ -329,9 +389,49 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
                 Ok(b) => b,
                 Err(e) => return HttpResponse::err(400, &format!("invalid JSON: {e}")),
             };
-            match svc.set_directory_endorsements(&body.directory_id, body.endorsed_directories) {
+            let provided_tok = req
+                .headers
+                .get("x-directory-token")
+                .map(String::as_str)
+                .or(body.directory_token.as_deref());
+            let list = if !body.endorsed_directories.is_empty() {
+                body.endorsed_directories
+            } else if let Some(ref doc) = body.signed_endorsement {
+                doc.endorsed_ids.clone()
+            } else {
+                Vec::new()
+            };
+            match svc.set_directory_endorsements(
+                &body.directory_id,
+                list,
+                provided_tok,
+                body.signed_endorsement.as_ref(),
+            ) {
                 Ok(saved) => HttpResponse::ok(serde_json::json!({ "ok": true, "subscriber": saved })),
-                Err(e) => HttpResponse::err(404, &e.to_string()),
+                Err(e) => {
+                    let status = if e.to_string().contains("安全拦截") || e.to_string().contains("签名") {
+                        403
+                    } else {
+                        404
+                    };
+                    HttpResponse::err(status, &e.to_string())
+                }
+            }
+        }
+        ("POST", "/api/v1/root/directories/fraud-proof") => {
+            let proof: baize_acp::DirectoryFraudProof = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => return HttpResponse::err(400, &format!("invalid fraud proof JSON: {e}")),
+            };
+            match svc.submit_fraud_proof(&proof) {
+                Ok((rep, pr)) => HttpResponse::ok(serde_json::json!({
+                    "ok": true,
+                    "blocked": true,
+                    "directoryId": proof.directory_id,
+                    "reputationScore": rep,
+                    "pagerankWeight": pr,
+                })),
+                Err(e) => HttpResponse::err(403, &e.to_string()),
             }
         }
         ("GET", "/api/v1/root/directories/check") => {
@@ -365,14 +465,30 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
                 Ok(b) => b,
                 Err(e) => return HttpResponse::err(400, &format!("invalid JSON: {e}")),
             };
-            match svc.record_directory_feedback(&body.directory_id, &body.outcome) {
+            let src_key = req
+                .headers
+                .get("x-baize-device-id")
+                .or_else(|| req.headers.get("x-forwarded-for"))
+                .map(String::as_str)
+                .unwrap_or("anon");
+            match svc.record_directory_feedback(&body.directory_id, &body.outcome, src_key) {
                 Ok((rep, pr)) => HttpResponse::ok(serde_json::json!({
                     "ok": true,
                     "directoryId": body.directory_id,
                     "reputationScore": rep,
                     "pagerankWeight": pr,
                 })),
-                Err(e) => HttpResponse::err(404, &e.to_string()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let status = if msg.contains("频控") {
+                        429
+                    } else if msg.contains("安全拦截") {
+                        403
+                    } else {
+                        404
+                    };
+                    HttpResponse::err(status, &msg)
+                }
             }
         }
         ("GET", "/api/v1/root/feed") => {
@@ -396,6 +512,7 @@ async fn handle_root_req(svc: Arc<RootService>, req: HttpRequest) -> HttpRespons
 async fn handle_dir_req(
     svc: Arc<DirectoryService>,
     concierge: Option<Arc<ConciergeJoinService>>,
+    peer_refs: Arc<Vec<baize_acp::DirectoryPeerRef>>,
     req: HttpRequest,
 ) -> HttpResponse {
     match (req.method.as_str(), req.path.as_str()) {
@@ -494,6 +611,10 @@ async fn handle_dir_req(
                 Err(e) => HttpResponse::err(400, &e.to_string()),
             }
         }
+        ("GET", "/api/v1/directory/peers") => match svc.build_signed_peers((*peer_refs).clone()) {
+            Ok(doc) => HttpResponse::ok(serde_json::to_value(doc).unwrap_or_default()),
+            Err(e) => HttpResponse::err(500, &e.to_string()),
+        },
         ("GET", "/api/v1/directory/search") => {
             let params = DirectorySearchParams {
                 q: req.query.get("q").cloned(),
@@ -509,15 +630,19 @@ async fn handle_dir_req(
                     .unwrap_or(false),
             };
             let listings = svc.search(&params);
+            let (signed_at, listing_sigs) = svc.sign_served_listings(&listings);
             let info = svc.info();
             HttpResponse::ok(serde_json::json!({
                 "ok": true,
                 "kind": "directory",
                 "directoryId": info["directoryId"],
                 "directoryName": info["directoryName"],
+                "directoryPubkey": info["directoryPubkey"],
                 "rootPubkey": info["rootPubkey"],
                 "quotaUsed": info["quotaUsed"],
                 "quotaMax": info["quotaMax"],
+                "signedAt": signed_at,
+                "listingSigs": listing_sigs,
                 "listings": listings,
             }))
         }
@@ -525,8 +650,30 @@ async fn handle_dir_req(
     }
 }
 
-async fn handle_operator_req(svc: Arc<OperatorService>, req: HttpRequest) -> HttpResponse {
+async fn handle_operator_req(
+    svc: Arc<OperatorService>,
+    shop_app_dir: Option<Arc<PathBuf>>,
+    req: HttpRequest,
+) -> HttpResponse {
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/shop/app/app.json") => match shop_app_dir {
+            Some(dir) => match std::fs::read_to_string(dir.join("app.json")) {
+                Ok(raw) => HttpResponse {
+                    status: 200,
+                    content_type: "application/json; charset=utf-8",
+                    body: raw.into_bytes(),
+                },
+                Err(_) => HttpResponse::err(404, "app.json not found"),
+            },
+            None => HttpResponse::err(404, "shop app static hosting not enabled"),
+        },
+        ("GET", "/shop/app/index.html") | ("GET", "/shop/app/") => match shop_app_dir {
+            Some(dir) => match std::fs::read_to_string(dir.join("index.html")) {
+                Ok(html) => HttpResponse::html(200, html),
+                Err(_) => HttpResponse::err(404, "index.html not found"),
+            },
+            None => HttpResponse::err(404, "shop app static hosting not enabled"),
+        },
         ("GET", "/join") => HttpResponse::html(200, svc.concierge.render_join_html()),
         ("GET", "/api/v1/operator/info") => HttpResponse::ok(svc.public_info()),
         ("POST", "/api/v1/operator/qr") | ("POST", "/api/v1/directory/concierge/qr") => {
@@ -603,13 +750,53 @@ async fn main() -> anyhow::Result<()> {
             tls_cert,
             tls_key,
             skip_live_probe,
+            federated_roots,
+            peer_roots,
         } => {
-            let svc = Arc::new(RootService::open(&data_dir, skip_live_probe)?);
-            tracing::info!(
-                "Baize Root Registry ready: root_pubkey={} key_id={}",
-                svc.root_pubkey(),
-                svc.root_key_id()
+            let svc = Arc::new(
+                RootService::open(&data_dir, skip_live_probe)?
+                    .with_federated_roots(federated_roots),
             );
+            tracing::info!(
+                "Baize Root Registry ready: root_pubkey={} key_id={} federated_roots={}",
+                svc.root_pubkey(),
+                svc.root_key_id(),
+                svc.all_trusted_root_pubkeys().len()
+            );
+            // Federated Root Gossip: periodically mirror signed attestations from peer roots
+            if !peer_roots.is_empty() {
+                let gossip_svc = svc.clone();
+                tokio::spawn(async move {
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(10))
+                        .build()
+                        .ok();
+                    loop {
+                        if let Some(ref c) = client {
+                            for peer in &peer_roots {
+                                let url = format!(
+                                    "{}/api/v1/root/feed?since_seq=0",
+                                    peer.trim().trim_end_matches('/')
+                                );
+                                if let Ok(resp) = c.get(&url).send().await
+                                    && let Ok(v) = resp.json::<serde_json::Value>().await
+                                    && let Some(arr) = v.get("items").and_then(|x| x.as_array())
+                                {
+                                    for item in arr {
+                                        if let Ok(att) = serde_json::from_value::<
+                                            baize_acp::RootAttestation,
+                                        >(item.clone())
+                                        {
+                                            let _ = gossip_svc.ingest_federated_attestation(att);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                });
+            }
             http::serve(&listen, tls_cert.as_deref(), tls_key.as_deref(), move |req| {
                 handle_root_req(svc.clone(), req)
             })
@@ -621,6 +808,7 @@ async fn main() -> anyhow::Result<()> {
             directory_id,
             directory_name,
             root_pubkey,
+            extra_root_pubkeys,
             curator_token,
             root_url,
             peer_directories,
@@ -647,14 +835,32 @@ async fn main() -> anyhow::Result<()> {
                     ilink_api_base,
                 ))
             });
-            let svc = Arc::new(DirectoryService::open(
-                &data_dir,
-                directory_id,
-                directory_name,
-                root_pubkey,
-                curator_token,
-                auto_approve,
-            )?);
+            let peer_refs: Arc<Vec<baize_acp::DirectoryPeerRef>> = Arc::new(
+                peer_directories
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| !u.trim().is_empty())
+                    .map(|(idx, u)| baize_acp::DirectoryPeerRef {
+                        directory_id: format!("peer_{}", idx + 1),
+                        name: format!("盟友黄页 #{}", idx + 1),
+                        public_url: u.trim().trim_end_matches('/').to_string(),
+                        directory_pubkey: String::new(),
+                        city: String::new(),
+                        categories: Vec::new(),
+                    })
+                    .collect(),
+            );
+            let svc = Arc::new(
+                DirectoryService::open(
+                    &data_dir,
+                    directory_id,
+                    directory_name,
+                    root_pubkey,
+                    curator_token,
+                    auto_approve,
+                )?
+                .with_extra_roots(extra_root_pubkeys),
+            );
             svc.set_max_listings(max_listings);
 
             // Background incremental feed sync + dynamic quota sync from Root Registry
@@ -718,7 +924,7 @@ async fn main() -> anyhow::Result<()> {
             }
 
             http::serve(&listen, tls_cert.as_deref(), tls_key.as_deref(), move |req| {
-                handle_dir_req(svc.clone(), concierge.clone(), req)
+                handle_dir_req(svc.clone(), concierge.clone(), peer_refs.clone(), req)
             })
             .await
         }
@@ -815,11 +1021,19 @@ async fn main() -> anyhow::Result<()> {
             admin_token,
             max_sessions,
             daily_turns_limit,
+            overflow_join_url,
+            shop_app_dir,
             ilink_api_base,
+            relay,
+            relay_id,
+            relay_secret,
+            relay_tls_domain,
+            relay_insecure_loopback,
             tls_cert,
             tls_key,
         } => {
             let wx_dir = weixin_dir.unwrap_or_else(|| home_dir.join("channels").join("weixin"));
+            let app_dir = shop_app_dir.map(Arc::new);
             let svc = Arc::new(OperatorService::open(
                 home_dir,
                 wx_dir,
@@ -829,6 +1043,7 @@ async fn main() -> anyhow::Result<()> {
                     welcome_note,
                     max_sessions,
                     daily_turns_limit,
+                    overflow_join_url,
                 },
                 admin_token,
                 ilink_api_base,
@@ -838,12 +1053,32 @@ async fn main() -> anyhow::Result<()> {
                 brand = %svc.config.brand_name,
                 max_sessions = svc.config.max_sessions,
                 daily_turns_limit = svc.config.daily_turns_limit,
+                relay = ?relay,
                 "Baize Seed Operator online (/join ready)"
             );
-            http::serve(&listen, tls_cert.as_deref(), tls_key.as_deref(), move |req| {
-                handle_operator_req(svc.clone(), req)
-            })
-            .await
+            if let Some(ref r_addr) = relay {
+                let rid = relay_id.unwrap_or_else(|| svc.config.operator_id.clone());
+                let rsec = relay_secret.unwrap_or_default();
+                http::serve_via_relay(
+                    r_addr,
+                    relay_tls_domain.as_deref(),
+                    &rid,
+                    &rsec,
+                    relay_insecure_loopback,
+                    move |req| handle_operator_req(svc.clone(), app_dir.clone(), req),
+                )
+                .await
+            } else {
+                http::serve(&listen, tls_cert.as_deref(), tls_key.as_deref(), move |req| {
+                    handle_operator_req(svc.clone(), app_dir.clone(), req)
+                })
+                .await
+            }
+        }
+        Cmd::ImportSeed { file, home_dir } => {
+            let report = import_guest_seed_file(&home_dir, &file)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
         }
     }
 }

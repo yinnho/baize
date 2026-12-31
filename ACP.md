@@ -721,8 +721,13 @@ materials 体量超限统一报内层 -32002。台账 JSONL 只记
 1. **独立种子运营商模式（`baize-registry operator` + `/join` 动态领码 + 个人机和平共存）**：
    - 任何极客/社区主/门店主/黄页方在自己的白泽机上运行 `baize-registry operator --operator-id <id> --brand-name <名> --admin-token <tok>`（可选 `--max-sessions N`、`--daily-turns-limit M`，默认均 `0` 不限，完全由机主自主决定），直接复用本机 `/home/jianmu/directories.json` 的高口碑黄页源，并在 `/home/channels/weixin/channel.toml` 自动启用 `concierge_mode = true`。
    - **三权分立、绝不干扰个人使用**：机主本人微信（`is_owner`）仍进全权 `system`；机主原有设为 `direct` 的微信熟人保持静默存档绝不乱回；仅通过 `/join` 扫码进入的微信私域客人（`session.json` 标记 `bind_agent = "directory_concierge"`）由 `SessionWatcher` 5 秒热挂载进内核硬隔离的 **`directory_concierge`** 多租户沙箱。
-   - **严格隔离 + 一键「携号转网」种子裂变**：每位微信客人的对话、每日配额（`quota.json`）与偏好（`prefs.json`）落在独立的 `/home/directory/users/<uid_hash>/`；机主可通过 `GET /api/v1/operator/users` 查活跃、经 `POST /api/v1/operator/users/revoke` 踢异常客人（硬保护绝不可误删机主自身会话）；客人用顺手购入自己的白泽机时，可自助调用 `concierge_export_my_seed`（或经 `GET /api/v1/operator/export`）导出 `baize.seed.export.v1` 带走偏好与常点商号，立即成长为下一颗种子运营商。
-   - 黄页节点（`baize-registry directory --concierge-weixin-dir ...`）仍可同机兼任运营商。
+   - **严格隔离 + 一键「携号转网」种子裂变**：每位微信客人的对话、每日配额（`quota.json`）与偏好（`prefs.json`）落在独立的 `/home/directory/users/<uid_hash>/`；默认锁死 `fast_model` 防刷机主算力；机主可通过 `GET /api/v1/operator/users` 查活跃、经 `POST /api/v1/operator/users/revoke` 踢异常客人（硬保护绝不可误删机主自身会话）；满载支持 `--overflow-join-url` 分流至备用节点；客人用顺手购入自己的白泽机时，可自助调用 `concierge_export_my_seed`（或经 `GET /api/v1/operator/export`）导出 `baize.seed.export.v1`，在新机运行 `baize-registry import-seed` 一键迁入并成为下一颗种子。
+   - **众包 × 分布式 × P2P 底层加固**：
+     - **商号自证身份（`MerchantManifest`）**：`import-shop` 自动为商号签发自有 Ed25519 自证清单（解耦身份与多端点地址）；
+     - **多根联邦（`root_pubkeys` / `--federated-roots` / `--peer-roots`）**：彻底消除单一根注册局单点依赖，支持密钥平滑轮换与根间 Gossip；
+     - **密码学作弊证据（`DirectoryFraudProof`）+ 鉴权写接口**：黄页订阅/友链强制校验 `X-Directory-Token` 或黄页私钥 `SignedDirectoryEndorsement`；禁止裸报 `untrusted`（防一发秒杀竞争对手），拉黑必须提交黄页私钥签名的 `POST /api/v1/root/directories/fraud-proof` 由各方 1ms 数学自验；
+     - **P2P 签名友链漫游（`GET /api/v1/directory/peers`）**：即使全部根 DNS 离线，白泽仍可沿黄页签名友链自发现同类好榜；
+     - **众包中继 HTTP/HTTPS 反向隧道（`aginx-relay --http-port` + `operator --relay`）**：NAT 后无公网 IP 的白泽机零入站端口即可暴露 `/join` 与 `/shop/app/*`。
 2. **商号机四通道一键搬店（`baize-registry import-shop`）**：
    - 面向美团、饿了么、淘宝/天猫（千牛）、京东（京麦）、抖音（来客/抖店）及纸质菜单提供四条无死角导入通道：① 商家自扫后台的本地 `diting` 会话（`--diting-session`，0 风控全量读取）；② 公开店铺链接抓取（`--from-diting`，遇登录墙/滑块如实报错引导，绝不绕过验证码）；③ 后台导出 CSV/TSV/JSON 通用表格导入（`--from-file`，中英列名自动映射）；④ 文本菜单或墙面价目表拍照结构化导入（`--from-text` / `--from-menu-photo`）。
    - 一键输出完整商号套件至 `/home/shop/`：`SHOP.md`、`menu.json`、自动生成的 **`baize.app.v1`** 视觉点单微应用（`app/{app.json,index.html}`）、强制 TLS 网关模板（`gateway-merchant.toml`）、打印级前台双码桌贴（`poster.html`：左码微信进黄页 `/join`、右码白泽手机扫 `agent://`），并支持 `--register-root` 一步注册至根注册局推入黄页。

@@ -37,6 +37,10 @@ struct Args {
     #[arg(short = 'p', long, default_value = "8600")]
     port: u16,
 
+    /// 可选：众包 HTTP/HTTPS 反向隧道监听端口（0 = 关闭；开启后任何 NAT 后的白泽机可免公网 IP 暴露 /join、/shop/app/* 与黄页查询）
+    #[arg(long, default_value = "0")]
+    http_port: u16,
+
     /// 监听地址
     #[arg(short = 'H', long, default_value = "0.0.0.0")]
     host: String,
@@ -155,6 +159,23 @@ enum RelayMessage {
         principal: Option<String>,
         data: serde_json::Value,
     },
+
+    /// 众包 HTTP/HTTPS 反向隧道请求帧 (relay -> NAT 后的白泽机)
+    #[serde(rename = "http_req")]
+    HttpReq {
+        req_id: String,
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body_b64: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct HttpTunnelResp {
+    status: u16,
+    content_type: String,
+    body_b64: String,
 }
 
 /// 转发给 aginx 的消息
@@ -163,6 +184,14 @@ enum ToAginx {
     Data { client_id: String, principal: Option<String>, data: serde_json::Value },
     /// 客户端断开通知（ACP.md §1.4）：网关据此取消该客户端在飞轮
     Disconnected { client_id: String },
+    /// HTTP/HTTPS 反向隧道请求
+    HttpReq {
+        req_id: String,
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body_b64: String,
+    },
 }
 
 /// Relay 服务器状态
@@ -180,6 +209,10 @@ struct RelayState {
     public_merchants: std::collections::HashSet<String>,
     /// 公开商号免 token 连入的每 IP 滑动窗口（60s 最多 30 次）
     public_connect_rate: HashMap<String, Vec<i64>>,
+    /// 声明启用 HTTP/HTTPS 反向隧道的白泽节点集合（用于 /join、/shop/app/* 与公开黄页）
+    http_tunnels: std::collections::HashSet<String>,
+    /// 在途 HTTP 隧道请求回执表：req_id -> oneshot responder
+    http_pending: HashMap<String, tokio::sync::oneshot::Sender<HttpTunnelResp>>,
 }
 
 impl RelayState {
@@ -191,6 +224,8 @@ impl RelayState {
             fingerprint_to_id: HashMap::new(),
             public_merchants: std::collections::HashSet::new(),
             public_connect_rate: HashMap::new(),
+            http_tunnels: std::collections::HashSet::new(),
+            http_pending: HashMap::new(),
         }
     }
 
@@ -269,6 +304,41 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(RwLock::new(RelayState::new()));
     let domain = Arc::new(args.domain);
     let secret = Arc::new(args.legacy_secret);
+
+    // 可选：启动众包 HTTP/HTTPS 反向隧道入口（解决 NAT 后白泽机 /join 与黄页公网可达性，修复 P0-2！）
+    if args.http_port > 0 {
+        let http_addr: SocketAddr = format!("{}:{}", args.host, args.http_port).parse()?;
+        let http_listener = TcpListener::bind(http_addr).await?;
+        tracing::info!(
+            "Crowdsourced HTTP/HTTPS tunnel listening on {} (tls={}, route: https://<id>.{}/* or /n/<id>/*)",
+            http_addr,
+            tls_enabled,
+            domain
+        );
+        let h_state = state.clone();
+        let h_domain = domain.clone();
+        let h_acc = tls_acceptor.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, peer)) = http_listener.accept().await else {
+                    continue;
+                };
+                let st = h_state.clone();
+                let dom = h_domain.clone();
+                let acc = h_acc.clone();
+                tokio::spawn(async move {
+                    let stream: Box<dyn AsyncStream> = match acc {
+                        Some(a) => match a.accept(sock).await {
+                            Ok(s) => Box::new(s),
+                            Err(_) => return,
+                        },
+                        None => Box::new(sock),
+                    };
+                    handle_http_tunnel_conn(stream, peer, st, dom).await;
+                });
+            }
+        });
+    }
 
     loop {
         let (stream, peer_addr) = listener.accept().await?;
@@ -358,7 +428,11 @@ async fn handle_connection(
                 .get("public_merchant")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            handle_aginx(reader, writer, state, domain, peer_addr, requested_id, fingerprint, public_merchant).await
+            let http_tunnel = json
+                .get("http_tunnel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            handle_aginx(reader, writer, state, domain, peer_addr, requested_id, fingerprint, public_merchant, http_tunnel).await
         }
         "connect" => {
             let target = json.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -420,12 +494,13 @@ async fn handle_aginx(
     requested_id: Option<String>,
     fingerprint: Option<String>,
     public_merchant: bool,
+    http_tunnel: bool,
 ) -> anyhow::Result<()> {
     // 确定使用哪个 ID
     let aginx_id = if let Some(id) = requested_id {
-        // 验证 ID 格式 (只允许字母数字)
-        if !id.chars().all(|c| c.is_alphanumeric()) {
-            send_error(&writer, "ID must be alphanumeric").await;
+        // 验证 ID 格式 (只允许字母数字、短横线、下划线)
+        if id.is_empty() || !id.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            send_error(&writer, "ID must be alphanumeric, '-' or '_'").await;
             return Ok(());
         }
         id
@@ -469,6 +544,11 @@ async fn handle_aginx(
         } else {
             state.public_merchants.remove(&aginx_id);
         }
+        if http_tunnel {
+            state.http_tunnels.insert(aginx_id.clone());
+        } else {
+            state.http_tunnels.remove(&aginx_id);
+        }
 
         // 存储指纹映射
         if let Some(fp) = fingerprint {
@@ -492,6 +572,9 @@ async fn handle_aginx(
             let out = match msg {
                 ToAginx::Data { client_id, principal, data } => RelayMessage::Data { client_id, principal, data },
                 ToAginx::Disconnected { client_id } => RelayMessage::Disconnected { client_id },
+                ToAginx::HttpReq { req_id, method, target, headers, body_b64 } => {
+                    RelayMessage::HttpReq { req_id, method, target, headers, body_b64 }
+                }
             };
             if send_msg(&writer_for_send, out).await.is_err() {
                 break;
@@ -519,6 +602,31 @@ async fn handle_aginx(
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(line) {
                         // 心跳响应
                         if json.get("type").and_then(|v| v.as_str()) == Some("pong") {
+                            continue;
+                        }
+                        // HTTP 反向隧道回执帧
+                        if json.get("type").and_then(|v| v.as_str()) == Some("http_resp") {
+                            if let Some(req_id) = json.get("req_id").and_then(|v| v.as_str()) {
+                                let status = json.get("status").and_then(|v| v.as_u64()).unwrap_or(502) as u16;
+                                let content_type = json
+                                    .get("content_type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("application/json; charset=utf-8")
+                                    .to_string();
+                                let body_b64 = json
+                                    .get("body_b64")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let mut st = state_for_recv.write().await;
+                                if let Some(resp_tx) = st.http_pending.remove(req_id) {
+                                    let _ = resp_tx.send(HttpTunnelResp {
+                                        status,
+                                        content_type,
+                                        body_b64,
+                                    });
+                                }
+                            }
                             continue;
                         }
 
@@ -561,6 +669,160 @@ async fn handle_aginx(
     tracing::info!("Aginx [{}] disconnected", aginx_id);
 
     Ok(())
+}
+
+/// Crowdsourced HTTP/HTTPS reverse-tunnel listener for NAT-ed Baize Seed Operators & Directories.
+/// Routes EITHER `Host: <node_id>.<domain>` OR path prefix `/n/<node_id>/<rest>` cleanly down
+/// the node's outbound relay tunnel (zero inbound ports on the Baize device!).
+async fn handle_http_tunnel_conn(
+    stream: Box<dyn AsyncStream>,
+    peer_addr: SocketAddr,
+    state: Arc<RwLock<RelayState>>,
+    domain: Arc<String>,
+) {
+    use base64::Engine;
+    let (r, mut w) = tokio::io::split(stream);
+    let mut reader = BufReader::new(r);
+
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0].to_ascii_uppercase();
+    let raw_target = parts[1].to_string();
+
+    let mut headers = HashMap::new();
+    let mut content_len = 0usize;
+    for _ in 0..64 {
+        let mut hl = String::new();
+        if reader.read_line(&mut hl).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let t = hl.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vv = v.trim().to_string();
+            if kl == "content-length" {
+                content_len = vv.parse().unwrap_or(0);
+            }
+            headers.insert(kl, vv);
+        }
+    }
+    if content_len > 2 * 1024 * 1024 {
+        let _ = w.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return;
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).await.is_err() {
+        return;
+    }
+
+    // Resolve target node_id: (1) path prefix `/n/<id>/...` (single-cert VPS friendly!) or (2) Host `<id>.<domain>`
+    let (node_id, fwd_target) = if let Some(rest) = raw_target.strip_prefix("/n/") {
+        match rest.find('/') {
+            Some(idx) => (rest[..idx].to_string(), rest[idx..].to_string()),
+            None => (rest.to_string(), "/".to_string()),
+        }
+    } else if let Some(host) = headers.get("host") {
+        let host_no_port = host.split(':').next().unwrap_or(host);
+        let suffix = format!(".{}", domain.as_str());
+        if let Some(prefix) = host_no_port.strip_suffix(&suffix) {
+            (prefix.to_string(), raw_target)
+        } else {
+            (String::new(), raw_target)
+        }
+    } else {
+        (String::new(), raw_target)
+    };
+
+    if node_id.is_empty() || !node_id.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+        let msg = b"{\"ok\":false,\"error\":\"missing target node (use https://<id>.<domain>/... or /n/<id>/...)\"}";
+        let head = format!("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", msg.len());
+        let _ = w.write_all(head.as_bytes()).await;
+        let _ = w.write_all(msg).await;
+        return;
+    }
+
+    let req_id = format!("h_{}_{}", rand::random::<u64>(), peer_addr.port());
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    let sender = {
+        let mut st = state.write().await;
+        if !st.http_tunnels.contains(&node_id) {
+            None
+        } else if let Some(tx) = st.aginx_senders.get(&node_id).cloned() {
+            st.http_pending.insert(req_id.clone(), resp_tx);
+            Some(tx)
+        } else {
+            None
+        }
+    };
+
+    let Some(aginx_tx) = sender else {
+        let msg = format!("{{\"ok\":false,\"error\":\"node '{node_id}' is offline or HTTP tunnel disabled\"}}");
+        let head = format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", msg.len());
+        let _ = w.write_all(head.as_bytes()).await;
+        let _ = w.write_all(msg.as_bytes()).await;
+        return;
+    };
+
+    headers.insert("x-forwarded-for".into(), peer_addr.ip().to_string());
+    let body_b64 = base64::engine::general_purpose::STANDARD.encode(&body);
+    if aginx_tx
+        .send(ToAginx::HttpReq {
+            req_id: req_id.clone(),
+            method,
+            target: fwd_target,
+            headers,
+            body_b64,
+        })
+        .await
+        .is_err()
+    {
+        state.write().await.http_pending.remove(&req_id);
+        let _ = w.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return;
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(30), resp_rx).await {
+        Ok(Ok(resp)) => {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&resp.body_b64)
+                .unwrap_or_default();
+            let reason = match resp.status {
+                200 => "OK",
+                400 => "Bad Request",
+                401 => "Unauthorized",
+                403 => "Forbidden",
+                404 => "Not Found",
+                429 => "Too Many Requests",
+                _ => "OK",
+            };
+            let head = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp.status,
+                reason,
+                resp.content_type,
+                decoded.len()
+            );
+            let _ = w.write_all(head.as_bytes()).await;
+            let _ = w.write_all(&decoded).await;
+            let _ = w.flush().await;
+        }
+        _ => {
+            state.write().await.http_pending.remove(&req_id);
+            let msg = b"{\"ok\":false,\"error\":\"tunnel upstream timeout\"}";
+            let head = format!("HTTP/1.1 504 Gateway Timeout\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", msg.len());
+            let _ = w.write_all(head.as_bytes()).await;
+            let _ = w.write_all(msg).await;
+        }
+    }
 }
 
 async fn handle_client(
@@ -681,6 +943,7 @@ async fn cleanup_aginx(state: &Arc<RwLock<RelayState>>, aginx_id: &str) {
     let mut state = state.write().await;
     state.aginx_senders.remove(aginx_id);
     state.public_merchants.remove(aginx_id);
+    state.http_tunnels.remove(aginx_id);
 
     // 获取并清理关联的客户端
     // 不变量：client_senders 的 map 条目是该客户端 mpsc::Sender 的唯一持有者

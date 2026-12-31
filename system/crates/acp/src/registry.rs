@@ -483,9 +483,321 @@ pub fn merge_and_verify_listings(
 /// 3. Uses **Weighted Average** `Σ(w_i * eff_score_i) / Σ(w_i)` + **Log-Capped Consensus Bonus**
 ///    `min(0.8, 0.35 * ln(1 + Σw_i))` so spinning up 10 low-weight Sybil directories can NEVER
 ///    outscore 1 authoritative directory + high real repeat-order retention!
+/// Verify a `RootAttestation` against ANY trusted Root pubkey in a federated root set
+/// (multi-root federation & smooth key rollover). Returns the matched root pubkey hex.
+pub fn verify_attestation_any_root(
+    trusted_root_pubkeys: &[String],
+    att: &RootAttestation,
+    now_unix: i64,
+) -> Result<String> {
+    if trusted_root_pubkeys.is_empty() {
+        bail!("trusted_root_pubkeys cannot be empty");
+    }
+    let mut last_err = anyhow!("no trusted root matched");
+    for pk in trusted_root_pubkeys {
+        let p = pk.trim();
+        if p.is_empty() {
+            continue;
+        }
+        match verify_attestation(p, att, now_unix) {
+            Ok(()) => return Ok(p.to_ascii_lowercase()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Derive a deterministic self-certifying `merchant_id` from a merchant's own Ed25519 pubkey:
+/// `"m_" + sha256(pubkey_bytes)[..16]` (identity decoupled from IP, domain, relay, or any single root).
+pub fn merchant_id_from_pubkey(merchant_pub_hex: &str) -> Result<String> {
+    let raw = hex::decode(merchant_pub_hex.trim())
+        .map_err(|e| anyhow!("invalid merchant_pubkey hex: {e}"))?;
+    if raw.len() != 32 {
+        bail!("merchant_pubkey must be 32 bytes (64 hex chars)");
+    }
+    let digest = Sha256::digest(&raw);
+    Ok(format!("m_{}", &hex::encode(digest)[..16]))
+}
+
+/// Self-certifying P2P Merchant Manifest signed by the merchant's OWN Ed25519 private key.
+/// Decouples stable merchant identity (`merchant_pubkey`) from dynamic endpoints (direct IPv6,
+/// custom domain, or any crowdsourced `aginx-relay`), preventing spoofing even with zero central root!
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MerchantManifest {
+    #[serde(default = "default_att_version")]
+    pub version: u32,
+    pub merchant_id: String,
+    pub merchant_pubkey: String,
+    /// Primary canonical `agent://` URI (mandatory TLS).
+    pub agent_uri: String,
+    /// Multi-endpoint P2P list in preference order (e.g. direct IPv6 > domain > crowdsourced relay).
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    pub title: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub city: String,
+    pub seq: u64,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub merchant_sig: String,
+}
+
+fn canonical_merchant_manifest_bytes(m: &MerchantManifest) -> Result<Vec<u8>> {
+    let mut eps = m.endpoints.clone();
+    eps.sort();
+    eps.dedup();
+    let payload = serde_json::json!({
+        "v": m.version,
+        "merchant_id": m.merchant_id.trim(),
+        "merchant_pubkey": m.merchant_pubkey.trim().to_ascii_lowercase(),
+        "agent_uri": m.agent_uri.trim(),
+        "endpoints": eps,
+        "title": m.title.trim(),
+        "tagline": m.tagline.trim(),
+        "category": m.category.trim().to_ascii_lowercase(),
+        "city": m.city.trim(),
+        "seq": m.seq,
+        "issued_at": m.issued_at,
+        "expires_at": m.expires_at,
+    });
+    serde_json::to_vec(&payload).map_err(|e| anyhow!("serialize manifest: {e}"))
+}
+
+pub fn sign_merchant_manifest(merchant_priv_hex: &str, m: &mut MerchantManifest) -> Result<()> {
+    let raw = hex::decode(merchant_priv_hex.trim())?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| anyhow!("merchant private key must be 32 bytes"))?;
+    let sk = SigningKey::from_bytes(&arr);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    m.merchant_pubkey = pub_hex.clone();
+    if m.merchant_id.trim().is_empty() {
+        m.merchant_id = merchant_id_from_pubkey(&pub_hex)?;
+    }
+    let _ = AgentUrl::parse(&m.agent_uri)?;
+    for ep in &m.endpoints {
+        let _ = AgentUrl::parse(ep)?;
+    }
+    let bytes = canonical_merchant_manifest_bytes(m)?;
+    m.merchant_sig = hex::encode(sk.sign(&bytes).to_bytes());
+    Ok(())
+}
+
+pub fn verify_merchant_manifest(m: &MerchantManifest, now_unix: i64) -> Result<()> {
+    let expected_id = merchant_id_from_pubkey(&m.merchant_pubkey)?;
+    if m.merchant_id.trim() != expected_id {
+        bail!(
+            "self-certifying merchant_id mismatch: expected {expected_id}, got {}",
+            m.merchant_id
+        );
+    }
+    if m.expires_at <= now_unix {
+        bail!("merchant manifest expired");
+    }
+    let _ = AgentUrl::parse(&m.agent_uri)?;
+    for ep in &m.endpoints {
+        let _ = AgentUrl::parse(ep)?;
+    }
+    let pk_bytes: [u8; 32] = hex::decode(m.merchant_pubkey.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("invalid merchant_pubkey length"))?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes)?;
+    let sig_bytes: [u8; 64] = hex::decode(m.merchant_sig.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("invalid merchant_sig length"))?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let bytes = canonical_merchant_manifest_bytes(m)?;
+    vk.verify(&bytes, &sig)
+        .map_err(|_| anyhow!("merchant manifest Ed25519 signature verification failed"))
+}
+
+/// Public peer reference embedded in a directory's P2P signed friend-link document.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryPeerRef {
+    pub directory_id: String,
+    #[serde(default)]
+    pub name: String,
+    pub public_url: String,
+    #[serde(default)]
+    pub directory_pubkey: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
+/// Cryptographically signed P2P friend-link endorsement document published by each Directory.
+/// Enables P2P directory hopping & personalized TrustRank even when all central roots are offline!
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedDirectoryEndorsement {
+    pub directory_id: String,
+    pub directory_pubkey: String,
+    #[serde(default)]
+    pub peers: Vec<DirectoryPeerRef>,
+    #[serde(default)]
+    pub endorsed_ids: Vec<String>,
+    pub seq: u64,
+    pub signed_at: i64,
+    pub sig: String,
+}
+
+fn canonical_endorsement_bytes(e: &SignedDirectoryEndorsement) -> Result<Vec<u8>> {
+    let payload = serde_json::json!({
+        "directory_id": e.directory_id.trim(),
+        "directory_pubkey": e.directory_pubkey.trim().to_ascii_lowercase(),
+        "peers": e.peers,
+        "endorsed_ids": e.endorsed_ids,
+        "seq": e.seq,
+        "signed_at": e.signed_at,
+    });
+    serde_json::to_vec(&payload).map_err(|err| anyhow!("serialize endorsement: {err}"))
+}
+
+pub fn sign_directory_endorsement(
+    dir_priv_hex: &str,
+    e: &mut SignedDirectoryEndorsement,
+) -> Result<()> {
+    let arr: [u8; 32] = hex::decode(dir_priv_hex.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("directory private key must be 32 bytes"))?;
+    let sk = SigningKey::from_bytes(&arr);
+    e.directory_pubkey = hex::encode(sk.verifying_key().to_bytes());
+    let bytes = canonical_endorsement_bytes(e)?;
+    e.sig = hex::encode(sk.sign(&bytes).to_bytes());
+    Ok(())
+}
+
+pub fn verify_directory_endorsement(e: &SignedDirectoryEndorsement) -> Result<()> {
+    let pk: [u8; 32] = hex::decode(e.directory_pubkey.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("invalid directory_pubkey"))?;
+    let vk = VerifyingKey::from_bytes(&pk)?;
+    let sig_b: [u8; 64] = hex::decode(e.sig.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("invalid endorsement sig"))?;
+    let sig = Signature::from_bytes(&sig_b);
+    let bytes = canonical_endorsement_bytes(e)?;
+    vk.verify(&bytes, &sig)
+        .map_err(|_| anyhow!("directory endorsement Ed25519 signature invalid"))
+}
+
+fn canonical_listing_claim_bytes(
+    directory_id: &str,
+    directory_pubkey: &str,
+    signed_at: i64,
+    listing: &CuratedListing,
+) -> Result<Vec<u8>> {
+    let payload = serde_json::json!({
+        "directory_id": directory_id.trim(),
+        "directory_pubkey": directory_pubkey.trim().to_ascii_lowercase(),
+        "signed_at": signed_at,
+        "listing": listing,
+    });
+    serde_json::to_vec(&payload).map_err(|err| anyhow!("serialize listing claim: {err}"))
+}
+
+/// Sign a single served `CuratedListing` with the directory's Ed25519 private key so any client
+/// can prove cryptographically which directory served a forged or tampered listing.
+pub fn sign_directory_listing(
+    dir_priv_hex: &str,
+    directory_id: &str,
+    signed_at: i64,
+    listing: &CuratedListing,
+) -> Result<(String, String)> {
+    let arr: [u8; 32] = hex::decode(dir_priv_hex.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("directory private key must be 32 bytes"))?;
+    let sk = SigningKey::from_bytes(&arr);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    let bytes = canonical_listing_claim_bytes(directory_id, &pub_hex, signed_at, listing)?;
+    let sig = hex::encode(sk.sign(&bytes).to_bytes());
+    Ok((pub_hex, sig))
+}
+
+/// Self-proving cryptographic Fraud Proof against a dishonest Directory:
+/// ANY peer or Root Registry can verify in <1ms without trusting the reporter that:
+/// 1. `directory_sig` is a VALID Ed25519 signature by `directory_pubkey` over `listing` (cannot frame innocent rivals!), AND
+/// 2. `listing.attestation` FAILS Ed25519 verification against ALL trusted Root pubkeys (genuinely forged/tampered/revoked!).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryFraudProof {
+    pub directory_id: String,
+    pub directory_pubkey: String,
+    pub signed_at: i64,
+    pub listing: CuratedListing,
+    pub directory_sig: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+pub fn verify_directory_fraud_proof(
+    proof: &DirectoryFraudProof,
+    expected_directory_pubkey: Option<&str>,
+    trusted_root_pubkeys: &[String],
+    now_unix: i64,
+) -> Result<()> {
+    if let Some(exp) = expected_directory_pubkey.map(str::trim).filter(|s| !s.is_empty())
+        && !exp.eq_ignore_ascii_case(proof.directory_pubkey.trim())
+    {
+        bail!("fraud proof directory_pubkey does not match registered directory pubkey");
+    }
+    // Step 1: Prove the directory genuinely signed this served listing (prevents rival framing!)
+    let pk: [u8; 32] = hex::decode(proof.directory_pubkey.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("invalid proof directory_pubkey"))?;
+    let vk = VerifyingKey::from_bytes(&pk)?;
+    let sig_b: [u8; 64] = hex::decode(proof.directory_sig.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("invalid proof directory_sig"))?;
+    let sig = Signature::from_bytes(&sig_b);
+    let bytes = canonical_listing_claim_bytes(
+        &proof.directory_id,
+        &proof.directory_pubkey,
+        proof.signed_at,
+        &proof.listing,
+    )?;
+    vk.verify(&bytes, &sig)
+        .map_err(|_| anyhow!("伪造举报被拒：directorySig 验签失败，无法证明该黄页下发过此条目"))?;
+
+    // Step 2: Prove the embedded RootAttestation is genuinely invalid across ALL trusted roots
+    if verify_attestation_any_root(trusted_root_pubkeys, &proof.listing.attestation, now_unix).is_ok() {
+        bail!("无效举报：该商号条目通过了受信任根注册局验签，属于合法收录");
+    }
+    Ok(())
+}
+
+/// Merge and verify curated listings from multiple Alexa directories against a single root pubkey.
 pub fn merge_and_verify_listings_with_prefs(
     batches: Vec<(DirectorySource, Vec<CuratedListing>)>,
     root_pub_hex: &str,
+    user_geo: Option<(f64, f64)>,
+    max_km: Option<f64>,
+    only_online: bool,
+    now_unix: i64,
+    local_prefs: &HashMap<String, LocalMerchantPref>,
+) -> DirectoryMergeOutcome {
+    merge_and_verify_listings_multi_root(
+        batches,
+        &[root_pub_hex.to_string()],
+        user_geo,
+        max_km,
+        only_online,
+        now_unix,
+        local_prefs,
+    )
+}
+
+/// Federated Multi-Root merge & anti-Sybil ranking across multiple Alexa directories.
+pub fn merge_and_verify_listings_multi_root(
+    batches: Vec<(DirectorySource, Vec<CuratedListing>)>,
+    trusted_root_pubkeys: &[String],
     user_geo: Option<(f64, f64)>,
     max_km: Option<f64>,
     only_online: bool,
@@ -516,8 +828,8 @@ pub fn merge_and_verify_listings_with_prefs(
         };
         let dir_weight = (src.weight * dilution).clamp(0.05, 10.0);
         for item in listings {
-            // Cryptographic gate FIRST: unverified/forged entries are NEVER trusted
-            if verify_attestation(root_pub_hex, &item.attestation, now_unix).is_err() {
+            // Cryptographic gate FIRST: unverified/forged entries are NEVER trusted across any federated root
+            if verify_attestation_any_root(trusted_root_pubkeys, &item.attestation, now_unix).is_err() {
                 rejected_untrusted += 1;
                 continue;
             }
@@ -892,5 +1204,111 @@ mod tests {
         assert!(q_growing > 400, "popular high-PageRank directory earns larger quota: {q_growing}");
         assert_eq!(compute_dilution_multiplier(50, 50), 1.0);
         assert!(compute_dilution_multiplier(500, 50) <= 0.15, "10x over-quota flood must be severely diluted");
+
+        // 9. Crowdsourced x Distributed x P2P crypto primitives:
+        // (a) Self-certifying MerchantManifest (works with ZERO central root!)
+        let (m_priv, m_pub) = generate_ed25519_keypair();
+        let mut manifest = MerchantManifest {
+            version: 1,
+            merchant_id: String::new(),
+            merchant_pubkey: m_pub.clone(),
+            agent_uri: "agent://shop.example.com:8443/merchant_clerk".into(),
+            endpoints: vec![
+                "agent://[2409:8a55::1]:8443/merchant_clerk".into(),
+                "agent://m1.relay.community.net:8443/merchant_clerk".into(),
+            ],
+            title: "自证身份牛肉面".into(),
+            tagline: "直连IPv6优先+众包中继兜底".into(),
+            category: "food".into(),
+            city: "深圳".into(),
+            seq: 1,
+            issued_at: now,
+            expires_at: now + 86_400,
+            merchant_sig: String::new(),
+        };
+        sign_merchant_manifest(&m_priv, &mut manifest).unwrap();
+        assert!(verify_merchant_manifest(&manifest, now).is_ok());
+        // Tampering with endpoints breaks signature
+        let mut bad_m = manifest.clone();
+        bad_m.endpoints.push("agent://evil.example.com:8443/merchant_clerk".into());
+        assert!(verify_merchant_manifest(&bad_m, now).is_err());
+
+        // (b) Federated Multi-Root verification: accepts Root A OR Root B, rejects untrusted Root C
+        let (root_b_priv, root_b_pub) = generate_ed25519_keypair();
+        let (root_c_priv, _root_c_pub) = generate_ed25519_keypair();
+        let mut att_b = sample_att("m_from_b", "agent://b.example.com:8443/clerk", 23.1, 113.2, 3.0, now);
+        sign_attestation(&root_b_priv, &mut att_b).unwrap();
+        let mut att_c = sample_att("m_from_c", "agent://c.example.com:8443/clerk", 23.1, 113.2, 3.0, now);
+        sign_attestation(&root_c_priv, &mut att_c).unwrap();
+        let fed_roots = vec![root_pub.clone(), root_b_pub.clone()];
+        assert!(verify_attestation_any_root(&fed_roots, &m1, now).is_ok());
+        assert!(verify_attestation_any_root(&fed_roots, &att_b, now).is_ok());
+        assert!(verify_attestation_any_root(&fed_roots, &att_c, now).is_err());
+
+        // (c) P2P SignedDirectoryEndorsement
+        let (dir_priv, dir_pub) = generate_ed25519_keypair();
+        let mut end = SignedDirectoryEndorsement {
+            directory_id: "foodie-alexa".into(),
+            directory_pubkey: dir_pub.clone(),
+            peers: vec![DirectoryPeerRef {
+                directory_id: "campus-alexa".into(),
+                name: "大学城榜".into(),
+                public_url: "https://campus.example".into(),
+                directory_pubkey: String::new(),
+                city: "广州".into(),
+                categories: vec!["food".into()],
+            }],
+            endorsed_ids: vec!["campus-alexa".into()],
+            seq: 1,
+            signed_at: now,
+            sig: String::new(),
+        };
+        sign_directory_endorsement(&dir_priv, &mut end).unwrap();
+        assert!(verify_directory_endorsement(&end).is_ok());
+        let mut bad_end = end.clone();
+        bad_end.peers[0].public_url = "https://phish.evil".into();
+        assert!(verify_directory_endorsement(&bad_end).is_err());
+
+        // (d) Cryptographic Fraud Proof: proves rogue directory served forged listing & blocks rival framing!
+        let bad_listing = make_listing(att_c.clone(), "rogue-dir", "野榜", 5.0, true);
+        let (rogue_priv, rogue_pub) = generate_ed25519_keypair();
+        let (_, rogue_sig) = sign_directory_listing(&rogue_priv, "rogue-dir", now, &bad_listing).unwrap();
+        let real_proof = DirectoryFraudProof {
+            directory_id: "rogue-dir".into(),
+            directory_pubkey: rogue_pub.clone(),
+            signed_at: now,
+            listing: bad_listing.clone(),
+            directory_sig: rogue_sig.clone(),
+            reason: "untrusted root".into(),
+        };
+        assert!(
+            verify_directory_fraud_proof(&real_proof, Some(&rogue_pub), &fed_roots, now).is_ok(),
+            "genuine signed fraud proof must verify"
+        );
+        // Negative 1: Attacker tries to FRAME innocent directory (dir_pub) using rogue_sig -> MUST FAIL!
+        let framed = DirectoryFraudProof {
+            directory_id: "foodie-alexa".into(),
+            directory_pubkey: dir_pub.clone(),
+            ..real_proof.clone()
+        };
+        assert!(
+            verify_directory_fraud_proof(&framed, Some(&dir_pub), &fed_roots, now).is_err(),
+            "framing innocent rival without their private key must fail!"
+        );
+        // Negative 2: False fraud proof over a legitimate root-attested listing -> MUST FAIL!
+        let legit_listing = make_listing(att_b.clone(), "foodie-alexa", "好榜", 4.8, true);
+        let (_, legit_sig) = sign_directory_listing(&dir_priv, "foodie-alexa", now, &legit_listing).unwrap();
+        let false_proof = DirectoryFraudProof {
+            directory_id: "foodie-alexa".into(),
+            directory_pubkey: dir_pub.clone(),
+            signed_at: now,
+            listing: legit_listing,
+            directory_sig: legit_sig,
+            reason: "malicious report".into(),
+        };
+        assert!(
+            verify_directory_fraud_proof(&false_proof, Some(&dir_pub), &fed_roots, now).is_err(),
+            "false fraud proof over a legitimate root-attested store must be rejected!"
+        );
     }
 }

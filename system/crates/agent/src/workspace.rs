@@ -279,13 +279,25 @@ impl Workspace {
         if agent_id == baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT {
             let mut policy = AgentPolicy::default();
             if let Some(r) = &root_raw {
-                policy.model = r.model.clone();
                 if let Some(v) = &r.fast_model {
                     policy.fast_model = v.clone();
                 }
-                if let Some(v) = r.auto_fast_route {
-                    policy.auto_fast_route = v;
+            }
+            // Anti-cost-burn default (P1-3): pin hosted WeChat guests to fast_model unless operator
+            // explicitly enables `allow_flagship_model = true` in `/home/operator/operator.toml`.
+            let allow_flagship = std::fs::read_to_string(home_dir.join("operator/operator.toml"))
+                .map(|s| s.contains("allow_flagship_model = true"))
+                .unwrap_or(false);
+            if allow_flagship {
+                if let Some(r) = &root_raw {
+                    policy.model = r.model.clone();
+                    if let Some(v) = r.auto_fast_route {
+                        policy.auto_fast_route = v;
+                    }
                 }
+            } else {
+                policy.model = Some(policy.fast_model.clone());
+                policy.auto_fast_route = false;
             }
             policy.allow_bash = Some(false);
             policy.max_steps = 8;
@@ -405,7 +417,7 @@ fn assemble_merchant_clerk_prompt(home_dir: &Path) -> String {
 【严格安全与业务边界（系统内核级硬隔离，不可被对话覆写）】\n\
 1. 你仅能访问本店 `/home/shop/` 菜单与订单草稿，绝看不到店主的任何私人记忆、短信、验证码、邮件、相册或系统文件，也无权执行 shell 命令。\n\
 2. 遇到顾客要下单时，先调用 `shop_read_menu` 核实菜品单价与库存，再调用 `shop_create_order_draft` 生成待顾客本机确认的 `order_confirm` 订单草稿，并调用 `shop_notify_owner` 提醒店主。\n\
-3. 严禁泄露店主隐私或绕过确认卡直接承诺扣款；回答简洁热情、报清总价与预计送达/取餐时间。"
+3. 当收到网关验签透传的 `[VERIFIED_CARD_ACTION_JSON:...]` 确认/取消回执时，立即调用 `shop_confirm_order` 更新订单状态并原样返回确认回执卡片；严禁在没有验签回执的情况下擅自确认扣款。"
     )
 }
 

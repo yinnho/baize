@@ -16,8 +16,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use baize_acp::{
-    canonical_attestation_bytes, haversine_km, root_key_id_for_pubkey, verify_attestation,
-    CuratedListing, RootAttestation,
+    canonical_attestation_bytes, haversine_km, root_key_id_for_pubkey, CuratedListing,
+    RootAttestation,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -74,7 +74,12 @@ pub struct DirectoryService {
     data_dir: PathBuf,
     directory_id: String,
     directory_name: String,
+    /// Primary + federated trusted Root Registry Ed25519 pubkeys.
     root_pubkey: String,
+    trusted_root_pubkeys: Vec<String>,
+    /// Directory's own Ed25519 keypair for signing served listings & P2P friend-links.
+    dir_priv_hex: String,
+    dir_pub_hex: String,
     curator_token: String,
     auto_approve: bool,
     max_listings: std::sync::atomic::AtomicUsize,
@@ -144,17 +149,96 @@ impl DirectoryService {
         } else {
             DirectoryStateFile::default()
         };
+        let key_path = data_dir.join("directory_key.json");
+        let (dir_priv_hex, dir_pub_hex) = if key_path.exists() {
+            let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&key_path)?)?;
+            (
+                v["privateKeyHex"].as_str().unwrap_or("").to_string(),
+                v["publicKeyHex"].as_str().unwrap_or("").to_string(),
+            )
+        } else {
+            let (sk, pk) = baize_acp::generate_ed25519_keypair();
+            let tmp = key_path.with_extension("json.tmp");
+            fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "privateKeyHex": sk,
+                    "publicKeyHex": pk,
+                }))?,
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            fs::rename(&tmp, &key_path)?;
+            (sk, pk)
+        };
+        let trusted_root_pubkeys = vec![root_pubkey.clone()];
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             directory_id,
             directory_name,
             root_pubkey,
+            trusted_root_pubkeys,
+            dir_priv_hex,
+            dir_pub_hex,
             curator_token,
             auto_approve,
             max_listings: std::sync::atomic::AtomicUsize::new(50),
             online_ttl_secs: 180,
             state: std::sync::Mutex::new(state),
         })
+    }
+
+    pub fn with_extra_roots(mut self, extra: Vec<String>) -> Self {
+        for pk in extra {
+            let p = pk.trim().to_ascii_lowercase();
+            if p.len() == 64
+                && p.bytes().all(|b| b.is_ascii_hexdigit())
+                && !self.trusted_root_pubkeys.iter().any(|x| x.eq_ignore_ascii_case(&p))
+            {
+                self.trusted_root_pubkeys.push(p);
+            }
+        }
+        self
+    }
+
+    pub fn directory_pubkey(&self) -> &str {
+        &self.dir_pub_hex
+    }
+
+    /// Sign each served listing with this directory's Ed25519 key (enables verifiable Fraud Proofs!).
+    pub fn sign_served_listings(&self, listings: &[CuratedListing]) -> (i64, Vec<String>) {
+        let now = Utc::now().timestamp();
+        let sigs = listings
+            .iter()
+            .map(|l| {
+                baize_acp::sign_directory_listing(&self.dir_priv_hex, &self.directory_id, now, l)
+                    .map(|(_, sig)| sig)
+                    .unwrap_or_default()
+            })
+            .collect();
+        (now, sigs)
+    }
+
+    /// Build a cryptographically signed P2P friend-link endorsement document (`GET /api/v1/directory/peers`).
+    pub fn build_signed_peers(
+        &self,
+        peers: Vec<baize_acp::DirectoryPeerRef>,
+    ) -> Result<baize_acp::SignedDirectoryEndorsement> {
+        let endorsed_ids: Vec<String> = peers.iter().map(|p| p.directory_id.clone()).collect();
+        let mut doc = baize_acp::SignedDirectoryEndorsement {
+            directory_id: self.directory_id.clone(),
+            directory_pubkey: self.dir_pub_hex.clone(),
+            peers,
+            endorsed_ids,
+            seq: 1,
+            signed_at: Utc::now().timestamp(),
+            sig: String::new(),
+        };
+        baize_acp::sign_directory_endorsement(&self.dir_priv_hex, &mut doc)?;
+        Ok(doc)
     }
 
     pub fn set_max_listings(&self, cap: usize) {
@@ -184,7 +268,9 @@ impl DirectoryService {
             "kind": "directory",
             "directoryId": self.directory_id,
             "directoryName": self.directory_name,
+            "directoryPubkey": self.dir_pub_hex,
             "rootPubkey": self.root_pubkey,
+            "trustedRootPubkeys": self.trusted_root_pubkeys,
             "lastSyncedSeq": st.last_synced_seq,
             "totalApproved": approved,
             "totalPending": pending,
@@ -205,7 +291,13 @@ impl DirectoryService {
     pub fn ingest(&self, att: RootAttestation) -> Result<String> {
         let now = Utc::now().timestamp();
         if att.revoked {
-            verify_revocation_sig(&self.root_pubkey, &att)?;
+            let ok = self
+                .trusted_root_pubkeys
+                .iter()
+                .any(|pk| verify_revocation_sig(pk, &att).is_ok());
+            if !ok {
+                bail!("revocation signature verification failed against all trusted roots");
+            }
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.revoked_ids.insert(att.merchant_id.clone(), att.seq);
             st.listings.remove(&att.merchant_id);
@@ -216,9 +308,9 @@ impl DirectoryService {
             return Ok("revoked".to_string());
         }
 
-        // Strict cryptographic gate: ONLY root-registered merchants may enter!
-        verify_attestation(&self.root_pubkey, &att, now)
-            .map_err(|e| anyhow!("安全拦截：根注册凭证验签失败（禁止收录未在根注册局注册的商号）: {e}"))?;
+        // Strict cryptographic gate: ONLY merchants attested by a trusted federated root may enter!
+        baize_acp::verify_attestation_any_root(&self.trusted_root_pubkeys, &att, now)
+            .map_err(|e| anyhow!("安全拦截：根注册凭证验签失败（禁止收录未在受信任根注册局注册的商号）: {e}"))?;
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&rev_seq) = st.revoked_ids.get(&att.merchant_id)
@@ -517,7 +609,7 @@ impl DirectoryService {
             .listings
             .values()
             .filter(|l| l.curation_status == "approved")
-            .filter(|l| verify_attestation(&self.root_pubkey, &l.attestation, now).is_ok())
+            .filter(|l| baize_acp::verify_attestation_any_root(&self.trusted_root_pubkeys, &l.attestation, now).is_ok())
             .filter_map(|l| {
                 let mut item = l.clone();
                 item.online = (now - item.last_heartbeat) <= self.online_ttl_secs;

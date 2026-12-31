@@ -31,6 +31,9 @@ pub struct OperatorConfig {
     /// Optional per-guest daily turn quota (0 = unlimited).
     #[serde(default)]
     pub daily_turns_limit: usize,
+    /// Optional overflow `/join` URL on a peer Baize node when `max_sessions` is reached.
+    #[serde(default)]
+    pub overflow_join_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,11 +88,13 @@ impl OperatorService {
         } else {
             config.brand_name.clone()
         };
-        let concierge = ConciergeJoinService::new(
+        let concierge = ConciergeJoinService::new_with_options(
             config.operator_id.clone(),
             brand.clone(),
             weixin_dir,
             config.max_sessions,
+            config.daily_turns_limit,
+            config.overflow_join_url.clone(),
             ilink_api_base,
         );
         let svc = Self {
@@ -333,6 +338,7 @@ pub fn load_operator_config_file(path: &Path) -> Result<OperatorConfig> {
         welcome_note: String::new(),
         max_sessions: 0,
         daily_turns_limit: 0,
+        overflow_join_url: None,
     };
     for line in raw.lines() {
         let l = line.trim();
@@ -355,6 +361,94 @@ pub fn load_operator_config_file(path: &Path) -> Result<OperatorConfig> {
     Ok(cfg)
 }
 
+/// One-click "number-portability" seed import (`baize-registry import-seed`) on a new personal Baize device:
+/// cleanly merges `merchantPreferences` into `<home>/jianmu/merchant_prefs.json` and `directories`
+/// into `<home>/jianmu/directories.json` without clobbering existing entries (fixes P1-2!).
+pub fn import_guest_seed_file(home_dir: &Path, bundle_path: &Path) -> Result<Value> {
+    let raw = std::fs::read_to_string(bundle_path)
+        .map_err(|e| anyhow!("读取迁移包 {} 失败: {e}", bundle_path.display()))?;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| anyhow!("迁移包 JSON 解析失败: {e}"))?;
+    let bundle = v.get("bundle").unwrap_or(&v);
+    if bundle.get("spec").and_then(|x| x.as_str()) != Some("baize.seed.export.v1") {
+        bail!("不支持的迁移包格式（需要 spec = \"baize.seed.export.v1\"）");
+    }
+
+    let jm_dir = home_dir.join("jianmu");
+    std::fs::create_dir_all(&jm_dir)?;
+
+    // 1. Merge merchantPreferences into /home/jianmu/merchant_prefs.json
+    let prefs_path = jm_dir.join("merchant_prefs.json");
+    let mut existing_prefs: serde_json::Map<String, Value> = std::fs::read_to_string(&prefs_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut prefs_added = 0usize;
+    if let Some(obj) = bundle.get("merchantPreferences").and_then(|x| x.as_object()) {
+        for (k, val) in obj {
+            if !existing_prefs.contains_key(k) {
+                existing_prefs.insert(k.clone(), val.clone());
+                prefs_added += 1;
+            }
+        }
+    }
+    let tmp_p = prefs_path.with_extension("json.tmp");
+    std::fs::write(&tmp_p, serde_json::to_string_pretty(&existing_prefs)?)?;
+    std::fs::rename(&tmp_p, &prefs_path)?;
+
+    // 2. Merge directories & rootPubkey into /home/jianmu/directories.json
+    let dirs_path = jm_dir.join("directories.json");
+    let mut dirs_added = 0usize;
+    if let Some(dobj) = bundle.get("directories").and_then(|x| x.as_object())
+        && !dobj.is_empty()
+    {
+        let mut target: Value = std::fs::read_to_string(&dirs_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({ "directories": [] }));
+        if target.get("rootPubkey").and_then(|x| x.as_str()).unwrap_or("").is_empty()
+            && let Some(rpk) = dobj.get("rootPubkey")
+        {
+            target["rootPubkey"] = rpk.clone();
+        }
+        if target.get("rootUrl").is_none()
+            && let Some(ru) = dobj.get("rootUrl")
+        {
+            target["rootUrl"] = ru.clone();
+        }
+        if let Some(src_arr) = dobj.get("directories").and_then(|x| x.as_array()) {
+            let dst_arr = target
+                .as_object_mut()
+                .unwrap()
+                .entry("directories")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap();
+            for item in src_arr {
+                let id = item.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if !id.is_empty()
+                    && !dst_arr
+                        .iter()
+                        .any(|e| e.get("id").and_then(|x| x.as_str()) == Some(id))
+                {
+                    dst_arr.push(item.clone());
+                    dirs_added += 1;
+                }
+            }
+        }
+        let tmp_d = dirs_path.with_extension("json.tmp");
+        std::fs::write(&tmp_d, serde_json::to_string_pretty(&target)?)?;
+        std::fs::rename(&tmp_d, &dirs_path)?;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "spec": "baize.seed.export.v1",
+        "homeDir": home_dir.display().to_string(),
+        "prefsImported": prefs_added,
+        "directoriesImported": dirs_added,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +469,7 @@ mod tests {
                 welcome_note: "亲友邻里扫码即用".into(),
                 max_sessions: 0,
                 daily_turns_limit: 30,
+                overflow_join_url: None,
             },
             "op_admin_tok".into(),
             crate::concierge::DEFAULT_ILINK_API_BASE.into(),
