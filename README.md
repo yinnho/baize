@@ -14,15 +14,14 @@
 
 ---
 
-## 🆕 `v0.1.7` 最新进展（建议已刷机用户直接热更新）
+## 🆕 `v0.1.8` 最新进展（建议已刷机用户直接热更新）
 
-> **已经刷好白泽的手机无需重刷**：打开桌面 **「设置 → 系统与 diting 更新」** 一键 2 秒热更新即可升至 [`v0.1.7`](https://github.com/yinnho/baize/releases/tag/v0.1.7)（`/home` 记忆、聊天、短信、相册与密钥配置原位不动）。
+> **已经刷好白泽的手机无需重刷**：打开桌面 **「设置 → 系统与 diting 更新」** 一键 2 秒热更新即可升至 [`v0.1.8`](https://github.com/yinnho/baize/releases/tag/v0.1.8)（`/home` 记忆、聊天、短信、相册与密钥配置原位不动）。
 
-- **全分辨率 UI 自适应（彻底消除 1080p / Pixel 5 硬编码）**：统一 `ui_scale` 与全局缩放引擎，完整适配 **720p / 1080p / 16:9 / 2K / 横屏平板**；修复深色宿主主题下「设置 / 电话 / 短信 / 邮件 / 公众号 / 购物」6 个浅色内置 App 的白底白字对比度问题；左上挖孔安全区改由 `device.toml` 按机型声明；`pmos-ride` 自动只读挂入宿主机比例字体。
-- **4G VoLTE 完整电话 + 来电接听弹窗**：支持主动拨号、白泽 AI 实时语音通话，以及**来电自动亮屏 + 响铃 + 全屏接听/拒接/静音弹窗**（纯 Rust QRTR `QMI_VOICE` 与 ModemManager 双底座）。
-- **4G 独立短信 + 验证码规则转发**：实时接收 4G IMS / 3GPP 短信，自动提取验证码，支持按关键词/发件人规则静默转发给指定建木好友。
-- **一加 6 (`oneplus-enchilada`) 实机跑通**：继 Pixel 5 后第二台真机完成 `pmos-ride` 一步离线合包上机，并修复主线机型电池电量自动发现。
-- **抖音助手独立设置页面**：支持在手机端直接调整每日回复上限（`1–500`）、单轮巡检上限（`1–10`）、分层回复策略、微信提醒与口吻/产品知识库。
+- **纯 Rust + Linux V4L2 硬解 + DRM Atomic 零拷贝「视频」播放器**：零第三方 C/FFmpeg 依赖自研 MP4/MOV + **MKV/WebM** 解封装器与 **Stateful V4L2-M2M** 硬解驱动（自动发现高通 Venus/Iris 等所有主线 SoC 硬解节点，支持 **H.264 / H.265(HEVC) / VP9**），通过 PRIME DMA-BUF 直通 **DRM Atomic 多平面 `NV12` 零拷贝覆盖层 + 透明 `ARGB8888` HUD**；支持音频主时钟精准音画同步、**双向帧级 Seek**、**90° 横屏全屏旋转**与 V4L2/NEON/`openh264` 三层自动降级。小米 8（SDM845）实测 **4K H.265 零拷贝播放整机 CPU 仅 4.1%**、1080p60 H.265 MKV 实测 **59.3 fps**。
+- **原生高解析「音乐」播放器**：黑胶舞台深色交互界面，支持 **FLAC / M4A / MP3 / WAV / OGG** 硬件音频播放、进度拖拽、循环/随机、音量/静音与真后台浮窗播放；`baize-host-entry` 新增开机 ALSA UCM2 HiFi 扬声器/麦克风自动初始化与 STMicroelectronics `stmfts` 触控识别。
+- **小米 8 (`xiaomi-dipper`) 实机跑通 + 电量误报修复**：继 Pixel 5、一加 6 后第三台骁龙手机完成上机并实测 4K 硬解；修复主线 `qcom-battery` 反向 Type-C 供电时误报「充电中」问题。
+- **延续 `v0.1.7` 全分辨率 UI 自适应 & 4G VoLTE 通话/短信**：统一 `ui_scale` 适配 720p / 1080p / 2K / 平板、4G 来电亮屏响铃弹窗、独立短信验证码转发与抖音助手独立设置页。
 
 ---
 
@@ -36,16 +35,16 @@
 
 | 识别到的设备 | AI 自动走的路线 | 预计耗时 |
 |---|---|---|
-| **Google Pixel 5 (`redfin`)** | 下载 [`redfin-v0.2.0`](https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0) 满配手机版（含驱动 + Turnip GPU + `diting`），刷完在手机「设置」一键热更至 `v0.1.7` | **3 分钟** |
-| **20+ 款主线旧手机**（一加 6/6T、Pixel 3a、K20、POCO F1/X3、三星 S9 等） | 自动调 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 拉 Nura 开源主线驱动 + `v0.1.7` 平台包 + `diting`，离线注入 `/baize` 一步直刷 | **10 分钟** |
-| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.7`](https://github.com/yinnho/baize/releases/tag/v0.1.7) 通用平台包（国内直连 `duphub.com` / 海外 GitHub 同 SHA-256）免刷机部署至 `/baize` | **2 分钟** |
+| **Google Pixel 5 (`redfin`)** | 下载 [`redfin-v0.2.0`](https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0) 满配手机版（含驱动 + Turnip GPU + `diting`），刷完在手机「设置」一键热更至 `v0.1.8` | **3 分钟** |
+| **20+ 款主线旧手机**（一加 6/6T、小米 8、Pixel 3a、K20、POCO F1/X3、三星 S9 等） | 自动调 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 拉 Nura 开源主线驱动 + `v0.1.8` 平台包 + `diting`，离线注入 `/baize` 一步直刷 | **10 分钟** |
+| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.8`](https://github.com/yinnho/baize/releases/tag/v0.1.8) 通用平台包（国内直连 `duphub.com` / 海外 GitHub 同 SHA-256）免刷机部署至 `/baize` | **2 分钟** |
 
 > 完整安全门禁与步骤见 [**`INSTALL.md`**](INSTALL.md)，标准 Agent Skill 见 [**`skills/install-baize/SKILL.md`**](skills/install-baize/SKILL.md)。  
 > **说明**：iPhone（安全启动锁死且无开源基带/GPU 驱动）及无法解锁 Bootloader 的机型暂不支持，请选用可解 BL 锁的 64 位 ARM64 旧机。
 
 ---
 
-## 核心特性（Pixel 5 & OnePlus 6 真机在役）
+## 核心特性（Pixel 5 & OnePlus 6 & Xiaomi Mi 8 真机在役）
 
 ### 1. 纯 Rust DRM 手机壳 + `diting` 自研引擎（零 Android、零 Chromium）
 - **全分辨率自适应渲染**：Linux 内核之上直接由纯 Rust 编写的 `aginx-term`（DRM/KMS + `evdev` 触控 + NEON 合成）驱动屏幕，搭配纯 Rust 渲染引擎 `diting`（`0.22.0` + Vulkan DMA-BUF 零拷贝 / SHM + `dirty_rects` 增量重绘），**同一套界面自适应 720p / 1080p / 16:9 / 2K / 横屏平板**，挖孔安全区与电池/触控路径全由 `device.toml` 声明（D14：机型是数据，不是代码）。
@@ -115,7 +114,7 @@ cd system && cargo test -p hwd -p baize-common -p channels -p aginx-dy -p aginx-
 
 ## 硬件支持与开放移植
 
-- **已真机在役**：Google Pixel 5 (`redfin` · **Tier 3 满配**)、OnePlus 6 (`enchilada` · **pmos-ride 一步合包实机在役**)、Panther X2 (`panther-x2` · **Box Tier 1**)。
+- **已真机在役**：Google Pixel 5 (`redfin` · **Tier 3 满配**)、OnePlus 6 (`enchilada` · **pmos-ride 一步合包实机在役**)、Xiaomi Mi 8 (`dipper` · **pmos-ride + V4L2 4K 硬解实机在役**)、Panther X2 (`panther-x2` · **Box Tier 1**)。
 - **Nura（原 postmarketOS）主线预构建推荐机型**：一加 6T (`fajita`)、一加 6 (`enchilada`)、Pixel 3a/3a XL (`sargo`/`bonito`)、POCO F1 (`beryllium`)、Fairphone 4/5、三星 S9 (`starqltechn`)、红米 K20 (`davinci`)、POCO X3 NFC (`surya`)、小米平板 5 Pro (`elish`) 等（完整清单见 [`PORTING.md`](PORTING.md)）——**无需编译 Rust 平台、零改动 `system/crates/`**。
 - **快速入口**：
   - 📋 [**支持机型清单与 4 步移植指南 (`PORTING.md`)**](PORTING.md)
