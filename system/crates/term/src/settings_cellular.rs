@@ -857,7 +857,7 @@ pub fn read_cached_bar_badge() -> (String, u8, bool) {
 // ---------------- Linux QMI-over-QRTR + IPA implementation ----------------
 
 #[cfg(target_os = "linux")]
-mod qmi_ipa {
+pub(crate) mod qmi_ipa {
     use super::*;
     use std::ffi::CString;
     use std::mem;
@@ -870,6 +870,7 @@ mod qmi_ipa {
     const SVC_WDS: u32 = 0x01;
     const SVC_DMS: u32 = 0x02;
     const SVC_NAS: u32 = 0x03;
+    pub const SVC_VOICE: u32 = 0x09;
     const SVC_UIM: u32 = 0x0b;
     const SVC_WDA: u32 = 0x1a;
     const SVC_DSD: u32 = 0x2a;
@@ -937,6 +938,7 @@ mod qmi_ipa {
         pub wds: SvcEp,
         pub dms: SvcEp,
         pub nas: SvcEp,
+        pub voice: SvcEp,
         pub uim: SvcEp,
         pub wda: SvcEp,
         pub dsd: SvcEp,
@@ -1045,6 +1047,7 @@ mod qmi_ipa {
                         SVC_WDS if svcs.wds.svc == 0 => svcs.wds = ep,
                         SVC_DMS if svcs.dms.svc == 0 => svcs.dms = ep,
                         SVC_NAS if svcs.nas.svc == 0 => svcs.nas = ep,
+                        SVC_VOICE if svcs.voice.svc == 0 => svcs.voice = ep,
                         SVC_UIM if svcs.uim.svc == 0 => svcs.uim = ep,
                         SVC_WDA if svcs.wda.svc == 0 => svcs.wda = ep,
                         SVC_DSD if svcs.dsd.svc == 0 => svcs.dsd = ep,
@@ -1133,6 +1136,38 @@ mod qmi_ipa {
                 }
             }
             Err(format!("QMI 调用 0x{msg_id:04x} 超时"))
+        }
+
+        /// Wait up to `timeout_ms` for an unsolicited QMI indication (flag `0x04`) from `ep`.
+        pub fn recv_indication(&self, ep: SvcEp, timeout_ms: i32) -> Option<(u16, Vec<u8>)> {
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pr = unsafe { libc::poll(&mut pfd, 1, timeout_ms.max(50)) };
+            if pr <= 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; 4096];
+            let mut src = SockaddrQrtr::default();
+            let mut sl = mem::size_of::<SockaddrQrtr>() as libc::socklen_t;
+            let n = unsafe {
+                libc::recvfrom(
+                    self.fd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    0,
+                    (&mut src as *mut SockaddrQrtr).cast(),
+                    &mut sl,
+                )
+            };
+            if n >= 7 && src.sq_node == ep.node && src.sq_port == ep.port && buf[0] == 0x04 {
+                let msg_id = u16::from_le_bytes([buf[3], buf[4]]);
+                buf.truncate(n as usize);
+                return Some((msg_id, buf));
+            }
+            None
         }
     }
 

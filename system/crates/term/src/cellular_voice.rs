@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 #[cfg(target_os = "linux")]
-use crate::settings_cellular::{detect_backend, CellularBackend};
+use crate::settings_cellular::{detect_backend, qmi_ipa, CellularBackend};
+use crate::settings_cellular::{find_qmi_tlv, parse_qmi_result, push_tlv};
 
 pub const PHONE_RECENTS_REL: &str = "phone/recents.jsonl";
 const MAX_RECENTS: usize = 200;
@@ -493,6 +494,160 @@ pub fn call_state_label(state: &str) -> &'static str {
     }
 }
 
+// ---------------- Pure-Rust QMI_VOICE (svc=0x09) Wire Codecs ----------------
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const QMI_VOICE_IND_REGISTER: u16 = 0x0003;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const QMI_VOICE_DIAL_CALL: u16 = 0x0020;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const QMI_VOICE_END_CALL: u16 = 0x0021;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const QMI_VOICE_ANSWER_CALL: u16 = 0x0022;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const QMI_VOICE_BURST_DTMF: u16 = 0x0028;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const QMI_VOICE_ALL_CALL_STATUS_IND: u16 = 0x002e;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const QMI_VOICE_GET_ALL_CALL_INFO: u16 = 0x002f;
+
+pub fn qmi_voice_state_str(code: u8) -> &'static str {
+    match code {
+        0x01 | 0x04 => "dialing",
+        0x02 | 0x0a | 0x0b => "ringing-in",
+        0x03 => "active",
+        0x05 => "ringing-out",
+        0x06 => "held",
+        0x07 => "waiting",
+        0x08 | 0x09 => "terminated",
+        _ => "unknown",
+    }
+}
+
+pub fn qmi_voice_direction_str(code: u8) -> &'static str {
+    match code {
+        0x01 => "outgoing",
+        0x02 => "incoming",
+        _ => "",
+    }
+}
+
+/// Build `QMI_VOICE_INDICATION_REGISTER (0x0003)` TLVs enabling call, codec, and DTMF events.
+pub fn build_qmi_voice_ind_register_tlvs() -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(12);
+    push_tlv(&mut tlvs, 0x10, &[1]); // DTMF Events
+    push_tlv(&mut tlvs, 0x13, &[1]); // Call Notification Events (ALL_CALL_STATUS_IND)
+    push_tlv(&mut tlvs, 0x15, &[1]); // Speech Codec Events
+    tlvs
+}
+
+/// Build `QMI_VOICE_DIAL_CALL (0x0020)` TLVs (TLV `0x01` raw ASCII calling number).
+pub fn build_qmi_voice_dial_tlvs(number: &str) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(number.len() + 3);
+    push_tlv(&mut tlvs, 0x01, number.as_bytes());
+    tlvs
+}
+
+/// Build single-byte Call ID TLV (`0x01`) for `END_CALL (0x0021)` / `ANSWER_CALL (0x0022)`.
+pub fn build_qmi_voice_call_id_tlv(call_id: u8) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(4);
+    push_tlv(&mut tlvs, 0x01, &[call_id]);
+    tlvs
+}
+
+/// Build `QMI_VOICE_BURST_DTMF (0x0028)` TLV `0x01` (`[call_id, len=1, ascii_digit]`).
+pub fn build_qmi_voice_burst_dtmf_tlvs(call_id: u8, digit: char) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(6);
+    push_tlv(&mut tlvs, 0x01, &[call_id, 1, digit as u8]);
+    tlvs
+}
+
+/// Parse `QMI_VOICE` response TLV `0x02` (result) and optional TLV `0x10` (`call_id`).
+pub fn parse_qmi_voice_call_id_resp(msg: &[u8]) -> Result<Option<u8>, String> {
+    parse_qmi_result(msg).map_err(|code| format!("QMI_VOICE 错误码 0x{code:04x}"))?;
+    Ok(find_qmi_tlv(msg, 0x10)
+        .and_then(|v| v.first().copied()))
+}
+
+/// Parse `QMI_VOICE_ALL_CALL_STATUS_IND (0x002E)` (`is_indication=true`: info=`0x01`, num=`0x10`)
+/// or `QMI_VOICE_GET_ALL_CALL_INFO (0x002F)` (`is_indication=false`: info=`0x10`, num=`0x11`).
+pub fn parse_qmi_voice_calls(msg: &[u8], is_indication: bool) -> Vec<ParsedMmcliCall> {
+    if msg.len() < 7 {
+        return Vec::new();
+    }
+    let want_flag = if is_indication { 0x04 } else { 0x02 };
+    if msg[0] != want_flag {
+        return Vec::new();
+    }
+    let (info_tag, num_tag) = if is_indication {
+        (0x01, 0x10)
+    } else {
+        (0x10, 0x11)
+    };
+    let Some(info) = find_qmi_tlv(msg, info_tag) else {
+        return Vec::new();
+    };
+    if info.is_empty() {
+        return Vec::new();
+    }
+    let count = info[0] as usize;
+    if info.len() < 1 + count * 7 {
+        return Vec::new();
+    }
+    let mut calls = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 1 + i * 7;
+        if off + 7 > info.len() {
+            break;
+        }
+        let cid = info[off];
+        let state = qmi_voice_state_str(info[off + 1]);
+        let dir = qmi_voice_direction_str(info[off + 3]);
+        let mode_str = match info[off + 4] {
+            0x04 => "lte",
+            0x03 => "umts",
+            0x02 => "gsm",
+            0x01 => "cdma",
+            _ => "",
+        };
+        calls.push(ParsedMmcliCall {
+            id: cid.to_string(),
+            number: String::new(),
+            direction: dir.to_string(),
+            state: state.to_string(),
+            state_reason: mode_str.to_string(),
+        });
+    }
+    if let Some(nums) = find_qmi_tlv(msg, num_tag)
+        && !nums.is_empty()
+    {
+        let ncount = nums[0] as usize;
+        let mut off = 1usize;
+        for _ in 0..ncount {
+            if off + 3 > nums.len() {
+                break;
+            }
+            let cid = nums[off];
+            let nlen = nums[off + 2] as usize;
+            off += 3;
+            if off + nlen > nums.len() {
+                break;
+            }
+            let raw_num = String::from_utf8_lossy(&nums[off..off + nlen])
+                .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+                .to_string();
+            off += nlen;
+            let cid_s = cid.to_string();
+            if let Some(c) = calls.iter_mut().find(|c| c.id == cid_s)
+                && !raw_num.is_empty()
+            {
+                c.number = raw_num;
+            }
+        }
+    }
+    calls
+}
+
 // ---------------- Persistent Local Call History ----------------
 
 pub fn load_call_recents(path: &Path, limit: usize) -> Vec<CallRecord> {
@@ -645,6 +800,149 @@ fn mmcli_cleanup_terminated(m_idx: &str, calls: &[ParsedMmcliCall]) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn qmi_voice_open_ep() -> Result<(qmi_ipa::QrtrClient, qmi_ipa::SvcEp), String> {
+    let client = qmi_ipa::QrtrClient::open()?;
+    let svcs = client.discover()?;
+    if svcs.voice.svc == 0 {
+        return Err("未发现 QRTR QMI_VOICE (0x09) 服务".into());
+    }
+    Ok((client, svcs.voice))
+}
+
+#[cfg(target_os = "linux")]
+fn qmi_voice_query_calls() -> Result<Vec<ParsedMmcliCall>, String> {
+    let (mut cli, ep) = qmi_voice_open_ep()?;
+    let resp = cli.call(ep, QMI_VOICE_GET_ALL_CALL_INFO, &[], 2000)?;
+    parse_qmi_result(&resp).map_err(|code| format!("QMI_VOICE 查询通话状态失败：0x{code:04x}"))?;
+    Ok(parse_qmi_voice_calls(&resp, false))
+}
+
+/// Shared cache updated immediately when `QMI_VOICE_ALL_CALL_STATUS_IND (0x002E)` arrives.
+#[cfg(target_os = "linux")]
+fn qmi_live_calls_cache() -> &'static Mutex<Option<(std::time::Instant, Vec<ParsedMmcliCall>)>> {
+    static CACHE: OnceLock<Mutex<Option<(std::time::Instant, Vec<ParsedMmcliCall>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "linux")]
+fn qmi_voice_list_live_calls() -> Vec<ParsedMmcliCall> {
+    if let Ok(g) = qmi_live_calls_cache().lock()
+        && let Some((ts, ref calls)) = *g
+        && ts.elapsed() < Duration::from_secs(2)
+    {
+        return calls.clone();
+    }
+    match qmi_voice_query_calls() {
+        Ok(calls) => {
+            if let Ok(mut g) = qmi_live_calls_cache().lock() {
+                *g = Some((std::time::Instant::now(), calls.clone()));
+            }
+            calls
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reconcile_live_calls_to_json(home_dir: &Path, calls: &[ParsedMmcliCall]) -> Value {
+    let recents_path = phone_recents_path(home_dir);
+    let live = calls.iter().find(|c| c.state != "terminated").cloned();
+    reconcile_call_watch_state(live.as_ref());
+
+    if let Some(c) = live {
+        let now = now_epoch_secs();
+        let (duration_secs, ai_mode) = {
+            let mut meta = call_meta_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if meta.call_id != c.id {
+                meta.call_id = c.id.clone();
+                meta.number = c.number.clone();
+                meta.direction = c.direction.clone();
+                meta.started_at = now;
+                meta.connected_at = if c.state == "active" { Some(now) } else { None };
+                meta.ai_mode = false;
+                let rec_id = format!("{now}-call-{}", c.id);
+                meta.record_id = rec_id.clone();
+                let _ = append_call_record(
+                    &recents_path,
+                    &CallRecord {
+                        id: rec_id,
+                        number: c.number.clone(),
+                        direction: if c.direction.is_empty() {
+                            "incoming".into()
+                        } else {
+                            c.direction.clone()
+                        },
+                        status: c.state.clone(),
+                        started_at: now,
+                        duration_secs: 0,
+                        ai_mode: false,
+                    },
+                );
+            } else if meta.number.is_empty() && !c.number.is_empty() {
+                meta.number = c.number.clone();
+            }
+            if c.state == "active" && meta.connected_at.is_none() {
+                meta.connected_at = Some(now);
+            }
+            if matches!(c.state.as_str(), "dialing" | "ringing-out" | "active")
+                && !meta.audio_enabled
+            {
+                stop_ringtone();
+                set_call_audio(true);
+                meta.audio_enabled = true;
+            }
+            let dur = meta
+                .connected_at
+                .map(|t| now.saturating_sub(t))
+                .unwrap_or(0);
+            (dur, meta.ai_mode)
+        };
+        json!({
+            "id": c.id,
+            "number": c.number,
+            "direction": c.direction,
+            "state": c.state,
+            "state_label": call_state_label(&c.state),
+            "state_reason": c.state_reason,
+            "duration_secs": duration_secs,
+            "ai_mode": ai_mode,
+            "ringtone_silenced": is_ringtone_silenced(&c.id),
+        })
+    } else {
+        // No live call: finalize previous call metadata and restore HiFi audio if needed.
+        let prev = {
+            let mut meta = call_meta_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if !meta.call_id.is_empty() || meta.audio_enabled {
+                let p = meta.clone();
+                *meta = ActiveCallMeta::default();
+                Some(p)
+            } else {
+                None
+            }
+        };
+        if let Some(p) = prev {
+            if p.audio_enabled {
+                set_call_audio(false);
+            }
+            let dur = p
+                .connected_at
+                .map(|t| now_epoch_secs().saturating_sub(t))
+                .unwrap_or(0);
+            let final_status = if p.connected_at.is_some() {
+                "answered"
+            } else if p.direction == "incoming" {
+                "missed"
+            } else {
+                "ended"
+            };
+            update_call_record_end(&recents_path, &p.record_id, final_status, dur);
+        }
+        Value::Null
+    }
+}
+
 pub fn phone_status_json(home_dir: &Path) -> Value {
     let recents_path = phone_recents_path(home_dir);
     let cell = crate::settings_cellular::cellular_status(Path::new(
@@ -654,112 +952,29 @@ pub fn phone_status_json(home_dir: &Path) -> Value {
     let volte_ready = ims.ims_volte || ims.ims_registered;
 
     #[cfg(target_os = "linux")]
-    let mut active_call_val = Value::Null;
-    #[cfg(not(target_os = "linux"))]
-    let active_call_val = Value::Null;
-
-    #[cfg(target_os = "linux")]
     let backend = detect_backend();
     #[cfg(not(target_os = "linux"))]
     let backend = crate::settings_cellular::CellularBackend::Unavailable;
 
     #[cfg(target_os = "linux")]
-    if backend == CellularBackend::ModemManager
-        && let Some(m_idx) = crate::settings_cellular::mmcli_find_first_modem()
-    {
-        let calls = mmcli_list_live_calls(&m_idx);
-        let live = calls.iter().find(|c| c.state != "terminated").cloned();
-        mmcli_cleanup_terminated(&m_idx, &calls);
-        reconcile_call_watch_state(live.as_ref());
-
-        if let Some(c) = live {
-            let now = now_epoch_secs();
-            let (duration_secs, ai_mode) = {
-                let mut meta = call_meta_lock().lock().unwrap_or_else(|e| e.into_inner());
-                if meta.call_id != c.id {
-                    meta.call_id = c.id.clone();
-                    meta.number = c.number.clone();
-                    meta.direction = c.direction.clone();
-                    meta.started_at = now;
-                    meta.connected_at = if c.state == "active" { Some(now) } else { None };
-                    meta.ai_mode = false;
-                    let rec_id = format!("{now}-call-{}", c.id);
-                    meta.record_id = rec_id.clone();
-                    let _ = append_call_record(
-                        &recents_path,
-                        &CallRecord {
-                            id: rec_id,
-                            number: c.number.clone(),
-                            direction: if c.direction.is_empty() {
-                                "incoming".into()
-                            } else {
-                                c.direction.clone()
-                            },
-                            status: c.state.clone(),
-                            started_at: now,
-                            duration_secs: 0,
-                            ai_mode: false,
-                        },
-                    );
-                }
-                if c.state == "active" && meta.connected_at.is_none() {
-                    meta.connected_at = Some(now);
-                }
-                if matches!(c.state.as_str(), "dialing" | "ringing-out" | "active")
-                    && !meta.audio_enabled
-                {
-                    stop_ringtone();
-                    set_call_audio(true);
-                    meta.audio_enabled = true;
-                }
-                let dur = meta
-                    .connected_at
-                    .map(|t| now.saturating_sub(t))
-                    .unwrap_or(0);
-                (dur, meta.ai_mode)
-            };
-            active_call_val = json!({
-                "id": c.id,
-                "number": c.number,
-                "direction": c.direction,
-                "state": c.state,
-                "state_label": call_state_label(&c.state),
-                "state_reason": c.state_reason,
-                "duration_secs": duration_secs,
-                "ai_mode": ai_mode,
-                "ringtone_silenced": is_ringtone_silenced(&c.id),
-            });
-        } else {
-            // No live call: finalize previous call metadata and restore HiFi audio if needed.
-            let prev = {
-                let mut meta = call_meta_lock().lock().unwrap_or_else(|e| e.into_inner());
-                if !meta.call_id.is_empty() || meta.audio_enabled {
-                    let p = meta.clone();
-                    *meta = ActiveCallMeta::default();
-                    Some(p)
-                } else {
-                    None
-                }
-            };
-            if let Some(p) = prev {
-                if p.audio_enabled {
-                    set_call_audio(false);
-                }
-                let dur = p
-                    .connected_at
-                    .map(|t| now_epoch_secs().saturating_sub(t))
-                    .unwrap_or(0);
-                let final_status = if p.connected_at.is_some() {
-                    "answered"
-                } else if p.direction == "incoming" {
-                    "missed"
-                } else {
-                    "ended"
-                };
-                update_call_record_end(&recents_path, &p.record_id, final_status, dur);
+    let active_call_val = match backend {
+        CellularBackend::ModemManager => {
+            if let Some(m_idx) = crate::settings_cellular::mmcli_find_first_modem() {
+                let calls = mmcli_list_live_calls(&m_idx);
+                mmcli_cleanup_terminated(&m_idx, &calls);
+                reconcile_live_calls_to_json(home_dir, &calls)
+            } else {
+                Value::Null
             }
         }
-    }
+        CellularBackend::QmiIpa => {
+            let calls = qmi_voice_list_live_calls();
+            reconcile_live_calls_to_json(home_dir, &calls)
+        }
+        CellularBackend::Unavailable => Value::Null,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let active_call_val = Value::Null;
 
     let recents = load_call_recents(&recents_path, 50);
     json!({
@@ -778,40 +993,67 @@ pub fn phone_dial(home_dir: &Path, number: &str, ai_mode: bool) -> Result<Value,
     let clean = sanitize_dial_number(number)?;
     #[cfg(target_os = "linux")]
     {
-        if detect_backend() != CellularBackend::ModemManager {
-            return Err("当前设备基带后端暂未接入纯 Rust 语音呼叫（ModemManager 设备可直接拨号）".into());
-        }
-        let m_idx = crate::settings_cellular::mmcli_find_first_modem()
-            .ok_or("未检测到可用的移动网络调制解调器")?;
-        let create = std::process::Command::new("mmcli")
-            .args(["-m", &m_idx, &format!("--voice-create-call=number={clean}")])
-            .output()
-            .map_err(|e| format!("调用 mmcli 创建通话失败：{e}"))?;
-        if !create.status.success() {
-            let err = String::from_utf8_lossy(&create.stderr).trim().to_string();
-            return Err(format!("创建通话失败：{err}"));
-        }
-        let out_txt = String::from_utf8_lossy(&create.stdout);
-        let cid = parse_mmcli_call_ids(&out_txt)
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("未解析到通话 ID：{}", out_txt.trim()))?;
+        let cid = match detect_backend() {
+            CellularBackend::ModemManager => {
+                let m_idx = crate::settings_cellular::mmcli_find_first_modem()
+                    .ok_or("未检测到可用的移动网络调制解调器")?;
+                let create = std::process::Command::new("mmcli")
+                    .args(["-m", &m_idx, &format!("--voice-create-call=number={clean}")])
+                    .output()
+                    .map_err(|e| format!("调用 mmcli 创建通话失败：{e}"))?;
+                if !create.status.success() {
+                    let err = String::from_utf8_lossy(&create.stderr).trim().to_string();
+                    return Err(format!("创建通话失败：{err}"));
+                }
+                let out_txt = String::from_utf8_lossy(&create.stdout);
+                let cid = parse_mmcli_call_ids(&out_txt)
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| format!("未解析到通话 ID：{}", out_txt.trim()))?;
 
-        // Enable Voice Call UCM path right before starting the call.
-        set_call_audio(true);
-
-        let start = std::process::Command::new("mmcli")
-            .args(["-o", &cid, "--start"])
-            .output()
-            .map_err(|e| format!("调用 mmcli 拨出失败：{e}"))?;
-        if !start.status.success() {
-            let err = String::from_utf8_lossy(&start.stderr).trim().to_string();
-            let _ = std::process::Command::new("mmcli")
-                .args(["-m", &m_idx, &format!("--voice-delete-call={cid}")])
-                .status();
-            set_call_audio(false);
-            return Err(format!("拨号失败：{err}"));
-        }
+                set_call_audio(true);
+                let start = std::process::Command::new("mmcli")
+                    .args(["-o", &cid, "--start"])
+                    .output()
+                    .map_err(|e| format!("调用 mmcli 拨出失败：{e}"))?;
+                if !start.status.success() {
+                    let err = String::from_utf8_lossy(&start.stderr).trim().to_string();
+                    let _ = std::process::Command::new("mmcli")
+                        .args(["-m", &m_idx, &format!("--voice-delete-call={cid}")])
+                        .status();
+                    set_call_audio(false);
+                    return Err(format!("拨号失败：{err}"));
+                }
+                cid
+            }
+            CellularBackend::QmiIpa => {
+                let (mut cli, ep) = qmi_voice_open_ep()?;
+                set_call_audio(true);
+                let tlvs = build_qmi_voice_dial_tlvs(&clean);
+                let resp = match cli.call(ep, QMI_VOICE_DIAL_CALL, &tlvs, 5000) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        set_call_audio(false);
+                        return Err(format!("QMI 拨号失败：{e}"));
+                    }
+                };
+                let cid_u8 = match parse_qmi_voice_call_id_resp(&resp) {
+                    Ok(Some(id)) => id,
+                    Ok(None) => 1,
+                    Err(e) => {
+                        set_call_audio(false);
+                        return Err(format!("QMI 拨号被拒绝：{e}"));
+                    }
+                };
+                if let Ok(mut g) = qmi_live_calls_cache().lock() {
+                    *g = None;
+                }
+                cid_u8.to_string()
+            }
+            CellularBackend::Unavailable => {
+                return Err("未检测到可用的移动网络调制解调器".into());
+            }
+        };
 
         let now = now_epoch_secs();
         let rec_id = format!("{now}-call-{cid}");
@@ -850,32 +1092,61 @@ pub fn phone_dial(home_dir: &Path, number: &str, ai_mode: bool) -> Result<Value,
 pub fn phone_answer(home_dir: &Path, call_id: &str) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
-        if detect_backend() != CellularBackend::ModemManager {
-            return Err("当前基带后端不支持接听通话".into());
-        }
-        let m_idx = crate::settings_cellular::mmcli_find_first_modem()
-            .ok_or("未检测到可用的移动网络调制解调器")?;
-        let cid = if !call_id.trim().is_empty() && call_id.chars().all(|c| c.is_ascii_digit()) {
-            call_id.trim().to_string()
-        } else {
-            mmcli_list_live_calls(&m_idx)
-                .into_iter()
-                .find(|c| c.state == "ringing-in" || c.state == "waiting")
-                .map(|c| c.id)
-                .ok_or("当前没有等待接听的来电")?
+        let cid = match detect_backend() {
+            CellularBackend::ModemManager => {
+                let m_idx = crate::settings_cellular::mmcli_find_first_modem()
+                    .ok_or("未检测到可用的移动网络调制解调器")?;
+                let cid = if !call_id.trim().is_empty() && call_id.chars().all(|c| c.is_ascii_digit()) {
+                    call_id.trim().to_string()
+                } else {
+                    mmcli_list_live_calls(&m_idx)
+                        .into_iter()
+                        .find(|c| c.state == "ringing-in" || c.state == "waiting")
+                        .map(|c| c.id)
+                        .ok_or("当前没有等待接听的来电")?
+                };
+                // Stop ringtone synchronously so /bin/snd-play releases speaker PCM before Voice Call UCM.
+                stop_ringtone();
+                RINGING_IN.store(false, Ordering::Relaxed);
+                set_call_audio(true);
+                let out = std::process::Command::new("mmcli")
+                    .args(["-o", &cid, "--accept"])
+                    .output()
+                    .map_err(|e| format!("接听失败：{e}"))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(format!("接听通话失败：{err}"));
+                }
+                cid
+            }
+            CellularBackend::QmiIpa => {
+                let cid_u8: u8 = if let Ok(id) = call_id.trim().parse::<u8>()
+                    && id > 0
+                {
+                    id
+                } else {
+                    qmi_voice_list_live_calls()
+                        .into_iter()
+                        .find(|c| c.state == "ringing-in" || c.state == "waiting")
+                        .and_then(|c| c.id.parse::<u8>().ok())
+                        .ok_or("当前没有等待接听的来电")?
+                };
+                stop_ringtone();
+                RINGING_IN.store(false, Ordering::Relaxed);
+                set_call_audio(true);
+                let (mut cli, ep) = qmi_voice_open_ep()?;
+                let tlvs = build_qmi_voice_call_id_tlv(cid_u8);
+                let resp = cli.call(ep, QMI_VOICE_ANSWER_CALL, &tlvs, 4000)?;
+                parse_qmi_voice_call_id_resp(&resp).map_err(|e| format!("QMI 接听通话失败：{e}"))?;
+                if let Ok(mut g) = qmi_live_calls_cache().lock() {
+                    *g = None;
+                }
+                cid_u8.to_string()
+            }
+            CellularBackend::Unavailable => {
+                return Err("当前设备基带未就绪，无法接听通话".into());
+            }
         };
-        // Stop ringtone synchronously so /bin/snd-play releases speaker PCM before Voice Call UCM.
-        stop_ringtone();
-        RINGING_IN.store(false, Ordering::Relaxed);
-        set_call_audio(true);
-        let out = std::process::Command::new("mmcli")
-            .args(["-o", &cid, "--accept"])
-            .output()
-            .map_err(|e| format!("接听失败：{e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("接听通话失败：{err}"));
-        }
         if let Ok(mut meta) = call_meta_lock().lock() {
             meta.call_id = cid;
             meta.audio_enabled = true;
@@ -895,28 +1166,53 @@ pub fn phone_answer(home_dir: &Path, call_id: &str) -> Result<Value, String> {
 pub fn phone_hangup(home_dir: &Path, call_id: &str) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
-        if detect_backend() != CellularBackend::ModemManager {
-            return Err("当前基带后端不支持挂断通话".into());
-        }
-        let m_idx = crate::settings_cellular::mmcli_find_first_modem()
-            .ok_or("未检测到可用的移动网络调制解调器")?;
         stop_ringtone();
         RINGING_IN.store(false, Ordering::Relaxed);
-        let clean_id = call_id.trim();
-        if !clean_id.is_empty() && clean_id.chars().all(|c| c.is_ascii_digit()) {
-            let _ = std::process::Command::new("mmcli")
-                .args(["-o", clean_id, "--hangup"])
-                .status();
-            let _ = std::process::Command::new("mmcli")
-                .args(["-m", &m_idx, &format!("--voice-delete-call={clean_id}")])
-                .status();
-        } else {
-            let _ = std::process::Command::new("mmcli")
-                .args(["-m", &m_idx, "--voice-hangup-all"])
-                .status();
+        match detect_backend() {
+            CellularBackend::ModemManager => {
+                let m_idx = crate::settings_cellular::mmcli_find_first_modem()
+                    .ok_or("未检测到可用的移动网络调制解调器")?;
+                let clean_id = call_id.trim();
+                if !clean_id.is_empty() && clean_id.chars().all(|c| c.is_ascii_digit()) {
+                    let _ = std::process::Command::new("mmcli")
+                        .args(["-o", clean_id, "--hangup"])
+                        .status();
+                    let _ = std::process::Command::new("mmcli")
+                        .args(["-m", &m_idx, &format!("--voice-delete-call={clean_id}")])
+                        .status();
+                } else {
+                    let _ = std::process::Command::new("mmcli")
+                        .args(["-m", &m_idx, "--voice-hangup-all"])
+                        .status();
+                }
+                let calls = mmcli_list_live_calls(&m_idx);
+                mmcli_cleanup_terminated(&m_idx, &calls);
+            }
+            CellularBackend::QmiIpa => {
+                let (mut cli, ep) = qmi_voice_open_ep()?;
+                let targets: Vec<u8> = if let Ok(id) = call_id.trim().parse::<u8>()
+                    && id > 0
+                {
+                    vec![id]
+                } else {
+                    qmi_voice_list_live_calls()
+                        .into_iter()
+                        .filter(|c| c.state != "terminated")
+                        .filter_map(|c| c.id.parse::<u8>().ok())
+                        .collect()
+                };
+                for cid_u8 in targets {
+                    let tlvs = build_qmi_voice_call_id_tlv(cid_u8);
+                    let _ = cli.call(ep, QMI_VOICE_END_CALL, &tlvs, 3000);
+                }
+                if let Ok(mut g) = qmi_live_calls_cache().lock() {
+                    *g = None;
+                }
+            }
+            CellularBackend::Unavailable => {
+                return Err("当前设备基带未就绪，无法挂断通话".into());
+            }
         }
-        let calls = mmcli_list_live_calls(&m_idx);
-        mmcli_cleanup_terminated(&m_idx, &calls);
         set_call_audio(false);
         return Ok(phone_status_json(home_dir));
     }
@@ -931,29 +1227,51 @@ pub fn phone_dtmf(call_id: &str, tone: &str) -> Result<Value, String> {
     let ch = sanitize_dtmf_tone(tone)?;
     #[cfg(target_os = "linux")]
     {
-        if detect_backend() != CellularBackend::ModemManager {
-            return Err("当前基带后端不支持 DTMF 按键".into());
+        match detect_backend() {
+            CellularBackend::ModemManager => {
+                let m_idx = crate::settings_cellular::mmcli_find_first_modem()
+                    .ok_or("未检测到可用的移动网络调制解调器")?;
+                let cid = if !call_id.trim().is_empty() && call_id.chars().all(|c| c.is_ascii_digit()) {
+                    call_id.trim().to_string()
+                } else {
+                    mmcli_list_live_calls(&m_idx)
+                        .into_iter()
+                        .find(|c| c.state == "active")
+                        .map(|c| c.id)
+                        .ok_or("当前没有进行中的通话")?
+                };
+                let out = std::process::Command::new("mmcli")
+                    .args(["-o", &cid, &format!("--send-dtmf={ch}")])
+                    .output()
+                    .map_err(|e| format!("发送按键音失败：{e}"))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(format!("发送按键音失败：{err}"));
+                }
+                return Ok(json!({ "ok": true, "call_id": cid, "tone": ch.to_string() }));
+            }
+            CellularBackend::QmiIpa => {
+                let cid_u8: u8 = if let Ok(id) = call_id.trim().parse::<u8>()
+                    && id > 0
+                {
+                    id
+                } else {
+                    qmi_voice_list_live_calls()
+                        .into_iter()
+                        .find(|c| c.state == "active")
+                        .and_then(|c| c.id.parse::<u8>().ok())
+                        .ok_or("当前没有进行中的通话")?
+                };
+                let (mut cli, ep) = qmi_voice_open_ep()?;
+                let tlvs = build_qmi_voice_burst_dtmf_tlvs(cid_u8, ch);
+                let resp = cli.call(ep, QMI_VOICE_BURST_DTMF, &tlvs, 3000)?;
+                parse_qmi_result(&resp).map_err(|code| format!("发送按键音失败：QMI 0x{code:04x}"))?;
+                return Ok(json!({ "ok": true, "call_id": cid_u8.to_string(), "tone": ch.to_string() }));
+            }
+            CellularBackend::Unavailable => {
+                return Err("当前基带后端不支持 DTMF 按键".into());
+            }
         }
-        let m_idx = crate::settings_cellular::mmcli_find_first_modem()
-            .ok_or("未检测到可用的移动网络调制解调器")?;
-        let cid = if !call_id.trim().is_empty() && call_id.chars().all(|c| c.is_ascii_digit()) {
-            call_id.trim().to_string()
-        } else {
-            mmcli_list_live_calls(&m_idx)
-                .into_iter()
-                .find(|c| c.state == "active")
-                .map(|c| c.id)
-                .ok_or("当前没有进行中的通话")?
-        };
-        let out = std::process::Command::new("mmcli")
-            .args(["-o", &cid, &format!("--send-dtmf={ch}")])
-            .output()
-            .map_err(|e| format!("发送按键音失败：{e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("发送按键音失败：{err}"));
-        }
-        return Ok(json!({ "ok": true, "call_id": cid, "tone": ch.to_string() }));
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -972,8 +1290,9 @@ pub fn phone_recents_json(home_dir: &Path, limit: usize) -> Value {
 
 static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
 
-/// Background voice-call watcher for ModemManager devices: keeps incoming call records
-/// synced and ensures HiFi speaker audio is restored automatically if the remote peer hangs up.
+/// Background voice-call watcher for both `ModemManager` (mainline phones) and `QmiIpa`
+/// (direct QRTR `QMI_VOICE` 0x09 phones): detects incoming calls immediately, wakes OLED,
+/// rings speaker, auto-opens the Phone UI, records history, and restores HiFi audio on hangup.
 pub fn spawn_voice_watcher(home_dir: PathBuf) {
     if WATCHER_STARTED.set(()).is_err() {
         return;
@@ -989,15 +1308,64 @@ pub fn spawn_voice_watcher(home_dir: PathBuf) {
             std::thread::sleep(Duration::from_secs(3));
             backend = detect_backend();
         }
-        if backend != CellularBackend::ModemManager {
-            return;
-        }
-        loop {
-            let has_active = {
-                let st = phone_status_json(&home_dir);
-                !st.get("active_call").map(Value::is_null).unwrap_or(true)
-            };
-            std::thread::sleep(Duration::from_millis(if has_active { 500 } else { 1000 }));
+        match backend {
+            CellularBackend::ModemManager => loop {
+                let has_active = {
+                    let st = phone_status_json(&home_dir);
+                    !st.get("active_call").map(Value::is_null).unwrap_or(true)
+                };
+                std::thread::sleep(Duration::from_millis(if has_active { 500 } else { 1000 }));
+            },
+            CellularBackend::QmiIpa => loop {
+                let Ok((mut cli, ep)) = qmi_voice_open_ep() else {
+                    std::thread::sleep(Duration::from_secs(5));
+                    continue;
+                };
+                let reg_tlvs = build_qmi_voice_ind_register_tlvs();
+                let _ = cli.call(ep, QMI_VOICE_IND_REGISTER, &reg_tlvs, 3000);
+                // Seed initial state once upon registering
+                if let Ok(resp) = cli.call(ep, QMI_VOICE_GET_ALL_CALL_INFO, &[], 2000)
+                    && parse_qmi_result(&resp).is_ok()
+                {
+                    let calls = parse_qmi_voice_calls(&resp, false);
+                    if let Ok(mut g) = qmi_live_calls_cache().lock() {
+                        *g = Some((std::time::Instant::now(), calls.clone()));
+                    }
+                    let _ = reconcile_live_calls_to_json(&home_dir, &calls);
+                }
+                let mut idle_ticks = 0u32;
+                loop {
+                    if let Some((msg_id, pkt)) = cli.recv_indication(ep, 2000) {
+                        if msg_id == QMI_VOICE_ALL_CALL_STATUS_IND {
+                            let calls = parse_qmi_voice_calls(&pkt, true);
+                            if let Ok(mut g) = qmi_live_calls_cache().lock() {
+                                *g = Some((std::time::Instant::now(), calls.clone()));
+                            }
+                            let _ = reconcile_live_calls_to_json(&home_dir, &calls);
+                            idle_ticks = 0;
+                        }
+                    } else {
+                        idle_ticks = idle_ticks.saturating_add(1);
+                        // Periodic reconciliation while call active (every 2s) or idle (every 10s)
+                        if is_call_in_progress() || idle_ticks >= 5 {
+                            idle_ticks = 0;
+                            match cli.call(ep, QMI_VOICE_GET_ALL_CALL_INFO, &[], 2000) {
+                                Ok(resp) if parse_qmi_result(&resp).is_ok() => {
+                                    let calls = parse_qmi_voice_calls(&resp, false);
+                                    if let Ok(mut g) = qmi_live_calls_cache().lock() {
+                                        *g = Some((std::time::Instant::now(), calls.clone()));
+                                    }
+                                    let _ = reconcile_live_calls_to_json(&home_dir, &calls);
+                                }
+                                Err(_) => break, // reopen QRTR socket on modem SSR/reset
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            },
+            CellularBackend::Unavailable => {}
         }
     });
     #[cfg(not(target_os = "linux"))]
@@ -1142,5 +1510,82 @@ call.properties.state-reason : accepted
         assert!(!is_call_in_progress());
         assert!(!is_ringing_in());
         assert!(!is_ringtone_silenced("2"));
+    }
+
+    fn wrap_qmi_pkt(flag: u8, msg_id: u16, tlvs: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(7 + tlvs.len());
+        out.push(flag);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&msg_id.to_le_bytes());
+        out.extend_from_slice(&(tlvs.len() as u16).to_le_bytes());
+        out.extend_from_slice(tlvs);
+        out
+    }
+
+    #[test]
+    fn qmi_voice_codecs_parse_indication_and_response_and_reject_errors() {
+        // 1. ALL_CALL_STATUS_IND (0x002E): TLV 0x01 (call_info) + TLV 0x10 (remote_party_number)
+        let mut ind_tlvs = Vec::new();
+        // 2 calls: call_id=1 incoming LTE VoIP ringing-in, call_id=2 outgoing LTE ended
+        let call_info = [
+            2u8, // count
+            1, 0x02, 0x02, 0x02, 0x04, 0, 0, // id=1, INCOMING, VOICE_IP, MT, LTE
+            2, 0x09, 0x02, 0x01, 0x04, 0, 0, // id=2, END, VOICE_IP, MO, LTE
+        ];
+        push_tlv(&mut ind_tlvs, 0x01, &call_info);
+        let mut num_tlv = vec![1u8, 1u8, 0u8, 11u8]; // count=1, cid=1, pi=0, len=11
+        num_tlv.extend_from_slice(b"13800138000");
+        push_tlv(&mut ind_tlvs, 0x10, &num_tlv);
+        let ind_pkt = wrap_qmi_pkt(0x04, QMI_VOICE_ALL_CALL_STATUS_IND, &ind_tlvs);
+
+        let parsed_ind = parse_qmi_voice_calls(&ind_pkt, true);
+        assert_eq!(parsed_ind.len(), 2);
+        assert_eq!(parsed_ind[0].id, "1");
+        assert_eq!(parsed_ind[0].state, "ringing-in");
+        assert_eq!(parsed_ind[0].direction, "incoming");
+        assert_eq!(parsed_ind[0].number, "13800138000");
+        assert_eq!(parsed_ind[0].state_reason, "lte");
+        assert_eq!(parsed_ind[1].state, "terminated");
+        assert_eq!(parsed_ind[1].direction, "outgoing");
+
+        // Negative: indication TLV tags must NOT mis-parse as GET_ALL_CALL_INFO response
+        assert!(parse_qmi_voice_calls(&ind_pkt, false).is_empty());
+
+        // 2. GET_ALL_CALL_INFO_RESP (0x002F): TLV 0x02 (ok) + TLV 0x10 (call_info) + TLV 0x11 (number)
+        let mut resp_tlvs = Vec::new();
+        push_tlv(&mut resp_tlvs, 0x02, &[0, 0, 0, 0]);
+        let one_active = [1u8, 3, 0x03, 0x02, 0x01, 0x04, 0, 0]; // id=3, CONVERSATION, MO, LTE
+        push_tlv(&mut resp_tlvs, 0x10, &one_active);
+        let mut num_resp = vec![1u8, 3u8, 0u8, 5u8];
+        num_resp.extend_from_slice(b"10000");
+        push_tlv(&mut resp_tlvs, 0x11, &num_resp);
+        let resp_pkt = wrap_qmi_pkt(0x02, QMI_VOICE_GET_ALL_CALL_INFO, &resp_tlvs);
+
+        let parsed_resp = parse_qmi_voice_calls(&resp_pkt, false);
+        assert_eq!(parsed_resp.len(), 1);
+        assert_eq!(parsed_resp[0].id, "3");
+        assert_eq!(parsed_resp[0].state, "active");
+        assert_eq!(parsed_resp[0].number, "10000");
+
+        // 3. Request builders & call_id response parsing (positive + negative)
+        assert_eq!(build_qmi_voice_dial_tlvs("10000"), vec![0x01, 5, 0, b'1', b'0', b'0', b'0', b'0']);
+        assert_eq!(build_qmi_voice_call_id_tlv(2), vec![0x01, 1, 0, 2]);
+        assert_eq!(build_qmi_voice_burst_dtmf_tlvs(3, '#'), vec![0x01, 3, 0, 3, 1, b'#']);
+        assert_eq!(build_qmi_voice_ind_register_tlvs().len(), 12);
+
+        let mut ok_tlvs = Vec::new();
+        push_tlv(&mut ok_tlvs, 0x02, &[0, 0, 0, 0]);
+        push_tlv(&mut ok_tlvs, 0x10, &[7]);
+        assert_eq!(
+            parse_qmi_voice_call_id_resp(&wrap_qmi_pkt(0x02, QMI_VOICE_DIAL_CALL, &ok_tlvs)).unwrap(),
+            Some(7)
+        );
+
+        let mut err_tlvs = Vec::new();
+        push_tlv(&mut err_tlvs, 0x02, &[1, 0, 0x1a, 0]); // error=0x001a (NO_EFFECT)
+        assert!(
+            parse_qmi_voice_call_id_resp(&wrap_qmi_pkt(0x02, QMI_VOICE_ANSWER_CALL, &err_tlvs))
+                .is_err()
+        );
     }
 }
