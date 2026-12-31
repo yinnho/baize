@@ -250,8 +250,8 @@ fi
 rm -f "$ROOT/etc/aginx/svc.d/aginx-net-watch.toml" 2>/dev/null || true
 
 # If host uses NetworkManager (`nmcli`), wire a safe argv-only nmcli bridge into
-# /baize/usr/bin/nmcli and park standalone aginx-net-join so Baize Settings -> Wi-Fi
-# connects cleanly through host NetworkManager (with auto 4G failover via ModemManager).
+# /baize/usr/bin/nmcli and park standalone aginx-net-join so Baize Settings -> Wi-Fi /
+# Cellular connect cleanly through host NetworkManager (with auto 4G failover).
 if command -v nmcli >/dev/null 2>&1; then
   if [ -f "$ROOT/usr/bin/aginx-net-join" ]; then
     mv -f "$ROOT/usr/bin/aginx-net-join" "$ROOT/usr/bin/aginx-net-join.standalone" 2>/dev/null || true
@@ -297,17 +297,247 @@ SHIM
         while IFS= read -r _arg; do
           set -- "$@" "$_arg"
         done < "$req"
-        # Allowlist only Wi-Fi / status NetworkManager subcommands
+        _nm_ok=0
         case "${1:-}:${2:-}:${3:-}" in
-          radio:wifi:on|radio:wifi:off|dev:wifi:connect|dev:wifi:list|dev:status:*|connection:*)
-            if nmcli "$@" >"$base.out" 2>"$base.err"; then
+          radio:wifi:on|radio:wifi:off|radio:wwan:on|radio:wwan:off|radio:all:*)
+            _nm_ok=1
+            ;;
+          dev:wifi:connect|dev:wifi:list|dev:status:*|dev:show:*)
+            _nm_ok=1
+            ;;
+          connection:show:*|connection:up:*|connection:down:*|connection:add:*|connection:modify:*)
+            _nm_ok=1
+            ;;
+          -t:-f:NAME,TYPE|-t:-f:NAME,TYPE,DEVICE,STATE)
+            [ "${4:-}" = "connection" ] && [ "${5:-}" = "show" ] && _nm_ok=1
+            ;;
+        esac
+        if [ "$_nm_ok" -eq 1 ]; then
+          if nmcli "$@" >"$base.out" 2>"$base.err"; then
+            echo 0 >"$base.rc.tmp"
+          else
+            echo "$?" >"$base.rc.tmp"
+          fi
+        else
+          echo "nmcli-bridge: subcommand not allowed" >"$base.err"
+          echo 126 >"$base.rc.tmp"
+        fi
+        mv "$base.rc.tmp" "$base.rc"
+      done
+      sleep 0.2 2>/dev/null || sleep 1
+    done
+  ) &
+fi
+
+# If host uses ModemManager (`mmcli`), wire a safe argv-only mmcli bridge into
+# /baize/usr/bin/mmcli so aginx-term uses host ModemManager (+ 81voltd / q6voiced)
+# cleanly for 4G data, IMS/3GPP SMS, and VoLTE voice calls without fighting QRTR.
+if command -v mmcli >/dev/null 2>&1; then
+  MM_BRIDGE_DIR="$ROOT/run/mmcli-bridge"
+  mkdir -p "$MM_BRIDGE_DIR"
+  chmod 700 "$MM_BRIDGE_DIR"
+  cat > "$ROOT/usr/bin/mmcli" <<'SHIM'
+#!/bin/sh
+set -eu
+DIR=/run/mmcli-bridge
+ID="req.$$.$(date +%s 2>/dev/null || echo 0)"
+umask 077
+: > "$DIR/$ID.tmp"
+for a in "$@"; do
+  printf '%s\n' "$a" >> "$DIR/$ID.tmp"
+done
+mv "$DIR/$ID.tmp" "$DIR/$ID.req"
+_w=0
+while [ ! -f "$DIR/$ID.rc" ] && [ "$_w" -lt 300 ]; do
+  sleep 0.1 2>/dev/null || sleep 1
+  _w=$((_w + 1))
+done
+[ -f "$DIR/$ID.out" ] && cat "$DIR/$ID.out"
+[ -f "$DIR/$ID.err" ] && cat "$DIR/$ID.err" >&2
+RC=124
+[ -f "$DIR/$ID.rc" ] && RC="$(cat "$DIR/$ID.rc" 2>/dev/null || echo 1)"
+rm -f "$DIR/$ID.req" "$DIR/$ID.out" "$DIR/$ID.err" "$DIR/$ID.rc"
+exit "$RC"
+SHIM
+  chmod 755 "$ROOT/usr/bin/mmcli"
+
+  # Host-side argv-safe mmcli worker (strictly allowlisted read/SMS/voice/connect flags)
+  (
+    while :; do
+      for req in "$MM_BRIDGE_DIR"/*.req; do
+        [ -f "$req" ] || continue
+        base="${req%.req}"
+        [ -f "$base.rc" ] && continue
+        set --
+        while IFS= read -r _arg; do
+          set -- "$@" "$_arg"
+        done < "$req"
+        _mm_ok=0
+        case "$#" in
+          1)
+            [ "${1:-}" = "-L" ] && _mm_ok=1
+            ;;
+          3)
+            # Validate $2 is a safe modem/bearer/sim/sms/call index or D-Bus path (never a flag)
+            case "${2:-}" in
+              -*|''|*[!0-9a-zA-Z/_]*)
+                _mm_ok=0
+                ;;
+              *)
+                case "${1:-}:${3:-}" in
+                  -m:-K|-b:-K|-i:-K|-s:-K|-o:-K)
+                    _mm_ok=1
+                    ;;
+                  -s:--send)
+                    _mm_ok=1
+                    ;;
+                  -o:--start|-o:--accept|-o:--hangup|-o:--send-dtmf=*)
+                    _mm_ok=1
+                    ;;
+                  -m:--messaging-status|-m:--messaging-list-sms|-m:--messaging-delete-sms=*|-m:--messaging-create-sms=*)
+                    _mm_ok=1
+                    ;;
+                  -m:--voice-status|-m:--voice-list-calls|-m:--voice-create-call=*|-m:--voice-delete-call=*|-m:--voice-hangup-all)
+                    _mm_ok=1
+                    ;;
+                  -m:--simple-connect=*|-m:--simple-disconnect)
+                    _mm_ok=1
+                    ;;
+                esac
+                ;;
+            esac
+            ;;
+        esac
+        if [ "$_mm_ok" -eq 1 ]; then
+          if mmcli "$@" >"$base.out" 2>"$base.err"; then
+            echo 0 >"$base.rc.tmp"
+          else
+            echo "$?" >"$base.rc.tmp"
+          fi
+        else
+          echo "mmcli-bridge: subcommand not allowed" >"$base.err"
+          echo 126 >"$base.rc.tmp"
+        fi
+        mv "$base.rc.tmp" "$base.rc"
+      done
+      sleep 0.2 2>/dev/null || sleep 1
+    done
+  ) &
+
+  # Background SIM provisioning & 81voltd IMS self-heal for mainline Qualcomm phones:
+  # 1) If SIM appeared after msm-modem-uim-selection's 4s boot window (or hot-plug),
+  #    restart msm-modem-uim-selection + ModemManager.
+  # 2) Once ModemManager is registered/connected, if 81voltd raced with boot probe and
+  #    left zero connected IMS bearer, restart 81voltd once so VoLTE + IMS-SMS come up.
+  if command -v systemctl >/dev/null 2>&1; then
+    (
+      sleep 6
+      if command -v qmicli >/dev/null 2>&1 \
+        && mmcli -m any -K 2>/dev/null | grep -q 'state-failed-reason[[:space:]]*:[[:space:]]*sim-missing'; then
+        _cards="$(qmicli -p -d qrtr://0 --uim-get-card-status 2>/dev/null || true)"
+        if printf '%s' "$_cards" | grep -Fq "Card state: 'present'" \
+          && printf '%s' "$_cards" | grep -Fq "Primary GW:   session doesn't exist"; then
+          log "SIM present but UIM Primary GW unactivated; restarting msm-modem-uim-selection + ModemManager"
+          systemctl restart msm-modem-uim-selection 2>/dev/null || true
+          systemctl restart ModemManager 2>/dev/null || true
+          sleep 10
+        fi
+      fi
+      if systemctl is-enabled 81voltd >/dev/null 2>&1 || systemctl is-active 81voltd >/dev/null 2>&1; then
+        _t=0
+        while [ "$_t" -lt 15 ]; do
+          _mk="$(mmcli -m any -K 2>/dev/null || true)"
+          if printf '%s\n' "$_mk" | grep -qE 'modem\.generic\.state[[:space:]]*:[[:space:]]*(connected|registered)'; then
+            break
+          fi
+          sleep 2
+          _t=$((_t + 1))
+        done
+        sleep 4
+        _has_ims=0
+        for _bid in $(mmcli -m any -K 2>/dev/null | sed -n 's|.*/Bearer/\([0-9][0-9]*\).*|\1|p'); do
+          _bk="$(mmcli -b "$_bid" -K 2>/dev/null || true)"
+          if printf '%s\n' "$_bk" | grep -qiE 'bearer\.properties\.apn[[:space:]]*:[[:space:]]*ims$' \
+            && printf '%s\n' "$_bk" | grep -qiE 'bearer\.status\.connected[[:space:]]*:[[:space:]]*yes$'; then
+            _has_ims=1
+            break
+          fi
+        done
+        if [ "$_has_ims" -eq 0 ]; then
+          log "ModemManager ready with no active IMS bearer; restarting 81voltd for VoLTE/IMS-SMS"
+          systemctl restart 81voltd 2>/dev/null || true
+        fi
+      fi
+    ) &
+  fi
+fi
+
+# If host has alsaucm (mainline ALSA UCM2 voice call routing alongside q6voiced),
+# expose a strictly allowlisted `baize-call-audio` bridge (`on` | `off`) to chroot.
+if command -v alsaucm >/dev/null 2>&1; then
+  AUD_BRIDGE_DIR="$ROOT/run/call-audio-bridge"
+  mkdir -p "$AUD_BRIDGE_DIR"
+  chmod 700 "$AUD_BRIDGE_DIR"
+  cat > "$ROOT/usr/bin/baize-call-audio" <<'SHIM'
+#!/bin/sh
+set -eu
+DIR=/run/call-audio-bridge
+ID="req.$$.$(date +%s 2>/dev/null || echo 0)"
+umask 077
+printf '%s\n' "${1:-}" > "$DIR/$ID.tmp"
+mv "$DIR/$ID.tmp" "$DIR/$ID.req"
+_w=0
+while [ ! -f "$DIR/$ID.rc" ] && [ "$_w" -lt 80 ]; do
+  sleep 0.1 2>/dev/null || sleep 1
+  _w=$((_w + 1))
+done
+[ -f "$DIR/$ID.out" ] && cat "$DIR/$ID.out"
+[ -f "$DIR/$ID.err" ] && cat "$DIR/$ID.err" >&2
+RC=124
+[ -f "$DIR/$ID.rc" ] && RC="$(cat "$DIR/$ID.rc" 2>/dev/null || echo 1)"
+rm -f "$DIR/$ID.req" "$DIR/$ID.out" "$DIR/$ID.err" "$DIR/$ID.rc"
+exit "$RC"
+SHIM
+  chmod 755 "$ROOT/usr/bin/baize-call-audio"
+
+  (
+    while :; do
+      for req in "$AUD_BRIDGE_DIR"/*.req; do
+        [ -f "$req" ] || continue
+        base="${req%.req}"
+        [ -f "$base.rc" ] && continue
+        _mode="$(head -n 1 "$req" 2>/dev/null || true)"
+        case "$_mode" in
+          on)
+            # Machine-blind: switch card 0 to "Voice Call" verb and enable its earpiece/mic devices.
+            _devs="$(alsaucm -c hw:0 set _verb "Voice Call" list _devices 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]\+:[[:space:]]*//p')"
+            _ear="$(printf '%s\n' "$_devs" | grep -m1 -iE '^(Earpiece|Handset)' || true)"
+            _mic="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Mic' || true)"
+            set -- -c hw:0 set _verb "Voice Call"
+            [ -n "$_ear" ] && set -- "$@" set _enadev "$_ear"
+            [ -n "$_mic" ] && set -- "$@" set _enadev "$_mic"
+            if alsaucm "$@" >"$base.out" 2>"$base.err"; then
+              echo 0 >"$base.rc.tmp"
+            else
+              echo "$?" >"$base.rc.tmp"
+            fi
+            ;;
+          off)
+            # Machine-blind: restore "HiFi" verb with Speaker + primary Mic for normal TTS/ASR.
+            _devs="$(alsaucm -c hw:0 set _verb "HiFi" list _devices 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]\+:[[:space:]]*//p')"
+            _spk="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Speaker' || true)"
+            _mic="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Mic' || true)"
+            set -- -c hw:0 set _verb "HiFi"
+            [ -n "$_spk" ] && set -- "$@" set _enadev "$_spk"
+            [ -n "$_mic" ] && set -- "$@" set _enadev "$_mic"
+            if alsaucm "$@" >"$base.out" 2>"$base.err"; then
               echo 0 >"$base.rc.tmp"
             else
               echo "$?" >"$base.rc.tmp"
             fi
             ;;
           *)
-            echo "nmcli-bridge: subcommand not allowed" >"$base.err"
+            echo "call-audio-bridge: mode must be 'on' or 'off'" >"$base.err"
             echo 126 >"$base.rc.tmp"
             ;;
         esac

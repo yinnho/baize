@@ -117,6 +117,9 @@ impl DitingHost {
         if m.starts_with("sms_") {
             return self.rpc_sms(call, home_dir);
         }
+        if m.starts_with("phone_") {
+            return self.rpc_phone(call, home_dir);
+        }
         if m.starts_with("store_") {
             return self.rpc_store(call, home_dir);
         }
@@ -2170,8 +2173,91 @@ impl DitingHost {
                 });
                 self.reply_result(&call, res);
             }
+            "sms_send" => {
+                let number = pstr("number");
+                let text = pstr("text");
+                self.spawn_async_reply(&call, move || {
+                    crate::cellular_sms::send_sms(&number, &text)
+                });
+            }
             _ => {
                 self.reply_result(&call, Err(format!("未知短信接口：{}", call.method)));
+            }
+        }
+        NOOP
+    }
+
+    /// Jailed host RPCs for the built-in 电话 (`app-phone`) app (plus read-only status for `home`).
+    fn rpc_phone(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        let is_read_only = matches!(call.method.as_str(), "phone_status" | "phone_recents");
+        let allowed = call.session == "app-phone"
+            || (is_read_only && matches!(call.session.as_str(), "home" | "app-settings"));
+        if !allowed {
+            let _ = self.send_host_reply(
+                &call.session,
+                &call.id,
+                false,
+                json!("PermissionDenied: phone_* RPCs are restricted to built-in 电话 app"),
+            );
+            return NOOP;
+        }
+        let home = home_dir.to_path_buf();
+        let pstr = |k: &str| -> String {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        match call.method.as_str() {
+            "phone_status" => {
+                self.spawn_async_reply(&call, move || {
+                    Ok(crate::cellular_voice::phone_status_json(&home))
+                });
+            }
+            "phone_dial" => {
+                let number = pstr("number");
+                let ai_mode = call
+                    .params
+                    .get("ai_mode")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.spawn_async_reply(&call, move || {
+                    crate::cellular_voice::phone_dial(&home, &number, ai_mode)
+                });
+            }
+            "phone_answer" => {
+                let cid = pstr("call_id");
+                self.spawn_async_reply(&call, move || {
+                    crate::cellular_voice::phone_answer(&home, &cid)
+                });
+            }
+            "phone_hangup" => {
+                let cid = pstr("call_id");
+                self.spawn_async_reply(&call, move || {
+                    crate::cellular_voice::phone_hangup(&home, &cid)
+                });
+            }
+            "phone_dtmf" => {
+                let cid = pstr("call_id");
+                let tone = pstr("tone");
+                self.spawn_async_reply(&call, move || {
+                    crate::cellular_voice::phone_dtmf(&cid, &tone)
+                });
+            }
+            "phone_recents" => {
+                let limit = call
+                    .params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(1, 100))
+                    .unwrap_or(50);
+                self.spawn_async_reply(&call, move || {
+                    Ok(crate::cellular_voice::phone_recents_json(&home, limit))
+                });
+            }
+            _ => {
+                self.reply_result(&call, Err(format!("未知电话接口：{}", call.method)));
             }
         }
         NOOP

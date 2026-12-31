@@ -17,6 +17,7 @@
 mod apps_host;
 mod camera_host;
 mod cellular_sms;
+mod cellular_voice;
 mod chrome;
 mod cjk;
 mod diting_host;
@@ -375,6 +376,55 @@ fn main() {
         );
         return;
     }
+    if args.len() > 3 && args[1] == "--sms-send" {
+        match cellular_sms::send_sms(&args[2], &args[3]) {
+            Ok(v) => {
+                println!("{v}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("sms-send failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.len() > 1 && args[1] == "--phone-status" {
+        println!("{}", cellular_voice::phone_status_json(&phone_ui::resolve_home_dir()));
+        return;
+    }
+    if args.len() > 2 && args[1] == "--phone-dial" {
+        let ai_mode = args.get(3).map(|s| s == "--ai").unwrap_or(false);
+        match cellular_voice::phone_dial(&phone_ui::resolve_home_dir(), &args[2], ai_mode) {
+            Ok(v) => {
+                println!("{v}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("phone-dial failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.len() > 1 && args[1] == "--phone-hangup" {
+        let cid = args.get(2).map(String::as_str).unwrap_or("");
+        match cellular_voice::phone_hangup(&phone_ui::resolve_home_dir(), cid) {
+            Ok(v) => {
+                println!("{v}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("phone-hangup failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.len() > 1 && args[1] == "--phone-recents" {
+        println!(
+            "{}",
+            cellular_voice::phone_recents_json(&phone_ui::resolve_home_dir(), 50)
+        );
+        return;
+    }
     if args.len() > 1 && args[1] == "--wifi-status" {
         println!(
             "{}",
@@ -419,8 +469,10 @@ fn main() {
 
     settings_cellular::spawn_boot_autoconnect();
     cellular_sms::spawn_ims_sms_daemon();
+    cellular_voice::spawn_voice_watcher(std::path::PathBuf::from("/home"));
     jianmu_host::spawn_merchant_event_poller(std::path::PathBuf::from("/home"));
     ensure_seed_app_present(std::path::Path::new("/home"), "sms");
+    ensure_seed_app_present(std::path::Path::new("/home"), "phone");
 
     let font = font::font_init();
     release_panel_off_holder();

@@ -531,6 +531,36 @@ fn persist_ims_status(st: &ImsSmsStatus) {
     }
 }
 
+/// Sync IMS/VoLTE status discovered via ModemManager's `IMS` bearer (`81voltd`) into the
+/// shared IMS status cache so Settings, Messages, and Phone UI all show live `4G VoLTE / IMS`.
+pub fn update_mmcli_ims_status(ims_up: bool, ims_ip: &str) {
+    let inbox = load_sms_inbox(Path::new(SMS_INBOX_PATH), MAX_INBOX_MESSAGES);
+    let latest_otp = inbox
+        .iter()
+        .find_map(|m| m.otp.clone())
+        .unwrap_or_default();
+    if let Ok(mut st) = ims_status_lock().lock() {
+        st.ims_registered = ims_up;
+        st.ims_sms = ims_up;
+        st.ims_volte = ims_up;
+        st.ims_ip = if ims_up {
+            ims_ip.to_string()
+        } else {
+            String::new()
+        };
+        st.sms_count = inbox.len();
+        st.latest_otp = latest_otp;
+        st.note = if ims_up {
+            "ModemManager + IMS VoLTE 已就绪".into()
+        } else {
+            "ModemManager 短信监听已启动".into()
+        };
+        let snap = st.clone();
+        drop(st);
+        persist_ims_status(&snap);
+    }
+}
+
 pub fn read_ims_sms_status() -> ImsSmsStatus {
     // Prefer live in-process status when running inside resident `aginx-term`;
     // fall back to persisted `/run/aginx-cell/ims_sms.json` for CLI queries (`--sms-list`).
@@ -1151,13 +1181,89 @@ pub fn parse_imsa_service_status(msg: &[u8]) -> (u32, u32) {
     (sms, voip)
 }
 
+/// Decode GLib `g_strescape()` octal (`\ooo`) and C escapes (`\n`, `\r`, `\t`, `\\`, `\"`)
+/// emitted by `mmcli -s <id> -K` for non-ASCII UTF-8 text (e.g. Chinese SMS bodies).
+pub fn unescape_mmcli_kv_string(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if i + 3 < bytes.len()
+                && (b'0'..=b'3').contains(&bytes[i + 1])
+                && (b'0'..=b'7').contains(&bytes[i + 2])
+                && (b'0'..=b'7').contains(&bytes[i + 3])
+            {
+                let oct = ((bytes[i + 1] - b'0') << 6)
+                    | ((bytes[i + 2] - b'0') << 3)
+                    | (bytes[i + 3] - b'0');
+                out.push(oct);
+                i += 4;
+                continue;
+            }
+            match next {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    // Drop CR before LF or normalize standalone CR to LF
+                    if !(i + 3 < bytes.len() && bytes[i + 2] == b'\\' && bytes[i + 3] == b'n') {
+                        out.push(b'\n');
+                    }
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Parses `mmcli -s <id> -K` key/value output into an `SmsMessage`.
+/// Supports multi-line SMS text continuations and decodes GLib octal-escaped UTF-8 Chinese.
 pub fn parse_mmcli_sms_kv(raw: &str, id_hint: &str) -> Option<SmsMessage> {
     let mut from = String::new();
     let mut text = String::new();
     let mut timestamp = String::new();
     let mut state = String::new();
+    let mut in_text = false;
     for line in raw.lines() {
+        let trimmed = line.trim();
+        let is_mm_key = trimmed.starts_with("sms.") && trimmed.contains(':');
+        if !is_mm_key {
+            if in_text && !trimmed.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(trimmed);
+            }
+            continue;
+        }
+        in_text = false;
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
@@ -1167,18 +1273,23 @@ pub fn parse_mmcli_sms_kv(raw: &str, id_hint: &str) -> Option<SmsMessage> {
             continue;
         }
         match k {
-            "sms.content.number" => from = v.to_string(),
-            "sms.content.text" => text = v.to_string(),
+            "sms.content.number" => from = unescape_mmcli_kv_string(v),
+            "sms.content.text" => {
+                text = v.to_string();
+                in_text = true;
+            }
             "sms.properties.timestamp" => timestamp = v.to_string(),
             "sms.properties.state" => state = v.to_lowercase(),
             _ => {}
         }
     }
+    let text = unescape_mmcli_kv_string(&text).trim().to_string();
     if text.is_empty() || (!state.is_empty() && state != "received" && state != "receiving") {
         return None;
     }
     let otp = extract_otp_code(&text);
     let rec = now_epoch_secs();
+    let ims_on = read_ims_sms_status().ims_registered;
     Some(SmsMessage {
         id: format!("{rec}-mm-{id_hint}"),
         from,
@@ -1186,8 +1297,98 @@ pub fn parse_mmcli_sms_kv(raw: &str, id_hint: &str) -> Option<SmsMessage> {
         received_at: rec,
         text,
         otp,
-        via_ims: false,
+        via_ims: ims_on,
     })
+}
+
+/// Sanitize and validate `(number, text)` for `mmcli --messaging-create-sms`.
+pub fn sanitize_sms_send_args(number: &str, text: &str) -> Result<(String, String), String> {
+    let clean_num: String = number
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .collect();
+    if clean_num.is_empty() || clean_num.len() > 24 || clean_num.matches('+').count() > 1 {
+        return Err("收件号码格式无效".into());
+    }
+    if clean_num.contains('+') && !clean_num.starts_with('+') {
+        return Err("国际区号 + 只能出现在号码开头".into());
+    }
+    // Single-line, comma-safe text for mmcli key=value parser (never allow control chars).
+    let clean_text: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .map(|c| match c {
+            '\n' | '\t' => ' ',
+            '\'' => '’',
+            _ => c,
+        })
+        .collect();
+    if clean_text.is_empty() {
+        return Err("短信内容不能为空".into());
+    }
+    if clean_text.chars().count() > 200 {
+        return Err("单次发送短信请控制在 200 字以内".into());
+    }
+    Ok((clean_num, clean_text))
+}
+
+/// Send an outgoing SMS via ModemManager (`mmcli`).
+pub fn send_sms(number: &str, text: &str) -> Result<Value, String> {
+    let (clean_num, clean_text) = sanitize_sms_send_args(number, text)?;
+    #[cfg(target_os = "linux")]
+    {
+        if detect_backend() != CellularBackend::ModemManager {
+            return Err("当前基带后端暂仅支持 ModemManager 短信发送".into());
+        }
+        let m_idx = crate::settings_cellular::mmcli_find_first_modem()
+            .ok_or("未检测到可用的移动网络调制解调器")?;
+        let spec = format!("--messaging-create-sms=number='{clean_num}',text='{clean_text}'");
+        let create = std::process::Command::new("mmcli")
+            .args(["-m", &m_idx, &spec])
+            .output()
+            .map_err(|e| format!("调用 mmcli 创建短信失败：{e}"))?;
+        if !create.status.success() {
+            let err = String::from_utf8_lossy(&create.stderr).trim().to_string();
+            return Err(format!("创建短信失败：{err}"));
+        }
+        let out_txt = String::from_utf8_lossy(&create.stdout);
+        let sid = out_txt
+            .lines()
+            .find_map(|l| {
+                let pos = l.find("/SMS/")?;
+                let id: String = l[pos + 5..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if id.is_empty() { None } else { Some(id) }
+            })
+            .ok_or_else(|| format!("未解析到新建短信 ID：{}", out_txt.trim()))?;
+        let send = std::process::Command::new("mmcli")
+            .args(["-s", &sid, "--send"])
+            .output()
+            .map_err(|e| format!("调用 mmcli 发送短信失败：{e}"))?;
+        // Clean up sent slot regardless of outcome so modem storage never fills up.
+        let _ = std::process::Command::new("mmcli")
+            .args(["-m", &m_idx, &format!("--messaging-delete-sms={sid}")])
+            .status();
+        if !send.status.success() {
+            let err = String::from_utf8_lossy(&send.stderr).trim().to_string();
+            return Err(format!("短信发送失败：{err}"));
+        }
+        return Ok(json!({
+            "ok": true,
+            "to": clean_num,
+            "text": clean_text,
+            "sms_id": sid,
+        }));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (clean_num, clean_text);
+        Err("仅支持在 Linux 手机端发送短信".into())
+    }
 }
 
 // ---------------- Resident Background Daemon (Linux) ----------------
@@ -1231,25 +1432,21 @@ mod mmcli_sms {
                 persist_ims_status(&snap);
             }
         }
+        let conf_path = Path::new(crate::settings_cellular::CELLULAR_CONF_PATH);
+        let mut tick: u32 = 0;
         loop {
+            if tick % 5 == 0 {
+                // Keep cellular status bar & IMS VoLTE badge fresh every ~30s.
+                let _ = crate::settings_cellular::cellular_status(conf_path);
+            }
             poll_once();
-            std::thread::sleep(Duration::from_secs(8));
+            tick = tick.wrapping_add(1);
+            std::thread::sleep(Duration::from_secs(6));
         }
     }
 
     fn poll_once() {
-        let Ok(list_out) = Command::new("mmcli").arg("-L").output() else {
-            return;
-        };
-        let modem_idx = String::from_utf8_lossy(&list_out.stdout)
-            .lines()
-            .find_map(|l| {
-                let pos = l.find("/Modem/")?;
-                let rest = &l[pos + 7..];
-                let idx: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if idx.is_empty() { None } else { Some(idx) }
-            });
-        let Some(m_idx) = modem_idx else {
+        let Some(m_idx) = crate::settings_cellular::mmcli_find_first_modem() else {
             return;
         };
         let Ok(sms_list) = Command::new("mmcli")
@@ -1274,6 +1471,12 @@ mod mmcli_sms {
             };
             let raw = String::from_utf8_lossy(&out.stdout);
             if let Some(msg) = parse_mmcli_sms_kv(&raw, &sid) {
+                eprintln!(
+                    "aginx-term: mmcli-sms received (from={} otp={} len={})",
+                    msg.from,
+                    msg.otp.is_some(),
+                    msg.text.chars().count()
+                );
                 if append_sms_inbox(Path::new(SMS_INBOX_PATH), &msg).unwrap_or(false) {
                     spawn_sms_forward_check(msg);
                 }
@@ -2502,12 +2705,27 @@ mod tests {
         );
         assert_eq!(parse_imsa_service_status(&imsa_svc), (2, 2));
 
-        // ModemManager mmcli SMS parser (positive + negative)
-        let mm_raw = "sms.content.number : 10690001\nsms.content.text : 您的验证码：619204\nsms.properties.timestamp : 2026-12-30T21:00:00+08:00\nsms.properties.state : received\n";
+        // ModemManager mmcli SMS parser (positive + multiline + GLib octal UTF-8 + negative)
+        let mm_raw = "sms.content.number : 10690001\nsms.content.text : 第一行\n                   您的验证码：619204\nsms.properties.timestamp : 2026-12-30T21:00:00+08:00\nsms.properties.state : received\n";
         let mm_msg = parse_mmcli_sms_kv(mm_raw, "7").expect("parse mmcli received sms");
         assert_eq!(mm_msg.from, "10690001");
+        assert_eq!(mm_msg.text, "第一行\n您的验证码：619204");
         assert_eq!(mm_msg.otp.as_deref(), Some("619204"));
         assert!(parse_mmcli_sms_kv("sms.content.text : draft\nsms.properties.state : sent\n", "8").is_none());
+
+        // GLib g_strescape octal-escaped Chinese UTF-8 + \r\n (real mmcli -K output on Nura)
+        let oct_raw = "sms.content.number : 10001\nsms.content.text : \\343\\200\\220\\344\\270\\255\\345\\233\\275\\347\\224\\265\\344\\277\\241\\343\\200\\221\\351\\252\\214\\350\\257\\201\\347\\240\\201\\357\\274\\232738291\\r\\n\\345\\256\\214\\346\\210\\220\nsms.properties.state : received\n";
+        let oct_msg = parse_mmcli_sms_kv(oct_raw, "9").expect("must decode octal UTF-8 Chinese");
+        assert_eq!(oct_msg.text, "【中国电信】验证码：738291\n完成");
+        assert_eq!(oct_msg.otp.as_deref(), Some("738291"));
+
+        // Outgoing SMS arg sanitization (positive + negative)
+        let (n, t) = sanitize_sms_send_args(" +86 10001 ", "108\n查询").unwrap();
+        assert_eq!(n, "+8610001");
+        assert_eq!(t, "108 查询");
+        assert!(sanitize_sms_send_args("", "hi").is_err());
+        assert!(sanitize_sms_send_args("10001", "   ").is_err());
+        assert!(sanitize_sms_send_args("100+01", "hi").is_err());
     }
 
     #[test]

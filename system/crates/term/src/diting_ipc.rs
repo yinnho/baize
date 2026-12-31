@@ -219,7 +219,14 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     smsMarkRead: function(){ return h.call("sms_mark_read", {}); },
     smsDelete: function(id){ return h.call("sms_delete", { id: String(id || "") }); },
     smsDeleteThread: function(from){ return h.call("sms_delete_thread", { from: String(from || "") }); },
-    smsClear: function(){ return h.call("sms_clear", {}); }
+    smsClear: function(){ return h.call("sms_clear", {}); },
+    smsSend: function(number, text){ return h.call("sms_send", { number: String(number || ""), text: String(text || "") }); },
+    phoneStatus: function(){ return h.call("phone_status", {}); },
+    phoneDial: function(number, aiMode){ return h.call("phone_dial", { number: String(number || ""), ai_mode: !!aiMode }); },
+    phoneAnswer: function(callId){ return h.call("phone_answer", { call_id: String(callId || "") }); },
+    phoneHangup: function(callId){ return h.call("phone_hangup", { call_id: String(callId || "") }); },
+    phoneDtmf: function(callId, tone){ return h.call("phone_dtmf", { call_id: String(callId || ""), tone: String(tone || "") }); },
+    phoneRecents: function(limit){ return h.call("phone_recents", { limit: Number(limit || 50) }); }
   };
 })();"#;
 

@@ -28,7 +28,7 @@
   }
   .app { width: 100%; height: 100%; display: flex; flex-direction: column; position: relative; background: var(--bg); }
 
-  /* Top Navigation Bar (below 112px OS status bar) */
+  /* Top Navigation Bar */
   .nav {
     height: 108px; padding: 0 28px;
     background: #ffffff; border-bottom: 1px solid var(--line);
@@ -135,7 +135,7 @@
   .aux-btn.hide { opacity: 0; pointer-events: none; }
 
   /* Recents View */
-  .recents-wrap { flex: 1; min-height: 0; overflow-y: auto; padding: 28px; }
+  .recents-wrap { flex: 1; min-height: 0; overflow-y: auto; padding: 28px; display: flex; flex-direction: column; gap: 18px; }
   .empty-card {
     background: var(--card); border-radius: 30px; padding: 84px 40px;
     display: flex; flex-direction: column; align-items: center; gap: 18px;
@@ -148,6 +148,72 @@
   }
   .empty-title { font-size: 38px; font-weight: 700; color: var(--ink); }
   .empty-desc { font-size: 28px; color: var(--ink2); line-height: 1.5; max-width: 680px; }
+
+  .rec-card {
+    background: #ffffff; border-radius: 26px; overflow: hidden;
+    border: 1px solid var(--line);
+  }
+  .rec-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 28px 30px; border-bottom: 1px solid var(--line); gap: 18px;
+  }
+  .rec-row:last-child { border-bottom: none; }
+  .rec-left { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }
+  .rec-num { font-size: 38px; font-weight: 600; color: var(--ink); }
+  .rec-num.missed { color: var(--red); }
+  .rec-meta { font-size: 25px; color: var(--ink2); }
+  .rec-dial {
+    height: 68px; padding: 0 26px; border-radius: 999px;
+    background: var(--green-soft); color: #058a44;
+    font-size: 26px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+
+  /* Active / Incoming Call Overlay */
+  .call-overlay {
+    position: absolute; inset: 0; z-index: 60;
+    background: linear-gradient(180deg, #101828 0%, #1e293b 55%, #0f172a 100%);
+    color: #ffffff;
+    display: none; flex-direction: column; align-items: center; justify-content: space-between;
+    padding: 100px 48px 110px;
+  }
+  .call-overlay.show { display: flex; }
+  .co-top { display: flex; flex-direction: column; align-items: center; gap: 18px; text-align: center; }
+  .co-tag {
+    padding: 10px 24px; border-radius: 999px;
+    background: rgba(52, 211, 153, 0.18); color: #6ee7b7;
+    font-size: 26px; font-weight: 700;
+  }
+  .co-num { font-size: 72px; font-weight: 700; letter-spacing: 2px; color: #ffffff; }
+  .co-state { font-size: 34px; color: #cbd5e1; font-variant-numeric: tabular-nums; }
+  .co-dtmf-grid {
+    display: none; grid-template-columns: repeat(3, 1fr); gap: 22px 34px;
+    width: 100%; max-width: 640px; justify-items: center;
+  }
+  .co-dtmf-grid.show { display: grid; }
+  .co-k {
+    width: 146px; height: 146px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14); color: #ffffff;
+    font-size: 56px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .co-k:active { background: rgba(255, 255, 255, 0.28); }
+  .co-actions { display: flex; flex-direction: column; align-items: center; gap: 36px; width: 100%; }
+  .co-tools { display: flex; align-items: center; justify-content: center; gap: 42px; }
+  .co-tool {
+    padding: 18px 34px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14); color: #f8fafc;
+    font-size: 28px; font-weight: 600;
+  }
+  .co-tool.on { background: #ffffff; color: #0f172a; }
+  .co-btns { display: flex; align-items: center; justify-content: center; gap: 96px; }
+  .co-btn {
+    width: 196px; height: 196px; border-radius: 999px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 34px; font-weight: 700; color: #ffffff;
+  }
+  .co-btn.hangup { background: linear-gradient(180deg, #ff5e57 0%, #e11d48 100%); box-shadow: 0 14px 36px rgba(225, 29, 72, 0.45); }
+  .co-btn.answer { background: linear-gradient(180deg, #52ed70 0%, #14b83c 100%); box-shadow: 0 14px 36px rgba(20, 184, 60, 0.45); }
 
   /* Bottom Tab Bar */
   .tabbar {
@@ -236,16 +302,30 @@
 
     <!-- Tab 1: Recents -->
     <div class="tab-view" id="viewRecents">
-      <div class="recents-wrap" id="recentsList">
-        <div class="empty-card">
-          <div class="empty-ic">
-            <svg width="68" height="68" viewBox="0 0 64 64" fill="none">
-              <path d="M18.6 12.8 C20.4 11 23.3 11.1 24.9 13.1 L29.4 18.7 C30.8 20.5 30.6 23.1 29 24.7 L25.6 28.1 C27.8 32.5 31.5 36.2 35.9 38.4 L39.3 35 C40.9 33.4 43.5 33.2 45.3 34.6 L50.9 39.1 C52.9 40.7 53 43.6 51.2 45.4 L47.6 49 C44.5 52.1 39.8 53 35.6 51.3 C25.2 47.1 16.9 38.8 12.7 28.4 C11 24.2 11.9 19.5 15 16.4 Z" fill="#16b83e"/>
-            </svg>
-          </div>
-          <div class="empty-title">暂无通话记录</div>
-          <div class="empty-desc">支持 4G VoLTE 高清语音与白泽 AI 实时通话，呼出和来电记录将保存在这里。</div>
-        </div>
+      <div class="recents-wrap" id="recentsList"></div>
+    </div>
+  </div>
+
+  <!-- Active / Incoming Call Overlay -->
+  <div class="call-overlay" id="callOverlay">
+    <div class="co-top">
+      <div class="co-tag" id="coTag">4G VoLTE 高清语音</div>
+      <div class="co-num" id="coNum">--</div>
+      <div class="co-state" id="coState">正在呼叫…</div>
+    </div>
+    <div class="co-dtmf-grid" id="coDtmfGrid">
+      <div class="co-k" data-dtmf="1">1</div><div class="co-k" data-dtmf="2">2</div><div class="co-k" data-dtmf="3">3</div>
+      <div class="co-k" data-dtmf="4">4</div><div class="co-k" data-dtmf="5">5</div><div class="co-k" data-dtmf="6">6</div>
+      <div class="co-k" data-dtmf="7">7</div><div class="co-k" data-dtmf="8">8</div><div class="co-k" data-dtmf="9">9</div>
+      <div class="co-k" data-dtmf="*">*</div><div class="co-k" data-dtmf="0">0</div><div class="co-k" data-dtmf="#">#</div>
+    </div>
+    <div class="co-actions">
+      <div class="co-tools">
+        <div class="co-tool" id="btnToggleDtmf">拨号键盘</div>
+      </div>
+      <div class="co-btns">
+        <div class="co-btn answer" id="btnAnswer" style="display:none">接听</div>
+        <div class="co-btn hangup" id="btnHangup">挂断</div>
       </div>
     </div>
   </div>
@@ -273,20 +353,45 @@
 (function () {
   var digits = "";
   var aiMode = false;
+  var activeCall = null;
+  var dtmfOpen = false;
   var toastTimer = null;
+
+  function esc(s) {
+    return String(s || "").replace(/[&<>"]/g, function (c) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" })[c] || c;
+    });
+  }
 
   function showToast(msg) {
     var t = document.getElementById("toast");
     t.textContent = msg;
     t.className = "toast show";
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.className = "toast"; }, 2200);
+    toastTimer = setTimeout(function () { t.className = "toast"; }, 2400);
   }
 
   function formatNum(s) {
     if (!s) return "";
     if (/^1\d{10}$/.test(s)) return s.slice(0, 3) + " " + s.slice(3, 7) + " " + s.slice(7);
     return s;
+  }
+
+  function formatDur(sec) {
+    sec = Math.max(0, Math.floor(Number(sec || 0)));
+    var m = Math.floor(sec / 60);
+    var s = sec % 60;
+    return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  function formatTime(ts) {
+    if (!ts) return "";
+    var d = new Date(Number(ts) * 1000);
+    var mm = d.getMonth() + 1;
+    var dd = d.getDate();
+    var hh = d.getHours();
+    var mi = d.getMinutes();
+    return mm + "/" + dd + " " + (hh < 10 ? "0" : "") + hh + ":" + (mi < 10 ? "0" : "") + mi;
   }
 
   function renderDigits() {
@@ -315,12 +420,102 @@
     callBtn.className = aiMode ? "call-btn ai" : "call-btn";
   }
 
+  function renderRecents(list) {
+    var wrap = document.getElementById("recentsList");
+    if (!list || !list.length) {
+      wrap.innerHTML =
+        '<div class="empty-card">' +
+        '  <div class="empty-ic"><svg width="68" height="68" viewBox="0 0 64 64" fill="none"><path d="M18.6 12.8 C20.4 11 23.3 11.1 24.9 13.1 L29.4 18.7 C30.8 20.5 30.6 23.1 29 24.7 L25.6 28.1 C27.8 32.5 31.5 36.2 35.9 38.4 L39.3 35 C40.9 33.4 43.5 33.2 45.3 34.6 L50.9 39.1 C52.9 40.7 53 43.6 51.2 45.4 L47.6 49 C44.5 52.1 39.8 53 35.6 51.3 C25.2 47.1 16.9 38.8 12.7 28.4 C11 24.2 11.9 19.5 15 16.4 Z" fill="#16b83e"/></svg></div>' +
+        '  <div class="empty-title">暂无通话记录</div>' +
+        '  <div class="empty-desc">支持 4G VoLTE 高清语音与白泽 AI 实时通话，呼出和来电记录将保存在这里。</div>' +
+        '</div>';
+      return;
+    }
+    var html = '<div class="rec-card">';
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      var dirTxt = r.direction === "incoming" ? "来电" : "呼出";
+      var durTxt = r.duration_secs > 0 ? (" · 通话 " + formatDur(r.duration_secs)) : (r.status === "missed" ? " · 未接" : "");
+      var missedCls = r.status === "missed" ? " missed" : "";
+      html += '<div class="rec-row">' +
+        '<div class="rec-left">' +
+        '  <div class="rec-num' + missedCls + '">' + esc(formatNum(r.number)) + '</div>' +
+        '  <div class="rec-meta">' + esc(dirTxt + " · " + formatTime(r.started_at) + durTxt) + '</div>' +
+        '</div>' +
+        '<div class="rec-dial" data-redial="' + esc(r.number) + '">回拨</div>' +
+        '</div>';
+    }
+    html += '</div>';
+    wrap.innerHTML = html;
+  }
+
+  function renderPhoneStatus(st) {
+    if (!st) return;
+    var pill = document.getElementById("netPill");
+    var txt = document.getElementById("netTxt");
+    if (st.volte_ready) {
+      pill.className = "net-pill";
+      txt.textContent = (st.carrier ? st.carrier + " " : "") + "VoLTE";
+    } else if (st.registered) {
+      pill.className = "net-pill";
+      txt.textContent = (st.carrier || st.rat || "已注册");
+    } else {
+      pill.className = "net-pill off";
+      txt.textContent = st.available ? "搜网中" : "无信号";
+    }
+
+    activeCall = st.active_call || null;
+    var overlay = document.getElementById("callOverlay");
+    if (activeCall) {
+      overlay.className = "call-overlay show";
+      document.getElementById("coTag").textContent = activeCall.ai_mode ? "白泽 AI 实时通话" : (st.volte_ready ? "4G VoLTE 高清语音" : "移动语音通话");
+      document.getElementById("coNum").textContent = formatNum(activeCall.number || digits);
+      var stateLine = activeCall.state_label || "连接中…";
+      if (activeCall.state === "active") {
+        stateLine = "通话中  " + formatDur(activeCall.duration_secs);
+      }
+      document.getElementById("coState").textContent = stateLine;
+      var ansBtn = document.getElementById("btnAnswer");
+      ansBtn.style.display = (activeCall.state === "ringing-in" || activeCall.state === "waiting") ? "flex" : "none";
+    } else {
+      overlay.className = "call-overlay";
+      dtmfOpen = false;
+      document.getElementById("coDtmfGrid").className = "co-dtmf-grid";
+      document.getElementById("btnToggleDtmf").className = "co-tool";
+    }
+
+    if (st.recents) renderRecents(st.recents);
+  }
+
+  function pollStatus() {
+    if (!window.baize || !window.baize.phoneStatus) return;
+    window.baize.phoneStatus().then(renderPhoneStatus).catch(function () {});
+  }
+
+  function doDial(num) {
+    if (!num) {
+      showToast("请先输入电话号码");
+      return;
+    }
+    if (!window.baize || !window.baize.phoneDial) {
+      showToast("VoLTE 语音接口未就绪");
+      return;
+    }
+    showToast("正在呼叫 " + formatNum(num) + "…");
+    window.baize.phoneDial(num, aiMode).then(function (st) {
+      renderPhoneStatus(st);
+    }).catch(function (err) {
+      showToast("呼叫失败：" + (err && err.message ? err.message : String(err)));
+    });
+  }
+
   function setTab(idx) {
     document.getElementById("viewKeypad").className = idx === 0 ? "tab-view active" : "tab-view";
     document.getElementById("viewRecents").className = idx === 1 ? "tab-view active" : "tab-view";
     document.getElementById("tabKeypad").className = idx === 0 ? "tab-item on" : "tab-item";
     document.getElementById("tabRecents").className = idx === 1 ? "tab-item on" : "tab-item";
     document.getElementById("navTitle").textContent = idx === 0 ? "电话" : "通话记录";
+    if (idx === 1) pollStatus();
   }
 
   document.getElementById("btnHome").addEventListener("click", function () {
@@ -351,31 +546,51 @@
     digits = "";
     renderDigits();
   });
-  document.getElementById("btnCall").addEventListener("click", function () {
-    if (!digits) {
-      showToast("请先输入电话号码");
-      return;
+  document.getElementById("btnCall").addEventListener("click", function () { doDial(digits); });
+  document.getElementById("recentsList").addEventListener("click", function (e) {
+    var b = e.target && e.target.closest ? e.target.closest(".rec-dial") : null;
+    if (!b) return;
+    var num = b.getAttribute("data-redial") || "";
+    if (num) {
+      digits = num;
+      renderDigits();
+      doDial(num);
     }
-    if (window.baize && window.baize.phoneDial) {
-      window.baize.phoneDial(digits, aiMode).catch(function (err) {
-        showToast("呼叫失败：" + (err && err.message ? err.message : String(err)));
-      });
-    } else {
-      showToast(aiMode ? "白泽 AI 语音通话接口接入中" : "VoLTE 语音通话接口接入中");
+  });
+  document.getElementById("btnHangup").addEventListener("click", function () {
+    if (!window.baize || !window.baize.phoneHangup) return;
+    var cid = activeCall ? activeCall.id : "";
+    window.baize.phoneHangup(cid).then(renderPhoneStatus).catch(function (err) {
+      showToast("挂断失败：" + (err && err.message ? err.message : String(err)));
+    });
+  });
+  document.getElementById("btnAnswer").addEventListener("click", function () {
+    if (!window.baize || !window.baize.phoneAnswer) return;
+    var cid = activeCall ? activeCall.id : "";
+    window.baize.phoneAnswer(cid).then(renderPhoneStatus).catch(function (err) {
+      showToast("接听失败：" + (err && err.message ? err.message : String(err)));
+    });
+  });
+  document.getElementById("btnToggleDtmf").addEventListener("click", function () {
+    dtmfOpen = !dtmfOpen;
+    document.getElementById("coDtmfGrid").className = dtmfOpen ? "co-dtmf-grid show" : "co-dtmf-grid";
+    document.getElementById("btnToggleDtmf").className = dtmfOpen ? "co-tool on" : "co-tool";
+  });
+  document.getElementById("coDtmfGrid").addEventListener("click", function (e) {
+    var b = e.target && e.target.closest ? e.target.closest(".co-k") : null;
+    if (!b || !window.baize || !window.baize.phoneDtmf) return;
+    var tone = b.getAttribute("data-dtmf") || "";
+    var cid = activeCall ? activeCall.id : "";
+    if (tone) {
+      window.baize.phoneDtmf(cid, tone).catch(function () {});
     }
   });
 
-  if (window.baize && window.baize.sys) {
-    window.baize.sys().then(function (s) {
-      if (s && s.cell_label) {
-        document.getElementById("netPill").className = "net-pill";
-        document.getElementById("netTxt").textContent = s.cell_label + " VoLTE";
-      }
-    }).catch(function () {});
-  }
-
   renderDigits();
   renderAiMode();
+  renderRecents([]);
+  pollStatus();
+  setInterval(pollStatus, 1500);
 })();
 </script>
 </body>

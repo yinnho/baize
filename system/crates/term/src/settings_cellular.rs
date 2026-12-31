@@ -499,6 +499,101 @@ pub fn parse_wds_runtime_settings(msg: &[u8]) -> Option<ParsedRuntimeSettings> {
     })
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedMmcliBearer {
+    pub connected: bool,
+    pub iface: String,
+    pub apn: String,
+    pub ip: String,
+    pub prefix: u8,
+    pub gateway: String,
+    pub dns: Vec<String>,
+    pub mtu: u32,
+    pub ipv6: String,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub is_ims: bool,
+}
+
+/// Extract bearer numeric IDs from `mmcli -m <idx> -K` (`modem.generic.bearers.value[*]`).
+pub fn parse_mmcli_bearer_ids(raw: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.starts_with("modem.generic.bearers.value[")
+            && let Some(pos) = val.find("/Bearer/")
+        {
+            let id: String = val[pos + 8..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Parse `mmcli -b <id> -K` output into a `ParsedMmcliBearer`.
+pub fn parse_mmcli_bearer_kv(raw: &str) -> ParsedMmcliBearer {
+    let mut b = ParsedMmcliBearer {
+        mtu: 1500,
+        ..Default::default()
+    };
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() || val == "--" {
+            continue;
+        }
+        match key {
+            "bearer.status.connected" => b.connected = val.eq_ignore_ascii_case("yes"),
+            "bearer.status.interface" => b.iface = val.to_string(),
+            "bearer.properties.apn" => {
+                b.apn = val.trim_matches('"').to_string();
+                b.is_ims = b.apn.eq_ignore_ascii_case("ims");
+            }
+            "bearer.ipv4-config.address" => b.ip = val.to_string(),
+            "bearer.ipv4-config.prefix" => b.prefix = val.parse().unwrap_or(0),
+            "bearer.ipv4-config.gateway" => b.gateway = val.to_string(),
+            "bearer.ipv4-config.mtu" => {
+                if let Ok(m) = val.parse::<u32>()
+                    && (576..=9000).contains(&m)
+                {
+                    b.mtu = m;
+                }
+            }
+            "bearer.ipv6-config.address" => b.ipv6 = val.to_string(),
+            "bearer.stats.bytes-tx" | "bearer.stats.total-bytes-tx" => {
+                if b.tx_bytes == 0 {
+                    b.tx_bytes = val.parse().unwrap_or(0);
+                }
+            }
+            "bearer.stats.bytes-rx" | "bearer.stats.total-bytes-rx" => {
+                if b.rx_bytes == 0 {
+                    b.rx_bytes = val.parse().unwrap_or(0);
+                }
+            }
+            k if k.starts_with("bearer.ipv4-config.dns.value[") => {
+                let d = val.to_string();
+                if !b.dns.contains(&d) {
+                    b.dns.push(d);
+                }
+            }
+            _ => {}
+        }
+    }
+    b
+}
+
 /// Parse `mmcli -m <idx> -K` key-value output into a `CellularStatus`.
 pub fn parse_mmcli_kv(raw: &str, cfg: &CellularConfig) -> CellularStatus {
     let mut st = CellularStatus {
@@ -512,6 +607,8 @@ pub fn parse_mmcli_kv(raw: &str, cfg: &CellularConfig) -> CellularStatus {
     };
     let mut sim_path = String::new();
     let mut state_str = String::new();
+    let mut failed_reason = String::new();
+    let mut init_apn = String::new();
     for line in raw.lines() {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -524,6 +621,7 @@ pub fn parse_mmcli_kv(raw: &str, cfg: &CellularConfig) -> CellularStatus {
         match key {
             "modem.generic.sim" => sim_path = val.to_string(),
             "modem.generic.state" => state_str = val.to_ascii_lowercase(),
+            "modem.generic.state-failed-reason" => failed_reason = val.to_ascii_lowercase(),
             "modem.3gpp.operator-name" => {
                 if st.carrier.is_empty() {
                     st.carrier = friendly_carrier_name(st.mcc, st.mnc, val);
@@ -535,6 +633,9 @@ pub fn parse_mmcli_kv(raw: &str, cfg: &CellularConfig) -> CellularStatus {
                     st.mnc = val[3..].parse().unwrap_or(0);
                     st.carrier = friendly_carrier_name(st.mcc, st.mnc, &st.carrier);
                 }
+            }
+            "modem.3gpp.eps.initial-bearer.settings.apn" => {
+                init_apn = val.trim_matches('"').to_string();
             }
             "modem.generic.access-technologies.value[1]" => {
                 let low = val.to_ascii_lowercase();
@@ -555,22 +656,33 @@ pub fn parse_mmcli_kv(raw: &str, cfg: &CellularConfig) -> CellularStatus {
                     st.signal_bars = pct_to_bars(pct);
                 }
             }
-            "modem.generic.ports.value[1]" => {
-                if let Some((ifname, _)) = val.split_once(' ') {
-                    if ifname.starts_with("wwan") || ifname.starts_with("rmnet") {
-                        st.iface = ifname.to_string();
-                    }
+            k if k.starts_with("modem.generic.ports.value[") => {
+                if st.iface.is_empty()
+                    && let Some((ifname, _)) = val.split_once(' ')
+                    && (ifname.starts_with("qmapmux")
+                        || ifname.starts_with("wwan")
+                        || ifname.starts_with("rmnet"))
+                {
+                    st.iface = ifname.to_string();
                 }
             }
             _ => {}
         }
     }
-    st.sim_present = !sim_path.is_empty() && sim_path != "/";
+    if st.apn.is_empty() && !init_apn.is_empty() {
+        st.apn = init_apn;
+    }
+    st.sim_present = !sim_path.is_empty() && sim_path != "/" && failed_reason != "sim-missing";
     st.sim_state = if st.sim_present {
         "present".into()
     } else {
         "absent".into()
     };
+    if failed_reason == "sim-missing" {
+        st.note = "未检测到有效 SIM 卡（请确认卡槽已插紧）".into();
+    } else if !failed_reason.is_empty() {
+        st.note = format!("基带异常：{failed_reason}");
+    }
     st.connected = state_str == "connected";
     st.registered = matches!(
         state_str.as_str(),
@@ -590,16 +702,29 @@ fn find_bin(candidates: &[&'static str]) -> Option<&'static str> {
     None
 }
 
+/// Pure backend precedence rule (host-testable):
+/// When `mmcli` is present (mainline Linux / Nura / postmarketOS, even on Qualcomm SoCs
+/// that also expose `/sys/class/net/rmnet_ipa0`), ALWAYS prefer `ModemManager` so we never
+/// collide with host `ModemManager` / `81voltd` / `q6voiced` over QRTR.
+/// Standalone Android-kernel phones (e.g. Pixel 5 without `mmcli`) continue using `QmiIpa`.
+pub fn detect_backend_from(has_mmcli: bool, has_rmnet_ipa: bool) -> CellularBackend {
+    if has_mmcli {
+        CellularBackend::ModemManager
+    } else if has_rmnet_ipa {
+        CellularBackend::QmiIpa
+    } else {
+        CellularBackend::Unavailable
+    }
+}
+
 pub fn detect_backend() -> CellularBackend {
     #[cfg(target_os = "linux")]
     {
-        if Path::new("/sys/class/net/rmnet_ipa0").exists() {
-            return CellularBackend::QmiIpa;
-        }
-        if find_bin(&["/usr/bin/mmcli", "/bin/mmcli"]).is_some() {
-            return CellularBackend::ModemManager;
-        }
+        let has_mmcli = find_bin(&["/usr/bin/mmcli", "/bin/mmcli"]).is_some();
+        let has_rmnet_ipa = Path::new("/sys/class/net/rmnet_ipa0").exists();
+        return detect_backend_from(has_mmcli, has_rmnet_ipa);
     }
+    #[cfg(not(target_os = "linux"))]
     CellularBackend::Unavailable
 }
 
@@ -1846,9 +1971,9 @@ mod qmi_ipa {
     }
 }
 
-// ---------------- Mainline Linux ModemManager (`mmcli`) fallback ----------------
+// ---------------- Mainline Linux ModemManager (`mmcli`) backend ----------------
 
-fn mmcli_find_first_modem() -> Option<String> {
+pub(crate) fn mmcli_find_first_modem() -> Option<String> {
     let mm = find_bin(&["/usr/bin/mmcli", "/bin/mmcli"])?;
     let out = Command::new(mm).args(["-L"]).output().ok()?;
     let txt = String::from_utf8_lossy(&out.stdout);
@@ -1862,6 +1987,38 @@ fn mmcli_find_first_modem() -> Option<String> {
         }
     }
     None
+}
+
+fn nmcli_find_gsm_connection() -> Option<String> {
+    let nm = find_bin(&["/usr/bin/nmcli", "/bin/nmcli"])?;
+    let out = Command::new(nm)
+        .args(["-t", "-f", "NAME,TYPE", "connection", "show"])
+        .output()
+        .ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    for line in txt.lines() {
+        if let Some((name, ctype)) = line.rsplit_once(':')
+            && ctype.trim() == "gsm"
+            && !name.trim().is_empty()
+        {
+            return Some(name.trim().to_string());
+        }
+    }
+    None
+}
+
+fn write_cell_resolv_snapshot_only(dns: &[String]) {
+    let _ = fs::create_dir_all(CELLULAR_STATE_DIR);
+    let mut lines = String::new();
+    for d in dns {
+        if !d.is_empty() {
+            lines.push_str(&format!("nameserver {d}\n"));
+        }
+    }
+    if !dns.iter().any(|d| d == FALLBACK_DNS) {
+        lines.push_str(&format!("nameserver {FALLBACK_DNS}\n"));
+    }
+    let _ = fs::write(CELLULAR_RESOLV_PATH, &lines);
 }
 
 fn mmcli_probe_status(cfg: &CellularConfig) -> CellularStatus {
@@ -1884,24 +2041,194 @@ fn mmcli_probe_status(cfg: &CellularConfig) -> CellularStatus {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     let mut st = parse_mmcli_kv(&raw, cfg);
-    if !st.iface.is_empty() {
-        if let Some((ip, pref)) = read_iface_ipv4(&st.iface) {
+
+    // Inspect all active bearers to separate the data PDN (`qmapmux0.0` / `wwan0`) from
+    // any dedicated VoLTE/IMS PDN (`apn=IMS`, e.g. `qmapmux0.1` managed by `81voltd`).
+    let bearer_ids = parse_mmcli_bearer_ids(&raw);
+    let mut data_bearer: Option<ParsedMmcliBearer> = None;
+    let mut ims_up = false;
+    let mut ims_ip = String::new();
+
+    for bid in &bearer_ids {
+        let Ok(bout) = Command::new(mm).args(["-b", bid, "-K"]).output() else {
+            continue;
+        };
+        if !bout.status.success() {
+            continue;
+        }
+        let b = parse_mmcli_bearer_kv(&String::from_utf8_lossy(&bout.stdout));
+        if b.is_ims {
+            if b.connected {
+                ims_up = true;
+                ims_ip = if !b.ipv6.is_empty() {
+                    b.ipv6.clone()
+                } else {
+                    b.ip.clone()
+                };
+            }
+            continue;
+        }
+        if b.connected {
+            let prefer = match &data_bearer {
+                None => true,
+                Some(prev) => prev.ip.is_empty() && !b.ip.is_empty(),
+            };
+            if prefer {
+                data_bearer = Some(b);
+            }
+        }
+    }
+
+    crate::cellular_sms::update_mmcli_ims_status(ims_up, &ims_ip);
+
+    if let Some(b) = data_bearer {
+        if !b.iface.is_empty() {
+            st.iface = b.iface;
+        }
+        if !b.ip.is_empty() {
+            st.ip = b.ip;
+            st.prefix = b.prefix;
+        } else if !st.iface.is_empty()
+            && let Some((ip, pref)) = read_iface_ipv4(&st.iface)
+        {
+            st.ip = ip;
+            st.prefix = pref;
+        }
+        st.gateway = b.gateway;
+        st.dns = b.dns;
+        st.mtu = b.mtu;
+        if st.apn.is_empty() && !b.apn.is_empty() {
+            st.apn = b.apn;
+        }
+        st.connected = !st.ip.is_empty() || !st.iface.is_empty();
+        if !st.iface.is_empty() {
+            let (txb, rxb) = read_iface_counters(&st.iface);
+            st.tx_bytes = if txb > 0 { txb } else { b.tx_bytes };
+            st.rx_bytes = if rxb > 0 { rxb } else { b.rx_bytes };
+        } else {
+            st.tx_bytes = b.tx_bytes;
+            st.rx_bytes = b.rx_bytes;
+        }
+        if !st.dns.is_empty() {
+            write_cell_resolv_snapshot_only(&st.dns);
+        }
+    } else {
+        // Modem might only have an IMS bearer up while mobile data is intentionally off.
+        if !st.iface.is_empty()
+            && let Some((ip, pref)) = read_iface_ipv4(&st.iface)
+        {
             st.ip = ip;
             st.prefix = pref;
             st.connected = true;
+            let (txb, rxb) = read_iface_counters(&st.iface);
+            st.tx_bytes = txb;
+            st.rx_bytes = rxb;
+        } else {
+            st.connected = false;
         }
-        let (txb, rxb) = read_iface_counters(&st.iface);
-        st.tx_bytes = txb;
-        st.rx_bytes = rxb;
     }
+
     write_state_snapshot(&st);
     st
 }
 
 fn mmcli_connect(cfg: &CellularConfig) -> Result<CellularStatus, String> {
+    let _idx = mmcli_find_first_modem().ok_or("未检测到可用的移动网络调制解调器")?;
+
+    // Prefer host NetworkManager when bridged so routewrangler / IPv4+IPv6 / auto-failover
+    // routes and carrier DNS remain natively managed alongside Wi-Fi.
+    if let Some(nm) = find_bin(&["/usr/bin/nmcli", "/bin/nmcli"]) {
+        let _ = Command::new(nm).args(["radio", "wwan", "on"]).status();
+        let existing = nmcli_find_gsm_connection();
+        let con_name = existing.clone().unwrap_or_else(|| "cellular".to_string());
+        if existing.is_none() {
+            let mut add_args: Vec<String> = vec![
+                "connection".into(),
+                "add".into(),
+                "type".into(),
+                "gsm".into(),
+                "ifname".into(),
+                "*".into(),
+                "con-name".into(),
+                con_name.clone(),
+                "connection.autoconnect".into(),
+                "yes".into(),
+                "ipv4.route-metric".into(),
+                "700".into(),
+                "ipv6.route-metric".into(),
+                "700".into(),
+            ];
+            let apn = cfg.apn.trim();
+            if !apn.is_empty() {
+                add_args.push("gsm.apn".into());
+                add_args.push(apn.into());
+            } else {
+                // Probe initial EPS bearer APN from modem so carriers like China Telecom (ctnet)
+                // work out of the box even with blank user APN.
+                let probed = mmcli_probe_status(cfg);
+                if !probed.apn.is_empty() {
+                    add_args.push("gsm.apn".into());
+                    add_args.push(probed.apn);
+                } else {
+                    add_args.push("gsm.auto-config".into());
+                    add_args.push("yes".into());
+                }
+            }
+            if !cfg.username.trim().is_empty() {
+                add_args.push("gsm.username".into());
+                add_args.push(cfg.username.trim().into());
+            }
+            if !cfg.password.is_empty() {
+                add_args.push("gsm.password".into());
+                add_args.push(cfg.password.clone());
+            }
+            let out = Command::new(nm)
+                .args(&add_args)
+                .output()
+                .map_err(|e| format!("创建移动网络连接失败：{e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("创建移动网络配置失败：{err}"));
+            }
+        } else if !cfg.apn.trim().is_empty() || !cfg.username.trim().is_empty() || !cfg.password.is_empty() {
+            let mut mod_args: Vec<String> = vec![
+                "connection".into(),
+                "modify".into(),
+                con_name.clone(),
+                "connection.autoconnect".into(),
+                "yes".into(),
+            ];
+            if !cfg.apn.trim().is_empty() {
+                mod_args.push("gsm.apn".into());
+                mod_args.push(cfg.apn.trim().into());
+            }
+            if !cfg.username.trim().is_empty() {
+                mod_args.push("gsm.username".into());
+                mod_args.push(cfg.username.trim().into());
+            }
+            if !cfg.password.is_empty() {
+                mod_args.push("gsm.password".into());
+                mod_args.push(cfg.password.clone());
+            }
+            let _ = Command::new(nm).args(&mod_args).status();
+        }
+        let up = Command::new(nm)
+            .args(["connection", "up", &con_name])
+            .output()
+            .map_err(|e| format!("调用 nmcli 启动移动网络失败：{e}"))?;
+        if !up.status.success() {
+            let err = String::from_utf8_lossy(&up.stderr).trim().to_string();
+            return Err(format!("NetworkManager 移动网络拨号失败：{err}"));
+        }
+        if let Ok(mut sess) = session_lock().lock() {
+            sess.backend = Some(CellularBackend::ModemManager);
+            sess.mm_modem_idx = Some(_idx);
+        }
+        return Ok(mmcli_probe_status(cfg));
+    }
+
     let mm = find_bin(&["/usr/bin/mmcli", "/bin/mmcli"]).ok_or("未安装 mmcli")?;
-    let idx = mmcli_find_first_modem().ok_or("未检测到可用的移动网络调制解调器")?;
-    let mut parts = vec!["ip-type=ipv4".to_string()];
+    let mut parts = vec!["ip-type=ipv4v6".to_string()];
     if !cfg.apn.trim().is_empty() {
         parts.push(format!("apn={}", cfg.apn.trim()));
     }
@@ -1913,7 +2240,7 @@ fn mmcli_connect(cfg: &CellularConfig) -> Result<CellularStatus, String> {
     }
     let arg = format!("--simple-connect={}", parts.join(","));
     let out = Command::new(mm)
-        .args(["-m", &idx, &arg])
+        .args(["-m", &_idx, &arg])
         .output()
         .map_err(|e| format!("调用 mmcli 失败：{e}"))?;
     if !out.status.success() {
@@ -1922,12 +2249,23 @@ fn mmcli_connect(cfg: &CellularConfig) -> Result<CellularStatus, String> {
     }
     if let Ok(mut sess) = session_lock().lock() {
         sess.backend = Some(CellularBackend::ModemManager);
-        sess.mm_modem_idx = Some(idx);
+        sess.mm_modem_idx = Some(_idx);
     }
     Ok(mmcli_probe_status(cfg))
 }
 
 fn mmcli_disconnect() {
+    // Only bring down the mobile data connection, keeping the modem radio registered
+    // so VoLTE calls and IMS/3GPP SMS remain reachable while mobile data is OFF.
+    if let (Some(nm), Some(con_name)) = (
+        find_bin(&["/usr/bin/nmcli", "/bin/nmcli"]),
+        nmcli_find_gsm_connection(),
+    ) {
+        let _ = Command::new(nm)
+            .args(["connection", "down", &con_name])
+            .status();
+        return;
+    }
     if let (Some(mm), Some(idx)) = (
         find_bin(&["/usr/bin/mmcli", "/bin/mmcli"]),
         mmcli_find_first_modem(),
@@ -2090,7 +2428,10 @@ pub fn spawn_boot_autoconnect() {
     let conf_path = PathBuf::from(CELLULAR_CONF_PATH);
     std::thread::spawn(move || {
         // Clear stale persistent `/run/aginx-cell/*` from a previous boot when no live link exists.
-        if !has_cell_default_route("rmnet_data0") && !has_cell_default_route("wwan0") {
+        if !has_cell_default_route("rmnet_data0")
+            && !has_cell_default_route("wwan0")
+            && read_iface_ipv4("qmapmux0.0").is_none()
+        {
             let _ = fs::remove_file(CELLULAR_STATE_PATH);
             let _ = fs::remove_file(CELLULAR_RESOLV_PATH);
         }
@@ -2110,8 +2451,14 @@ pub fn spawn_boot_autoconnect() {
 
         // Wait up to 45s for modem QMI services to boot and report SIM/registration state.
         let mut modem_ready = false;
+        let mut already_connected = false;
         for _ in 0..15 {
             let st = cellular_status(&conf_path);
+            if st.connected {
+                modem_ready = true;
+                already_connected = true;
+                break;
+            }
             if st.sim_present || st.registered || st.mcc != 0 {
                 modem_ready = true;
                 break;
@@ -2121,6 +2468,10 @@ pub fn spawn_boot_autoconnect() {
                 break;
             }
             std::thread::sleep(Duration::from_secs(3));
+        }
+        if backend == CellularBackend::ModemManager && already_connected {
+            eprintln!("aginx-term: cellular autoconnect skipped — ModemManager bearer already connected");
+            return;
         }
         let cfg = load_cellular_config(&conf_path);
         if !cfg.enabled || !modem_ready {
@@ -2307,34 +2658,93 @@ mod tests {
     }
 
     #[test]
-    fn mmcli_kv_parser_handles_connected_and_empty() {
+    fn detect_backend_prefers_modemmanager_over_rmnet_ipa() {
+        // Mainline Qualcomm Nura/pmOS phone has BOTH mmcli and rmnet_ipa0 -> MUST pick ModemManager
+        assert_eq!(detect_backend_from(true, true), CellularBackend::ModemManager);
+        // Standalone Android-kernel phone (Pixel 5) has rmnet_ipa0 without mmcli -> QmiIpa
+        assert_eq!(detect_backend_from(false, true), CellularBackend::QmiIpa);
+        // Non-Qualcomm ModemManager device
+        assert_eq!(detect_backend_from(true, false), CellularBackend::ModemManager);
+        // No modem
+        assert_eq!(detect_backend_from(false, false), CellularBackend::Unavailable);
+    }
+
+    #[test]
+    fn mmcli_kv_parser_handles_connected_bearers_and_empty() {
         let cfg = CellularConfig {
             enabled: true,
-            apn: "cmnet".into(),
+            apn: String::new(),
             username: String::new(),
             password: "secret".into(),
         };
         let sample = "\
-modem.generic.sim : /org/freedesktop/ModemManager1/SIM/0
+modem.generic.sim : /org/freedesktop/ModemManager1/SIM/1
 modem.generic.state : connected
-modem.3gpp.operator-code : 46000
+modem.3gpp.operator-code : 46011
+modem.3gpp.operator-name : CHN-CT
+modem.3gpp.eps.initial-bearer.settings.apn : ctnet
 modem.generic.access-technologies.value[1] : lte
 modem.generic.signal-quality.value : 78
-modem.generic.ports.value[1] : wwan0 (net)
+modem.generic.ports.value[1] : qrtr0 (qmi)
+modem.generic.ports.value[2] : rmnet_ipa0 (net)
+modem.generic.bearers.value[1] : /org/freedesktop/ModemManager1/Bearer/2
+modem.generic.bearers.value[2] : /org/freedesktop/ModemManager1/Bearer/1
 ";
         let st = parse_mmcli_kv(sample, &cfg);
         assert!(st.sim_present);
         assert!(st.connected);
-        assert_eq!(st.carrier, "中国移动");
+        assert_eq!(st.carrier, "中国电信");
         assert_eq!(st.rat, "4G LTE");
         assert_eq!(st.signal_bars, 4);
-        assert_eq!(st.iface, "wwan0");
+        assert_eq!(st.iface, "rmnet_ipa0");
+        assert_eq!(st.apn, "ctnet");
         assert!(st.password_set);
+        assert_eq!(parse_mmcli_bearer_ids(sample), vec!["2", "1"]);
 
-        // Negative: empty output reports no SIM, not connected
+        let data_b = parse_mmcli_bearer_kv(
+            "\
+bearer.status.connected : yes
+bearer.status.interface : qmapmux0.0
+bearer.properties.apn : ctnet
+bearer.ipv4-config.address : 10.38.186.184
+bearer.ipv4-config.prefix : 28
+bearer.ipv4-config.gateway : 10.38.186.185
+bearer.ipv4-config.dns.value[1] : 218.2.2.2
+bearer.ipv4-config.dns.value[2] : 218.4.4.4
+bearer.ipv4-config.mtu : 1500
+bearer.stats.bytes-rx : 1164
+bearer.stats.bytes-tx : 1134
+",
+        );
+        assert!(data_b.connected);
+        assert!(!data_b.is_ims);
+        assert_eq!(data_b.iface, "qmapmux0.0");
+        assert_eq!(data_b.ip, "10.38.186.184");
+        assert_eq!(data_b.prefix, 28);
+        assert_eq!(data_b.dns, vec!["218.2.2.2", "218.4.4.4"]);
+
+        let ims_b = parse_mmcli_bearer_kv(
+            "\
+bearer.status.connected : yes
+bearer.status.interface : qmapmux0.1
+bearer.properties.apn : IMS
+bearer.ipv6-config.address : 2001:db8::1
+",
+        );
+        assert!(ims_b.connected);
+        assert!(ims_b.is_ims);
+        assert_eq!(ims_b.ipv6, "2001:db8::1");
+
+        // Negative: empty or sim-missing output reports no SIM, not connected
         let empty = parse_mmcli_kv("", &CellularConfig::default());
         assert!(!empty.sim_present);
         assert!(!empty.connected);
+        let no_sim = parse_mmcli_kv(
+            "modem.generic.state : failed\nmodem.generic.state-failed-reason : sim-missing\n",
+            &CellularConfig::default(),
+        );
+        assert!(!no_sim.sim_present);
+        assert!(no_sim.note.contains("SIM"));
     }
 
     #[test]
