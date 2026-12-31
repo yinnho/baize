@@ -21,7 +21,7 @@
 #   --ui <flavor>         auto (default: console > sxmo-de-sway > phosh > gnome-mobile > plasma-mobile)
 #   --platform <path|url> Local baize-platform-aarch64.tar.gz, or "release" (default: auto-fetch latest)
 #   --profile <toml>      Optional custom device.toml (default: system/devices/<short>/device.toml or template)
-#   --diting <bin>        Optional ARM64 `diting` binary injected into the baize overlay
+#   --diting <bin|auto|none> ARM64 `diting` binary (default: auto — fetch latest verified musl from duphub/GitHub for phone UI)
 #   --cache-dir <dir>     Persistent download cache dir (default: ~/.cache/baize/nura)
 #   --ssh-pubkey <file>   SSH public key to authorize on device USB SSH (default: auto-detect ~/.ssh/id_*.pub)
 #   --no-ssh-key          Do not embed any host SSH public key (for shareable public releases)
@@ -42,7 +42,7 @@ BRANCH="v26.12"
 UI_FLAVOR="auto"
 PLATFORM="auto"
 CUSTOM_PROFILE=""
-DITING_BIN=""
+DITING_BIN="auto"
 CACHE_DIR="${BAIZE_NURA_CACHE:-${HOME}/.cache/baize/nura}"
 SSH_PUBKEY="auto"
 INJECT_MODE="auto"
@@ -63,6 +63,7 @@ while [ $# -gt 0 ]; do
     --platform)        shift; PLATFORM="${1:-}" ;;
     --profile)         shift; CUSTOM_PROFILE="${1:-}" ;;
     --diting)          shift; DITING_BIN="${1:-}" ;;
+    --no-diting)       DITING_BIN="none" ;;
     --cache-dir)       shift; CACHE_DIR="${1:-}" ;;
     --ssh-pubkey)      shift; SSH_PUBKEY="${1:-}" ;;
     --no-ssh-key)      SSH_PUBKEY="" ;;
@@ -210,6 +211,7 @@ echo "  rootfs img : ${ROOT_URL}"
 echo "  profile    : ${PROFILE_SRC}"
 echo "  cache dir  : ${CACHE_DIR}/${BRANCH}/${DEVICE}/${PICKED_UI}/${LATEST_TS}"
 echo "  inject /bz : $([ "${WILL_INJECT}" = "1" ] && echo "YES (1-step turnkey via ${DEBUGFS_BIN})" || echo "NO (install e2fsprogs for 1-step offline injection)")"
+echo "  diting UI  : ${DITING_BIN}"
 echo "  ssh pubkey : ${SSH_PUBKEY:-<none>}"
 echo "  output zip : ${OUT_ZIP}"
 
@@ -256,6 +258,57 @@ elif [ "${PLATFORM}" = "release" ]; then
 fi
 [ -s "${PLATFORM}" ] || { echo "FATAL: missing platform bundle ${PLATFORM}" >&2; exit 1; }
 
+# Auto-fetch verified ARM64 musl `diting` UI engine (cached) so phone builds boot
+# straight into the full Baize Web Desktop (Settings/Wi-Fi/Jianmu/Apps) on first boot!
+fetch_diting_binary() {
+  local out_bin="$1"
+  local dcache="${CACHE_DIR}/diting"
+  mkdir -p "${dcache}"
+  local url=""
+  url="$(curl -fsSL --max-time 8 https://duphub.com/releases/diting/latest.json 2>/dev/null \
+    | grep -oE 'https://duphub\.com/releases/diting/[^"]+aarch64-unknown-linux-musl\.tar\.gz' | head -n1 || true)"
+  if [ -z "${url}" ]; then
+    url="$(curl -fsSL --max-time 10 https://api.github.com/repos/yinnho/diting/releases/latest 2>/dev/null \
+      | grep -oE 'https://github\.com/yinnho/diting/releases/download/[^"]+aarch64-unknown-linux-musl\.tar\.gz' | head -n1 || true)"
+  fi
+  if [ -z "${url}" ]; then
+    echo "WARN: could not resolve latest diting musl release URL (phone desktop will wait for diting)" >&2
+    return 1
+  fi
+  local fname="$(basename "${url}")"
+  local tag_dir="${dcache}/$(basename "$(dirname "${url}")")"
+  mkdir -p "${tag_dir}"
+  local tgz="${tag_dir}/${fname}"
+  local sha="${tgz}.sha256"
+  curl -fsSL --max-time 20 -o "${sha}" "${url}.sha256" 2>/dev/null || rm -f "${sha}"
+  if [ -s "${tgz}" ] && [ -s "${sha}" ] && (cd "${tag_dir}" && ${SHA_CMD} -c "${fname}.sha256" >/dev/null 2>&1); then
+    echo "==> Using verified cached ${fname}"
+  else
+    echo "==> Downloading diting ARM64 UI engine (${fname})"
+    curl -fSL -C - --progress-bar --speed-limit 10240 --speed-time 60 -o "${tgz}" "${url}"
+    if [ -s "${sha}" ]; then
+      echo "    verifying ${fname}.sha256"
+      (cd "${tag_dir}" && ${SHA_CMD} -c "${fname}.sha256")
+    fi
+  fi
+  local ext_dir="${WORK}/diting-extract"
+  mkdir -p "${ext_dir}"
+  tar -xzf "${tgz}" -C "${ext_dir}"
+  local found="$(find "${ext_dir}" -maxdepth 3 -type f -name diting | head -n1 || true)"
+  [ -n "${found}" ] || { echo "WARN: diting binary not found inside ${fname}" >&2; return 1; }
+  install -m 755 "${found}" "${out_bin}"
+}
+
+RESOLVED_DITING=""
+if [ "${DITING_BIN}" = "auto" ]; then
+  if fetch_diting_binary "${WORK}/diting"; then
+    RESOLVED_DITING="${WORK}/diting"
+  fi
+elif [ -n "${DITING_BIN}" ] && [ "${DITING_BIN}" != "none" ]; then
+  [ -f "${DITING_BIN}" ] || { echo "FATAL: --diting not found: ${DITING_BIN}" >&2; exit 1; }
+  RESOLVED_DITING="${DITING_BIN}"
+fi
+
 # ---- 3. Download & verify official open-source Nura boot + rootfs (cached!) --
 IMG_CACHE="${CACHE_DIR}/${BRANCH}/${DEVICE}/${PICKED_UI}/${LATEST_TS}"
 mkdir -p "${IMG_CACHE}" "${WORK}/stage/boot"
@@ -298,11 +351,11 @@ mkdir -p "${PMOS_STAGE}"
 
 if [ -f "${ROOT}/devices/${DEVICE}/device.toml" ] && [ -z "${CUSTOM_PROFILE}" ]; then
   "${ROOT}/scripts/pack-device.sh" "${DEVICE}" --platform "${PLATFORM}" \
-    ${DITING_BIN:+--diting "${DITING_BIN}"} --out "${WORK}/base-overlay.tar.gz"
+    ${RESOLVED_DITING:+--diting "${RESOLVED_DITING}"} --out "${WORK}/base-overlay.tar.gz"
   tar -xzf "${WORK}/base-overlay.tar.gz" -C "${PMOS_STAGE}"
 elif [ -f "${ROOT}/devices/${SHORT_CODE}/device.toml" ] && [ -z "${CUSTOM_PROFILE}" ]; then
   "${ROOT}/scripts/pack-device.sh" "${SHORT_CODE}" --platform "${PLATFORM}" \
-    ${DITING_BIN:+--diting "${DITING_BIN}"} --out "${WORK}/base-overlay.tar.gz"
+    ${RESOLVED_DITING:+--diting "${RESOLVED_DITING}"} --out "${WORK}/base-overlay.tar.gz"
   tar -xzf "${WORK}/base-overlay.tar.gz" -C "${PMOS_STAGE}"
 else
   echo "==> Generating experimental pmos-ride profile for ${DEVICE}"
@@ -310,8 +363,18 @@ else
   sed "s/^name = .*/name = \"${DEVICE}\"/; s/^model = .*/model = \"${DEVICE} (Nura ${BRANCH} experimental)\"/; s/^boot_style = .*/boot_style = \"pmos-ride\"/" \
     "${PROFILE_SRC}" > "${PMOS_STAGE}/etc/aginx/device.toml"
   : > "${PMOS_STAGE}/etc/aginx/panel.on"
-  if [ -n "${DITING_BIN}" ] && [ -f "${DITING_BIN}" ]; then
-    install -m 755 "${DITING_BIN}" "${PMOS_STAGE}/var/bin/diting"
+  if [ -n "${RESOLVED_DITING}" ] && [ -f "${RESOLVED_DITING}" ]; then
+    install -m 755 "${RESOLVED_DITING}" "${PMOS_STAGE}/var/bin/diting"
+    mkdir -p "${PMOS_STAGE}/var/lib/aginx/units"
+    cat > "${PMOS_STAGE}/var/lib/aginx/units/diting.toml" <<'EOF'
+[unit]
+name = "diting"
+[service]
+cmd = "/var/bin/diting"
+args = ["--ui-compositor=/run/diting-ui.sock"]
+envs = ["DITING_BIND=127.0.0.1:8089", "LANG=zh_CN.UTF-8", "TZ=Asia/Shanghai"]
+type = "simple"
+EOF
   fi
   if [ -f "${PMOS_STAGE}/etc/inittab" ]; then
     grep -v 'init\.d/adbd' "${PMOS_STAGE}/etc/inittab" > "${PMOS_STAGE}/etc/inittab.new"

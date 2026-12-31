@@ -149,8 +149,8 @@ struct drm_mode_fb_cmd2 {
 #[repr(C)]
 #[derive(Default)]
 struct drm_mode_crtc_page_flip {
-    fb_id: u32,
     crtc_id: u32,
+    fb_id: u32,
     flags: u32,
     reserved: u32,
     user_data: u64,
@@ -748,6 +748,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<drm_prime_handle>(), 12);
         assert_eq!(std::mem::size_of::<drm_gem_close>(), 8);
         assert_eq!(std::mem::size_of::<drm_mode_fb_cmd2>(), 104);
+        assert_eq!(std::mem::size_of::<drm_mode_crtc_page_flip>(), 24);
+        assert_eq!(std::mem::offset_of!(drm_mode_crtc_page_flip, crtc_id), 0);
+        assert_eq!(std::mem::offset_of!(drm_mode_crtc_page_flip, fb_id), 4);
         assert_eq!(DRM_IOCTL_PRIME_FD_TO_HANDLE, 0xC00C_642E);
         assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
         assert_eq!(DRM_IOCTL_MODE_ADDFB2, 0xC068_64B8);
