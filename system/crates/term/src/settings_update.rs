@@ -586,10 +586,24 @@ pub fn apply_platform_tarball_to_root(
                     updated_bins.push(name.to_string());
                 }
             }
-            // Refresh built-in Settings, SMS, Phone & Jianmu app UIs so users immediately receive
-            // security & system UI updates while never touching user memory, knowledge, Jianmu chats,
-            // photos, files, SMS inbox, or custom apps.
-            for app_id in ["settings", "sms", "phone", "jianmu"] {
+            // Refresh built-in first-party system app UIs so users immediately receive
+            // security, multi-resolution & theme updates on OTA while never touching user
+            // memory, knowledge, Jianmu chats, photos, files, SMS inbox, or custom apps.
+            for app_id in [
+                "settings",
+                "sms",
+                "phone",
+                "jianmu",
+                "mail",
+                "gzh",
+                "douyin",
+                "shop",
+                "store",
+                "camera",
+                "photos",
+                "files",
+                "morning-report",
+            ] {
                 let prefix = format!("usr/share/baize/seed/ui/apps/{app_id}/");
                 if let Some(fname) = rel.strip_prefix(&prefix) {
                     if fname == "index.html" || fname == "app.json" {
@@ -598,6 +612,17 @@ pub fn apply_platform_tarball_to_root(
                             settings_ui_synced = true;
                         }
                     }
+                }
+            }
+            // Refresh default Home desktop only when absent or still the stock baize template
+            // (preserves user-customized / Agent-rewritten personal home screens).
+            if rel == "usr/share/baize/seed/ui/home/index.html" {
+                let home_ui = home_dir.join("ui/home/index.html");
+                let is_stock = fs::read_to_string(&home_ui)
+                    .map(|s| s.contains("<title>baize · 白泽桌面</title>"))
+                    .unwrap_or(true);
+                if is_stock {
+                    let _ = atomic_write_file(&home_ui, &data, 0o644);
                 }
             }
         }
@@ -922,6 +947,8 @@ mod tests {
             ("usr/share/baize/seed/ui/apps/settings/index.html", b"<h1>NEW SETTINGS</h1>", 0o644),
             ("usr/share/baize/seed/ui/apps/sms/index.html", b"<h1>NEW SMS</h1>", 0o644),
             ("usr/share/baize/seed/ui/apps/sms/app.json", r#"{"name":"短信"}"#.as_bytes(), 0o644),
+            ("usr/share/baize/seed/ui/apps/douyin/index.html", b"<h1>NEW DY</h1>", 0o644),
+            ("usr/share/baize/seed/ui/home/index.html", "<title>baize · 白泽桌面</title>NEW".as_bytes(), 0o644),
             ("home/AGENTS.md", b"SHOULD_NOT_OVERWRITE_HOME", 0o644),
             ("etc/aginx/env", b"SHOULD_NOT_OVERWRITE_ENV", 0o600),
         ]);
@@ -943,6 +970,12 @@ mod tests {
         assert_eq!(fs::read(home.join("ui/apps/settings/index.html")).unwrap(), b"<h1>NEW SETTINGS</h1>");
         assert_eq!(fs::read(home.join("ui/apps/sms/index.html")).unwrap(), b"<h1>NEW SMS</h1>");
         assert_eq!(fs::read(home.join("ui/apps/sms/app.json")).unwrap(), r#"{"name":"短信"}"#.as_bytes());
+        assert_eq!(fs::read(home.join("ui/apps/douyin/index.html")).unwrap(), b"<h1>NEW DY</h1>");
+        assert_eq!(fs::read_to_string(home.join("ui/home/index.html")).unwrap(), "<title>baize · 白泽桌面</title>NEW");
+        // Negative: custom user home page without stock marker MUST NOT be overwritten
+        fs::write(home.join("ui/home/index.html"), "<title>My Custom Desktop</title>").unwrap();
+        let _ = apply_platform_tarball_to_root(&root, &home, &tgz, &sha, "v0.1.7").unwrap();
+        assert_eq!(fs::read_to_string(home.join("ui/home/index.html")).unwrap(), "<title>My Custom Desktop</title>");
         // Protected paths untouched!
         assert_eq!(fs::read_to_string(home.join("AGENTS.md")).unwrap(), "MY_PERSONAL_SOUL");
         assert_eq!(fs::read_to_string(root.join("etc/aginx/env")).unwrap(), "BAIZE_LLM_API_KEY=secret\n");
