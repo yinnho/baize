@@ -303,6 +303,11 @@ RESOLVED_DITING=""
 if [ "${DITING_BIN}" = "auto" ]; then
   if fetch_diting_binary "${WORK}/diting"; then
     RESOLVED_DITING="${WORK}/diting"
+  else
+    echo "FATAL: failed to fetch diting ARM64 UI engine (duphub & GitHub unreachable)." >&2
+    echo "       Refusing to pack a crippled phone image that boots into the blue recovery screen." >&2
+    echo "       Retry with network, pass --diting /path/to/diting, or pass --no-diting explicitly." >&2
+    exit 1
   fi
 elif [ -n "${DITING_BIN}" ] && [ "${DITING_BIN}" != "none" ]; then
   [ -f "${DITING_BIN}" ] || { echo "FATAL: --diting not found: ${DITING_BIN}" >&2; exit 1; }
@@ -371,7 +376,7 @@ else
 name = "diting"
 [service]
 cmd = "/var/bin/diting"
-args = ["--ui-compositor=/run/diting-ui.sock"]
+args = ["--ui-compositor=/run/diting-ui.sock", "--font-dir", "/usr/share/fonts/host"]
 envs = ["DITING_BIND=127.0.0.1:8089", "LANG=zh_CN.UTF-8", "TZ=Asia/Shanghai"]
 type = "simple"
 EOF

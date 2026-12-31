@@ -252,7 +252,7 @@ name = "diting"
 
 [service]
 cmd = "/var/bin/diting"
-args = ["--ui-compositor=/run/diting-ui.sock"]
+args = ["--ui-compositor=/run/diting-ui.sock", "--font-dir", "/usr/share/fonts/host"]
 envs = ["DITING_BIND=127.0.0.1:8089", "LANG=zh_CN.UTF-8", "TZ=${DITING_TZ}"]
 type = "simple"
 EOF

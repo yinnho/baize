@@ -21,6 +21,34 @@ pub const DEFAULT_DITING_UI_SOCKET: &str = "/run/diting-ui.sock";
 pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
   if (!window.__ditingHost || window.baize) return;
   var h = window.__ditingHost;
+  var _disp = window.__baizeDisplay || {
+    width: window.innerWidth || 1080,
+    height: window.innerHeight || 2212,
+    screenWidth: window.innerWidth || 1080,
+    screenHeight: window.innerHeight || 2340,
+    scale: 1,
+    safeLeft: 42,
+    safeTop: 0,
+    barHeight: 0,
+    cssWidth: window.innerWidth || 1080,
+    cssHeight: window.innerHeight || 2212
+  };
+  var _scale = (typeof _disp.scale === "number" && isFinite(_disp.scale) && _disp.scale > 0) ? _disp.scale : 1;
+  function _applyDisplayScale() {
+    var root = document.documentElement;
+    if (!root) return;
+    root.style.setProperty("--baize-scale", String(_scale));
+    root.style.setProperty("--safe-left", Math.round(_disp.safeLeft || 42) + "px");
+    root.style.setProperty("--safe-top", Math.round(_disp.safeTop || 0) + "px");
+    var rawMeta = document.querySelector && document.querySelector('meta[name="baize-viewport"][content="raw"]');
+    if (!rawMeta && Math.abs(_scale - 1) > 0.005) {
+      root.style.zoom = String(_scale);
+    }
+  }
+  _applyDisplayScale();
+  if (document.addEventListener) {
+    document.addEventListener("DOMContentLoaded", _applyDisplayScale);
+  }
   var _evListeners = [];
   var _preEl = null;
   var _preText = "";
@@ -65,6 +93,15 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
       if (type === "ime_dismissed" && _preText) {
         _applyImeComposition({ commit: "", preedit: "" });
       }
+      if (type === "ime_shown") {
+        if (typeof window.__baizeOnImeHeight === "function") {
+          try { window.__baizeOnImeHeight(Number((payload && payload.height) || 0)); } catch (e) {}
+        }
+      } else if (type === "ime_dismissed") {
+        if (typeof window.__baizeOnImeHeight === "function") {
+          try { window.__baizeOnImeHeight(0); } catch (e) {}
+        }
+      }
       for (var i = 0; i < _evListeners.length; i++) {
         try { _evListeners[i](type, payload); } catch (e) {}
       }
@@ -72,6 +109,8 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
   }
   window.baize = {
     theme: h.theme,
+    display: _disp,
+    toCssPx: function(px){ return Number(px || 0) / _scale; },
     toast: function(m){ if (h.toast) h.toast(String(m)); },
     close: function(){ if (h.close) h.close(); },
     onEvent: function(cb){ if (typeof cb === "function") _evListeners.push(cb); },
@@ -391,6 +430,7 @@ impl Drop for DmaBufReadMap {
 #[derive(Debug, Default)]
 pub(crate) struct SurfaceShared {
     pub active: bool,
+    pub surface_gen: u64,
     pub fullscreen: bool,
     pub session: String,
     pub title: String,
@@ -803,6 +843,7 @@ pub(crate) fn reader_loop(
     stream: UnixStream,
     shared: Arc<Mutex<SurfaceShared>>,
     session: String,
+    surface_gen: u64,
     wake: Option<Arc<WakePipe>>,
 ) {
     let mut reader = UnixMsgLineReader::new(stream);
@@ -815,6 +856,7 @@ pub(crate) fn reader_loop(
         let rx_fds = match reader.read_line_with_fds(&mut line) {
             Ok((0, _)) | Err(_) => {
                 if let Ok(mut st) = shared.lock()
+                    && st.surface_gen == surface_gen
                     && st.session == session
                     && st.active
                 {

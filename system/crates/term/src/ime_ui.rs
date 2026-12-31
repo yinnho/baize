@@ -25,9 +25,6 @@ use crate::pinyin::{self, Ime};
 pub const DICTATE_FILE: &str = "/run/aginx-voice/dictate";
 pub const DICTATED_FILE: &str = "/run/aginx-voice/dictated";
 
-/// Height of the unified predictive/candidate strip seamlessly integrated at the top of the sheet.
-pub const STRIP_H: usize = 122;
-
 /// High-frequency Chinese starter words shown in the idle strip (matches iOS/WeChat Pinyin bar).
 const IDLE_QUICK_ZH: [&str; 8] = ["我", "好", "你", "是", "在", "不", "有", "这"];
 /// Quick starter words when switched to English mode.
@@ -59,9 +56,9 @@ impl KeyboardMode {
     /// Top Y pixel of the predictive/candidate strip.
     pub fn strip_y(self, kg: &KeyGeom) -> usize {
         if self.show_extra_row() {
-            kg.extra_y.saturating_sub(STRIP_H)
+            kg.extra_y.saturating_sub(kg.strip_h)
         } else {
-            kg.panel_y.saturating_sub(STRIP_H)
+            kg.panel_y.saturating_sub(kg.strip_h)
         }
     }
 }
@@ -254,8 +251,15 @@ impl StripLayout {
     ///   (iOS WeChat style), so the entire strip height is ONE clean single row of big candidates!
     /// - `inline_preedit = false` (TUI mode): terminal PTY has no inline composition buffer, so a
     ///   compact preedit + `✕` row sits above the candidates.
-    pub fn compute(w: usize, strip_y: usize, kb: &Kb, ime: &Ime, inline_preedit: bool) -> Self {
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    pub fn compute(
+        w: usize,
+        strip_y: usize,
+        strip_h: usize,
+        sf: f32,
+        kb: &Kb,
+        ime: &Ime,
+        inline_preedit: bool,
+    ) -> Self {
         let pad = (22.0 * sf) as usize;
         let gap = (12.0 * sf) as usize;
         let right_w = (112.0 * sf).round() as usize;
@@ -263,14 +267,15 @@ impl StripLayout {
 
         if ime.is_composing() {
             let (clear_rect, row_y, row_h, text_px) = if inline_preedit {
+                let vpad = (12.0 * sf).round() as usize;
                 (
                     None,
-                    strip_y + 12,
-                    STRIP_H.saturating_sub(20),
+                    strip_y + vpad,
+                    strip_h.saturating_sub((20.0 * sf).round() as usize).max(28),
                     50.0 * sf,
                 )
             } else {
-                let top_h = 36usize;
+                let top_h = (36.0 * sf).round().max(22.0) as usize;
                 (
                     Some(Rect {
                         x: divider_x,
@@ -279,7 +284,7 @@ impl StripLayout {
                         h: top_h.saturating_sub(2),
                     }),
                     strip_y + top_h + 4,
-                    STRIP_H.saturating_sub(top_h + 10),
+                    strip_h.saturating_sub(top_h + 10).max(24),
                     42.0 * sf,
                 )
             };
@@ -340,8 +345,8 @@ impl StripLayout {
             let usable_w = divider_x.saturating_sub(pad * 2);
             let n = words.len().max(1);
             let cell_w = usable_w / n;
-            let row_y = strip_y + 16;
-            let row_h = STRIP_H.saturating_sub(28);
+            let row_y = strip_y + (16.0 * sf).round() as usize;
+            let row_h = strip_h.saturating_sub((28.0 * sf).round() as usize).max(24);
             let mut quick_rects = Vec::with_capacity(words.len());
             for (i, &word) in words.iter().enumerate() {
                 quick_rects.push((
@@ -356,9 +361,9 @@ impl StripLayout {
             }
             let dismiss_rect = Some(Rect {
                 x: divider_x,
-                y: strip_y + 8,
+                y: strip_y + (8.0 * sf).round() as usize,
                 w: right_w,
-                h: STRIP_H.saturating_sub(14),
+                h: strip_h.saturating_sub((14.0 * sf).round() as usize).max(28),
             });
             Self {
                 cand_rects: Vec::new(),
@@ -580,7 +585,7 @@ impl KbInputState {
             && y < keys_top;
         if y >= strip_y && y < keys_top && !idle_q_buffer {
             self.strip_slot = Some(slot);
-            let strip = StripLayout::compute(w, strip_y, kb, ime, is_inline);
+            let strip = StripLayout::compute(w, strip_y, kg.strip_h, kg.sf, kb, ime, is_inline);
             let act = match strip.hit(x, y) {
                 Some(StripHit::Candidate(idx)) => {
                     if let Some(text) = ime.take_candidate_at(idx) {
@@ -645,7 +650,7 @@ impl KbInputState {
                     return actions;
                 }
                 None => {
-                    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+                    let sf = kg.sf;
                     let seam_px = (22.0 * sf).round() as usize;
                     if y < kg.dock_y + seam_px {
                         effective_y = kg.dock_y.saturating_sub(1);
@@ -688,8 +693,7 @@ impl KbInputState {
             return false;
         }
         let strip_y = mode.strip_y(kg);
-        let w = kg.span + kg.x_off * 2;
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let sf = kg.sf;
         let cancel_margin = (44.0 * sf).round() as usize;
         if y + cancel_margin < strip_y {
             self.pending = None;
@@ -780,7 +784,7 @@ pub struct DockLayout {
 
 impl DockLayout {
     pub fn compute(w: usize, kg: &KeyGeom, dictation_active: bool) -> Self {
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let sf = kg.sf;
         let side_w = (184.0 * sf).round() as usize;
         // 22px top dead-band prevents bottom-edge taps on Row 3 (`123` / `发送`) from misfiring 🌐 / 🎤.
         let top_pad = (22.0 * sf).round() as usize;
@@ -948,15 +952,17 @@ fn paint_strip(
     h: usize,
     font: &[[u8; 8]; 128],
     strip_y: usize,
+    kg: &KeyGeom,
     kb: &Kb,
     ime: &Ime,
     mode: KeyboardMode,
     pal: &ImePalette,
 ) {
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    let sf = kg.sf;
+    let strip_h = kg.strip_h;
     let is_inline = matches!(mode, KeyboardMode::Web { .. });
     let icon_sf = sf * 1.12;
-    let strip = StripLayout::compute(w, strip_y, kb, ime, is_inline);
+    let strip = StripLayout::compute(w, strip_y, strip_h, sf, kb, ime, is_inline);
     let pad = (32.0 * sf) as usize;
     if ime.is_composing() {
         let cand_px = if is_inline { 50.0 * sf } else { 42.0 * sf };
@@ -1032,10 +1038,11 @@ fn paint_strip(
 
         // Subtle vertical hairline + right chevron (`>` paging or `∨` collapse)
         let div_h = (54.0 * sf).round() as usize;
+        let top_off = (40.0 * sf).round() as usize;
         let div_y = if is_inline {
-            strip_y + (STRIP_H.saturating_sub(div_h)) / 2
+            strip_y + (strip_h.saturating_sub(div_h)) / 2
         } else {
-            strip_y + 40 + (STRIP_H.saturating_sub(40 + div_h)) / 2
+            strip_y + top_off + (strip_h.saturating_sub(top_off + div_h)) / 2
         };
         fill_rect(
             pix,
@@ -1093,7 +1100,7 @@ fn paint_strip(
 
         // Subtle vertical hairline before `∨` collapse chevron
         let div_h = (54.0 * sf).round() as usize;
-        let div_y = strip_y + (STRIP_H.saturating_sub(div_h)) / 2;
+        let div_y = strip_y + (strip_h.saturating_sub(div_h)) / 2;
         fill_rect(
             pix,
             pitch,
@@ -1137,7 +1144,7 @@ fn paint_key_rows(
     pal: &ImePalette,
     only_pressed: Option<(u8, u8, u8)>,
 ) -> Option<(Rect, String)> {
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    let sf = kg.sf;
     let icon_sf = sf * 1.12;
     let m = kg.x_off;
     let hpad = (kg.gap / 2).clamp(4, 8);
@@ -1476,7 +1483,7 @@ fn paint_dock_icons(
     dict_state: u8,
     pal: &ImePalette,
 ) {
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    let sf = kg.sf;
     let icon_sf = sf * 1.12;
     let m = kg.x_off;
     let dock_cy = (kg.dock_y + kg.dock_h * 46 / 100) as f32;
@@ -1536,7 +1543,7 @@ fn paint_dictation_pill(
     if !dictation.is_active() && dictation.notice_text().is_none() {
         return;
     }
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    let sf = kg.sf;
     let dock_cy = (kg.dock_y + kg.dock_h * 46 / 100) as f32;
     let (pill_bg, pill_border, pill_ink, label) = if dictation.is_listening() {
         (pal.green, pal.green, 0x00FF_FFFF, "正在听写 · 点此结束")
@@ -1587,7 +1594,7 @@ fn paint_pop_bubble(
     label: &str,
     pal: &ImePalette,
 ) {
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    let sf = crate::chrome::ui_scale(w, h);
     let bw = (kr.w + (28.0 * sf) as usize).min(w.saturating_sub(16));
     let bh = (kr.h + (18.0 * sf) as usize).max(108);
     let bx = (kr.x + kr.w / 2)
@@ -1681,7 +1688,7 @@ pub fn paint_keyboard(
         .as_ref()
         .is_none_or(|c| c.key != key || c.top_y != strip_y || c.sheet_h != sheet_h);
     if need_rebuild {
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let sf = kg.sf;
         let sheet_r = (36.0 * sf).round() as usize;
         let local_kg = kg.shifted_up(strip_y);
         let mut base_pix = vec![pal.tray_bg; w * sheet_h];
@@ -1745,7 +1752,7 @@ pub fn paint_keyboard(
     drop(guard);
 
     // 2. Dynamic overlay: predictive/candidate strip + optional dictation pill
-    paint_strip(pix, pitch, w, h, font, strip_y, kb, ime, mode, &pal);
+    paint_strip(pix, pitch, w, h, font, strip_y, kg, kb, ime, mode, &pal);
     paint_dictation_pill(pix, pitch, w, h, font, kg, dictation, &pal);
 
     // 3. Dynamic overlay: ONLY the single pressed keycap + floating preview bubble (if letter)
@@ -1786,7 +1793,7 @@ fn paint_keyboard_uncached_ref(
         KeyboardMode::Web { .. } => ImePalette::wechat_light(),
         KeyboardMode::Tui => ImePalette::wechat_dark(),
     };
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    let sf = kg.sf;
     let strip_y = mode.strip_y(kg);
     let sheet_r = (36.0 * sf).round() as usize;
     let dict_state = if dictation.is_listening() {
@@ -1802,7 +1809,7 @@ fn paint_keyboard_uncached_ref(
     );
     paint_key_rows(pix, pitch, w, h, font, kg, kb, composing, mode, &pal, None);
     paint_dock_icons(pix, pitch, w, h, font, kg, kb.pinyin_on(), dict_state, &pal);
-    paint_strip(pix, pitch, w, h, font, strip_y, kb, ime, mode, &pal);
+    paint_strip(pix, pitch, w, h, font, strip_y, kg, kb, ime, mode, &pal);
     paint_dictation_pill(pix, pitch, w, h, font, kg, dictation, &pal);
     if let Some(pressed) = kb.pressed()
         && let Some((kr, label)) =
@@ -1919,7 +1926,7 @@ mod tests {
         let mut ime = Ime::new();
 
         // Idle strip exposes quick Chinese predictive words + right collapse chevron `∨`
-        let idle = StripLayout::compute(w, strip_y, &kb, &ime, true);
+        let idle = StripLayout::compute(w, strip_y, kg.strip_h, kg.sf, &kb, &ime, true);
         assert_eq!(idle.quick_rects.len(), IDLE_QUICK_ZH.len());
         let (w0, r0) = idle.quick_rects[0];
         assert_eq!(w0, "我");
@@ -1951,7 +1958,7 @@ mod tests {
             ime.feed(&InputEvent::Text(ch.to_string()));
         }
         assert_eq!(inline_preedit(&ime), "jin tian tian qi");
-        let comp_web = StripLayout::compute(w, strip_y, &kb, &ime, true);
+        let comp_web = StripLayout::compute(w, strip_y, kg.strip_h, kg.sf, &kb, &ime, true);
         assert!(comp_web.clear_rect.is_none(), "Web inline mode omits duplicate preedit/clear bar");
         assert!(comp_web.cand_rects.len() >= 2);
         let (idx0, cr0) = comp_web.cand_rects[0];
@@ -1966,7 +1973,7 @@ mod tests {
         );
 
         // Composing in TUI mode (`inline_preedit = false`): keeps clear button above candidates
-        let comp_tui = StripLayout::compute(w, strip_y, &kb, &ime, false);
+        let comp_tui = StripLayout::compute(w, strip_y, kg.strip_h, kg.sf, &kb, &ime, false);
         let cr = comp_tui.clear_rect.expect("TUI mode retains clear button");
         assert_eq!(comp_tui.hit(cr.x + 10, cr.y + 10), Some(StripHit::ClearIme));
     }
@@ -2096,7 +2103,7 @@ mod tests {
         );
 
         // Positive 4: Dismiss chevron clears IME and returns KbTouchAction::Dismiss
-        let strip = StripLayout::compute(w, mode.strip_y(&kg), &kb, &ime, true);
+        let strip = StripLayout::compute(w, mode.strip_y(&kg), kg.strip_h, kg.sf, &kb, &ime, true);
         if let Some(dr) = strip.dismiss_rect {
             assert_eq!(
                 kb_state.on_down(w, &kg, &mut kb, &mut ime, &mut dc, mode, 0, dr.x + 10, dr.y + 10),

@@ -104,6 +104,7 @@ pub struct DitingHost {
     imported_dmabufs: Vec<ImportedDmaBuf>,
     dmabuf_session: String,
     dmabuf_import_failed: bool,
+    last_scale: f32,
 }
 
 impl DitingHost {
@@ -148,6 +149,7 @@ impl DitingHost {
             imported_dmabufs: Vec::new(),
             dmabuf_session: String::new(),
             dmabuf_import_failed: false,
+            last_scale: 1.0,
         }
     }
 
@@ -240,6 +242,8 @@ impl DitingHost {
 
     /// Notify the active web surface of the exact overlaid keyboard height so its composer bar
     /// docks pixel-flush above the keyboard on any display geometry (machine-blind, D14).
+    /// Converts physical pixels into zoomed CSS pixels so `bottom: h + "px"` aligns 1:1 on
+    /// 720p, 1080p, 2K, and landscape panels.
     pub fn notify_ime_shown(&mut self, height: usize) {
         let sess = self
             .shared
@@ -248,7 +252,17 @@ impl DitingHost {
             .filter(|s| s.active && !s.session.is_empty())
             .map(|s| s.session.clone());
         if let Some(sess) = sess {
-            self.send_host_event(&sess, "ime_shown", &json!({ "height": height }));
+            let scale = if self.last_scale.is_finite() && self.last_scale > 0.1 {
+                self.last_scale
+            } else {
+                1.0
+            };
+            let css_h = (height as f32 / scale).round() as usize;
+            self.send_host_event(
+                &sess,
+                "ime_shown",
+                &json!({ "height": css_h, "physical_height": height }),
+            );
         }
     }
 
@@ -835,9 +849,19 @@ impl DitingHost {
         let read_stream = stream.try_clone().map_err(|e| e.to_string())?;
 
         let fullscreen = session == "home";
-        let bar_h = if fullscreen { 0 } else { top_bar_height(screen_h) };
+        let bar_h = if fullscreen { 0 } else { top_bar_height(screen_w, screen_h) };
         let content_h = screen_h.saturating_sub(bar_h).max(100);
-        if let Ok(mut st) = self.shared.lock() {
+        let scale = crate::chrome::ui_scale(screen_w, screen_h);
+        let cutout = crate::chrome::display_cutout();
+        let safe_left_ref = if cutout.left_ref_px > 0 {
+            cutout.left_ref_px
+        } else {
+            42
+        };
+        let safe_top_ref = cutout.top_ref_px;
+        self.last_scale = scale;
+        let surface_gen = if let Ok(mut st) = self.shared.lock() {
+            st.surface_gen = st.surface_gen.wrapping_add(1);
             st.active = true;
             st.fullscreen = fullscreen;
             st.session = session.to_string();
@@ -861,7 +885,10 @@ impl DitingHost {
             st.ime_value.clear();
             st.ime_preedit.clear();
             st.ime_input_type.clear();
-        }
+            st.surface_gen
+        } else {
+            0
+        };
         self.writer = Some(stream);
         self.active_entry = Some(entry.to_path_buf());
         self.active_entry_mtime = std::fs::metadata(entry).and_then(|m| m.modified()).ok();
@@ -874,6 +901,19 @@ impl DitingHost {
             self.last_apps_scan = Instant::now() - Duration::from_secs(10);
         }
 
+        let disp_json = json!({
+            "width": screen_w,
+            "height": content_h,
+            "screenWidth": screen_w,
+            "screenHeight": screen_h,
+            "scale": ((scale as f64) * 10000.0).round() / 10000.0,
+            "safeLeft": safe_left_ref,
+            "safeTop": safe_top_ref,
+            "barHeight": bar_h,
+            "cssWidth": (screen_w as f32 / scale).round() as usize,
+            "cssHeight": (content_h as f32 / scale).round() as usize,
+        });
+        let preload_js = format!("window.__baizeDisplay={disp_json};\n{BAIZE_PRELOAD_JS}");
         let open_cmd = json!({
             "op": "open",
             "session": session,
@@ -884,7 +924,7 @@ impl DitingHost {
             "app_root": app_root.to_string_lossy(),
             "state_path": state_path.to_string_lossy(),
             "theme": theme_payload(cfg),
-            "preload_js": BAIZE_PRELOAD_JS,
+            "preload_js": preload_js,
             "dmabuf": fullscreen,
             "double_buffer": true,
         });
@@ -902,7 +942,7 @@ impl DitingHost {
         let sess_owned = session.to_string();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            reader_loop(read_stream, shared, sess_owned, wake);
+            reader_loop(read_stream, shared, sess_owned, surface_gen, wake);
         });
         Ok(())
     }
@@ -917,8 +957,12 @@ impl DitingHost {
             self.home_swipe_fired = false;
             return false;
         }
-        let fullscreen = self.is_fullscreen();
-        let bar_h = if fullscreen { 0 } else { top_bar_height(screen_h) };
+        let (fullscreen, surface_w) = self
+            .shared
+            .lock()
+            .map(|s| (s.active && s.fullscreen, s.width.max(1)))
+            .unwrap_or((false, 1080));
+        let bar_h = if fullscreen { 0 } else { top_bar_height(surface_w, screen_h) };
 
         if self.mini_menu_open {
             if phase == "down" {
@@ -1322,11 +1366,11 @@ impl DitingHost {
         net: bool,
         clip_bottom: Option<usize>,
     ) {
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let sf = crate::chrome::ui_scale(w, h);
 
         let (bar_h, session, title, toast) = if let Ok(st) = self.shared.lock() {
             let fullscreen = st.active && st.fullscreen;
-            let bar_h = if fullscreen { 0 } else { top_bar_height(h) };
+            let bar_h = if fullscreen { 0 } else { top_bar_height(w, h) };
             let blit_limit = clip_bottom.map(|c| c.min(h)).unwrap_or(h);
             if st.has_frame && st.width > 0 && st.height > 0 && blit_limit > bar_h {
                 let copy_h = st.height.min(blit_limit - bar_h);
@@ -1363,7 +1407,7 @@ impl DitingHost {
                 st.toast.as_ref().map(|(m, _)| m.clone()),
             )
         } else {
-            (top_bar_height(h), String::new(), String::new(), None)
+            (top_bar_height(w, h), String::new(), String::new(), None)
         };
 
         if bar_h > 0 {
@@ -1395,7 +1439,7 @@ mod tests {
         let cfg = PhoneUiConfig::load(Path::new("/nonexistent-baize-cfg"));
         let font = [[0u8; 8]; 128];
         let (w, h) = (1080usize, 2340usize); // D14-exempt: test viewport basis
-        let bar_h = top_bar_height(h);
+        let bar_h = top_bar_height(w, h);
         assert!((120..=134).contains(&bar_h), "bar_h={bar_h}");
 
         // Positive: first-party core app (`app-jianmu`) has seamless `#EDEDED` bottom edge (no divider)
@@ -1453,7 +1497,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let (w, h) = (720usize, 1280usize);
-        let bar_h = top_bar_height(h);
+        let bar_h = top_bar_height(w, h);
         let content_h = h - bar_h;
         let test_color: u32 = 0x001A_B2C3;
 
@@ -1942,7 +1986,7 @@ mod tests {
         // Positive: composite_clipped blits above clip_bottom and leaves rows at/below untouched
         let (w, h) = (120usize, 200usize);
         let mut host = DitingHost::new(PathBuf::from("/nonexistent.sock"));
-        let bar_h = top_bar_height(h);
+        let bar_h = top_bar_height(w, h);
         let content_h = h - bar_h;
         {
             let mut st = host.shared.lock().unwrap();
@@ -2462,6 +2506,93 @@ mod tests {
 
         host.close();
         srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diting_host_injects_display_scale_and_converts_ime_height_to_css_px() {
+        let dir = std::env::temp_dir().join(format!(
+            "baize-diting-scale-ime-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/home")).unwrap();
+        fs::write(dir.join("ui/home/index.html"), "<html><body>ok</body></html>").unwrap();
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut lines = Vec::new();
+                for _ in 0..2 {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    lines.push(serde_json::from_str::<Value>(&line).unwrap());
+                }
+                captured.push(lines);
+            }
+            captured
+        });
+
+        let cfg = PhoneUiConfig::load(&dir);
+        let mut host = DitingHost::new(sock.clone());
+
+        // 1. 720p portrait phone: scale=0.6667, phys keyboard 500px -> css 750px
+        host.open_surface(
+            "home",
+            "baize",
+            &dir.join("ui/home/index.html"),
+            &dir.join("ui"),
+            &dir.join("ui/home/state.json"),
+            720,
+            1280,
+            &cfg,
+        )
+        .unwrap();
+        host.notify_ime_shown(500);
+        host.close();
+
+        // 2. 2K portrait phone (1440x3120): scale=1.3333, phys keyboard 800px -> css 600px
+        host.open_surface(
+            "home",
+            "baize",
+            &dir.join("ui/home/index.html"),
+            &dir.join("ui"),
+            &dir.join("ui/home/state.json"),
+            1440,
+            3120,
+            &cfg,
+        )
+        .unwrap();
+        host.notify_ime_shown(800);
+        host.close();
+
+        let captured = srv.join().unwrap();
+        assert_eq!(captured.len(), 2);
+
+        let open720 = &captured[0][0];
+        let p720 = open720["preload_js"].as_str().unwrap();
+        assert!(p720.contains("\"scale\":0.6667"), "preload720={p720}");
+        assert!(p720.contains("\"cssWidth\":1080"), "preload720={p720}");
+        let ime720 = &captured[0][1];
+        assert_eq!(ime720["op"], "host_event");
+        assert_eq!(ime720["type"], "ime_shown");
+        assert_eq!(ime720["payload"]["height"], 750);
+        assert_eq!(ime720["payload"]["physical_height"], 500);
+
+        let open2k = &captured[1][0];
+        let p2k = open2k["preload_js"].as_str().unwrap();
+        assert!(p2k.contains("\"scale\":1.3333"), "preload2k={p2k}");
+        assert!(p2k.contains("\"cssWidth\":1080"), "preload2k={p2k}");
+        let ime2k = &captured[1][1];
+        assert_eq!(ime2k["payload"]["height"], 600);
+        assert_eq!(ime2k["payload"]["physical_height"], 800);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

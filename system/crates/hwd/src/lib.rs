@@ -93,6 +93,12 @@ pub struct Panel {
     pub height: u32,
     pub touch_max_x: u32,
     pub touch_max_y: u32,
+    /// Optional top-left punch-hole camera inset in reference 1080p px (e.g. `126` on Pixel 5; `0` otherwise).
+    #[serde(default)]
+    pub cutout_left: u32,
+    /// Optional extra top notch inset in reference 1080p px (`0` = standard status bar).
+    #[serde(default)]
+    pub cutout_top: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -465,6 +471,8 @@ mod tests {
         assert_eq!(d.device.boot_style, "vendor-boot"); // D14-exempt
         assert_eq!((d.panel.width, d.panel.height), (1080, 2340)); // D14-exempt
         assert_eq!((d.panel.touch_max_x, d.panel.touch_max_y), (1080, 2340)); // D14-exempt
+        assert_eq!(d.panel.cutout_left, 126);
+        assert_eq!(d.panel.cutout_top, 0);
         assert_eq!(d.input.ptt.device, "/dev/input/event1"); // D14-exempt
         assert_eq!(d.input.ptt.volume_up_device, "/dev/input/event0"); // D14-exempt
         assert_eq!(d.input.ptt.key_volume_down, 114); // D14-exempt

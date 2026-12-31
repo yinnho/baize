@@ -1096,7 +1096,7 @@ impl VideoSession {
             }
         }
 
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let sf = crate::chrome::ui_scale(w, h);
 
         if let Some(ref err) = self.error {
             ui_text_centered(
@@ -1116,7 +1116,7 @@ impl VideoSession {
         }
 
         // 4. Top-right WeChat Mini-Program Capsule (`• ● • | ◉`) — composited in cached RAM
-        let bar_h = crate::diting_host::top_bar_height(h).min(h);
+        let bar_h = crate::diting_host::top_bar_height(w, h).min(h);
         if bar_h > 0 {
             let mut top_strip = std::mem::take(&mut self.top_strip);
             self.seed_strip_from_frame(&mut top_strip, w, 0, bar_h);

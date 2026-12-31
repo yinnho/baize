@@ -194,7 +194,8 @@ fi
 # ---- 3. Prepare chroot mounts (idempotent) -----------------------------------
 mkdir -p "$ROOT/dev" "$ROOT/dev/pts" "$ROOT/proc" "$ROOT/sys" "$ROOT/tmp" \
          "$ROOT/run" "$ROOT/var/log/aginx-svc" "$ROOT/var/lib/aginx/gateway" \
-         "$ROOT/home" "$ROOT/lib/modules" "$ROOT/lib/firmware" "$ROOT/etc/ssl/certs"
+         "$ROOT/home" "$ROOT/lib/modules" "$ROOT/lib/firmware" "$ROOT/etc/ssl/certs" \
+         "$ROOT/usr/share/fonts/host"
 
 is_mounted() {
   awk -v t="$1" '$2 == t { found=1; exit } END { exit !found }' /proc/mounts 2>/dev/null
@@ -217,6 +218,12 @@ fi
 if [ -d /etc/ssl/certs ] && ! is_mounted "$ROOT/etc/ssl/certs"; then
   mount --bind /etc/ssl/certs "$ROOT/etc/ssl/certs" 2>/dev/null || true
   mount -o remount,ro,bind "$ROOT/etc/ssl/certs" 2>/dev/null || true
+fi
+# Expose host proportional / CJK / emoji fonts read-only into chroot so diting renders
+# crisp UI typography instead of falling back to the 1.5MB monospace terminal subset.
+if [ -d /usr/share/fonts ] && ! is_mounted "$ROOT/usr/share/fonts/host"; then
+  mount --bind /usr/share/fonts "$ROOT/usr/share/fonts/host" 2>/dev/null || true
+  mount -o remount,ro,bind "$ROOT/usr/share/fonts/host" 2>/dev/null || true
 fi
 
 # Share live host DNS safely: NEVER bind-mount systemd-resolved's stub-resolv.conf

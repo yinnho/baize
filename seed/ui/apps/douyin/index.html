@@ -452,7 +452,8 @@
     });
     wrap.addEventListener("pointermove", function (e) {
       if (!st.dragging) return;
-      var dy = e.clientY - st.startY;
+      var sc = (window.baize && window.baize.display && window.baize.display.scale) || 1;
+      var dy = (e.clientY - st.startY) / sc;
       if (Math.abs(dy) > 10) st.moved = true;
       if (st.moved) st.setY(st.startScroll - dy);
     });
@@ -498,7 +499,14 @@
   }
 
   /* IME docking */
+  var lastImeCssH = 0;
+  function uiScale() { return (window.baize && window.baize.display && window.baize.display.scale) || 1; }
+  function cssViewH() {
+    var d = window.baize && window.baize.display;
+    return (d && d.cssHeight) || Math.round((window.innerHeight || 2200) / uiScale());
+  }
   function setImeBottomPad(h) {
+    lastImeCssH = h > 0 ? h : 0;
     var spacers = document.querySelectorAll(".ime-spacer");
     for (var i = 0; i < spacers.length; i++) {
       spacers[i].style.height = (h > 0 ? (h + 120) : 0) + "px";
@@ -509,13 +517,17 @@
     if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) {
       var w = e.target.closest(".inp-wrap");
       if (w) w.classList.add("focused");
-      setImeBottomPad(620);
+      var estKb = lastImeCssH || Math.round(cssViewH() * 0.34);
+      setImeBottomPad(estKb);
       setTimeout(function () {
         var v = e.target.closest(".vscroll");
         if (v && scrollers[v.id]) {
+          var sc = uiScale();
           var rect = e.target.getBoundingClientRect();
-          if (rect.bottom > window.innerHeight - 660) {
-            scrollers[v.id].setY(scrollers[v.id].y + (rect.bottom - (window.innerHeight - 720)));
+          var visBot = cssViewH() - (lastImeCssH || estKb) - 60;
+          var rBot = rect.bottom / sc;
+          if (rBot > visBot) {
+            scrollers[v.id].setY(scrollers[v.id].y + (rBot - visBot) + 40);
           }
         }
       }, 80);

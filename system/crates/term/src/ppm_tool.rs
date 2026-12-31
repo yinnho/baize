@@ -53,7 +53,7 @@ pub fn host_ppm(out: &str) {
     let (w, h) = host_panel();
     let pitch = w;
     let kg = Kb::geom(w, h);
-    let tui_bar_h = tui_toolbar_height(h);
+    let tui_bar_h = tui_toolbar_height(w, h);
     let r = Render { font: &font, w, h, pitch };
     let cfg = phone_ui::PhoneUiConfig::load(&phone_ui::resolve_home_dir());
 

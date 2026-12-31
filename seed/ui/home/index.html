@@ -39,10 +39,10 @@
     position: relative;
   }
 
-  /* === 1. Minimal Punch-Hole-Safe Status Bar === */
+  /* === 1. Cutout-Safe Status Bar (honors device.toml --safe-left / --safe-top) === */
   .topbar {
-    height: 104px;
-    padding: 36px 42px 0 128px;
+    height: calc(104px + var(--safe-top, 0px));
+    padding: calc(36px + var(--safe-top, 0px)) 42px 0 var(--safe-left, 42px);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -149,6 +149,9 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 22px;
+    width: 100%;
+    max-width: 1080px;
+    margin: 0 auto;
     padding: 46px 40px 0;
     flex-shrink: 0;
   }
@@ -350,7 +353,9 @@
 
   /* === 4. Persistent Liquid-Glass 4-App Dock (电话 · 短信 · 建木 · 邮件) === */
   .ios-dock {
-    margin: 0 28px 30px;
+    width: calc(100% - 56px);
+    max-width: 1024px;
+    margin: 0 auto 30px;
     height: 244px;
     padding: 0 32px;
     border-radius: 62px;

@@ -2515,7 +2515,8 @@
   }
   function _moveChatDrag(e) {
     if (!chatDragActive) return;
-    var dy = _evClientY(e) - chatDragStartY;
+    var sc = (window.baize && window.baize.display && window.baize.display.scale) || 1;
+    var dy = (_evClientY(e) - chatDragStartY) / sc;
     if (Math.abs(dy) > 10) chatDragMoved = true;
     if (chatDragMoved) applyChatScroll(chatDragStartScroll - dy);
   }

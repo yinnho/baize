@@ -327,10 +327,15 @@
   }
 
   function renderStageImage(stage, item) {
-    var sw = 1080, sh = 1880;
+    var disp = (window.baize && window.baize.display) || {};
+    var sc = (typeof disp.scale === "number" && disp.scale > 0) ? disp.scale : 1;
+    var sw = stage.clientWidth || Math.round(disp.cssWidth || ((window.innerWidth || 1080) / sc));
+    var sh = stage.clientHeight || Math.round((disp.cssHeight || ((window.innerHeight || 2200) / sc)) * 0.85);
     var rect = stage.getBoundingClientRect ? stage.getBoundingClientRect() : null;
-    if (rect && rect.width > 100 && rect.height > 100) { sw = Math.floor(rect.width); sh = Math.floor(rect.height); }
-    var iw = item.w > 0 ? item.w : 1080, ih = item.h > 0 ? item.h : 1440;
+    if ((!stage.clientWidth || !stage.clientHeight) && rect && rect.width > 100 && rect.height > 100) {
+      sw = Math.floor(rect.width / sc); sh = Math.floor(rect.height / sc);
+    }
+    var iw = item.w > 0 ? item.w : sw, ih = item.h > 0 ? item.h : Math.round(sw * 4 / 3);
     var scale = Math.min(sw / iw, sh / ih);
     stage.innerHTML = '<img style="width:' + Math.max(1, Math.round(iw * scale)) + 'px;height:' + Math.max(1, Math.round(ih * scale)) + 'px;display:block" src="' + item.url + '" />';
   }

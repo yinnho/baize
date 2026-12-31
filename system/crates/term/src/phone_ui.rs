@@ -823,7 +823,7 @@ impl PhoneShellRuntime {
         time: &str,
     ) {
         fill_rect(pix, pitch, w, h, 0, 0, w as i32, h as i32, 0x000A_2138);
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let sf = crate::chrome::ui_scale(w, h);
         let cx = (w / 2) as i32;
         ui_text_centered(
             pix,

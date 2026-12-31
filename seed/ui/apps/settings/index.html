@@ -6,11 +6,11 @@
 <title>设置</title>
 <style>
   :root {
-    --bg: #f2f2f7;
-    --card: #ffffff;
-    --ink: #191919;
+    --set-bg: #f2f2f7;
+    --set-card: #ffffff;
+    --set-ink: #191919;
     --ink2: #6e6e73;
-    --dim: #9a9aa0;
+    --set-dim: #9a9aa0;
     --line: #e5e5ea;
     --blue: #007aff;
     --green: #07c160;
@@ -21,11 +21,11 @@
   * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
   html, body {
     width: 100%; height: 100%; overflow: hidden;
-    background: var(--bg); color: var(--ink);
+    background: var(--set-bg); color: var(--set-ink);
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
   }
-  .app { width: 100%; height: 100%; position: relative; background: var(--bg); overflow: hidden; }
-  .view { display: none; position: absolute; inset: 0; background: var(--bg); overflow: hidden; }
+  .app { width: 100%; height: 100%; position: relative; background: var(--set-bg); overflow: hidden; }
+  .view { display: none; position: absolute; inset: 0; background: var(--set-bg); overflow: hidden; }
   .view.active { display: block; }
 
   .nav {
@@ -38,7 +38,7 @@
     position: absolute; left: 160px; right: 160px;
     display: flex; align-items: center; justify-content: center; pointer-events: none;
   }
-  .nav-title { font-size: 46px; font-weight: 600; color: var(--ink); white-space: nowrap; }
+  .nav-title { font-size: 46px; font-weight: 600; color: var(--set-ink); white-space: nowrap; }
   .nav-right { display: flex; align-items: center; justify-content: flex-end; min-width: 150px; z-index: 2; }
   .nav-btn {
     height: 74px; padding: 0 18px; border-radius: 16px;
@@ -48,7 +48,7 @@
 
   .vscroll {
     position: absolute; top: 108px; left: 0; right: 0; bottom: 0;
-    overflow: hidden; background: var(--bg); touch-action: none;
+    overflow: hidden; background: var(--set-bg); touch-action: none;
   }
   .vinner {
     width: 100%; padding: 26px 26px 120px;
@@ -56,10 +56,10 @@
   }
 
   .card {
-    background: var(--card); border-radius: 26px; padding: 28px 30px;
+    background: var(--set-card); border-radius: 26px; padding: 28px 30px;
     display: flex; flex-direction: column; gap: 18px;
   }
-  .card-title { font-size: 34px; font-weight: 600; color: var(--ink); }
+  .card-title { font-size: 34px; font-weight: 600; color: var(--set-ink); }
   .card-sub { font-size: 28px; color: var(--ink2); line-height: 1.45; }
   .sec-label {
     font-size: 28px; font-weight: 600; color: var(--ink2);
@@ -78,7 +78,7 @@
     display: flex; align-items: center; justify-content: center; color: #fff;
   }
   .row-meta { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }
-  .row-name { font-size: 36px; font-weight: 600; color: var(--ink); }
+  .row-name { font-size: 36px; font-weight: 600; color: var(--set-ink); }
   .row-desc { font-size: 27px; color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .row-right { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
 
@@ -94,17 +94,17 @@
   .presets { display: flex; flex-wrap: wrap; gap: 14px; }
   .chip {
     padding: 16px 24px; border-radius: 18px; font-size: 29px; font-weight: 500;
-    background: var(--chip); color: var(--ink); border: 2px solid transparent;
+    background: var(--chip); color: var(--set-ink); border: 2px solid transparent;
   }
   .chip.active { background: #e6f2ff; color: var(--blue); border-color: var(--blue); font-weight: 600; }
 
   .field { display: flex; flex-direction: column; gap: 10px; }
   .label { font-size: 28px; font-weight: 600; color: var(--ink2); }
-  .hint { font-size: 24px; color: var(--dim); word-break: break-all; line-height: 1.4; }
+  .hint { font-size: 24px; color: var(--set-dim); word-break: break-all; line-height: 1.4; }
   input.inp {
     width: 100%; height: 86px; padding: 0 24px; border-radius: 18px;
     border: 2px solid #d9dce3; background: #f8f9fb;
-    font-size: 32px; color: var(--ink); outline: none; user-select: text;
+    font-size: 32px; color: var(--set-ink); outline: none; user-select: text;
   }
   input.inp:focus { border-color: var(--blue); background: #ffffff; }
 
@@ -116,13 +116,13 @@
   }
   .btn.primary { background: var(--blue); color: #ffffff; }
   .btn.green { background: var(--green); color: #ffffff; }
-  .btn.soft { background: var(--chip); color: var(--ink); }
+  .btn.soft { background: var(--chip); color: var(--set-ink); }
   .btn.danger { background: #fee2e2; color: #dc2626; }
   .btn.sm { flex: 0 0 auto; height: 64px; padding: 0 24px; font-size: 28px; border-radius: 14px; }
 
   .status-box {
     padding: 20px 24px; border-radius: 18px; font-size: 27px; line-height: 1.5;
-    background: #f5f6fa; color: var(--ink); word-break: break-word; display: none;
+    background: #f5f6fa; color: var(--set-ink); word-break: break-word; display: none;
   }
   .status-box.show { display: block; }
   .status-box.ok { background: #e8f8ef; color: #056835; }
@@ -131,7 +131,7 @@
   .kv { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 14px 0; border-bottom: 1px solid var(--line); }
   .kv:last-child { border-bottom: none; }
   .kv-k { font-size: 29px; color: var(--ink2); flex-shrink: 0; }
-  .kv-v { font-size: 29px; color: var(--ink); font-weight: 500; text-align: right; word-break: break-all; }
+  .kv-v { font-size: 29px; color: var(--set-ink); font-weight: 500; text-align: right; word-break: break-all; }
 
   .chk-row { display: flex; align-items: flex-start; gap: 14px; padding: 14px 0; border-bottom: 1px solid var(--line); }
   .chk-row:last-child { border-bottom: none; }
@@ -141,7 +141,7 @@
   .chk-badge.fail { background: #fee2e2; color: #dc2626; }
   .chk-badge.skip { background: #eef0f4; color: #6e6e73; }
   .chk-body { flex: 1; min-width: 0; }
-  .chk-id { font-size: 28px; font-weight: 600; color: var(--ink); }
+  .chk-id { font-size: 28px; font-weight: 600; color: var(--set-ink); }
   .chk-det { font-size: 24px; color: var(--ink2); word-break: break-all; margin-top: 4px; }
 
   .sig-bars { display: inline-flex; align-items: flex-end; gap: 4px; height: 28px; vertical-align: middle; }
@@ -158,10 +158,10 @@
   .wifi-row:last-child { border-bottom: none; padding-bottom: 6px; }
   .wifi-row:first-child { padding-top: 6px; }
   .wifi-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-  .wifi-ssid { font-size: 33px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wifi-ssid { font-size: 33px; font-weight: 600; color: var(--set-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .wifi-sub { font-size: 24px; color: var(--ink2); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .wifi-right { display: flex; align-items: center; gap: 14px; flex-shrink: 0; }
-  .wifi-dbm { font-size: 23px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .wifi-dbm { font-size: 23px; color: var(--set-dim); font-variant-numeric: tabular-nums; }
   .pwd-wrap { display: flex; gap: 12px; align-items: center; }
   .pwd-wrap input.inp { flex: 1; }
   .vscroll[data-scroll="wifi"] .vinner,
@@ -777,7 +777,8 @@
       }, { passive: true });
       box.addEventListener("touchmove", function (e) {
         if (!dragging || !e.touches || !e.touches.length) return;
-        var dy = sy - e.touches[0].clientY;
+        var sc = (window.baize && window.baize.display && window.baize.display.scale) || 1;
+        var dy = (sy - e.touches[0].clientY) / sc;
         setScroll(name, base + dy);
       }, { passive: true });
       box.addEventListener("touchend", function () { dragging = false; }, { passive: true });
@@ -1194,8 +1195,8 @@
       var imsTag = m.via_ims ? ' · IMS' : '';
       return '<div style="padding:16px 0;border-bottom:1px solid var(--line)">' +
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">' +
-          '<span style="font-size:29px;font-weight:600;color:var(--ink)">' + esc(m.from || "未知号码") + otpBadge + '</span>' +
-          '<span style="font-size:23px;color:var(--dim)">' + esc(m.timestamp || "") + imsTag + '</span>' +
+          '<span style="font-size:29px;font-weight:600;color:var(--set-ink)">' + esc(m.from || "未知号码") + otpBadge + '</span>' +
+          '<span style="font-size:23px;color:var(--set-dim)">' + esc(m.timestamp || "") + imsTag + '</span>' +
         '</div>' +
         '<div style="font-size:28px;line-height:1.5;color:var(--ink2);word-break:break-word">' + esc(m.text || "") + '</div>' +
       '</div>';

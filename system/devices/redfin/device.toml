@@ -23,6 +23,7 @@ height = 2340            # (three hard pins), cam --aspect, host tests. Runtime
 touch_max_x = 1080       # display size is DRM-enumerated truth; term warns
 touch_max_y = 2340       # (never dies) on a mismatch. touch_*: native sensor
                          # range — kb.rs TouchReader scaling divisors.
+cutout_left = 126        # top-left punch-hole camera safe inset (1080p ref px)
 
 [input.ptt]              # voice/ptt.rs
 device = "/dev/input/event1"            # qpnp_pon: volume-down + power

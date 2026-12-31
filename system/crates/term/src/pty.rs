@@ -29,20 +29,26 @@ pub enum TuiToolbarBtn {
 }
 
 /// Top bar height for native TUI mini-programs (`Claude Code`, `Grok`, `Codex`, `终端`).
-/// Matches the WeChat mini-program header height cleanly below Pixel 5's top-left camera hole.
-pub fn tui_toolbar_height(screen_h: usize) -> usize {
-    chrome::top_bar_height(screen_h)
+/// Matches the WeChat mini-program header height cleanly across all panel resolutions & cutouts.
+pub fn tui_toolbar_height(screen_w: usize, screen_h: usize) -> usize {
+    chrome::top_bar_height(screen_w, screen_h)
 }
 
 /// Hit zones for the unified WeChat-style TUI top bar:
-/// - Left punch-hole-safe `键盘` pill -> `ToggleKb`
+/// - Left safe-area `键盘` pill -> `ToggleKb`
 /// - Right capsule `• ● •` half -> `ToggleKb`
 /// - Right capsule `◉` close half -> `Back` (close TUI back to Desktop)
-pub fn tui_toolbar_hit(x: usize, y: usize, w: usize, strip_h: usize) -> Option<TuiToolbarBtn> {
+pub fn tui_toolbar_hit(
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    strip_h: usize,
+) -> Option<TuiToolbarBtn> {
     if y >= strip_h + 24 {
         return None;
     }
-    let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+    let sf = chrome::ui_scale(w, h);
     let cap_w = (chrome::MINI_CAPSULE_BASE_W * sf).round() as usize;
     let right_pad = (chrome::MINI_CAPSULE_RIGHT_PAD * sf).round() as usize;
     let cap_x = w.saturating_sub(right_pad + cap_w);
@@ -53,11 +59,7 @@ pub fn tui_toolbar_hit(x: usize, y: usize, w: usize, strip_h: usize) -> Option<T
     if x >= cap_x.saturating_sub(20) {
         return Some(TuiToolbarBtn::ToggleKb);
     }
-    let left_x = if w >= 900 {
-        (124.0 * sf).round() as usize
-    } else {
-        (24.0 * sf).round() as usize
-    };
+    let left_x = chrome::left_safe_x(sf);
     let kb_w = (188.0 * sf).round() as usize;
     if x >= left_x.saturating_sub(20) && x <= left_x + kb_w + 20 {
         return Some(TuiToolbarBtn::ToggleKb);
@@ -372,16 +374,17 @@ mod tests {
     #[test]
     fn tui_toolbar_hit_clears_bezel_and_matches_wechat_capsule() {
         let (w, h) = (1080usize, 2340usize); // D14-exempt: fixture panel geometry
-        let bar_h = tui_toolbar_height(h);
+        let bar_h = tui_toolbar_height(w, h);
         assert!((120..=134).contains(&bar_h), "bar_h={bar_h}");
         // Right capsule `◉` closes TUI mini-program
-        assert_eq!(tui_toolbar_hit(1000, 80, w, bar_h), Some(TuiToolbarBtn::Back));
-        // Right capsule `• ● •` and left punch-hole-safe `键盘` pill toggle keyboard
-        assert_eq!(tui_toolbar_hit(880, 80, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
-        assert_eq!(tui_toolbar_hit(200, 80, w, bar_h), Some(TuiToolbarBtn::ToggleKb));
+        assert_eq!(tui_toolbar_hit(1000, 80, w, h, bar_h), Some(TuiToolbarBtn::Back));
+        // Right capsule `• ● •` and left safe-area `键盘` pill toggle keyboard
+        assert_eq!(tui_toolbar_hit(880, 80, w, h, bar_h), Some(TuiToolbarBtn::ToggleKb));
+        let left_hit_x = chrome::left_safe_x(chrome::ui_scale(w, h)) + 60;
+        assert_eq!(tui_toolbar_hit(left_hit_x, 80, w, h, bar_h), Some(TuiToolbarBtn::ToggleKb));
         // Negative: center title and below-toolbar y must NOT trigger
-        assert_eq!(tui_toolbar_hit(540, 80, w, bar_h), None);
-        assert_eq!(tui_toolbar_hit(1000, bar_h + 30, w, bar_h), None);
-        assert_eq!(tui_toolbar_hit(200, bar_h + 30, w, bar_h), None);
+        assert_eq!(tui_toolbar_hit(540, 80, w, h, bar_h), None);
+        assert_eq!(tui_toolbar_hit(1000, bar_h + 30, w, h, bar_h), None);
+        assert_eq!(tui_toolbar_hit(left_hit_x, bar_h + 30, w, h, bar_h), None);
     }
 }

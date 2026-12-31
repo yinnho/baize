@@ -417,7 +417,7 @@ impl<'a> Render<'a> {
     pub fn eye_badge(&self, pix: &mut [u32], cfg: &PhoneUiConfig, label: &str) {
         let (w, h) = (self.w, self.h);
         let pal = cfg.palette();
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let sf = crate::chrome::ui_scale(w, h);
         let pill_w = (w * 64 / 100).clamp(360, 720);
         let pill_h = (84.0 * sf).round() as usize;
         let rect = Rect {
@@ -465,7 +465,7 @@ impl<'a> Render<'a> {
         _cfg: &PhoneUiConfig,
     ) {
         let (w, h) = (self.w, self.h);
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
+        let sf = crate::chrome::ui_scale(w, h);
 
         // Unified dark mini-program header: punch-hole-safe `键盘` toggle on left,
         // centered title, and WeChat mini-program `• ● • | ◉` capsule on top-right.
@@ -493,11 +493,7 @@ impl<'a> Render<'a> {
         let usable_h = strip_h.saturating_sub(top_inset);
         let pill_h = (76.0 * sf).round().min(usable_h.saturating_sub(10).max(48) as f32) as usize;
         let pill_y = top_inset + usable_h.saturating_sub(pill_h) / 2;
-        let left_x = if w >= 900 {
-            (124.0 * sf).round() as usize
-        } else {
-            (24.0 * sf).round() as usize
-        };
+        let left_x = crate::chrome::left_safe_x(sf);
         let kb_w = (188.0 * sf).round() as usize;
 
         let kb_rect = Rect {

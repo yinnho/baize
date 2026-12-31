@@ -506,7 +506,7 @@ fn main() {
     let kg = Kb::geom(w, h);
 
     let mut scale = 5usize;
-    let tui_bar_h = tui_toolbar_height(h);
+    let tui_bar_h = tui_toolbar_height(w, h);
     let area_top = tui_bar_h + 12;
     let area_bottom = |vis: bool| if vis { KeyboardMode::Tui.top_y(&kg) } else { h - 24 };
     let rows_for = |vis: bool, sc: usize| {
@@ -877,7 +877,7 @@ fn main() {
                                 Mode::TuiApp(sess) => {
                                     if slot == 0 && y < tui_bar_h + 24 {
                                         sess.toolbar_touch = true;
-                                        match tui_toolbar_hit(x, y, w, tui_bar_h) {
+                                        match tui_toolbar_hit(x, y, w, h, tui_bar_h) {
                                             Some(TuiToolbarBtn::Back) => {
                                                 let prev = std::mem::replace(&mut mode, Mode::Desktop);
                                                 if let Mode::TuiApp(s) = prev {

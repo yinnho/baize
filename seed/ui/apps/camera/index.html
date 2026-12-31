@@ -393,12 +393,15 @@
   document.getElementById("btnFlipLens").addEventListener("click", function () { startCamera(curLens === "front" ? lastRearLens : "front"); });
   document.getElementById("vfWrap").addEventListener("click", function (e) {
     if (curLens !== "rear" || !window.baize || !window.baize.cameraFocus) return;
+    var disp = (window.baize && window.baize.display) || {};
+    var sc = (typeof disp.scale === "number" && disp.scale > 0) ? disp.scale : 1;
     var vf = document.getElementById("vfWrap"), img = document.getElementById("vfImg"), fb = document.getElementById("focusBox");
     var vrect = vf.getBoundingClientRect ? vf.getBoundingClientRect() : null;
-    var rw = (vrect && vrect.width > 100) ? vrect.width : 1056, rh = (vrect && vrect.height > 100) ? vrect.height : 1680;
-    var rleft = (vrect && typeof vrect.left === "number") ? vrect.left : 12, rtop = (vrect && typeof vrect.top === "number") ? vrect.top : 92;
-    var x = Math.max(90, Math.min(rw - 90, (e && typeof e.clientX === "number") ? (e.clientX - rleft) : rw / 2));
-    var y = Math.max(90, Math.min(rh - 180, (e && typeof e.clientY === "number") ? (e.clientY - rtop) : rh / 2));
+    var rw = vf.clientWidth || ((vrect && vrect.width > 100) ? (vrect.width / sc) : ((disp.cssWidth || 1080) - 24));
+    var rh = vf.clientHeight || ((vrect && vrect.height > 100) ? (vrect.height / sc) : Math.round((disp.cssHeight || 2200) * 0.76));
+    var rleft = (vrect && typeof vrect.left === "number") ? vrect.left : 0, rtop = (vrect && typeof vrect.top === "number") ? vrect.top : 0;
+    var x = Math.max(90, Math.min(rw - 90, (e && typeof e.clientX === "number") ? ((e.clientX - rleft) / sc) : rw / 2));
+    var y = Math.max(90, Math.min(rh - 180, (e && typeof e.clientY === "number") ? ((e.clientY - rtop) / sc) : rh / 2));
     fb.style.left = (x - 70) + "px"; fb.style.top = (y - 70) + "px"; fb.className = "focus-box show";
     if (focusTimer) clearTimeout(focusTimer);
     focusTimer = setTimeout(function () { fb.className = "focus-box"; }, 2200);
@@ -423,9 +426,13 @@
       if (r && r.ok) {
         lastShot = r;
         var src = r.data_url || document.getElementById("vfImg").src || "";
-        var iw = r.width || 1080, ih = r.height || 1440, scale = Math.min(1080 / iw, 1860 / ih);
+        var disp2 = (window.baize && window.baize.display) || {};
+        var revEl = document.getElementById("revStage");
+        var sw = (revEl && revEl.clientWidth > 100) ? revEl.clientWidth : (disp2.cssWidth || 1080);
+        var sh = (revEl && revEl.clientHeight > 100) ? revEl.clientHeight : Math.round((disp2.cssHeight || 2200) * 0.84);
+        var iw = r.width || sw, ih = r.height || Math.round(sw * 4 / 3), scale = Math.min(sw / iw, sh / ih);
         document.getElementById("revMeta").textContent = r.name + " · " + Math.round((r.size || 0) / 1024) + " KB";
-        document.getElementById("revStage").innerHTML = src ? ('<img style="width:' + Math.max(1, Math.round(iw * scale)) + 'px;height:' + Math.max(1, Math.round(ih * scale)) + 'px;display:block" src="' + src + '" />') : '';
+        revEl.innerHTML = src ? ('<img style="width:' + Math.max(1, Math.round(iw * scale)) + 'px;height:' + Math.max(1, Math.round(ih * scale)) + 'px;display:block" src="' + src + '" />') : '';
         document.getElementById("reviewModal").className = "review open";
         if (r.thumb_data_url) setTimeout(function () { document.getElementById("btnGoPhotos").innerHTML = '<img src="' + r.thumb_data_url + '" alt="最新照片" />'; }, 90);
       }

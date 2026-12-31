@@ -172,6 +172,8 @@ pub struct KeyGeom {
     pub extra_h: usize,
     pub dock_y: usize,  // bottom utility dock top edge (px)
     pub dock_h: usize,  // bottom utility dock height (px)
+    pub strip_h: usize, // predictive/candidate strip height (px, scales with ui_scale)
+    pub sf: f32,        // display UI scale factor relative to 1080p reference
     pub x_off: usize,   // side margin
     pub gap: usize,     // horizontal keycap gap (px)
     pub span: usize,
@@ -200,9 +202,7 @@ impl KeyGeom {
 
     /// Inner visual gap between `⇧`/`z` and `m`/`⌫` on row 2 (scales with width).
     pub fn row2_inner_gap(&self) -> usize {
-        let w = self.span + self.x_off * 2;
-        let sf = (w as f32 / 1080.0).clamp(0.62, 1.25); // D14-exempt: reference scale basis
-        (10.0 * sf).round() as usize
+        (10.0 * self.sf).round() as usize
     }
 
     /// Exact horizontal hit-test span `[x0, x1)` (screen X) for key `idx` in a weighted row.
@@ -245,20 +245,31 @@ impl Kb {
     }
 
     pub fn geom(w: usize, h: usize) -> KeyGeom {
-        let span = w.saturating_sub(2 * KB_M);
-        let cell_h = (h * 58 / 1000).clamp(76, KB_ROW_H);
-        let dock_h = (h * 64 / 1000).clamp(88, KB_DOCK_H);
-        let gap = (span / 76).clamp(8, 16);
+        let sf = crate::chrome::ui_scale(w, h);
+        let x_off = (KB_M as f32 * sf).round().clamp(8.0, 26.0) as usize;
+        let span = w.saturating_sub(2 * x_off);
+        let row_min = (76.0 * sf).round().max(52.0) as usize;
+        let row_max = (KB_ROW_H as f32 * sf).round().max(row_min as f32) as usize;
+        let dock_min = (88.0 * sf).round().max(60.0) as usize;
+        let dock_max = (KB_DOCK_H as f32 * sf).round().max(dock_min as f32) as usize;
+        let cell_h = (h * 58 / 1000).clamp(row_min, row_max);
+        let dock_h = (h * 64 / 1000).clamp(dock_min, dock_max);
+        let gap_min = (8.0 * sf).round().max(5.0) as usize;
+        let gap_max = (16.0 * sf).round().max(gap_min as f32) as usize;
+        let gap = (span / 76).clamp(gap_min, gap_max);
+        let strip_h = (122.0 * sf).round().clamp(68.0, 184.0) as usize;
         let panel_y = h.saturating_sub(dock_h + cell_h * KB_ROWS);
         let dock_y = panel_y + cell_h * KB_ROWS;
-        let extra_h = (cell_h * 64 / 100).max(56);
+        let extra_h = (cell_h * 64 / 100).max((56.0 * sf).round().max(38.0) as usize);
         KeyGeom {
             panel_y,
-            extra_y: panel_y.saturating_sub(extra_h + 8),
+            extra_y: panel_y.saturating_sub(extra_h + (8.0 * sf).round().max(4.0) as usize),
             extra_h,
             dock_y,
             dock_h: h.saturating_sub(dock_y),
-            x_off: KB_M,
+            strip_h,
+            sf,
+            x_off,
             gap,
             span,
             cell_h,
@@ -1068,5 +1079,27 @@ mod tests {
                 Touch::Tap { slot: 1, x: 800, y: 1723 },
             ]
         );
+    }
+
+    #[test]
+    fn key_geom_scales_proportionally_across_720p_1080p_and_2k() {
+        let g720 = Kb::geom(720, 1280);
+        let g1080 = Kb::geom(1080, 2340); // D14-exempt: reference geometry
+        let g2k = Kb::geom(1440, 3120);
+
+        // Reference 1080p matches exact baseline proportions
+        assert_eq!(g1080.strip_h, 122);
+        assert_eq!(g1080.cell_h, 134);
+        assert_eq!(g1080.dock_h, 148);
+
+        // 720p scales down cleanly (no bloated 122px strip!)
+        assert!(g720.strip_h < 90, "720p strip_h={}", g720.strip_h);
+        assert!(g720.cell_h < 85, "720p cell_h={}", g720.cell_h);
+        assert!(g720.x_off < g1080.x_off);
+
+        // 2K scales above the old 1080p caps
+        assert!(g2k.strip_h > 155, "2k strip_h={}", g2k.strip_h);
+        assert!(g2k.cell_h > 170, "2k cell_h={}", g2k.cell_h);
+        assert!(g2k.dock_h > 185, "2k dock_h={}", g2k.dock_h);
     }
 }
