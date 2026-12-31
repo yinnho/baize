@@ -57,12 +57,14 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 # registry — future daemons drop a file in, no term change).
 IF=${IF:-wlan0}
 WAN_PROBE=223.5.5.5   # anycast IP — deliberately DNS-free
+INTERVAL=${INTERVAL:-15}
 FAILS_TRIP=3
 WARN_TRIP=2           # probes before the red face (FAILS_TRIP rejoin-only)
 LOG=/var/log/net-watch.log
 STATE=/run/boot.state
 WARN_DIR=/run/aginx-warn
 WARN_NET=$WARN_DIR/net
+on_cell=0             # 0=Wi-Fi/wired active, 1=failed over to cellular (edge trigger)
 
 # 有线兜底腿（X2 W2，2026-10-11）：服务器板的常驻运输是网口，wifi 才是
 # 选装。rejoin 一词从此按运输分叉——wifi 腿=net-rejoin（重关联+重租），
@@ -79,12 +81,24 @@ wired_if() {  # echo 第一个有载波的非 lo/wlan/蜂窝口；无则 rc1
   return 1
 }
 
-cell_wan_ok() {  # 蜂窝移动数据在役且通外网（metric 500 兜底）；通则补 DNS 并返回 0
+cell_wan_ok() {  # 蜂窝移动数据在役且通外网（metric 500 兜底）；通则清掉死 wlan0 路由 + 切 4G DNS 并返回 0
   for _ci in rmnet_data0 wwan0; do
     [ -d "/sys/class/net/$_ci" ] || continue
     if ip route 2>/dev/null | grep -q "^default .*dev $_ci"; then
       if ping -I "$_ci" -c1 -W3 "$WAN_PROBE" >/dev/null 2>&1; then
-        [ -s /run/aginx-cell/resolv.conf ] && cp /run/aginx-cell/resolv.conf /etc/resolv.conf 2>/dev/null
+        # 关键（2026-12-31 实机根因）：wlan0 断链/失联时，残留的 metric 100 默认路由与旧路由器 DNS
+        # 会把所有正常业务流量黑洞吃掉，根本走不到 metric 500 的 4G 网卡。必须立刻撤掉死 wlan0 默认路由并切 4G DNS。
+        ip route del default dev "$IF" 2>/dev/null || true
+        if [ -s /run/aginx-cell/resolv.conf ]; then
+          cp /run/aginx-cell/resolv.conf /etc/resolv.conf 2>/dev/null || true
+        else
+          printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\n' >/etc/resolv.conf 2>/dev/null || true
+        fi
+        if [ "${on_cell:-0}" -eq 0 ]; then
+          on_cell=1
+          log "cellular failover active on $_ci (dropped stale $IF default route + applied cellular DNS)"
+          kick_channels
+        fi
         return 0
       fi
     fi
@@ -122,14 +136,17 @@ heal() {
   if [ -f /etc/wifi.conf ] && /usr/libexec/aginx/net-rejoin >>"$LOG" 2>&1; then
     log "rejoin ok"
     kick_channels
+    return 0
   elif W=$(wired_if); then
     log "wifi heal unavailable — wired udhcpc on $W"
     if udhcpc -i "$W" -n -q -t 4 -T 3 >>"$LOG" 2>&1; then
       kick_channels
+      return 0
     fi
   else
     log "no transport to heal"
   fi
+  return 1
 }
 
 log() { echo "$(date +%m%d-%H:%M:%S) $*" >>"$LOG"; }
@@ -500,13 +517,14 @@ while :; do
   gw=$(ip route 2>/dev/null | sed -n 's/^default via \([0-9.][0-9.]*\) .*/\1/p' | head -n 1)
   if [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1; then
     if ping -c1 -W3 "$WAN_PROBE" >/dev/null 2>&1; then
-      # 上游从断到通的沿：踢一次频道，丢掉挂死的长轮询（AP 侧 WAN
-      # 闪断不走 rejoin，所以 heal 里的 kick 覆盖不到这条路径）。
-      if [ "$wanfail" -gt 0 ]; then
-        log "wan recovered after $wanfail probes — kicking channels"
+      # 上游从断到通（或从 4G 切回 Wi-Fi）的沿：踢一次频道，丢掉挂死的长轮询
+      if [ "$wanfail" -gt 0 ] || [ "${on_cell:-0}" -eq 1 ]; then
+        log "wan recovered (wanfail=$wanfail on_cell=${on_cell:-0}) — kicking channels"
+        on_cell=0
         kick_channels
       fi
       wanfail=0
+      fail=0
       warn_net ''   # 链路+外网全通才撤红警；半恢复不算恢复
       # 开机时钟自愈·稳态腿（#63）：网回来了而钟还是 1970/错尺——boot
       # 时 net-bringup 的 ntpd 没赶上（离线启动、新机 offset 未落）在
@@ -536,10 +554,16 @@ while :; do
       fail=$((fail+1))
       if [ $fail -ge $FAILS_TRIP ] && [ -f /etc/wifi.conf ] && [ ! -f /etc/aginx/wifi.disabled ]; then
         log "wifi down while cellular active — quietly attempting wifi rejoin"
-        heal
+        if heal; then
+          on_cell=0
+        else
+          # rejoin 未找到可用 Wi-Fi：确保 4G DNS 与路由仍保持干净
+          cell_wan_ok >/dev/null 2>&1 || true
+        fi
         fail=0
       fi
     else
+      on_cell=0
       fail=$((fail+1))
       # 红警先于 rejoin 落（WARN_TRIP=2）：单次探测抖动不闪红，断链
       # ~15-30s 上屏；rejoin 阻塞期间文件自然持留。
@@ -563,5 +587,5 @@ while :; do
       && cat /var/adbd.log.t >/var/adbd.log 2>/dev/null
     rm -f /var/adbd.log.t
   fi
-  sleep 15
+  sleep "$INTERVAL"
 done

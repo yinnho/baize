@@ -25,7 +25,7 @@
 |---|---|---|
 | **Google Pixel 5 (`redfin`)** | 直接下载 [`redfin-v0.2.0`](https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0) 满配手机版（含驱动 + Turnip GPU + `diting`）并校验刷入 | **3 分钟** |
 | **20+ 款主线旧手机**（一加 6/6T、Pixel 3a、K20、POCO F1/X3 等） | 自动调 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 拉 Nura 开源驱动 + 平台包合包并刷入（失败自动回退） | **10 分钟** |
-| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.3`](https://github.com/yinnho/baize/releases/tag/v0.1.3) 通用平台包免刷机部署至 `/baize` | **2 分钟** |
+| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.5`](https://github.com/yinnho/baize/releases/tag/v0.1.5) 通用平台包免刷机部署至 `/baize` | **2 分钟** |
 
 > 完整 Agent 指令见 [**`INSTALL.md`**](INSTALL.md)，标准 Agent Skill 见 [**`skills/install-baize/SKILL.md`**](skills/install-baize/SKILL.md)。
 

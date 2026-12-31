@@ -20,7 +20,7 @@
 |---|---|---|---|
 | **路线 1** | Google Pixel 5 (`redfin`) | Release `redfin-v0.2.0` (`baize-redfin-0.2.0.zip`，含驱动 + Turnip GPU + `diting` + 原厂恢复包) | 3 分钟 |
 | **路线 2** | Nura/pmOS 官方预构建 20+ 款主流旧手机 | `./system/scripts/pack-pmos-image.sh <nura-device>`（自动拉开源主线驱动 + 最新平台包合包） | 10 分钟 |
-| **路线 3** | ARM64 Linux 盒子 / 开发板 / 服务器 | Release `Latest` (`v0.1.3`：`baize-platform-aarch64.tar.gz` + `baize-hwcheck-aarch64`) | 2 分钟 |
+| **路线 3** | ARM64 Linux 盒子 / 开发板 / 服务器 | Release `Latest` (`v0.1.5`：`baize-platform-aarch64.tar.gz` + `baize-hwcheck-aarch64`) | 2 分钟 |
 | **路线 4** | 锁 Bootloader 或主线无支持机型 | 立即止损、绝不盲刷，引导查阅 [`PORTING.md`](../PORTING.md) | 即刻结束 |
 
 ## 2. 安全门（多机环境铁律）

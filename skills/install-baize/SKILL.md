@@ -17,17 +17,18 @@ You are installing **baize** (`https://github.com/yinnho/baize`) onto a user's p
 
 ## Fast Decision Tree
 
-1. **Probe host tools & connected devices** (`fastboot`, `adb`, `ssh`, `curl`, `unzip`, `xz`, `git`; `fastboot devices`, `adb devices -l`). If nothing is attached, ask for the exact device model (or SSH target) and confirm backup status.
+1. **Probe host tools & connected devices** (`fastboot`, `adb`, `ssh`, `curl`, `unzip`, `xz`, `git`, `python3`, `debugfs`/`e2fsprogs`; `fastboot devices`, `adb devices -l`). If nothing is attached, ask for the exact device model (or SSH target) and confirm backup status.
 2. **Route 1 — Google Pixel 5 (`redfin`)** (~3 min):
-   - Download `baize-redfin-0.2.0.zip` + `.sha256` from Release `redfin-v0.2.0` (`https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0`).
+   - Download `baize-redfin-0.2.0.zip` + `.sha256` from Release `redfin-v0.2.0` (`https://duphub.com/releases/baize/redfin-v0.2.0/` or `https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0`).
    - Verify zip SHA-256 and inner `SHA256SUMS`.
    - Run `./flash.sh` (dry-run), obtain explicit confirmation, then `GO=1 ./flash.sh`.
    - Verify after boot via `adb shell '/usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown'` and `adb shell '/usr/bin/aginx-svc list'`.
 3. **Route 2 — Nura / postmarketOS Prebuilt Mainline Phones (20+ models)** (~10 min):
-   - Run `./system/scripts/pack-pmos-image.sh --list-devices` to verify the device slug (e.g. `oneplus-fajita`, `oneplus-enchilada`, `google-sargo`, `xiaomi-beryllium`, `xiaomi-davinci`, `xiaomi-surya`).
-   - Run `./system/scripts/pack-pmos-image.sh <slug> --dry-run`, then `./system/scripts/pack-pmos-image.sh <slug>` to auto-fetch verified Nura mainline drivers + `baize-platform-aarch64.tar.gz`.
-   - Verify `SHA256SUMS`, run dry-run `./flash-nura.sh`, obtain confirmation, run `GO=1 ./flash-nura.sh`, wait ~30s for USB SSH (`172.16.42.1`), then run `./install-baize-over-ssh.sh` (`init=/baize/init` with safe auto-fallback).
-   - Verify on-device with `/usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown`.
+   - Ensure `e2fsprogs` (`debugfs`/`e2fsck`) is installed (`brew install e2fsprogs` on macOS, `sudo apt install e2fsprogs` on Linux) for zero-root 1-step offline injection.
+   - Run `./system/scripts/pack-pmos-image.sh --list-devices` to verify the device slug (e.g. `oneplus-enchilada`, `oneplus-fajita`, `google-sargo`, `xiaomi-beryllium`, `fairphone-fp4`).
+   - Run `./system/scripts/pack-pmos-image.sh <slug> --dry-run`, then `./system/scripts/pack-pmos-image.sh <slug>` to auto-fetch verified Nura mainline drivers + `baize-platform-aarch64.tar.gz` and offline-inject `/baize` + `baize.service` + USB SSH (`root@172.16.42.1`).
+   - Verify `SHA256SUMS`, run dry-run `./flash-nura.sh`, obtain confirmation, run `GO=1 ./flash-nura.sh`. Wait ~30s -> boots straight into Baize Phone Shell while Nura's native systemd keeps USB SSH, Wi-Fi, 4G modem, audio, and A/B slot protection running.
+   - Verify on-device via `ssh root@172.16.42.1 'chroot /baize /usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown'`.
 4. **Route 3 — ARM64 Linux Box / SBC / Server** (~2 min):
    - Verify `uname -m` is `aarch64`.
    - Download `baize-platform-aarch64.tar.gz` + `baize-hwcheck-aarch64` (+ `.sha256`) from `https://github.com/yinnho/baize/releases/latest`.

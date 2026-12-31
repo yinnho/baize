@@ -1,26 +1,32 @@
 #!/usr/bin/env bash
 # pack-pmos-image.sh — Automatically pull official open-source Nura (formerly postmarketOS)
-# mainline kernel + driver images (`https://images.nura.eco/bpo/`) and bundle them with
-# `baize-platform-aarch64.tar.gz` into a turnkey device zip (`baize-<device>-<branch>.zip`).
+# mainline kernel + driver images (`https://images.nura.eco/bpo/`), bundle them with
+# `baize-platform-aarch64.tar.gz`, and (when e2fsprogs `debugfs` is available) offline-inject
+# `/baize` + systemd/OpenRC `baize.service` + USB SSH recovery directly into `nura-rootfs.img`
+# so a single `GO=1 ./flash-nura.sh` boots straight into Baize Phone Shell!
 #
-# Zero proprietary vendor blobs, zero Rust compilation required.
+# Zero proprietary vendor blobs, zero Rust compilation, zero root privileges required.
 #
 # Usage:
 #   ./system/scripts/pack-pmos-image.sh --list-devices [--branch v26.12]
 #   ./system/scripts/pack-pmos-image.sh <nura-device> [options]
 #
 # Examples:
-#   ./system/scripts/pack-pmos-image.sh oneplus-fajita --dry-run
-#   ./system/scripts/pack-pmos-image.sh oneplus-fajita --branch v26.12
+#   ./system/scripts/pack-pmos-image.sh oneplus-enchilada --dry-run
+#   ./system/scripts/pack-pmos-image.sh oneplus-enchilada --branch v26.12
 #   ./system/scripts/pack-pmos-image.sh google-sargo --platform system/out/baize-platform-aarch64.tar.gz
 #
 # Options:
 #   --branch <name>       Nura BPO branch: v26.12 (default), v26.06, edge
 #   --ui <flavor>         auto (default: console > sxmo-de-sway > phosh > gnome-mobile > plasma-mobile)
-#   --platform <path|url> Local baize-platform-aarch64.tar.gz, or "release" (default: auto-fetch latest GitHub Release)
+#   --platform <path|url> Local baize-platform-aarch64.tar.gz, or "release" (default: auto-fetch latest)
 #   --profile <toml>      Optional custom device.toml (default: system/devices/<short>/device.toml or template)
 #   --diting <bin>        Optional ARM64 `diting` binary injected into the baize overlay
-#   --inject-offline      (Linux root) Mount Nura rootfs p2 & pre-inject /baize + init=/baize/init directly
+#   --cache-dir <dir>     Persistent download cache dir (default: ~/.cache/baize/nura)
+#   --ssh-pubkey <file>   SSH public key to authorize on device USB SSH (default: auto-detect ~/.ssh/id_*.pub)
+#   --no-ssh-key          Do not embed any host SSH public key (for shareable public releases)
+#   --inject-offline      Require offline injection into nura-rootfs.img (default: auto when debugfs exists)
+#   --no-inject           Skip offline injection (emit unpatched Nura base + install-baize-over-ssh.sh)
 #   --out <zip>           Output zip path (default: system/out/baize-<device>-<branch>.zip)
 #   --dry-run             Resolve live Nura image URLs & print plan without downloading images
 #   --list-devices        List all prebuilt devices available on Nura BPO for --branch
@@ -37,13 +43,15 @@ UI_FLAVOR="auto"
 PLATFORM="auto"
 CUSTOM_PROFILE=""
 DITING_BIN=""
-INJECT_OFFLINE=0
+CACHE_DIR="${BAIZE_NURA_CACHE:-${HOME}/.cache/baize/nura}"
+SSH_PUBKEY="auto"
+INJECT_MODE="auto"
 OUT_ZIP=""
 DRY_RUN=0
 LIST_DEVICES=0
 
 if [ $# -lt 1 ]; then
-  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 fi
 
@@ -55,11 +63,15 @@ while [ $# -gt 0 ]; do
     --platform)        shift; PLATFORM="${1:-}" ;;
     --profile)         shift; CUSTOM_PROFILE="${1:-}" ;;
     --diting)          shift; DITING_BIN="${1:-}" ;;
-    --inject-offline)  INJECT_OFFLINE=1 ;;
+    --cache-dir)       shift; CACHE_DIR="${1:-}" ;;
+    --ssh-pubkey)      shift; SSH_PUBKEY="${1:-}" ;;
+    --no-ssh-key)      SSH_PUBKEY="" ;;
+    --inject-offline)  INJECT_MODE="force" ;;
+    --no-inject)       INJECT_MODE="off" ;;
     --out)             shift; OUT_ZIP="${1:-}" ;;
     --dry-run)         DRY_RUN=1 ;;
     -h|--help)
-      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     -*)
@@ -75,6 +87,33 @@ done
 
 command -v curl >/dev/null 2>&1 || { echo "FATAL: curl required" >&2; exit 1; }
 
+find_debugfs() {
+  for cand in \
+    "$(command -v debugfs 2>/dev/null || true)" \
+    /opt/homebrew/opt/e2fsprogs/sbin/debugfs \
+    /opt/homebrew/sbin/debugfs \
+    /usr/local/opt/e2fsprogs/sbin/debugfs \
+    /usr/local/sbin/debugfs \
+    /sbin/debugfs \
+    /usr/sbin/debugfs; do
+    if [ -n "${cand}" ] && [ -x "${cand}" ]; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ "${SSH_PUBKEY}" = "auto" ]; then
+  SSH_PUBKEY=""
+  for cand in "${HOME}/.ssh/id_ed25519.pub" "${HOME}/.ssh/id_rsa.pub" "${HOME}/.ssh/id_ecdsa.pub"; do
+    if [ -f "${cand}" ]; then
+      SSH_PUBKEY="${cand}"
+      break
+    fi
+  done
+fi
+
 list_bpo_subdirs() {
   local url="$1"
   curl -fsSL --max-time 25 "${url}" \
@@ -89,7 +128,7 @@ if [ "${LIST_DEVICES}" = "1" ]; then
   exit 0
 fi
 
-[ -n "${DEVICE}" ] || { echo "FATAL: missing <nura-device> (e.g. oneplus-fajita; run --list-devices)" >&2; exit 2; }
+[ -n "${DEVICE}" ] || { echo "FATAL: missing <nura-device> (e.g. oneplus-enchilada; run --list-devices)" >&2; exit 2; }
 case "${DEVICE}" in
   *[!A-Za-z0-9_-]*) echo "FATAL: invalid device slug '${DEVICE}'" >&2; exit 2 ;;
 esac
@@ -154,11 +193,24 @@ fi
 
 [ -n "${OUT_ZIP}" ] || OUT_ZIP="${ROOT}/out/baize-${DEVICE}-${BRANCH}.zip"
 
+DEBUGFS_BIN="$(find_debugfs || true)"
+WILL_INJECT=0
+if [ "${INJECT_MODE}" = "force" ]; then
+  [ -n "${DEBUGFS_BIN}" ] || { echo "FATAL: --inject-offline requires e2fsprogs (debugfs). macOS: brew install e2fsprogs; Linux: apt install e2fsprogs" >&2; exit 1; }
+  command -v python3 >/dev/null 2>&1 || { echo "FATAL: python3 required for offline injection" >&2; exit 1; }
+  WILL_INJECT=1
+elif [ "${INJECT_MODE}" = "auto" ] && [ -n "${DEBUGFS_BIN}" ] && command -v python3 >/dev/null 2>&1; then
+  WILL_INJECT=1
+fi
+
 echo "  device     : ${DEVICE} (certified=${CERTIFIED})"
 echo "  nura build : ${BRANCH} / ${PICKED_UI} / ${LATEST_TS}"
 echo "  boot image : ${BOOT_URL:-<single-disk image (boot inside partition 1)>}"
 echo "  rootfs img : ${ROOT_URL}"
 echo "  profile    : ${PROFILE_SRC}"
+echo "  cache dir  : ${CACHE_DIR}/${BRANCH}/${DEVICE}/${PICKED_UI}/${LATEST_TS}"
+echo "  inject /bz : $([ "${WILL_INJECT}" = "1" ] && echo "YES (1-step turnkey via ${DEBUGFS_BIN})" || echo "NO (install e2fsprogs for 1-step offline injection)")"
+echo "  ssh pubkey : ${SSH_PUBKEY:-<none>}"
 echo "  output zip : ${OUT_ZIP}"
 
 if [ "${DRY_RUN}" = "1" ]; then
@@ -181,13 +233,13 @@ fetch_platform_bundle() {
     | grep -oE 'https://duphub\.com/releases/baize/[^"]+baize-platform-aarch64\.tar\.gz' | head -n1 || true)"
   if [ -n "${dup_url}" ]; then
     echo "==> Downloading latest universal baize platform bundle from duphub.com (${dup_url})"
-    if curl -fsSL --max-time 180 -o "${dst}" "${dup_url}"; then
+    if curl -fSL --progress-bar --speed-limit 10240 --speed-time 60 -o "${dst}" "${dup_url}"; then
       curl -fsSL --max-time 30 -o "${dst}.sha256" "${dup_url}.sha256" || true
       return 0
     fi
   fi
   echo "==> Downloading latest universal baize platform bundle from GitHub Releases"
-  curl -fsSL --max-time 180 -o "${dst}" "${RELEASE_PLATFORM_URL}"
+  curl -fSL --progress-bar --speed-limit 10240 --speed-time 60 -o "${dst}" "${RELEASE_PLATFORM_URL}"
   curl -fsSL --max-time 30 -o "${dst}.sha256" "${RELEASE_PLATFORM_URL}.sha256" || true
 }
 
@@ -204,57 +256,77 @@ elif [ "${PLATFORM}" = "release" ]; then
 fi
 [ -s "${PLATFORM}" ] || { echo "FATAL: missing platform bundle ${PLATFORM}" >&2; exit 1; }
 
-# ---- 3. Download & verify official open-source Nura boot + rootfs images -----
-mkdir -p "${WORK}/dl" "${WORK}/stage/boot"
+# ---- 3. Download & verify official open-source Nura boot + rootfs (cached!) --
+IMG_CACHE="${CACHE_DIR}/${BRANCH}/${DEVICE}/${PICKED_UI}/${LATEST_TS}"
+mkdir -p "${IMG_CACHE}" "${WORK}/stage/boot"
 
 download_and_verify() {
   local url="$1" fname="$2"
-  echo "==> Downloading ${fname}"
-  curl -fsSL --max-time 600 -o "${WORK}/dl/${fname}" "${url}"
-  if curl -fsSL --max-time 30 -o "${WORK}/dl/${fname}.sha256" "${url}.sha256" 2>/dev/null; then
+  local dst="${IMG_CACHE}/${fname}"
+  local sha="${IMG_CACHE}/${fname}.sha256"
+
+  curl -fsSL --max-time 30 -o "${sha}" "${url}.sha256" 2>/dev/null || rm -f "${sha}"
+  if [ -s "${dst}" ] && [ -s "${sha}" ]; then
+    if (cd "${IMG_CACHE}" && ${SHA_CMD} -c "${fname}.sha256" >/dev/null 2>&1); then
+      echo "==> Using verified cached ${fname}"
+      return 0
+    fi
+  fi
+
+  echo "==> Downloading ${fname} (with resume support)"
+  curl -fSL -C - --progress-bar --speed-limit 10240 --speed-time 60 -o "${dst}" "${url}"
+  if [ -s "${sha}" ]; then
     echo "    verifying ${fname}.sha256"
-    (cd "${WORK}/dl" && ${SHA_CMD} -c "${fname}.sha256")
+    (cd "${IMG_CACHE}" && ${SHA_CMD} -c "${fname}.sha256")
   fi
 }
 
 if [ -n "${BOOT_URL}" ]; then
   download_and_verify "${BOOT_URL}" "${BOOT_XZ}"
   echo "==> Decompressing ${BOOT_XZ}"
-  xz -dc "${WORK}/dl/${BOOT_XZ}" > "${WORK}/stage/boot/nura-boot.img"
+  xz -dc "${IMG_CACHE}/${BOOT_XZ}" > "${WORK}/stage/boot/nura-boot.img"
 fi
 
 download_and_verify "${ROOT_URL}" "${ROOT_XZ}"
 echo "==> Decompressing ${ROOT_XZ}"
-xz -dc "${WORK}/dl/${ROOT_XZ}" > "${WORK}/stage/nura-rootfs.img"
+xz -dc "${IMG_CACHE}/${ROOT_XZ}" > "${WORK}/stage/nura-rootfs.img"
 
-# ---- 4. Build baize /baize rootfs overlay using pack-device.sh ---------------
+# ---- 4. Build baize /baize rootfs overlay (ALWAYS pmos-ride ready!) ----------
 OVERLAY_TAR="${WORK}/stage/baize-overlay.tar.gz"
-TMP_DEV_CREATED=0
-PACK_CODENAME=""
+PMOS_STAGE="${WORK}/pmos-overlay"
+mkdir -p "${PMOS_STAGE}"
 
 if [ -f "${ROOT}/devices/${DEVICE}/device.toml" ] && [ -z "${CUSTOM_PROFILE}" ]; then
-  PACK_CODENAME="${DEVICE}"
+  "${ROOT}/scripts/pack-device.sh" "${DEVICE}" --platform "${PLATFORM}" \
+    ${DITING_BIN:+--diting "${DITING_BIN}"} --out "${WORK}/base-overlay.tar.gz"
+  tar -xzf "${WORK}/base-overlay.tar.gz" -C "${PMOS_STAGE}"
 elif [ -f "${ROOT}/devices/${SHORT_CODE}/device.toml" ] && [ -z "${CUSTOM_PROFILE}" ]; then
-  PACK_CODENAME="${SHORT_CODE}"
+  "${ROOT}/scripts/pack-device.sh" "${SHORT_CODE}" --platform "${PLATFORM}" \
+    ${DITING_BIN:+--diting "${DITING_BIN}"} --out "${WORK}/base-overlay.tar.gz"
+  tar -xzf "${WORK}/base-overlay.tar.gz" -C "${PMOS_STAGE}"
 else
-  # Ephemeral staging device directory inside WORK (never mutates repo devices/)
   echo "==> Generating experimental pmos-ride profile for ${DEVICE}"
-  EXP_DIR="${WORK}/exp-overlay"
-  mkdir -p "${EXP_DIR}"
-  tar -xzf "${PLATFORM}" -C "${EXP_DIR}"
+  tar -xzf "${PLATFORM}" -C "${PMOS_STAGE}"
   sed "s/^name = .*/name = \"${DEVICE}\"/; s/^model = .*/model = \"${DEVICE} (Nura ${BRANCH} experimental)\"/; s/^boot_style = .*/boot_style = \"pmos-ride\"/" \
-    "${PROFILE_SRC}" > "${EXP_DIR}/etc/aginx/device.toml"
-  : > "${EXP_DIR}/etc/aginx/panel.on"
-  install -m 755 "${ROOT}/devices/_template/boot/ride-init" "${EXP_DIR}/init"
+    "${PROFILE_SRC}" > "${PMOS_STAGE}/etc/aginx/device.toml"
+  : > "${PMOS_STAGE}/etc/aginx/panel.on"
   if [ -n "${DITING_BIN}" ] && [ -f "${DITING_BIN}" ]; then
-    install -m 755 "${DITING_BIN}" "${EXP_DIR}/var/bin/diting"
+    install -m 755 "${DITING_BIN}" "${PMOS_STAGE}/var/bin/diting"
   fi
-  if [ -f "${EXP_DIR}/etc/inittab" ]; then
-    grep -v 'init\.d/adbd' "${EXP_DIR}/etc/inittab" > "${EXP_DIR}/etc/inittab.new"
-    mv "${EXP_DIR}/etc/inittab.new" "${EXP_DIR}/etc/inittab"
+  if [ -f "${PMOS_STAGE}/etc/inittab" ]; then
+    grep -v 'init\.d/adbd' "${PMOS_STAGE}/etc/inittab" > "${PMOS_STAGE}/etc/inittab.new"
+    mv "${PMOS_STAGE}/etc/inittab.new" "${PMOS_STAGE}/etc/inittab"
   fi
-  mkdir -p "${EXP_DIR}/var/lib/aginx/units"
-  cat > "${EXP_DIR}/var/lib/aginx/units/aginx-agent.toml" <<'EOF'
+  mkdir -p "${PMOS_STAGE}/var/lib/aginx/units"
+  cat > "${PMOS_STAGE}/var/lib/aginx/units/aginx-secretd.toml" <<'EOF'
+[unit]
+name = "aginx-secretd"
+[service]
+cmd = "/var/bin/aginx-secretd"
+args = []
+type = "simple"
+EOF
+  cat > "${PMOS_STAGE}/var/lib/aginx/units/aginx-agent.toml" <<'EOF'
 [unit]
 name = "aginx-agent"
 [service]
@@ -262,9 +334,20 @@ cmd = "/var/bin/aginx-agent"
 args = ["serve", "--socket", "/run/aginx-agent.sock", "--home", "/home"]
 env_file = "/etc/aginx/env"
 envs = ["AGINX_HOME=/home", "BAIZE_HOME=/home", "TZ=CST-8"]
+requires_weak = ["aginx-secretd"]
 type = "simple"
 EOF
-  cat > "${EXP_DIR}/var/lib/aginx/units/aginx-term.toml" <<'EOF'
+  cat > "${PMOS_STAGE}/var/lib/aginx/units/aginx-channels.toml" <<'EOF'
+[unit]
+name = "aginx-channels"
+[service]
+cmd = "/var/bin/aginx-channels"
+args = ["daemon"]
+env_file = "/etc/aginx/env"
+envs = ["AGINX_HOME=/home", "TZ=CST-8"]
+type = "simple"
+EOF
+  cat > "${PMOS_STAGE}/var/lib/aginx/units/aginx-term.toml" <<'EOF'
 [unit]
 name = "aginx-term"
 [service]
@@ -275,48 +358,42 @@ envs = ["AGINX_HOME=/home", "BAIZE_HOME=/home", "TZ=CST-8"]
 requires_weak = ["aginx-agent"]
 type = "simple"
 EOF
-  COPYFILE_DISABLE=1 tar -czf "${OVERLAY_TAR}" -C "${EXP_DIR}" .
-  TMP_DEV_CREATED=1
 fi
 
-if [ "${TMP_DEV_CREATED}" = "0" ]; then
-  PACK_ARGS=("${PACK_CODENAME}" --platform "${PLATFORM}" --out "${OVERLAY_TAR}")
-  [ -n "${DITING_BIN}" ] && PACK_ARGS+=(--diting "${DITING_BIN}")
-  "${ROOT}/scripts/pack-device.sh" "${PACK_ARGS[@]}"
-fi
+# Guarantee pmos-ride invariants even when a committed profile had raw-boot (fixes Bug #1):
+# 1) device.toml boot_style = "pmos-ride"
+# 2) /usr/libexec/baize-host-entry (host-supervised launcher for systemd/OpenRC)
+# 3) /init (ride-init legacy fallback)
+# 4) remove internal aginx-net-watch so host NetworkManager/ModemManager owns Wi-Fi/4G
+sed 's/^[[:space:]]*boot_style[[:space:]]*=.*/boot_style = "pmos-ride"/' \
+  "${PMOS_STAGE}/etc/aginx/device.toml" > "${PMOS_STAGE}/etc/aginx/device.toml.new"
+mv "${PMOS_STAGE}/etc/aginx/device.toml.new" "${PMOS_STAGE}/etc/aginx/device.toml"
+mkdir -p "${PMOS_STAGE}/usr/libexec"
+install -m 755 "${ROOT}/scripts/baize-host-entry" "${PMOS_STAGE}/usr/libexec/baize-host-entry"
+install -m 755 "${ROOT}/devices/_template/boot/ride-init" "${PMOS_STAGE}/init"
+rm -f "${PMOS_STAGE}/etc/aginx/svc.d/aginx-net-watch.toml"
+find "${PMOS_STAGE}" -name '.DS_Store' -delete 2>/dev/null || true
+COPYFILE_DISABLE=1 tar -czf "${OVERLAY_TAR}" -C "${PMOS_STAGE}" .
 
-# ---- 5. Optional Linux root offline injection (--inject-offline) -------------
-if [ "${INJECT_OFFLINE}" = "1" ]; then
-  if [ "$(uname -s)" != "Linux" ] || [ "$(id -u)" != "0" ]; then
-    echo "FATAL: --inject-offline requires Linux with root privileges (for losetup/mount)" >&2
-    exit 1
-  fi
-  echo "==> Offline injecting /baize/ into nura-rootfs.img partition 2"
-  LOOP_DEV="$(losetup --find --partscan --show "${WORK}/stage/nura-rootfs.img")"
-  MNT_P2="${WORK}/mnt-p2"
-  mkdir -p "${MNT_P2}"
-  cleanup_loop() {
-    umount "${MNT_P2}" 2>/dev/null || true
-    losetup -d "${LOOP_DEV}" 2>/dev/null || true
-    rm -rf "${WORK}"
-  }
-  trap cleanup_loop EXIT
-  PART2="${LOOP_DEV}p2"
-  [ -b "${PART2}" ] || PART2="${LOOP_DEV}"
-  mount "${PART2}" "${MNT_P2}"
-  mkdir -p "${MNT_P2}/baize" "${MNT_P2}/etc/kernel-cmdline.d"
-  tar -xzf "${OVERLAY_TAR}" -C "${MNT_P2}/baize"
-  printf 'init=/baize/init\n' > "${MNT_P2}/etc/kernel-cmdline.d/99-baize.conf"
-  sync
-  umount "${MNT_P2}"
-  losetup -d "${LOOP_DEV}"
-  trap 'rm -rf "${WORK}"' EXIT
+# ---- 5. Offline inject /baize + baize.service + SSH into nura-rootfs.img -----
+INJECTED=0
+if [ "${WILL_INJECT}" = "1" ]; then
+  INJECT_ARGS=(
+    --nura-img "${WORK}/stage/nura-rootfs.img"
+    --overlay "${OVERLAY_TAR}"
+    --host-entry "${ROOT}/scripts/baize-host-entry"
+    --out "${WORK}/stage/nura-rootfs-injected.img"
+  )
+  [ -n "${SSH_PUBKEY}" ] && INJECT_ARGS+=(--ssh-pubkey "${SSH_PUBKEY}")
+  python3 "${ROOT}/scripts/inject-nura-rootfs.py" "${INJECT_ARGS[@]}"
+  mv "${WORK}/stage/nura-rootfs-injected.img" "${WORK}/stage/nura-rootfs.img"
+  INJECTED=1
 fi
 
 # ---- 6. Generate helper scripts (flash-nura.sh + install-baize-over-ssh.sh) --
 cat > "${WORK}/stage/flash-nura.sh" <<EOF
 #!/usr/bin/env bash
-# Flash official Nura (${BRANCH} / ${PICKED_UI}) mainline kernel & drivers onto ${DEVICE}.
+# Flash official Nura (${BRANCH} / ${PICKED_UI}) mainline kernel & drivers${INJECTED:+ with pre-injected /baize} onto ${DEVICE}.
 # Dry-run by default; set GO=1 to execute.
 set -euo pipefail
 cd "\$(dirname "\$0")"
@@ -325,8 +402,12 @@ command -v fastboot >/dev/null 2>&1 || { echo "fastboot not found on PATH" >&2; 
 if [ -z "\${GO:-}" ]; then
   echo "dry-run (GO=1 to flash) — plan for ${DEVICE}:"
   [ -f boot/nura-boot.img ] && echo "  flash 1: boot     <- boot/nura-boot.img"
-  echo "  flash 2: userdata <- nura-rootfs.img"
-  echo "  next   : reboot, plug USB, then run ./install-baize-over-ssh.sh"
+  echo "  flash 2: userdata <- nura-rootfs.img ($([ "${INJECTED}" = "1" ] && echo "pre-injected with /baize + baize.service + USB SSH" || echo "clean Nura base"))"
+  if [ "${INJECTED}" = "1" ]; then
+    echo "  next   : reboot -> boots straight into Baize Phone Shell (USB SSH ready at root@172.16.42.1)"
+  else
+    echo "  next   : reboot, enable SSH on Nura (172.16.42.1), then run ./install-baize-over-ssh.sh"
+  fi
   exit 0
 fi
 
@@ -338,32 +419,77 @@ if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS; else shas
 [ -f boot/nura-boot.img ] && fastboot flash boot boot/nura-boot.img
 fastboot flash userdata nura-rootfs.img
 fastboot reboot
-echo "Flashed Nura base! Wait ~30s for USB networking (172.16.42.1), then run ./install-baize-over-ssh.sh"
+if [ "${INJECTED}" = "1" ]; then
+  echo "Flashed turnkey Baize+Nura image! Wait ~30s for Baize Phone Shell to light up (USB SSH: ssh root@172.16.42.1)."
+else
+  echo "Flashed Nura base! Wait ~30s for USB networking (172.16.42.1), then run ./install-baize-over-ssh.sh"
+fi
 EOF
 chmod 755 "${WORK}/stage/flash-nura.sh"
 
 cat > "${WORK}/stage/install-baize-over-ssh.sh" <<EOF
 #!/usr/bin/env bash
-# Push baize-overlay.tar.gz into /baize over Nura USB SSH (172.16.42.1) and enable init=/baize/init.
-# Safe rollback: /baize/init automatically falls back to Nura /sbin/init on any preflight failure.
+# Push or update baize-overlay.tar.gz inside /baize over USB SSH (172.16.42.1)
+# and enable host-supervised baize.service (systemd) or /etc/init.d/baize (OpenRC).
+# Preserves all Nura hardware daemons (USB SSH, Wi-Fi, 4G modem, audio, qbootctl).
 set -euo pipefail
 cd "\$(dirname "\$0")"
-TARGET="\${1:-user@172.16.42.1}"
+TARGET="\${1:-root@172.16.42.1}"
 
 echo "==> Uploading baize-overlay.tar.gz to \${TARGET}:/tmp/"
 scp baize-overlay.tar.gz "\${TARGET}:/tmp/baize-overlay.tar.gz"
-echo "==> Installing /baize and registering init=/baize/init"
+echo "==> Installing /baize and enabling host-supervised baize service"
 ssh -t "\${TARGET}" '
   set -e
-  sudo mkdir -p /baize /etc/kernel-cmdline.d
-  sudo tar -xzf /tmp/baize-overlay.tar.gz -C /baize
-  sudo rm -f /tmp/baize-overlay.tar.gz
-  echo "init=/baize/init" | sudo tee /etc/kernel-cmdline.d/99-baize.conf >/dev/null
-  if command -v postmarketos-mkinitfs >/dev/null 2>&1; then
-    sudo postmarketos-mkinitfs
+  SUDO=""; [ "\$(id -u)" = "0" ] || SUDO="sudo"
+  \$SUDO mkdir -p /baize
+  \$SUDO tar -xzf /tmp/baize-overlay.tar.gz -C /baize
+  \$SUDO rm -f /tmp/baize-overlay.tar.gz
+  if [ -d /etc/systemd/system ]; then
+    \$SUDO tee /etc/systemd/system/baize.service >/dev/null <<UNIT
+[Unit]
+Description=Baize Agent-Native Personal OS (Phone/Terminal Shell)
+After=local-fs.target systemd-udev-settle.service network.target rmtfs.service tqftpserv.service
+Wants=network.target
+Conflicts=getty@tty1.service display-manager.service tinydm.service
+
+[Service]
+Type=simple
+ExecStart=/baize/usr/libexec/baize-host-entry
+Restart=always
+RestartSec=2s
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    for dm in display-manager tinydm phosh greetd gdm sddm lightdm; do
+      \$SUDO systemctl disable --now "\${dm}.service" 2>/dev/null || true
+      \$SUDO systemctl mask "\${dm}.service" 2>/dev/null || true
+    done
+    \$SUDO systemctl daemon-reload
+    \$SUDO systemctl enable --now baize.service
+    echo "Baize started under systemd (baize.service)! Check: journalctl -u baize -f"
+  elif [ -d /etc/init.d ]; then
+    \$SUDO tee /etc/init.d/baize >/dev/null <<RC
+#!/sbin/openrc-run
+description="Baize Agent-Native Personal OS"
+command="/baize/usr/libexec/baize-host-entry"
+command_background="yes"
+pidfile="/run/baize-host-entry.pid"
+depend() { need localmount; after net udev rmtfs; }
+RC
+    \$SUDO chmod 755 /etc/init.d/baize
+    \$SUDO rc-update add baize default
+    \$SUDO rc-service baize restart
+    echo "Baize started under OpenRC (/etc/init.d/baize)!"
+  else
+    echo "FATAL: unsupported host init system" >&2; exit 1
   fi
-  echo "Installed! Rebooting into baize (safe fallback to Nura /sbin/init if preflight fails)..."
-  sudo reboot
 '
 EOF
 chmod 755 "${WORK}/stage/install-baize-over-ssh.sh"
@@ -371,24 +497,25 @@ chmod 755 "${WORK}/stage/install-baize-over-ssh.sh"
 cat > "${WORK}/stage/README.txt" <<EOF
 baize + Nura (${BRANCH} / ${PICKED_UI} / ${LATEST_TS}) — ${DEVICE}
 Status: $([ "${CERTIFIED}" = "1" ] && echo "Committed device profile" || echo "EXPERIMENTAL — verify hardware nodes via baize-hwcheck")
+Offline Injection: $([ "${INJECTED}" = "1" ] && echo "ENABLED (1-step turnkey flash -> boots straight into Baize)" || echo "DISABLED (run ./install-baize-over-ssh.sh after boot)")
 
 Contents:
   boot/nura-boot.img         Official open-source Nura mainline boot image (if split)
-  nura-rootfs.img            Official open-source Nura rootfs (kernel modules + firmware)
-  baize-overlay.tar.gz       Universal baize ARM64 userland + /init (ride-init safe fallback)
-  flash-nura.sh              Flash Nura base via fastboot (GO=1 ./flash-nura.sh)
-  install-baize-over-ssh.sh  Install /baize over USB SSH 172.16.42.1 & activate init=/baize/init
+  nura-rootfs.img            Official Nura rootfs ($([ "${INJECTED}" = "1" ] && echo "with pre-injected /baize + baize.service + USB SSH" || echo "stock base"))
+  baize-overlay.tar.gz       Universal baize ARM64 userland + baize-host-entry
+  flash-nura.sh              Flash via fastboot (GO=1 ./flash-nura.sh)
+  install-baize-over-ssh.sh  Push/update /baize over USB SSH (172.16.42.1)
 
 Quick Start:
   1. shasum -a 256 -c SHA256SUMS
   2. Put ${DEVICE} into fastboot mode -> GO=1 ./flash-nura.sh
-  3. Wait ~30s for USB SSH (172.16.42.1) -> ./install-baize-over-ssh.sh
-  4. After booting into baize, open Settings app to set your own LLM API Key
-  5. Run /usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown and submit a PR!
+  3. Wait ~30s -> $([ "${INJECTED}" = "1" ] && echo "Baize Phone Shell boots directly! USB SSH ready at: ssh root@172.16.42.1" || echo "Connect via USB SSH (172.16.42.1) -> ./install-baize-over-ssh.sh")
+  4. Verify hardware receipt over SSH:
+     ssh root@172.16.42.1 'chroot /baize /usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown'
+  5. Open Settings app on phone to set your own LLM API Key (BYOK)
 
-Rollback:
-  Remove /etc/kernel-cmdline.d/99-baize.conf and re-run postmarketos-mkinitfs,
-  or simply delete /baize/etc/aginx/device.toml (ride-init auto-falls back to Nura /sbin/init).
+Rollback to Nura GUI:
+  ssh root@172.16.42.1 'systemctl disable --now baize && systemctl unmask display-manager tinydm && systemctl start display-manager'
 EOF
 
 # ---- 7. Checksums & pack output zip ------------------------------------------
@@ -407,7 +534,7 @@ mv "${WORK}/stage" "${WORK}/${NAME}"
 
 rm -f "${OUT_ABS}" "${OUT_ABS}.sha256"
 echo "==> Packing ${OUT_ABS}"
-(cd "${WORK}" && zip -r -5 "${OUT_ABS}" "${NAME}" >/dev/null)
+(cd "${WORK}" && zip -r -1 "${OUT_ABS}" "${NAME}" >/dev/null)
 (cd "$(dirname "${OUT_ABS}")" && ${SHA_CMD} "$(basename "${OUT_ABS}")" > "$(basename "${OUT_ABS}").sha256")
 echo "==> Done: ${OUT_ABS} ($(du -h "${OUT_ABS}" | awk '{print $1}'))"
 cat "${OUT_ABS}.sha256"

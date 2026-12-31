@@ -26,9 +26,12 @@
 
 ```sh
 echo "OS=$(uname -s) ARCH=$(uname -m)"
-for t in fastboot adb ssh curl unzip xz git gh; do
+for t in fastboot adb ssh curl unzip xz git gh python3; do
   command -v "$t" >/dev/null 2>&1 && echo "tool:$t=ok" || echo "tool:$t=MISSING"
 done
+# 路线 2 离线一键合包需要 e2fsprogs (debugfs / e2fsck)，零 root 权限（macOS: brew install e2fsprogs；Linux: apt install e2fsprogs）
+(command -v debugfs >/dev/null 2>&1 || [ -x /opt/homebrew/opt/e2fsprogs/sbin/debugfs ] || [ -x /usr/local/opt/e2fsprogs/sbin/debugfs ]) \
+  && echo "tool:e2fsprogs=ok" || echo "tool:e2fsprogs=MISSING (路线 2 需 brew/apt install e2fsprogs)"
 command -v fastboot >/dev/null 2>&1 && echo "--- fastboot ---" && fastboot devices || true
 command -v adb      >/dev/null 2>&1 && echo "--- adb ---"      && adb devices -l || true
 ```
@@ -96,23 +99,23 @@ command -v adb      >/dev/null 2>&1 && echo "--- adb ---"      && adb devices -l
 
 ---
 
-### 路线 2：Nura / postmarketOS 预构建旧手机（20+ 款，自动拉开源驱动合包）
+### 路线 2：Nura / postmarketOS 预构建旧手机（20+ 款，自动拉开源驱动合包并离线注入 `/baize`）
 
-> 无需编译 Rust，无需手工翻找驱动。仓库内置 `pack-pmos-image.sh` 自动从 `https://images.nura.eco/bpo/` 拉取对应机型的开源主线内核与驱动镜像、校验 SHA-256，并与最新 `baize-platform-aarch64.tar.gz` 合成一键刷机包。
+> 无需编译 Rust，无需手工翻找驱动，无需 root。仓库内置 `pack-pmos-image.sh` 自动从 `https://images.nura.eco/bpo/` 拉取对应机型的开源主线内核与驱动镜像（带 `~/.cache/baize/nura` 断点续传缓存与 SHA-256 校验），并与最新 `baize-platform-aarch64.tar.gz` **离线注入 `/baize` + `baize.service`（保留 Nura 原生 systemd 硬件栈：USB SSH、Wi-Fi、4G 基带、音频、A/B 槽位保护，仅关闭自带桌面）**，做到 **1 次 `GO=1 ./flash-nura.sh` 重启直接亮屏进白泽**！
 
-1. **获取仓库（浅克隆，秒级）并查询支持机型**：
+1. **确认宿主机已装 `e2fsprogs`（提供 `debugfs`/`e2fsck`，macOS `brew install e2fsprogs`，Linux `sudo apt install e2fsprogs`），浅克隆仓库并查询支持机型**：
    ```sh
    [ -d baize/.git ] || git clone --depth 1 https://github.com/yinnho/baize.git
    cd baize
    ./system/scripts/pack-pmos-image.sh --list-devices
    ```
-   确认用户的手机代号 `<nura-device>`（例如 `oneplus-fajita`、`oneplus-enchilada`、`google-sargo`、`xiaomi-beryllium`、`xiaomi-davinci`、`xiaomi-surya`）在列表中。若不在列表中，跳至 **路线 4**。
-2. **预览并自动合包**：
+   确认用户的手机代号 `<nura-device>`（例如 `oneplus-enchilada`、`oneplus-fajita`、`google-sargo`、`xiaomi-beryllium`、`fairphone-fp4`）在列表中。若不在列表中，跳至 **路线 4**。
+2. **预览并自动合包（含离线注入 `/baize` + 本机 SSH 公钥授权）**：
    ```sh
    ./system/scripts/pack-pmos-image.sh <nura-device> --dry-run
    ./system/scripts/pack-pmos-image.sh <nura-device>
    ```
-   产出 `system/out/baize-<nura-device>-v26.12.zip`（与 `.sha256`）。解压并校验：
+   确认输出显示 `inject /bz : YES (1-step turnkey ...)`，产出 `system/out/baize-<nura-device>-v26.12.zip`（与 `.sha256`）。解压并校验：
    ```sh
    unzip -q -o "system/out/baize-<nura-device>-v26.12.zip" -d /tmp/baize-pmos-out
    cd "/tmp/baize-pmos-out/baize-<nura-device>-v26.12"
@@ -120,23 +123,20 @@ command -v adb      >/dev/null 2>&1 && echo "--- adb ---"      && adb devices -l
      || shasum -a 256 -c SHA256SUMS
    ./flash-nura.sh   # 演习模式
    ```
-3. **刷入 Nura 开源主线驱动底座（需人类确认）**：
+3. **1 步刷入（需人类确认）**：
    让用户备份数据、解锁 Bootloader、手机进 Fastboot 并确认后执行：
    ```sh
    GO=1 ./flash-nura.sh
    ```
-4. **一键把白泽装进 `/baize` 并开启安全启动（自动回退保护）**：
-   等待约 30 秒手机重启并出现 USB 网卡（`172.16.42.1`），执行：
+4. **开机直进白泽 + 硬件验收收据**：
+   等待约 30 秒，手机将自动启动 Nura 主线硬件栈并由 `baize.service` 接管屏幕亮起白泽手机桌面，同时 USB 网卡（`172.16.42.1`）SSH 立刻可用：
    ```sh
-   ./install-baize-over-ssh.sh
+   ssh root@172.16.42.1 'systemctl status baize --no-pager'
+   ssh root@172.16.42.1 'chroot /baize /usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown'
    ```
-   该脚本把 `baize-overlay.tar.gz` 释放到 `/baize`、写入 `/etc/kernel-cmdline.d/99-baize.conf` (`init=/baize/init`) 并刷新 initfs。`/baize/init` 自带安全预检：若硬件节点异常会**自动回退**到 Nura 原 `/sbin/init`，绝不锁死机器。
-5. **验收与收据**：
-   重启进入白泽后，连上设备执行硬件体检：
-   ```sh
-   /usr/bin/baize-hwcheck --profile /etc/aginx/device.toml --markdown
-   ```
-   如需为该新机型补齐真机 `device.toml` 并提 PR 进主线，参考 [`PORTING.md`](PORTING.md) 与 [`PORT-WITH-AI.md`](PORT-WITH-AI.md)。
+   - 后续升级 `/baize` 无需重刷 `userdata`，直接执行 `./install-baize-over-ssh.sh` 即可原地热更新。
+   - **回退原 Nura 桌面**：`ssh root@172.16.42.1 'systemctl disable --now baize && systemctl unmask display-manager tinydm && systemctl start display-manager'`。
+   - 如需为新机型补齐真机 `device.toml` 并提 PR 进主线，参考 [`PORTING.md`](PORTING.md) 与 [`PORT-WITH-AI.md`](PORT-WITH-AI.md)。
 
 ---
 
@@ -152,10 +152,10 @@ command -v adb      >/dev/null 2>&1 && echo "--- adb ---"      && adb devices -l
    ```sh
    mkdir -p /tmp/baize-dl && cd /tmp/baize-dl
    # 国内直连镜像（同 SHA-256）：
-   curl -fL -O https://duphub.com/releases/baize/v0.1.4/baize-platform-aarch64.tar.gz
-   curl -fL -O https://duphub.com/releases/baize/v0.1.4/baize-platform-aarch64.tar.gz.sha256
-   curl -fL -O https://duphub.com/releases/baize/v0.1.4/baize-hwcheck-aarch64
-   curl -fL -O https://duphub.com/releases/baize/v0.1.4/baize-hwcheck-aarch64.sha256
+   curl -fL -O https://duphub.com/releases/baize/v0.1.5/baize-platform-aarch64.tar.gz
+   curl -fL -O https://duphub.com/releases/baize/v0.1.5/baize-platform-aarch64.tar.gz.sha256
+   curl -fL -O https://duphub.com/releases/baize/v0.1.5/baize-hwcheck-aarch64
+   curl -fL -O https://duphub.com/releases/baize/v0.1.5/baize-hwcheck-aarch64.sha256
    # 海外 / GitHub 源：https://github.com/yinnho/baize/releases/latest/download/baize-platform-aarch64.tar.gz
    sha256sum -c baize-platform-aarch64.tar.gz.sha256 baize-hwcheck-aarch64.sha256
    chmod +x baize-hwcheck-aarch64

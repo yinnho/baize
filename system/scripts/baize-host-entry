@@ -1,0 +1,325 @@
+#!/bin/sh
+# baize-host-entry — Host-supervised `pmos-ride` / `armbian-ride` launcher.
+#
+# Runs under the host mainline distro's PID 1 (Nura systemd `baize.service` or
+# OpenRC `/etc/init.d/baize`) so ALL host hardware daemons stay intact:
+#   - USB networking (`172.16.42.1`) & SSH recovery (`sshd`)
+#   - Qualcomm/SoC firmware & DSP (`rmtfs`, `tqftpserv`, `hexagonrpcd`, `q6voiced`)
+#   - Wi-Fi & 4G cellular (`NetworkManager`, `wpa_supplicant`, `ModemManager`)
+#   - A/B slot protection (`qbootctl`) & clock sync (`systemd-timesyncd`)
+#
+# Responsibilities:
+#   1. Release DRM master from Plymouth / host VT1 if display is enabled.
+#   2. Auto-reconcile shifted Linux kernel device paths (`drm_card`, `touch_device`,
+#      `power_device`, `power_supply`, `wlan`) in `/baize/etc/aginx/device.toml`
+#      when configured paths are missing or mismatched on the live kernel.
+#   3. Bind-mount live `/dev`, `/dev/pts`, `/proc`, `/sys`, `/tmp`, DNS
+#      `/etc/resolv.conf`, and read-only `/lib/modules`, `/lib/firmware`, CA certs.
+#   4. Birth-rite seed `/baize/home` ONLY if `/baize/home/AGENTS.md` is absent.
+#   5. Exec `chroot /baize /usr/libexec/aginx/aginx-svcd` under host supervision.
+set -eu
+
+ROOT="${BAIZE_ROOT:-/baize}"
+DEV_TOML="$ROOT/etc/aginx/device.toml"
+LOG="${BAIZE_HOST_LOG:-/var/log/baize-host-entry.log}"
+
+log() {
+  printf '%s baize-host-entry: %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo boot)" "$*" | tee -a "$LOG" >&2
+}
+
+[ -x "$ROOT/usr/libexec/aginx/aginx-svcd" ] || {
+  log "FATAL: missing $ROOT/usr/libexec/aginx/aginx-svcd"
+  exit 1
+}
+[ -f "$DEV_TOML" ] || {
+  log "FATAL: missing $DEV_TOML"
+  exit 1
+}
+
+# ---- 1. Wait for DRM & release Plymouth if phone/display mode ----------------
+PANEL_W="$(awk '/^\[panel\]/{p=1;next} /^\[/{p=0} p && /^[[:space:]]*width[[:space:]]*=/{sub(/#.*/,"",$0); gsub(/[^0-9]/,"",$0); print; exit}' "$DEV_TOML" 2>/dev/null || echo 0)"
+PANEL_W="${PANEL_W:-0}"
+
+if [ "$PANEL_W" -gt 0 ] 2>/dev/null; then
+  # Stop splash screen cleanly so aginx-term can acquire DRM MASTER
+  if command -v plymouth >/dev/null 2>&1; then
+    plymouth quit --retain-splash >/dev/null 2>&1 || plymouth quit >/dev/null 2>&1 || true
+  fi
+  command -v chvt >/dev/null 2>&1 && chvt 1 >/dev/null 2>&1 || true
+
+  _w=0
+  while [ ! -e /dev/dri/card0 ] && [ ! -e /dev/dri/card1 ] && [ "$_w" -lt 30 ]; do
+    sleep 0.5 2>/dev/null || sleep 1
+    _w=$((_w + 1))
+  done
+  log "display wait finished (card0=$([ -e /dev/dri/card0 ] && echo yes || echo no) card1=$([ -e /dev/dri/card1 ] && echo yes || echo no))"
+fi
+
+# ---- 2. Auto-reconcile shifted kernel device paths in device.toml ------------
+# Mainline kernels frequently renumber /dev/input/eventN and power_supply nodes
+# across kernel upgrades; auto-reconcile only when the configured path is
+# missing or points to the wrong input capability class.
+toml_set_key() {
+  _key="$1"
+  _val="$2"
+  _tmp="${DEV_TOML}.tmp.$$"
+  awk -v k="$_key" -v v="$_val" '
+    BEGIN { done=0 }
+    !done && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+      print k " = \"" v "\""
+      done=1
+      next
+    }
+    { print }
+  ' "$DEV_TOML" > "$_tmp" && mv "$_tmp" "$DEV_TOML"
+}
+
+toml_set_panel_dim() {
+  _w="$1"
+  _h="$2"
+  _tmp="${DEV_TOML}.tmp.$$"
+  awk -v w="$_w" -v h="$_h" '
+    /^\[panel\]/ { in_p=1; print; next }
+    /^\[/ { in_p=0; print; next }
+    in_p && /^[[:space:]]*width[[:space:]]*=/ { print "width = " w; next }
+    in_p && /^[[:space:]]*height[[:space:]]*=/ { print "height = " h; next }
+    in_p && /^[[:space:]]*touch_max_x[[:space:]]*=/ { print "touch_max_x = " w; next }
+    in_p && /^[[:space:]]*touch_max_y[[:space:]]*=/ { print "touch_max_y = " h; next }
+    { print }
+  ' "$DEV_TOML" > "$_tmp" && mv "$_tmp" "$DEV_TOML"
+}
+
+# 2a. DRM card & live resolution
+if [ "$PANEL_W" -gt 0 ] 2>/dev/null; then
+  LIVE_DRM=""
+  LIVE_MODE=""
+  for _conn in /sys/class/drm/card[0-9]-*; do
+    [ -r "$_conn/status" ] || continue
+    if [ "$(cat "$_conn/status" 2>/dev/null)" = "connected" ]; then
+      _card="$(basename "$_conn" | sed 's/-.*//')"
+      if [ -e "/dev/dri/$_card" ]; then
+        LIVE_DRM="/dev/dri/$_card"
+        LIVE_MODE="$(head -n 1 "$_conn/modes" 2>/dev/null || true)"
+        break
+      fi
+    fi
+  done
+  if [ -n "$LIVE_DRM" ]; then
+    CUR_DRM="$(sed -n 's/^[[:space:]]*drm_card[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$DEV_TOML" | head -n 1)"
+    if [ "$CUR_DRM" != "$LIVE_DRM" ]; then
+      log "reconciling drm_card: ${CUR_DRM:-empty} -> $LIVE_DRM"
+      toml_set_key drm_card "$LIVE_DRM"
+    fi
+    case "$LIVE_MODE" in
+      [0-9]*x[0-9]*)
+        _mw="$(echo "$LIVE_MODE" | sed 's/x.*//')"
+        _mh="$(echo "$LIVE_MODE" | sed 's/^[0-9]*x\([0-9]*\).*/\1/')"
+        if [ -n "$_mw" ] && [ -n "$_mh" ] && [ "$_mw" -gt 0 ] && [ "$_mh" -gt 0 ] 2>/dev/null; then
+          CUR_W="$PANEL_W"
+          CUR_H="$(awk '/^\[panel\]/{p=1;next} /^\[/{p=0} p && /^[[:space:]]*height[[:space:]]*=/{sub(/#.*/,"",$0); gsub(/[^0-9]/,"",$0); print; exit}' "$DEV_TOML" 2>/dev/null || echo 0)"
+          if [ "$CUR_W" != "$_mw" ] || [ "$CUR_H" != "$_mh" ]; then
+            log "reconciling panel mode: ${CUR_W}x${CUR_H} -> ${_mw}x${_mh}"
+            toml_set_panel_dim "$_mw" "$_mh"
+          fi
+        fi
+        ;;
+    esac
+  fi
+fi
+
+# 2b. Touchscreen & power key from /proc/bus/input/devices
+if [ -r /proc/bus/input/devices ]; then
+  LIVE_TOUCH="$(awk '
+    /^$/ { name=""; ev=""; handlers=""; abs=""; next }
+    /^N: Name=/ { name=tolower($0) }
+    /^H: Handlers=/ { handlers=$0 }
+    /^B: EV=/ { ev=$0 }
+    /^B: ABS=/ { abs=$0 }
+    {
+      if (handlers ~ /event[0-9]+/ && abs != "") {
+        if (name ~ /touch|synaptics|rmi4|s3706|goodix|ft5x|focaltech|atmel|himax|novatek|s6sy|sec_ts|edt-ft5|cyttsp|elan|ilitek|melfas/) {
+          match(handlers, /event[0-9]+/)
+          print "/dev/input/" substr(handlers, RSTART, RLENGTH)
+          exit
+        }
+      }
+    }
+  ' /proc/bus/input/devices 2>/dev/null || true)"
+  if [ -n "$LIVE_TOUCH" ] && [ -e "$LIVE_TOUCH" ]; then
+    CUR_TOUCH="$(sed -n 's/^[[:space:]]*touch_device[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$DEV_TOML" | head -n 1)"
+    if [ "$CUR_TOUCH" != "$LIVE_TOUCH" ]; then
+      log "reconciling touch_device: ${CUR_TOUCH:-empty} -> $LIVE_TOUCH"
+      toml_set_key touch_device "$LIVE_TOUCH"
+    fi
+  fi
+
+  LIVE_PWR="$(awk '
+    /^$/ { name=""; handlers=""; next }
+    /^N: Name=/ { name=tolower($0) }
+    /^H: Handlers=/ { handlers=$0 }
+    {
+      if (handlers ~ /event[0-9]+/ && name ~ /pwrkey|qpnp_pon|pm8941_pwrkey|power|axp20x-pek|rk805/) {
+        match(handlers, /event[0-9]+/)
+        print "/dev/input/" substr(handlers, RSTART, RLENGTH)
+        exit
+      }
+    }
+  ' /proc/bus/input/devices 2>/dev/null || true)"
+  if [ -n "$LIVE_PWR" ] && [ -e "$LIVE_PWR" ]; then
+    CUR_PWR="$(sed -n 's/^[[:space:]]*power_device[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$DEV_TOML" | head -n 1)"
+    if [ "$CUR_PWR" != "$LIVE_PWR" ]; then
+      log "reconciling power_device: ${CUR_PWR:-empty} -> $LIVE_PWR"
+      toml_set_key power_device "$LIVE_PWR"
+    fi
+  fi
+fi
+
+# 2c. Battery power_supply
+CUR_PSY="$(sed -n 's/^[[:space:]]*power_supply[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$DEV_TOML" | head -n 1)"
+if [ -n "$CUR_PSY" ] && [ ! -r "$CUR_PSY/capacity" ]; then
+  LIVE_PSY=""
+  for _ps in /sys/class/power_supply/*; do
+    [ -r "$_ps/capacity" ] || continue
+    if [ "$(cat "$_ps/type" 2>/dev/null)" = "Battery" ]; then
+      LIVE_PSY="$_ps"
+      break
+    fi
+  done
+  if [ -n "$LIVE_PSY" ]; then
+    log "reconciling power_supply: $CUR_PSY -> $LIVE_PSY"
+    toml_set_key power_supply "$LIVE_PSY"
+  fi
+fi
+
+# ---- 3. Prepare chroot mounts (idempotent) -----------------------------------
+mkdir -p "$ROOT/dev" "$ROOT/dev/pts" "$ROOT/proc" "$ROOT/sys" "$ROOT/tmp" \
+         "$ROOT/run" "$ROOT/var/log/aginx-svc" "$ROOT/var/lib/aginx/gateway" \
+         "$ROOT/home" "$ROOT/lib/modules" "$ROOT/lib/firmware" "$ROOT/etc/ssl/certs"
+
+is_mounted() {
+  awk -v t="$1" '$2 == t { found=1; exit } END { exit !found }' /proc/mounts 2>/dev/null
+}
+
+is_mounted "$ROOT/proc"    || mount -t proc proc "$ROOT/proc"
+is_mounted "$ROOT/sys"     || mount -t sysfs sysfs "$ROOT/sys"
+is_mounted "$ROOT/dev"     || mount --rbind /dev "$ROOT/dev"
+is_mounted "$ROOT/tmp"     || mount --bind /tmp "$ROOT/tmp"
+is_mounted "$ROOT/run"     || mount -t tmpfs -o mode=0755 tmpfs "$ROOT/run"
+
+if [ -d /lib/modules ] && ! is_mounted "$ROOT/lib/modules"; then
+  mount --bind /lib/modules "$ROOT/lib/modules" 2>/dev/null || true
+  mount -o remount,ro,bind "$ROOT/lib/modules" 2>/dev/null || true
+fi
+if [ -d /lib/firmware ] && ! is_mounted "$ROOT/lib/firmware"; then
+  mount --bind /lib/firmware "$ROOT/lib/firmware" 2>/dev/null || true
+  mount -o remount,ro,bind "$ROOT/lib/firmware" 2>/dev/null || true
+fi
+if [ -d /etc/ssl/certs ] && ! is_mounted "$ROOT/etc/ssl/certs"; then
+  mount --bind /etc/ssl/certs "$ROOT/etc/ssl/certs" 2>/dev/null || true
+  mount -o remount,ro,bind "$ROOT/etc/ssl/certs" 2>/dev/null || true
+fi
+
+# Share live host DNS (/etc/resolv.conf, works with systemd-resolved 127.0.0.53
+# or NetworkManager/dhcpcd since we share the host network namespace).
+RESOLV_SRC="$(readlink -f /etc/resolv.conf 2>/dev/null || echo /etc/resolv.conf)"
+if [ -f "$RESOLV_SRC" ]; then
+  rm -f "$ROOT/etc/resolv.conf" 2>/dev/null || true
+  : > "$ROOT/etc/resolv.conf"
+  is_mounted "$ROOT/etc/resolv.conf" || mount --bind "$RESOLV_SRC" "$ROOT/etc/resolv.conf" 2>/dev/null || cp "$RESOLV_SRC" "$ROOT/etc/resolv.conf"
+fi
+
+# ---- 4. Birth-rite /home seed (NEVER overwrite existing personality!) --------
+if [ ! -f "$ROOT/home/AGENTS.md" ] && [ -d "$ROOT/usr/share/baize/seed" ]; then
+  log "seeding initial /baize/home personality from /usr/share/baize/seed"
+  cp -a "$ROOT/usr/share/baize/seed/." "$ROOT/home/"
+fi
+
+# Populate busybox applets inside chroot once
+if [ -x "$ROOT/bin/busybox" ] && [ ! -e "$ROOT/bin/sh" ]; then
+  chroot "$ROOT" /bin/busybox --install -s /bin >/dev/null 2>&1 || true
+fi
+
+# Never let baize's internal net-watch fight host NetworkManager/ModemManager
+rm -f "$ROOT/etc/aginx/svc.d/aginx-net-watch.toml" 2>/dev/null || true
+
+# If host uses NetworkManager (`nmcli`), wire a safe argv-only nmcli bridge into
+# /baize/usr/bin/nmcli and park standalone aginx-net-join so Baize Settings -> Wi-Fi
+# connects cleanly through host NetworkManager (with auto 4G failover via ModemManager).
+if command -v nmcli >/dev/null 2>&1; then
+  if [ -f "$ROOT/usr/bin/aginx-net-join" ]; then
+    mv -f "$ROOT/usr/bin/aginx-net-join" "$ROOT/usr/bin/aginx-net-join.standalone" 2>/dev/null || true
+  fi
+  BRIDGE_DIR="$ROOT/run/nmcli-bridge"
+  mkdir -p "$BRIDGE_DIR"
+  chmod 700 "$BRIDGE_DIR"
+  cat > "$ROOT/usr/bin/nmcli" <<'SHIM'
+#!/bin/sh
+set -eu
+DIR=/run/nmcli-bridge
+ID="req.$$.$(date +%s 2>/dev/null || echo 0)"
+umask 077
+# Write 1 arg per line (escaped newlines stripped); never shell-evaluated on host
+: > "$DIR/$ID.tmp"
+for a in "$@"; do
+  printf '%s\n' "$a" >> "$DIR/$ID.tmp"
+done
+mv "$DIR/$ID.tmp" "$DIR/$ID.req"
+_w=0
+while [ ! -f "$DIR/$ID.rc" ] && [ "$_w" -lt 300 ]; do
+  sleep 0.1 2>/dev/null || sleep 1
+  _w=$((_w + 1))
+done
+[ -f "$DIR/$ID.out" ] && cat "$DIR/$ID.out"
+[ -f "$DIR/$ID.err" ] && cat "$DIR/$ID.err" >&2
+RC=124
+[ -f "$DIR/$ID.rc" ] && RC="$(cat "$DIR/$ID.rc" 2>/dev/null || echo 1)"
+rm -f "$DIR/$ID.req" "$DIR/$ID.out" "$DIR/$ID.err" "$DIR/$ID.rc"
+exit "$RC"
+SHIM
+  chmod 755 "$ROOT/usr/bin/nmcli"
+
+  # Host-side argv-safe nmcli worker (stops automatically with systemd cgroup)
+  (
+    while :; do
+      for req in "$BRIDGE_DIR"/*.req; do
+        [ -f "$req" ] || continue
+        base="${req%.req}"
+        [ -f "$base.rc" ] && continue
+        # Read args line-by-line into positional params without eval
+        set --
+        while IFS= read -r _arg; do
+          set -- "$@" "$_arg"
+        done < "$req"
+        # Allowlist only Wi-Fi / status NetworkManager subcommands
+        case "${1:-}:${2:-}:${3:-}" in
+          radio:wifi:on|radio:wifi:off|dev:wifi:connect|dev:wifi:list|dev:status:*|connection:*)
+            if nmcli "$@" >"$base.out" 2>"$base.err"; then
+              echo 0 >"$base.rc.tmp"
+            else
+              echo "$?" >"$base.rc.tmp"
+            fi
+            ;;
+          *)
+            echo "nmcli-bridge: subcommand not allowed" >"$base.err"
+            echo 126 >"$base.rc.tmp"
+            ;;
+        esac
+        mv "$base.rc.tmp" "$base.rc"
+      done
+      sleep 0.2 2>/dev/null || sleep 1
+    done
+  ) &
+fi
+
+# Write clean boot.state receipt inside chroot
+cat > "$ROOT/run/boot.state" <<EOF
+done ok
+host-supervised pmos-ride $(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo ok)
+EOF
+
+log "starting chroot $ROOT /usr/libexec/aginx/aginx-svcd"
+export PATH=/var/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export HOME=/home
+export AGINX_HOME=/home
+export BAIZE_HOME=/home
+exec chroot "$ROOT" /usr/libexec/aginx/aginx-svcd
