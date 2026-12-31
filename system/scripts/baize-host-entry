@@ -440,6 +440,7 @@ SHIM
           log "SIM present but UIM Primary GW unactivated; restarting msm-modem-uim-selection + ModemManager"
           systemctl restart msm-modem-uim-selection 2>/dev/null || true
           systemctl restart ModemManager 2>/dev/null || true
+          systemctl restart q6voiced 2>/dev/null || true
           sleep 10
         fi
       fi
@@ -509,31 +510,104 @@ SHIM
         _mode="$(head -n 1 "$req" 2>/dev/null || true)"
         case "$_mode" in
           on)
-            # Machine-blind: switch card 0 to "Voice Call" verb and enable its earpiece/mic devices.
-            _devs="$(alsaucm -c hw:0 set _verb "Voice Call" list _devices 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]\+:[[:space:]]*//p')"
-            _ear="$(printf '%s\n' "$_devs" | grep -m1 -iE '^(Earpiece|Handset)' || true)"
-            _mic="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Mic' || true)"
-            set -- -c hw:0 set _verb "Voice Call"
-            [ -n "$_ear" ] && set -- "$@" set _enadev "$_ear"
-            [ -n "$_mic" ] && set -- "$@" set _enadev "$_mic"
-            if alsaucm "$@" >"$base.out" 2>"$base.err"; then
+            # If an AI voice call holds the dedicated dual-channel audio lock, do not clobber it.
+            if [ -f "$ROOT/run/baize-ai-call.lock" ]; then
+              echo "call-audio-bridge: ai-call lock active (no-op)" >"$base.out"
+              : >"$base.err"
               echo 0 >"$base.rc.tmp"
             else
-              echo "$?" >"$base.rc.tmp"
+              # Machine-blind: switch card 0 to "Voice Call" verb and enable its earpiece/mic devices.
+              _devs="$(alsaucm -c hw:0 set _verb "Voice Call" list _devices 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]\+:[[:space:]]*//p')"
+              _ear="$(printf '%s\n' "$_devs" | grep -m1 -iE '^(Earpiece|Handset)' || true)"
+              _mic="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Mic' || true)"
+              set -- -c hw:0 set _verb "Voice Call"
+              [ -n "$_ear" ] && set -- "$@" set _enadev "$_ear"
+              [ -n "$_mic" ] && set -- "$@" set _enadev "$_mic"
+              if alsaucm "$@" >"$base.out" 2>"$base.err"; then
+                # On mainline WCD934x/SDM845, ensure bottom mic isn't muted (VoiceCall.conf may leave ADC4=0)
+                # and unplugged headset TX0 doesn't shadow mono TX7.
+                if command -v amixer >/dev/null 2>&1; then
+                  amixer -c 0 cset "name=AIF1_CAP Mixer SLIM TX0" 0 >/dev/null 2>&1 || true
+                  amixer -c 0 cset "name=AIF2_CAP Mixer SLIM TX0" 0 >/dev/null 2>&1 || true
+                  amixer -c 0 cset "name=AIF3_CAP Mixer SLIM TX0" 0 >/dev/null 2>&1 || true
+                  amixer -c 0 cset "name=ADC4 Volume" 16 >/dev/null 2>&1 || true
+                  amixer -c 0 cset "name=DEC7 Volume" 84 >/dev/null 2>&1 || true
+                  amixer -c 0 cset "name=RX0 Digital Volume" 65 >/dev/null 2>&1 || true
+                fi
+                # Upstream q6voiced only calls snd_pcm_prepare(), never snd_pcm_start(), so WCD934x
+                # SLIMBUS TX/RX streams (enabled in wcd934x_trigger START) stay silent on Linux 7.1+.
+                # Start the q6voice hostless PCM explicitly for the call duration if configured.
+                if [ -r /usr/share/q6voiced/q6voiced.conf ] && command -v python3 >/dev/null 2>&1; then
+                  _q6_card="$(sed -n 's/^q6voice_card=//p' /usr/share/q6voiced/q6voiced.conf | head -n 1)"
+                  _q6_dev="$(sed -n 's/^q6voice_device=//p' /usr/share/q6voiced/q6voiced.conf | head -n 1)"
+                  if [ -n "$_q6_card" ] && [ -n "$_q6_dev" ]; then
+                    if [ -f "$AUD_BRIDGE_DIR/q6voice.pid" ]; then
+                      kill "$(cat "$AUD_BRIDGE_DIR/q6voice.pid" 2>/dev/null || true)" 2>/dev/null || true
+                      rm -f "$AUD_BRIDGE_DIR/q6voice.pid"
+                    fi
+                    systemctl stop q6voiced 2>/dev/null || true
+                    python3 -c '
+import ctypes, signal, sys, time
+alsa = ctypes.CDLL("libasound.so.2")
+alsa.snd_pcm_forward.restype = ctypes.c_long
+alsa.snd_pcm_forward.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+dev = sys.argv[1].encode()
+cap, play = ctypes.c_void_p(), ctypes.c_void_p()
+alsa.snd_pcm_open(ctypes.byref(cap), dev, 1, 1)
+alsa.snd_pcm_set_params(cap, 2, 3, 1, 8000, 0, 500000)
+alsa.snd_pcm_prepare(cap)
+alsa.snd_pcm_open(ctypes.byref(play), dev, 0, 1)
+alsa.snd_pcm_set_params(play, 2, 3, 1, 8000, 0, 500000)
+alsa.snd_pcm_prepare(play)
+alsa.snd_pcm_start(cap)
+alsa.snd_pcm_forward(play, 1024)
+alsa.snd_pcm_start(play)
+stop = False
+def _h(_s, _f):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _h)
+signal.signal(signal.SIGINT, _h)
+while not stop:
+    time.sleep(0.2)
+alsa.snd_pcm_close(play)
+alsa.snd_pcm_close(cap)
+' "hw:${_q6_card},${_q6_dev}" >/dev/null 2>&1 &
+                    echo "$!" >"$AUD_BRIDGE_DIR/q6voice.pid"
+                  fi
+                fi
+                echo 0 >"$base.rc.tmp"
+              else
+                echo "$?" >"$base.rc.tmp"
+              fi
             fi
             ;;
           off)
-            # Machine-blind: restore "HiFi" verb with Speaker + primary Mic for normal TTS/ASR.
-            _devs="$(alsaucm -c hw:0 set _verb "HiFi" list _devices 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]\+:[[:space:]]*//p')"
-            _spk="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Speaker' || true)"
-            _mic="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Mic' || true)"
-            set -- -c hw:0 set _verb "HiFi"
-            [ -n "$_spk" ] && set -- "$@" set _enadev "$_spk"
-            [ -n "$_mic" ] && set -- "$@" set _enadev "$_mic"
-            if alsaucm "$@" >"$base.out" 2>"$base.err"; then
+            if [ -f "$ROOT/run/baize-ai-call.lock" ]; then
+              echo "call-audio-bridge: ai-call lock active (no-op)" >"$base.out"
+              : >"$base.err"
               echo 0 >"$base.rc.tmp"
             else
-              echo "$?" >"$base.rc.tmp"
+              if [ -f "$AUD_BRIDGE_DIR/q6voice.pid" ]; then
+                kill "$(cat "$AUD_BRIDGE_DIR/q6voice.pid" 2>/dev/null || true)" 2>/dev/null || true
+                rm -f "$AUD_BRIDGE_DIR/q6voice.pid"
+                sleep 0.2 2>/dev/null || true
+              fi
+              # Machine-blind: restore "HiFi" verb with Speaker + primary Mic for normal TTS/ASR.
+              _devs="$(alsaucm -c hw:0 set _verb "HiFi" list _devices 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]\+:[[:space:]]*//p')"
+              _spk="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Speaker' || true)"
+              _mic="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Mic' || true)"
+              set -- -c hw:0 set _verb "HiFi"
+              [ -n "$_spk" ] && set -- "$@" set _enadev "$_spk"
+              [ -n "$_mic" ] && set -- "$@" set _enadev "$_mic"
+              if alsaucm "$@" >"$base.out" 2>"$base.err"; then
+                if systemctl is-enabled q6voiced >/dev/null 2>&1; then
+                  systemctl start q6voiced 2>/dev/null || true
+                fi
+                echo 0 >"$base.rc.tmp"
+              else
+                echo "$?" >"$base.rc.tmp"
+              fi
             fi
             ;;
           *)
