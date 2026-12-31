@@ -1245,6 +1245,18 @@ fn video_title_matches(current_heading: &str, target_title: &str) -> bool {
 /// Pull fresh comments directly from Pixel 5's own local `diting` session on `creator.douyin.com`
 /// across up to 5 recent videos (or one explicit `item_id`) and merge into `/home/dy/comment_queue.json`,
 /// preserving drafts, sent replies, and ignored items.
+/// Detect Douyin Creator Center security/re-login interstitial pages so `sync_comments`
+/// never silently misreports a blocked session as "无新评论".
+pub fn detect_creator_page_blocked(body_text: &str) -> Option<&'static str> {
+    if body_text.contains("为保护账号安全") || body_text.contains("页面暂时无法打开") {
+        return Some("为保护账号安全，页面暂时无法打开");
+    }
+    if body_text.contains("请重新登录") || body_text.contains("登录已过期") {
+        return Some("登录态已失效，需要重新登录");
+    }
+    None
+}
+
 pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> {
     let lim = count.clamp(1, 60);
     let sid = require_logged_in_session(home)?;
@@ -1341,7 +1353,8 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
               }}
             }}
           }}
-          return JSON.stringify({{ok: true, count: out.length, polled_videos: awemeIds.length, comments: out}});
+          const pageHead = (document.body && document.body.innerText ? document.body.innerText : "").slice(0, 400);
+          return JSON.stringify({{ok: true, count: out.length, polled_videos: awemeIds.length, comments: out, page_head: pageHead}});
         }})()"#
     );
 
@@ -1351,6 +1364,12 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
         .and_then(|x| x.as_array())
         .cloned()
         .unwrap_or_default();
+    if incoming.is_empty()
+        && let Some(page_head) = v.get("page_head").and_then(|x| x.as_str())
+        && let Some(reason) = detect_creator_page_blocked(page_head)
+    {
+        bail!("抖音创作者中心触发安全拦截（{reason}），请切回常用 Wi-Fi 或在「抖音助手 → 绑定号」重新扫码登录");
+    }
 
     let mut queue = load_comment_queue(home);
     let mut new_count = 0usize;
@@ -2468,6 +2487,15 @@ url=https://creator.douyin.com/creator-micro/content/post/video?enter_from=publi
             "旧手机刷白泽全部放开！21款机型清单+续航实话+内置设置",
             "我用Rust写的Agent手机系统📱 这款系统可以安装"
         ));
+
+        // Security interstitial detection (positive + negative) + daily_limit up to 500
+        assert!(detect_creator_page_blocked("页面暂时无法打开\n为保护账号安全，请刷新重试。").is_some());
+        assert!(detect_creator_page_blocked("会话已过期，请重新登录").is_some());
+        assert_eq!(detect_creator_page_blocked("互动管理\n评论管理\n暂无评论"), None);
+        let ar = crate::auto_reply::set_auto_reply_config(&dir, None, None, None, Some(200), None).unwrap();
+        assert_eq!(ar.daily_limit, 200);
+        let ar_max = crate::auto_reply::set_auto_reply_config(&dir, None, None, None, Some(999), None).unwrap();
+        assert_eq!(ar_max.daily_limit, 500);
 
         let _ = fs::remove_dir_all(&dir);
     }

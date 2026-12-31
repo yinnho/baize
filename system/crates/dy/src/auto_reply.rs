@@ -165,7 +165,7 @@ pub fn set_auto_reply_config(
         st.auto_reply.max_per_run = n.clamp(1, 10);
     }
     if let Some(d) = daily_limit {
-        st.auto_reply.daily_limit = d.clamp(1, 100);
+        st.auto_reply.daily_limit = d.clamp(1, 500);
     }
     if let Some(nf) = notify {
         let clean = nf.trim().to_ascii_lowercase();
