@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,10 +13,96 @@ use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
+
+/// Lightweight audio track metadata extracted via `symphonia` (tags + codec + duration).
+#[derive(Debug, Clone, Default)]
+pub struct AudioMeta {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub codec: String,
+    pub dur_ms: u64,
+    pub sample_rate: u32,
+    pub channels: u32,
+}
+
+/// Probe an audio file's duration, codec label, sample rate, channels, and ID3/MP4/Vorbis/FLAC tags.
+pub fn probe_audio_info(path: &Path) -> AudioMeta {
+    let mut meta = AudioMeta::default();
+    let Ok(file) = File::open(path) else {
+        return meta;
+    };
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+        meta.codec = ext.to_ascii_uppercase();
+    }
+    let Ok(mut probed) = symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    ) else {
+        return meta;
+    };
+
+    // Extract standard tags from container or probe-level ID3 metadata
+    let mut read_tags = |rev: &symphonia::core::meta::MetadataRevision| {
+        for tag in rev.tags() {
+            let val = tag.value.to_string();
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match tag.std_key {
+                Some(StandardTagKey::TrackTitle) if meta.title.is_empty() => {
+                    meta.title = trimmed.to_string();
+                }
+                Some(StandardTagKey::Artist) | Some(StandardTagKey::AlbumArtist)
+                    if meta.artist.is_empty() =>
+                {
+                    meta.artist = trimmed.to_string();
+                }
+                Some(StandardTagKey::Album) if meta.album.is_empty() => {
+                    meta.album = trimmed.to_string();
+                }
+                _ => {}
+            }
+        }
+    };
+    if let Some(rev) = probed.format.metadata().current() {
+        read_tags(rev);
+    }
+    if let Some(m) = probed.metadata.get()
+        && let Some(rev) = m.current()
+    {
+        read_tags(rev);
+    }
+
+    for t in probed.format.tracks() {
+        if t.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_NULL {
+            continue;
+        }
+        if let Some(sr) = t.codec_params.sample_rate {
+            meta.sample_rate = sr;
+        }
+        if let Some(ch) = t.codec_params.channels {
+            meta.channels = ch.count() as u32;
+        }
+        if let (Some(n_frames), Some(tb)) = (t.codec_params.n_frames, t.codec_params.time_base) {
+            let secs = tb.calc_time(n_frames);
+            meta.dur_ms = secs.seconds * 1000 + (secs.frac * 1000.0) as u64;
+        }
+        break;
+    }
+    meta
+}
 
 // ============================================================================
 // Pure-Rust Streaming Audio Playback (`symphonia` -> `/bin/snd-play -`)
@@ -25,19 +111,47 @@ use symphonia::core::probe::Hint;
 struct AudioShared {
     playing: bool,
     paused: bool,
+    finished: bool,
+    has_audio_track: bool,
     path: String,
     title: String,
     pos_ms: u64,
     dur_ms: u64,
+    clock_base_ms: u64,
+    clock_updated_at: Instant,
+}
+
+/// Shareable read-only handle to the active audio stream's master playback clock
+/// (used by `VideoSession` to lock video PTS to hardware audio within ±15ms).
+#[derive(Clone)]
+pub struct AudioClock {
+    shared: Arc<Mutex<AudioShared>>,
+}
+
+impl AudioClock {
+    /// Returns the estimated live speaker playback timestamp in ms, or `None` if no
+    /// audio track is active (silent video -> falls back cleanly to wall clock).
+    pub fn clock_ms(&self) -> Option<u64> {
+        let st = self.shared.lock().ok()?;
+        if !st.has_audio_track || !st.playing {
+            return None;
+        }
+        if st.paused {
+            return Some(st.clock_base_ms);
+        }
+        let dt = st.clock_updated_at.elapsed().as_millis().min(400) as u64;
+        Some(st.clock_base_ms.saturating_add(dt))
+    }
 }
 
 /// Lightweight background audio player supporting standalone music (MP3/AAC/M4A/FLAC/WAV/OGG)
-/// as well as the synchronized audio track of an `.mp4` video.
+/// as well as the synchronized audio track of an `.mp4`/`.mkv` video.
 pub struct AudioPlayer {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     muted_flag: Arc<AtomicBool>,
     volume_pct: Arc<AtomicU8>,
+    seek_target_ms: Arc<AtomicU64>,
     shared: Arc<Mutex<AudioShared>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -48,13 +162,18 @@ impl AudioPlayer {
         let paused_flag = Arc::new(AtomicBool::new(false));
         let muted_flag = Arc::new(AtomicBool::new(false));
         let volume_pct = Arc::new(AtomicU8::new(resolve_media_vol(vol_pct)));
+        let seek_target_ms = Arc::new(AtomicU64::new(u64::MAX));
         let shared = Arc::new(Mutex::new(AudioShared {
             playing: true,
             paused: false,
+            finished: false,
+            has_audio_track: false,
             path: path.to_string_lossy().to_string(),
             title: title.to_string(),
             pos_ms: 0,
             dur_ms: 0,
+            clock_base_ms: 0,
+            clock_updated_at: Instant::now(),
         }));
 
         let p_owned = path.to_path_buf();
@@ -62,12 +181,15 @@ impl AudioPlayer {
         let pause_c = Arc::clone(&paused_flag);
         let mute_c = Arc::clone(&muted_flag);
         let vol_c = Arc::clone(&volume_pct);
+        let seek_c = Arc::clone(&seek_target_ms);
         let shared_c = Arc::clone(&shared);
 
         let handle = std::thread::Builder::new()
             .name("baize-audio".into())
             .spawn(move || {
-                run_audio_thread(&p_owned, &vol_c, &stop_c, &pause_c, &mute_c, &shared_c);
+                run_audio_thread(
+                    &p_owned, &vol_c, &stop_c, &pause_c, &mute_c, &seek_c, &shared_c,
+                );
             })
             .ok();
 
@@ -76,14 +198,41 @@ impl AudioPlayer {
             paused_flag,
             muted_flag,
             volume_pct,
+            seek_target_ms,
             shared,
             handle,
+        }
+    }
+
+    pub fn clock_handle(&self) -> AudioClock {
+        AudioClock {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    pub fn seek(&self, target_ms: u64) {
+        self.seek_target_ms.store(target_ms, Ordering::Release);
+        if let Ok(mut st) = self.shared.lock() {
+            let clamped = if st.dur_ms > 0 {
+                target_ms.min(st.dur_ms)
+            } else {
+                target_ms
+            };
+            st.pos_ms = clamped;
+            st.clock_base_ms = clamped;
+            st.clock_updated_at = Instant::now();
+            st.finished = false;
         }
     }
 
     pub fn set_paused(&self, p: bool) {
         self.paused_flag.store(p, Ordering::Relaxed);
         if let Ok(mut st) = self.shared.lock() {
+            if p && !st.paused {
+                let dt = st.clock_updated_at.elapsed().as_millis().min(400) as u64;
+                st.clock_base_ms = st.clock_base_ms.saturating_add(dt);
+            }
+            st.clock_updated_at = Instant::now();
             st.paused = p;
         }
     }
@@ -105,18 +254,25 @@ impl AudioPlayer {
         }
     }
 
+    pub fn volume(&self) -> u8 {
+        self.volume_pct.load(Ordering::Relaxed)
+    }
+
     pub fn status_json(&self) -> serde_json::Value {
         if let Ok(st) = self.shared.lock() {
             serde_json::json!({
                 "playing": st.playing,
                 "paused": st.paused,
+                "finished": st.finished,
                 "path": st.path,
                 "title": st.title,
                 "pos_ms": st.pos_ms,
                 "dur_ms": st.dur_ms,
+                "volume": self.volume_pct.load(Ordering::Relaxed),
+                "muted": self.muted_flag.load(Ordering::Relaxed),
             })
         } else {
-            serde_json::json!({ "playing": false })
+            serde_json::json!({ "playing": false, "finished": false })
         }
     }
 
@@ -301,16 +457,23 @@ fn run_audio_thread(
     stop_flag: &AtomicBool,
     paused_flag: &AtomicBool,
     muted_flag: &AtomicBool,
+    seek_target_ms: &AtomicU64,
     shared: &Mutex<AudioShared>,
 ) {
-    let finish = || {
+    let finish = |natural_eof: bool| {
         if let Ok(mut st) = shared.lock() {
             st.playing = false;
+            if natural_eof {
+                st.finished = true;
+                if st.dur_ms > 0 {
+                    st.pos_ms = st.dur_ms;
+                }
+            }
         }
     };
 
     let Ok(file) = File::open(path) else {
-        finish();
+        finish(false);
         return;
     };
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -325,7 +488,7 @@ fn run_audio_thread(
         &MetadataOptions::default(),
     ) else {
         eprintln!("aginx-term: audio probe failed for {}", path.display());
-        finish();
+        finish(false);
         return;
     };
 
@@ -344,16 +507,19 @@ fn run_audio_thread(
     }
     let Some((track, mut decoder)) = selected else {
         eprintln!("aginx-term: no decodable audio track in {}", path.display());
-        finish();
+        finish(false);
         return;
     };
     let track_id = track.id;
+    let mut dur_ms_known = 0u64;
     if let (Some(n_frames), Some(tb)) = (track.codec_params.n_frames, track.codec_params.time_base) {
         let secs = tb.calc_time(n_frames);
-        let dur_ms = secs.seconds * 1000 + (secs.frac * 1000.0) as u64;
-        if let Ok(mut st) = shared.lock() {
-            st.dur_ms = dur_ms;
-        }
+        dur_ms_known = secs.seconds * 1000 + (secs.frac * 1000.0) as u64;
+    }
+    if let Ok(mut st) = shared.lock() {
+        st.dur_ms = dur_ms_known;
+        st.has_audio_track = true;
+        st.clock_updated_at = Instant::now();
     }
 
     // Resolve ALSA playback params from D14 device.toml (no-op on macOS host)
@@ -427,7 +593,46 @@ fn run_audio_thread(
     let mut pace_frames_base = 0u64;
     const AUDIO_LEAD_CAP_MS: u64 = 420;
 
+    let mut natural_eof = false;
+
     while !stop_flag.load(Ordering::Relaxed) {
+        // Apply any pending seek immediately (even while paused) and flush ALSA ring
+        let req_seek = seek_target_ms.swap(u64::MAX, Ordering::AcqRel);
+        if req_seek != u64::MAX {
+            let clamped_ms = if dur_ms_known > 0 {
+                req_seek.min(dur_ms_known.saturating_sub(50))
+            } else {
+                req_seek
+            };
+            let seek_to = SeekTo::Time {
+                time: Time::new(clamped_ms / 1000, (clamped_ms % 1000) as f64 / 1000.0),
+                track_id: Some(track_id),
+            };
+            if format.seek(SeekMode::Coarse, seek_to).is_ok() {
+                decoder.reset();
+                adapter.phase = 0.0;
+                adapter.has_prev = false;
+                adapter.gain = 0.0;
+                out_frames_total = clamped_ms.saturating_mul(dst_rate as u64) / 1000;
+                pace_origin = Instant::now();
+                pace_frames_base = out_frames_total;
+                if let Some(mut c) = child.take() {
+                    drop(c.stdin.take());
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                if !paused_flag.load(Ordering::Relaxed) && has_snd_play {
+                    child = spawn_snd();
+                }
+                if let Ok(mut st) = shared.lock() {
+                    st.pos_ms = clamped_ms;
+                    st.clock_base_ms = clamped_ms;
+                    st.clock_updated_at = Instant::now();
+                    st.finished = false;
+                }
+            }
+        }
+
         if paused_flag.load(Ordering::Relaxed) {
             let since = *paused_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_secs(4) {
@@ -484,7 +689,10 @@ fn run_audio_thread(
 
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(SymphError::IoError(_)) | Err(SymphError::ResetRequired) => break,
+            Err(SymphError::IoError(_)) | Err(SymphError::ResetRequired) => {
+                natural_eof = true;
+                break;
+            }
             Err(_) => continue,
         };
         if packet.track_id() != track_id {
@@ -537,8 +745,19 @@ fn run_audio_thread(
             }
         }
         out_frames_total += out_frames as u64;
+        let emitted_ms = out_frames_total * 1000 / dst_rate as u64;
+        let heard_ms = if has_snd_play {
+            let paced = (pace_frames_base * 1000 / dst_rate as u64)
+                .saturating_add(pace_origin.elapsed().as_millis() as u64);
+            // Subtract ~120ms ALSA hardware ring latency once audio has filled past startup
+            paced.min(emitted_ms).saturating_sub(if emitted_ms > 180 { 120 } else { 0 })
+        } else {
+            emitted_ms
+        };
         if let Ok(mut st) = shared.lock() {
-            st.pos_ms = out_frames_total * 1000 / dst_rate as u64;
+            st.pos_ms = heard_ms;
+            st.clock_base_ms = heard_ms;
+            st.clock_updated_at = Instant::now();
         }
     }
 
@@ -549,7 +768,7 @@ fn run_audio_thread(
         }
         let _ = c.wait();
     }
-    finish();
+    finish(natural_eof && !stop_flag.load(Ordering::Relaxed));
 }
 
 // ============================================================================
@@ -557,10 +776,22 @@ fn run_audio_thread(
 // ============================================================================
 
 static BG_AUDIO: Mutex<Option<AudioPlayer>> = Mutex::new(None);
+static LAST_BG_VOL: AtomicU8 = AtomicU8::new(0);
+
+fn effective_bg_vol() -> u8 {
+    let saved = LAST_BG_VOL.load(Ordering::Relaxed);
+    if saved > 0 {
+        saved.min(72)
+    } else {
+        resolve_media_vol(52)
+    }
+}
 
 pub fn bg_audio_play(path: &Path, title: &str) -> serde_json::Value {
     bg_audio_stop();
-    let player = AudioPlayer::start(path, title, 48);
+    let vol = effective_bg_vol();
+    let player = AudioPlayer::start(path, title, vol);
+    player.set_volume(vol);
     let st = player.status_json();
     if let Ok(mut guard) = BG_AUDIO.lock() {
         *guard = Some(player);
@@ -569,12 +800,64 @@ pub fn bg_audio_play(path: &Path, title: &str) -> serde_json::Value {
 }
 
 pub fn bg_audio_pause(paused: bool) -> serde_json::Value {
-    if let Ok(guard) = BG_AUDIO.lock()
-        && let Some(ref p) = *guard {
+    let restart_info = if let Ok(guard) = BG_AUDIO.lock()
+        && let Some(ref p) = *guard
+    {
+        let st = p.status_json();
+        if !paused && st["playing"].as_bool() == Some(false) {
+            Some((
+                st["path"].as_str().unwrap_or("").to_string(),
+                st["title"].as_str().unwrap_or("").to_string(),
+                p.volume(),
+            ))
+        } else {
             p.set_paused(paused);
             return p.status_json();
         }
-    serde_json::json!({ "playing": false })
+    } else {
+        return serde_json::json!({ "playing": false, "finished": false });
+    };
+    if let Some((path, title, vol)) = restart_info
+        && !path.is_empty()
+    {
+        LAST_BG_VOL.store(vol.min(72), Ordering::Relaxed);
+        return bg_audio_play(Path::new(&path), &title);
+    }
+    serde_json::json!({ "playing": false, "finished": false })
+}
+
+pub fn bg_audio_seek(pos_ms: u64) -> serde_json::Value {
+    let restart_info = if let Ok(guard) = BG_AUDIO.lock()
+        && let Some(ref p) = *guard
+    {
+        let st = p.status_json();
+        if st["playing"].as_bool() == Some(false) {
+            Some((
+                st["path"].as_str().unwrap_or("").to_string(),
+                st["title"].as_str().unwrap_or("").to_string(),
+                p.volume(),
+            ))
+        } else {
+            p.seek(pos_ms);
+            return p.status_json();
+        }
+    } else {
+        return serde_json::json!({ "playing": false, "finished": false });
+    };
+    if let Some((path, title, vol)) = restart_info
+        && !path.is_empty()
+    {
+        bg_audio_stop();
+        let player = AudioPlayer::start(Path::new(&path), &title, vol);
+        player.set_volume(vol);
+        player.seek(pos_ms);
+        let st = player.status_json();
+        if let Ok(mut guard) = BG_AUDIO.lock() {
+            *guard = Some(player);
+        }
+        return st;
+    }
+    serde_json::json!({ "playing": false, "finished": false })
 }
 
 pub fn bg_audio_stop() {
@@ -585,11 +868,36 @@ pub fn bg_audio_stop() {
 }
 
 pub fn bg_audio_set_volume(vol: u8) {
+    let clamped = vol.min(72);
+    LAST_BG_VOL.store(clamped, Ordering::Relaxed);
+    if Path::new("/var/lib/aginx/voice").is_dir() {
+        let _ = std::fs::write("/var/lib/aginx/voice/vol", clamped.to_string());
+    }
     if let Ok(guard) = BG_AUDIO.lock()
         && let Some(ref p) = *guard
     {
-        p.set_volume(vol);
+        p.set_volume(clamped);
     }
+}
+
+pub fn bg_audio_set_volume_status(vol: u8) -> serde_json::Value {
+    bg_audio_set_volume(vol);
+    if let Ok(guard) = BG_AUDIO.lock()
+        && let Some(ref p) = *guard
+    {
+        return p.status_json();
+    }
+    serde_json::json!({ "playing": false, "volume": vol.min(72), "finished": false })
+}
+
+pub fn bg_audio_set_muted(muted: bool) -> serde_json::Value {
+    if let Ok(guard) = BG_AUDIO.lock()
+        && let Some(ref p) = *guard
+    {
+        p.set_muted(muted);
+        return p.status_json();
+    }
+    serde_json::json!({ "playing": false, "muted": muted, "finished": false })
 }
 
 pub fn bg_audio_status() -> serde_json::Value {
@@ -597,7 +905,7 @@ pub fn bg_audio_status() -> serde_json::Value {
         && let Some(ref p) = *guard {
             return p.status_json();
         }
-    serde_json::json!({ "playing": false })
+    serde_json::json!({ "playing": false, "finished": false })
 }
 
 
@@ -688,5 +996,95 @@ mod tests {
         let amp_hi = i16::from_le_bytes([buf[buf.len() - 4], buf[buf.len() - 3]]).abs();
         assert!(amp_lo > 800 && amp_lo < 1500, "unexpected low-vol amp: {amp_lo}");
         assert!(amp_hi > 14_000 && amp_hi <= 14_500, "unexpected high-vol amp: {amp_hi}");
+    }
+
+    fn write_test_wav(path: &Path, sample_rate: u32, channels: u16, dur_ms: u32) {
+        let frames = (sample_rate as u64 * dur_ms as u64 / 1000) as usize;
+        let data_bytes = (frames * channels as usize * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        let byte_rate = sample_rate * channels as u32 * 2;
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        let block_align = channels * 2;
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f64 / sample_rate as f64;
+            let s = (10000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16;
+            for _ in 0..channels {
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        std::fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn probe_audio_info_and_player_seek_volume_eof() {
+        let tmp = std::env::temp_dir().join(format!("baize-audio-test-{}.wav", std::process::id()));
+        write_test_wav(&tmp, 48_000, 2, 1200);
+
+        // Positive: valid WAV probe
+        let meta = probe_audio_info(&tmp);
+        assert_eq!(meta.codec, "WAV");
+        assert_eq!(meta.sample_rate, 48_000);
+        assert_eq!(meta.channels, 2);
+        assert!(
+            (1180..=1220).contains(&meta.dur_ms),
+            "expected ~1200ms WAV duration, got {}",
+            meta.dur_ms
+        );
+
+        // Negative: corrupt & nonexistent files return zeroed metadata without panicking
+        let bad = std::env::temp_dir().join(format!("baize-audio-bad-{}.mp3", std::process::id()));
+        std::fs::write(&bad, b"not-valid-audio-bytes").unwrap();
+        let bad_meta = probe_audio_info(&bad);
+        assert_eq!(bad_meta.dur_ms, 0);
+        assert_eq!(bad_meta.sample_rate, 0);
+        let missing_meta = probe_audio_info(Path::new("/nonexistent/baize-missing.flac"));
+        assert_eq!(missing_meta.dur_ms, 0);
+
+        // Positive: AudioPlayer volume, mute, seek, and natural EOF (`finished = true`)
+        let mut p = AudioPlayer::start(&tmp, "Test Tone", 44);
+        p.set_paused(true);
+        p.set_volume(36);
+        assert_eq!(p.volume(), 36);
+        p.set_volume(99);
+        assert_eq!(p.volume(), 72, "volume must clamp to hardware safe ceiling 72");
+        p.set_muted(true);
+        assert!(p.is_muted());
+        p.set_volume(40);
+        assert!(!p.is_muted(), "raising volume must unmute automatically");
+        p.seek(600);
+        let st_mid = p.status_json();
+        assert_eq!(st_mid["volume"], 40);
+        assert_eq!(st_mid["muted"], false);
+        assert!(st_mid["pos_ms"].as_u64().unwrap() >= 600);
+
+        // Resume and wait for decode to reach natural EOF (fast when /bin/snd-play is absent on host)
+        p.set_paused(false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut final_st = p.status_json();
+        while Instant::now() < deadline {
+            final_st = p.status_json();
+            if final_st["finished"].as_bool() == Some(true) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(final_st["finished"], true, "natural EOF must set finished=true: {final_st}");
+        assert_eq!(final_st["playing"], false);
+        p.stop();
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&bad);
     }
 }

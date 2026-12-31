@@ -1,0 +1,780 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>视频</title>
+<style>
+  :root {
+    --vp-bg: #0b0e14;
+    --vp-card: #151a24;
+    --vp-card-2: #1c2331;
+    --vp-border: rgba(255, 255, 255, 0.08);
+    --vp-ink: #f8fafc;
+    --vp-ink-2: #94a3b8;
+    --vp-dim: #64748b;
+    --vp-accent: #38bdf8;
+    --vp-accent-2: #2563eb;
+    --vp-green: #34d399;
+    --vp-red: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--vp-bg);
+    color: var(--vp-ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .app {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: var(--vp-bg);
+    position: relative;
+  }
+
+  /* Header */
+  .vp-head {
+    padding: 8px 34px 18px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    flex-shrink: 0;
+  }
+  .vp-title-col { display: flex; flex-direction: column; gap: 6px; }
+  .vp-title { font-size: 56px; font-weight: 800; color: var(--vp-ink); line-height: 1.06; letter-spacing: -1px; }
+  .vp-sub { font-size: 26px; font-weight: 500; color: var(--vp-ink-2); }
+  .vp-acts { display: flex; align-items: center; gap: 14px; }
+  .vp-pill {
+    height: 70px;
+    padding: 0 26px;
+    border-radius: 999px;
+    background: var(--vp-card);
+    border: 1.5px solid var(--vp-border);
+    color: var(--vp-ink);
+    font-size: 26px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+  }
+  .vp-circle {
+    width: 70px;
+    height: 70px;
+    border-radius: 999px;
+    background: var(--vp-card);
+    border: 1.5px solid var(--vp-border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Filter chips */
+  .vp-chips {
+    padding: 4px 34px 18px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-shrink: 0;
+    overflow-x: auto;
+  }
+  .vp-chip {
+    height: 62px;
+    padding: 0 26px;
+    border-radius: 999px;
+    background: var(--vp-card);
+    border: 1.5px solid var(--vp-border);
+    color: var(--vp-ink-2);
+    font-size: 25px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .vp-chip.on {
+    background: linear-gradient(135deg, var(--vp-accent), var(--vp-accent-2));
+    border-color: transparent;
+    color: #ffffff;
+  }
+
+  /* Scroll body */
+  .vp-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 4px 30px 140px;
+  }
+
+  /* Hero Featured Card */
+  .vp-hero {
+    position: relative;
+    width: 100%;
+    border-radius: 28px;
+    overflow: hidden;
+    background: var(--vp-card);
+    border: 1.5px solid var(--vp-border);
+    margin-bottom: 24px;
+  }
+  .vp-hero-thumb {
+    position: relative;
+    width: 100%;
+    height: 480px;
+    background: linear-gradient(135deg, #162033, #0f172a);
+    overflow: hidden;
+  }
+  .vp-hero-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .vp-hero-grad {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgba(11,14,20,0.08) 0%, rgba(11,14,20,0.18) 52%, rgba(11,14,20,0.92) 100%);
+  }
+  .vp-hero-play {
+    position: absolute;
+    left: 50%;
+    top: 44%;
+    transform: translate(-50%, -50%);
+    width: 120px;
+    height: 120px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.24);
+    border: 3px solid rgba(255, 255, 255, 0.92);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vp-hero-badge {
+    position: absolute;
+    left: 22px;
+    top: 22px;
+    padding: 8px 18px;
+    border-radius: 999px;
+    background: rgba(11, 14, 20, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: var(--vp-accent);
+    font-size: 22px;
+    font-weight: 700;
+  }
+  .vp-hero-dur {
+    position: absolute;
+    right: 22px;
+    top: 22px;
+    padding: 8px 18px;
+    border-radius: 999px;
+    background: rgba(11, 14, 20, 0.78);
+    color: #ffffff;
+    font-size: 23px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .vp-hero-meta {
+    position: absolute;
+    left: 26px;
+    right: 26px;
+    bottom: 24px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .vp-hero-info { min-width: 0; flex: 1; }
+  .vp-hero-name {
+    font-size: 36px;
+    font-weight: 800;
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .vp-hero-desc {
+    margin-top: 8px;
+    font-size: 24px;
+    color: #cbd5e1;
+  }
+  .vp-more-btn {
+    width: 66px;
+    height: 66px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* Section header */
+  .vp-sec-title {
+    font-size: 28px;
+    font-weight: 700;
+    color: var(--vp-ink-2);
+    margin: 4px 4px 16px;
+  }
+
+  /* 2-col video grid */
+  .vp-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+  }
+  .vp-card {
+    border-radius: 24px;
+    overflow: hidden;
+    background: var(--vp-card);
+    border: 1.5px solid var(--vp-border);
+    display: flex;
+    flex-direction: column;
+  }
+  .vp-thumb {
+    position: relative;
+    width: 100%;
+    height: 296px;
+    background: linear-gradient(135deg, #172033, #0f1625);
+    overflow: hidden;
+  }
+  .vp-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .vp-thumb-ph {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(148, 163, 184, 0.35);
+  }
+  .vp-play-sm {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 78px;
+    height: 78px;
+    border-radius: 999px;
+    background: rgba(11, 14, 20, 0.62);
+    border: 2.5px solid rgba(255, 255, 255, 0.88);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vp-dur {
+    position: absolute;
+    right: 14px;
+    bottom: 14px;
+    padding: 5px 14px;
+    border-radius: 999px;
+    background: rgba(11, 14, 20, 0.82);
+    color: #ffffff;
+    font-size: 21px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .vp-src {
+    position: absolute;
+    left: 14px;
+    top: 14px;
+    padding: 4px 13px;
+    border-radius: 999px;
+    background: rgba(11, 14, 20, 0.72);
+    color: #cbd5e1;
+    font-size: 20px;
+    font-weight: 600;
+  }
+  .vp-card-body {
+    padding: 16px 18px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .vp-card-txt { min-width: 0; flex: 1; }
+  .vp-card-name {
+    font-size: 27px;
+    font-weight: 700;
+    color: var(--vp-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .vp-card-meta {
+    margin-top: 6px;
+    font-size: 22px;
+    color: var(--vp-ink-2);
+  }
+  .vp-card-more {
+    width: 52px;
+    height: 52px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* Empty state */
+  .vp-empty {
+    margin: 72px 8px;
+    padding: 58px 38px;
+    border-radius: 30px;
+    background: var(--vp-card);
+    border: 1.5px solid var(--vp-border);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 18px;
+  }
+  .vp-empty-ico {
+    width: 118px;
+    height: 118px;
+    border-radius: 32px;
+    background: linear-gradient(135deg, rgba(56,189,248,0.20), rgba(37,99,235,0.22));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vp-empty-t { font-size: 38px; font-weight: 800; color: var(--vp-ink); }
+  .vp-empty-d { font-size: 27px; line-height: 1.6; color: var(--vp-ink-2); }
+  .vp-empty-btn {
+    margin-top: 8px;
+    height: 82px;
+    padding: 0 46px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, var(--vp-accent), var(--vp-accent-2));
+    color: #ffffff;
+    font-size: 29px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Action Sheet Modal */
+  .vp-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.66);
+    display: none;
+    align-items: flex-end;
+    justify-content: center;
+    z-index: 40;
+  }
+  .vp-mask.show { display: flex; }
+  .vp-sheet {
+    width: 100%;
+    background: #171d29;
+    border-top-left-radius: 32px;
+    border-top-right-radius: 32px;
+    border-top: 1.5px solid rgba(255, 255, 255, 0.12);
+    padding: 28px 32px 46px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .vp-sheet-t { font-size: 34px; font-weight: 800; color: var(--vp-ink); word-break: break-all; }
+  .vp-sheet-meta { font-size: 24px; line-height: 1.55; color: var(--vp-ink-2); word-break: break-all; }
+  .vp-sheet-row { display: flex; gap: 16px; margin-top: 8px; }
+  .vp-sbtn {
+    flex: 1;
+    height: 84px;
+    border-radius: 22px;
+    background: var(--vp-card-2);
+    color: var(--vp-ink);
+    font-size: 28px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vp-sbtn.primary { background: linear-gradient(135deg, var(--vp-accent), var(--vp-accent-2)); color: #ffffff; }
+  .vp-sbtn.danger { background: rgba(248, 113, 113, 0.16); color: var(--vp-red); border: 1.5px solid rgba(248, 113, 113, 0.35); }
+
+  /* Toast */
+  .vp-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 92px;
+    transform: translateX(-50%);
+    padding: 16px 32px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.94);
+    border: 1.5px solid rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    font-size: 26px;
+    font-weight: 600;
+    display: none;
+    z-index: 60;
+    white-space: nowrap;
+  }
+  .vp-toast.show { display: block; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="vp-head">
+    <div class="vp-title-col">
+      <div class="vp-title">视频</div>
+      <div class="vp-sub" id="vpSub">正在扫描本地视频…</div>
+    </div>
+    <div class="vp-acts">
+      <div class="vp-pill" id="btnSort">最新</div>
+      <div class="vp-circle" id="btnRefresh" aria-label="刷新">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5M20 4v4.5h-4.5" stroke="#f8fafc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+    </div>
+  </div>
+
+  <div class="vp-chips" id="vpChips"></div>
+  <div class="vp-scroll" id="vpScroll"></div>
+</div>
+
+<div class="vp-mask" id="vpSheetMask">
+  <div class="vp-sheet" id="vpSheet">
+    <div class="vp-sheet-t" id="sheetTitle">视频信息</div>
+    <div class="vp-sheet-meta" id="sheetMeta"></div>
+    <div class="vp-sheet-row">
+      <div class="vp-sbtn primary" id="sheetPlay">全屏播放</div>
+      <div class="vp-sbtn danger" id="sheetDel">删除视频</div>
+    </div>
+    <div class="vp-sbtn" id="sheetClose">关闭</div>
+  </div>
+</div>
+<div class="vp-toast" id="vpToast"></div>
+
+<script>
+(function () {
+  var allVideos = [];
+  var curFilter = "全部";
+  var sortMode = "mtime"; // mtime | duration | size
+  var thumbCache = Object.create(null);
+  var thumbQueue = [];
+  var thumbBusy = false;
+  var sheetItem = null;
+  var confirmDel = false;
+  var toastTimer = null;
+
+  function esc(s) {
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function fmtSize(n) {
+    n = Number(n || 0);
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB";
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+    if (n >= 1024) return Math.round(n / 1024) + " KB";
+    return n + " B";
+  }
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(Number(sec || 0)));
+    var h = Math.floor(sec / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    var mm = h > 0 ? (m < 10 ? "0" + m : "" + m) : "" + m;
+    var ss = s < 10 ? "0" + s : "" + s;
+    return h > 0 ? (h + ":" + mm + ":" + ss) : (mm + ":" + ss);
+  }
+  function toast(msg) {
+    var el = document.getElementById("vpToast");
+    el.textContent = String(msg || "");
+    el.className = "vp-toast show";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.className = "vp-toast"; }, 2200);
+  }
+
+  function filteredVideos() {
+    var list = allVideos.filter(function (v) {
+      if (curFilter === "全部") return true;
+      return v.source === curFilter;
+    }).slice();
+    if (sortMode === "duration") {
+      list.sort(function (a, b) { return (b.duration_secs || 0) - (a.duration_secs || 0); });
+    } else if (sortMode === "size") {
+      list.sort(function (a, b) { return (b.size || 0) - (a.size || 0); });
+    } else {
+      list.sort(function (a, b) { return (b.mtime || 0) - (a.mtime || 0); });
+    }
+    return list;
+  }
+
+  function pumpThumbs() {
+    if (thumbBusy || thumbQueue.length === 0) return;
+    if (!window.baize || !window.baize.mediaRead) return;
+    var path = thumbQueue.shift();
+    if (thumbCache[path]) { pumpThumbs(); return; }
+    thumbBusy = true;
+    window.baize.mediaRead(path, 520, false).then(function (r) {
+      if (r && r.data_url) {
+        thumbCache[path] = r.data_url;
+        var imgs = document.querySelectorAll('img[data-vpath]');
+        for (var i = 0; i < imgs.length; i++) {
+          if (imgs[i].getAttribute("data-vpath") === path) {
+            imgs[i].src = r.data_url;
+            imgs[i].style.display = "block";
+            var ph = imgs[i].parentNode && imgs[i].parentNode.querySelector(".vp-thumb-ph");
+            if (ph) ph.style.display = "none";
+          }
+        }
+      }
+    }).catch(function () {}).then(function () {
+      thumbBusy = false;
+      setTimeout(pumpThumbs, 20);
+    });
+  }
+
+  function enqueueThumb(path) {
+    if (!path || thumbCache[path]) return;
+    if (thumbQueue.indexOf(path) < 0) thumbQueue.push(path);
+  }
+
+  function renderChips() {
+    var counts = { "全部": allVideos.length, "视频": 0, "相册": 0, "文件": 0, "建木": 0 };
+    for (var i = 0; i < allVideos.length; i++) {
+      var s = allVideos[i].source || "视频";
+      counts[s] = (counts[s] || 0) + 1;
+    }
+    var tabs = ["全部", "视频", "相册", "文件", "建木"];
+    var html = "";
+    for (var j = 0; j < tabs.length; j++) {
+      var t = tabs[j];
+      if (t !== "全部" && !counts[t]) continue;
+      var lbl = t === "视频" ? "本地视频" : t;
+      html += '<div class="vp-chip' + (curFilter === t ? " on" : "") + '" data-chip="' + esc(t) + '">' +
+        esc(lbl) + ' · ' + counts[t] + '</div>';
+    }
+    document.getElementById("vpChips").innerHTML = html;
+  }
+
+  function playIconSvg(sz) {
+    return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 24 24" fill="none">' +
+      '<path d="M8 5.5v13l11-6.5-11-6.5z" fill="#ffffff"/></svg>';
+  }
+  function moreIconSvg() {
+    return '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
+      '<circle cx="6" cy="12" r="2" fill="#e2e8f0"/><circle cx="12" cy="12" r="2" fill="#e2e8f0"/><circle cx="18" cy="12" r="2" fill="#e2e8f0"/></svg>';
+  }
+
+  function fmtSpec(v) {
+    var parts = [];
+    if (v.codec) parts.push(v.codec);
+    var w = Number(v.width || 0), h = Number(v.height || 0);
+    var hi = Math.max(w, h);
+    if (hi >= 3800) parts.push("4K");
+    else if (hi >= 2500) parts.push("2K");
+    else if (hi >= 1800) parts.push("1080p");
+    else if (hi >= 1200) parts.push("720p");
+    if (v.container && v.container !== "MP4") parts.push(v.container);
+    return parts.join(" · ");
+  }
+
+  function renderList() {
+    var totalBytes = 0;
+    for (var i = 0; i < allVideos.length; i++) totalBytes += Number(allVideos[i].size || 0);
+    document.getElementById("vpSub").textContent = allVideos.length
+      ? (allVideos.length + " 个视频 · " + fmtSize(totalBytes))
+      : "支持 MP4 / MKV / WebM · V4L2 硬解直出";
+
+    renderChips();
+    var list = filteredVideos();
+    var box = document.getElementById("vpScroll");
+    if (!list.length) {
+      box.innerHTML =
+        '<div class="vp-empty">' +
+        '  <div class="vp-empty-ico"><svg width="56" height="56" viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="3" stroke="#38bdf8" stroke-width="2"/><path d="M10 9l5 3-5 3V9z" fill="#38bdf8"/></svg></div>' +
+        '  <div class="vp-empty-t">暂无本地视频</div>' +
+        '  <div class="vp-empty-d">把 MP4 / MKV / WebM 视频放进 /home/videos/、通过「建木」接收视频，或在「抖音助手」下载无水印视频后即可在此一键硬件零拷贝全屏播放</div>' +
+        '  <div class="vp-empty-btn" id="btnEmptyRefresh">重新扫描</div>' +
+        '</div>';
+      return;
+    }
+
+    var hero = list[0];
+    var rest = list.slice(1);
+    var heroThumb = thumbCache[hero.path] || "";
+    var heroSpec = fmtSpec(hero);
+    enqueueThumb(hero.path);
+
+    var html =
+      '<div class="vp-hero" data-play="' + esc(hero.path) + '" data-title="' + esc(hero.title || hero.name) + '">' +
+      '  <div class="vp-hero-thumb">' +
+      '    <img data-vpath="' + esc(hero.path) + '" src="' + esc(heroThumb) + '" style="display:' + (heroThumb ? "block" : "none") + '" />' +
+      '    <div class="vp-hero-grad"></div>' +
+      '    <div class="vp-hero-badge">' + esc(heroSpec || (hero.source === "视频" ? "本地视频" : hero.source)) + '</div>' +
+      '    <div class="vp-hero-dur">' + esc(fmtDur(hero.duration_secs)) + '</div>' +
+      '    <div class="vp-hero-play">' + playIconSvg(54) + '</div>' +
+      '    <div class="vp-hero-meta">' +
+      '      <div class="vp-hero-info">' +
+      '        <div class="vp-hero-name">' + esc(hero.title || hero.name) + '</div>' +
+      '        <div class="vp-hero-desc">' + esc(fmtSize(hero.size)) + ' · 硬件直出 · 支持进度条拖点、±10s 与横屏</div>' +
+      '      </div>' +
+      '      <div class="vp-more-btn" data-more="' + esc(hero.path) + '">' + moreIconSvg() + '</div>' +
+      '    </div>' +
+      '  </div>' +
+      '</div>';
+
+    if (rest.length) {
+      html += '<div class="vp-sec-title">全部视频 (' + list.length + ')</div><div class="vp-grid">';
+      for (var k = 0; k < rest.length; k++) {
+        var v = rest[k];
+        var th = thumbCache[v.path] || "";
+        var spec = fmtSpec(v);
+        enqueueThumb(v.path);
+        html +=
+          '<div class="vp-card" data-play="' + esc(v.path) + '" data-title="' + esc(v.title || v.name) + '">' +
+          '  <div class="vp-thumb">' +
+          '    <img data-vpath="' + esc(v.path) + '" src="' + esc(th) + '" style="display:' + (th ? "block" : "none") + '" />' +
+          '    <div class="vp-thumb-ph" style="display:' + (th ? "none" : "flex") + '">' + playIconSvg(42) + '</div>' +
+          '    <div class="vp-play-sm">' + playIconSvg(34) + '</div>' +
+          '    <div class="vp-src">' + esc(spec || (v.source === "视频" ? "本地" : v.source)) + '</div>' +
+          '    <div class="vp-dur">' + esc(fmtDur(v.duration_secs)) + '</div>' +
+          '  </div>' +
+          '  <div class="vp-card-body">' +
+          '    <div class="vp-card-txt">' +
+          '      <div class="vp-card-name">' + esc(v.title || v.name) + '</div>' +
+          '      <div class="vp-card-meta">' + esc(fmtSize(v.size)) + (v.width && v.height ? (' · ' + v.width + '×' + v.height) : '') + '</div>' +
+          '    </div>' +
+          '    <div class="vp-card-more" data-more="' + esc(v.path) + '">' + moreIconSvg() + '</div>' +
+          '  </div>' +
+          '</div>';
+      }
+      html += '</div>';
+    }
+    box.innerHTML = html;
+    pumpThumbs();
+  }
+
+  function openSheet(path) {
+    sheetItem = null;
+    for (var i = 0; i < allVideos.length; i++) {
+      if (allVideos[i].path === path) { sheetItem = allVideos[i]; break; }
+    }
+    if (!sheetItem) return;
+    confirmDel = false;
+    document.getElementById("sheetTitle").textContent = sheetItem.title || sheetItem.name;
+    var spec = fmtSpec(sheetItem);
+    var res = (sheetItem.width && sheetItem.height) ? (sheetItem.width + "×" + sheetItem.height) : "未知";
+    document.getElementById("sheetMeta").textContent =
+      "文件：" + sheetItem.name +
+      "\n规格：" + (spec || "MP4") + " · 分辨率：" + res +
+      "\n时长：" + fmtDur(sheetItem.duration_secs) + " · 大小：" + fmtSize(sheetItem.size) +
+      " · 来源：" + (sheetItem.source || "本地") +
+      "\n路径：" + sheetItem.path;
+    var delBtn = document.getElementById("sheetDel");
+    delBtn.style.display = sheetItem.deletable ? "flex" : "none";
+    delBtn.textContent = "删除视频";
+    document.getElementById("vpSheetMask").className = "vp-mask show";
+  }
+  function closeSheet() {
+    document.getElementById("vpSheetMask").className = "vp-mask";
+    sheetItem = null;
+    confirmDel = false;
+  }
+
+  function launchVideo(path, title) {
+    if (!path || !window.baize || !window.baize.playVideo) {
+      toast("播放器接口未就绪");
+      return;
+    }
+    window.baize.playVideo(path, title || "视频").catch(function (e) {
+      toast("无法播放：" + e);
+    });
+  }
+
+  function loadVideos() {
+    if (!window.baize || !window.baize.videosList) return;
+    window.baize.videosList().then(function (r) {
+      allVideos = (r && Array.isArray(r.videos)) ? r.videos : [];
+      renderList();
+    }).catch(function (e) {
+      toast("加载失败：" + e);
+    });
+  }
+
+  document.getElementById("btnRefresh").addEventListener("click", function () {
+    toast("已刷新视频库");
+    loadVideos();
+  });
+  document.getElementById("btnSort").addEventListener("click", function () {
+    if (sortMode === "mtime") { sortMode = "duration"; this.textContent = "时长"; }
+    else if (sortMode === "duration") { sortMode = "size"; this.textContent = "大小"; }
+    else { sortMode = "mtime"; this.textContent = "最新"; }
+    renderList();
+  });
+  document.getElementById("vpChips").addEventListener("click", function (e) {
+    var c = e.target.closest("[data-chip]");
+    if (!c) return;
+    curFilter = c.getAttribute("data-chip") || "全部";
+    renderList();
+  });
+  document.getElementById("vpScroll").addEventListener("click", function (e) {
+    if (e.target.closest("#btnEmptyRefresh")) { loadVideos(); return; }
+    var m = e.target.closest("[data-more]");
+    if (m) {
+      e.stopPropagation();
+      openSheet(m.getAttribute("data-more"));
+      return;
+    }
+    var card = e.target.closest("[data-play]");
+    if (card) {
+      launchVideo(card.getAttribute("data-play"), card.getAttribute("data-title"));
+    }
+  });
+  document.getElementById("sheetClose").addEventListener("click", closeSheet);
+  document.getElementById("vpSheetMask").addEventListener("click", function (e) {
+    if (e.target === this) closeSheet();
+  });
+  document.getElementById("sheetPlay").addEventListener("click", function () {
+    if (!sheetItem) return;
+    var p = sheetItem.path, t = sheetItem.title || sheetItem.name;
+    closeSheet();
+    launchVideo(p, t);
+  });
+  document.getElementById("sheetDel").addEventListener("click", function () {
+    if (!sheetItem || !window.baize || !window.baize.fileDelete) return;
+    if (!confirmDel) {
+      confirmDel = true;
+      this.textContent = "再点确认删除";
+      return;
+    }
+    var p = sheetItem.path;
+    window.baize.fileDelete(p).then(function () {
+      closeSheet();
+      toast("已删除视频");
+      loadVideos();
+    }).catch(function (err) {
+      toast("删除失败：" + err);
+    });
+  });
+
+  window.addEventListener("baize_host_event", function (ev) {
+    if (ev && ev.detail && ev.detail.event === "vault_updated") loadVideos();
+  });
+
+  // Virtual touch scroll support for diting-ui compositor
+  var sc = document.getElementById("vpScroll");
+  var tStartY = 0, tStartTop = 0, tMoved = false;
+  sc.addEventListener("touchstart", function (e) {
+    if (!e.touches || !e.touches.length) return;
+    tStartY = e.touches[0].clientY;
+    tStartTop = sc.scrollTop;
+    tMoved = false;
+  }, { passive: true });
+  sc.addEventListener("touchmove", function (e) {
+    if (!e.touches || !e.touches.length) return;
+    var dy = tStartY - e.touches[0].clientY;
+    if (Math.abs(dy) > 8) tMoved = true;
+    var scf = (window.__baizeDisplay && window.__baizeDisplay.scale) || 1;
+    sc.scrollTop = tStartTop + dy / scf;
+  }, { passive: true });
+  sc.addEventListener("click", function (e) {
+    if (tMoved) { e.stopPropagation(); tMoved = false; }
+  }, true);
+
+  loadVideos();
+})();
+</script>
+</body>
+</html>

@@ -137,7 +137,7 @@ if [ -r /proc/bus/input/devices ]; then
     /^B: ABS=/ { abs=$0 }
     {
       if (handlers ~ /event[0-9]+/ && abs != "") {
-        if (name ~ /touch|synaptics|rmi4|s3706|goodix|ft5x|focaltech|atmel|himax|novatek|s6sy|sec_ts|edt-ft5|cyttsp|elan|ilitek|melfas/) {
+        if (name ~ /touch|synaptics|rmi4|s3706|goodix|ft5x|focaltech|atmel|himax|novatek|s6sy|sec_ts|edt-ft5|cyttsp|elan|ilitek|melfas|stmfts|fts_ts|stmicro/) {
           match(handlers, /event[0-9]+/)
           print "/dev/input/" substr(handlers, RSTART, RLENGTH)
           exit
@@ -481,8 +481,18 @@ SHIM
 fi
 
 # If host has alsaucm (mainline ALSA UCM2 voice call routing alongside q6voiced),
-# expose a strictly allowlisted `baize-call-audio` bridge (`on` | `off`) to chroot.
+# initialize default HiFi Speaker + Mic playback/capture once on boot and expose a
+# strictly allowlisted `baize-call-audio` bridge (`on` | `off`) to chroot.
 if command -v alsaucm >/dev/null 2>&1; then
+  (
+    _devs="$(alsaucm -c hw:0 set _verb "HiFi" list _devices 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]\+:[[:space:]]*//p' || true)"
+    _spk="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Speaker' || true)"
+    _mic="$(printf '%s\n' "$_devs" | grep -m1 -iE '^Mic' || true)"
+    set -- -c hw:0 set _verb "HiFi"
+    [ -n "$_spk" ] && set -- "$@" set _enadev "$_spk"
+    [ -n "$_mic" ] && set -- "$@" set _enadev "$_mic"
+    alsaucm "$@" >/dev/null 2>&1 || true
+  )
   AUD_BRIDGE_DIR="$ROOT/run/call-audio-bridge"
   mkdir -p "$AUD_BRIDGE_DIR"
   chmod 700 "$AUD_BRIDGE_DIR"

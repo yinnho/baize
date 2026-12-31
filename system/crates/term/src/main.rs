@@ -40,6 +40,7 @@ mod dy_host;
 mod gzh_host;
 mod mail_host;
 mod media_audio;
+mod media_demux;
 mod media_host;
 mod media_player;
 mod phone_ui;
@@ -53,6 +54,7 @@ mod settings_update;
 mod settings_wifi;
 mod store_host;
 mod shop_host;
+mod v4l2_dec;
 mod term;
 mod ui_config;
 
@@ -1176,6 +1178,7 @@ fn main() {
                                         if slot == 0 {
                                             match vid.handle_tap(x, y) {
                                                 media_player::VideoTouchOutcome::Close => {
+                                                    vid.release_drm_resources(&mut d);
                                                     let ret = vid.return_app.take();
                                                     let prev = std::mem::replace(&mut mode, Mode::Desktop);
                                                     drop(prev);
@@ -1849,7 +1852,11 @@ fn main() {
                     );
                     mode = Mode::Desktop;
                 }
-                Mode::VideoPlayer(_) | Mode::TuiApp(_) => {
+                Mode::VideoPlayer(ref mut vid) => {
+                    vid.release_drm_resources(&mut d);
+                    mode = Mode::Desktop;
+                }
+                Mode::TuiApp(_) => {
                     mode = Mode::Desktop;
                 }
                 Mode::Desktop => {}
@@ -1966,6 +1973,8 @@ fn main() {
                             return_app.clone(),
                             w,
                             h,
+                            d.supports_nv12_overlay(),
+                            d.supports_nv12_hw_rotate90(),
                         ) {
                             Ok(vid) => {
                                 mode = Mode::VideoPlayer(Box::new(vid));
@@ -2078,6 +2087,98 @@ fn main() {
         }
         web_ime_was_active = web_ime_now;
 
+        // 8e. On-demand direct control command (`/run/aginx-term.cmd`: `open <app>` | `play <path>` | `rotate` | `seek <ms>` | `close`)
+        if let Ok(raw_cmd) = std::fs::read_to_string("/run/aginx-term.cmd") {
+            let _ = std::fs::remove_file("/run/aginx-term.cmd");
+            if blanked {
+                blanked = false;
+                d.dpms(true);
+                last_input = Instant::now();
+            }
+            let line = raw_cmd.lines().next().unwrap_or("").trim();
+            let mut parts = line.splitn(2, char::is_whitespace);
+            let op = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("").trim();
+            match op {
+                "open" if !arg.is_empty() => {
+                    if let Mode::VideoPlayer(ref mut vid) = mode {
+                        vid.release_drm_resources(&mut d);
+                        mode = Mode::Desktop;
+                    }
+                    if arg == "home" {
+                        diting.resume_home();
+                    } else {
+                        let title = match arg {
+                            "video" => "视频",
+                            "music" => "音乐",
+                            "photos" => "相册",
+                            "files" => "文件",
+                            "settings" => "设置",
+                            "jianmu" => "建木",
+                            _ => arg,
+                        };
+                        let _ = diting.open_app(arg, title, &phone_shell.home_dir, w, h, &phone_shell.cfg);
+                    }
+                    redraw = true;
+                }
+                "play" if !arg.is_empty() => {
+                    if let Mode::VideoPlayer(ref mut vid) = mode {
+                        vid.release_drm_resources(&mut d);
+                        mode = Mode::Desktop;
+                    }
+                    let p = std::path::PathBuf::from(arg);
+                    let title = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "视频".into());
+                    match media_player::VideoSession::open(
+                        p,
+                        title,
+                        Some(("video".into(), "视频".into())),
+                        w,
+                        h,
+                        d.supports_nv12_overlay(),
+                        d.supports_nv12_hw_rotate90(),
+                    ) {
+                        Ok(vid) => {
+                            mode = Mode::VideoPlayer(Box::new(vid));
+                            redraw = true;
+                        }
+                        Err(e) => eprintln!("aginx-term: cmd play failed: {e}"),
+                    }
+                }
+                "rotate" => {
+                    if let Mode::VideoPlayer(ref mut vid) = mode {
+                        vid.toggle_rotate();
+                        redraw = true;
+                    }
+                }
+                "seek" => {
+                    if let Mode::VideoPlayer(ref mut vid) = mode
+                        && let Ok(ms) = arg.parse::<u64>()
+                    {
+                        vid.seek_to(ms);
+                        redraw = true;
+                    }
+                }
+                "close" => {
+                    if let Mode::VideoPlayer(ref mut vid) = mode {
+                        vid.release_drm_resources(&mut d);
+                        let ret = vid.return_app.take();
+                        let prev = std::mem::replace(&mut mode, Mode::Desktop);
+                        drop(prev);
+                        if let Some((aid, atitle)) = ret {
+                            let _ = diting.open_app(&aid, &atitle, &phone_shell.home_dir, w, h, &phone_shell.cfg);
+                        } else {
+                            diting.resume_home();
+                        }
+                        redraw = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Sync any newly arrived `SCM_RIGHTS` DMA-BUF fds into DRM (or release stale FBs)
         diting.sync_dmabuf_with_drm(&mut d);
 
@@ -2151,8 +2252,11 @@ fn main() {
                     }
                 }
                 Mode::VideoPlayer(vid) => {
-                    direct = true;
-                    vid.render(d.back_buf(), pitch, w, h, &font);
+                    if vid.present(&mut d, w, h, &font, recorder.is_active()) {
+                        presented_dmabuf = true;
+                    } else {
+                        direct = true;
+                    }
                 }
                 Mode::Eye => {
                     direct = eye_view.blit_eye_raw(d.back_buf(), pitch, w, h);
@@ -2258,10 +2362,20 @@ fn main() {
         // 10. On-demand live framebuffer screenshot dump & async screen recorder
         if std::path::Path::new("/run/aginx-term.dump").exists() {
             let _ = std::fs::remove_file("/run/aginx-term.dump");
-            if dmabuf_scanout_live {
+            let mut dumped_canvas = false;
+            if let Mode::VideoPlayer(ref mut vid) = mode {
+                if vid.is_zero_copy_live()
+                    && vid.dump_snapshot_to(&mut canvas, pitch, w, h, &font)
+                {
+                    dumped_canvas = true;
+                }
+            } else if dmabuf_scanout_live {
                 let _ = diting.copy_active_dmabuf_to(&mut canvas, pitch, w, h);
+                dumped_canvas = true;
             }
-            let dump_src: &[u32] = if matches!(mode, Mode::VideoPlayer(_) | Mode::Eye) {
+            let dump_src: &[u32] = if dumped_canvas {
+                &canvas
+            } else if matches!(mode, Mode::VideoPlayer(_) | Mode::Eye) {
                 d.front_buf()
             } else {
                 &canvas

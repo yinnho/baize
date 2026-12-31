@@ -652,6 +652,8 @@
     if (key === "phone" || key.indexOf("phone") >= 0) return ["#52ed70", "#14b83c", "#ffffff"];
     if (key === "camera" || key.indexOf("camera") >= 0) return ["#ececf2", "#b7b7c2", "#27272a"];
     if (key === "photos" || key.indexOf("photo") >= 0) return ["#ffffff", "#f2f4f8", "#007aff"];
+    if (key === "video" || key.indexOf("video") >= 0) return ["#38bdf8", "#2563eb", "#ffffff"];
+    if (key === "music" || key.indexOf("music") >= 0 || key.indexOf("audio") >= 0) return ["#fb7185", "#e11d48", "#ffffff"];
     if (key === "files" || key.indexOf("file") >= 0) return ["#ffffff", "#f2f4f8", "#007aff"];
     if (key === "sms" || key.indexOf("sms") >= 0) return ["#2ee6b5", "#089e7e", "#ffffff"];
     if (key.indexOf("jianmu") >= 0) return ["#818cf8", "#4f46e5", "#ffffff"];
@@ -721,6 +723,17 @@
         '<rect x="41" y="13" width="10" height="21" rx="5" transform="rotate(45 46 23.5)" fill="#ffcc00" opacity="0.88"/>' +
         '<rect x="13" y="30" width="10" height="21" rx="5" transform="rotate(45 18 40.5)" fill="#af52de" opacity="0.84"/>' +
         '<rect x="41" y="30" width="10" height="21" rx="5" transform="rotate(-45 46 40.5)" fill="#30b0c7" opacity="0.86"/></svg>';
+    }
+    if (id === "video" || id.indexOf("video") >= 0 || title.indexOf("视频") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="9" y="13" width="46" height="38" rx="10" fill="rgba(255,255,255,0.18)" stroke="#ffffff" stroke-width="4"/>' +
+        '<path d="M27 23 L43 32 L27 41 Z" fill="#ffffff"/></svg>';
+    }
+    if (id === "music" || id.indexOf("music") >= 0 || id.indexOf("audio") >= 0 || title.indexOf("音乐") >= 0 || title.indexOf("音频") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M26 44 V18 L50 13 V39" stroke="#ffffff" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<circle cx="19.5" cy="45" r="7.5" fill="#ffffff"/>' +
+        '<circle cx="43.5" cy="40" r="7.5" fill="#ffffff"/></svg>';
     }
     if (id === "files" || title.indexOf("文件") >= 0) {
       return '<svg width="' + (sz + 4) + '" height="' + (sz + 4) + '" viewBox="0 0 64 64" fill="none">' +

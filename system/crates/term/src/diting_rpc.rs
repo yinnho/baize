@@ -88,14 +88,27 @@ impl DitingHost {
             || m.starts_with("camera_")
             || matches!(
                 m,
-                "photos_list" | "files_list" | "media_read" | "file_preview" | "file_delete"
+                "photos_list"
+                    | "files_list"
+                    | "videos_list"
+                    | "audios_list"
+                    | "media_read"
+                    | "file_preview"
+                    | "file_delete"
             )
         {
             return self.rpc_system_apps(call, home_dir, cfg, phone_shell);
         }
         if matches!(
             m,
-            "play_video" | "audio_play" | "audio_pause" | "audio_stop" | "audio_status"
+            "play_video"
+                | "audio_play"
+                | "audio_pause"
+                | "audio_seek"
+                | "audio_volume"
+                | "audio_mute"
+                | "audio_stop"
+                | "audio_status"
         ) {
             return self.rpc_media_playback(call, home_dir);
         }
@@ -670,6 +683,24 @@ impl DitingHost {
                     json!({ "files": files }),
                 );
             }
+            "videos_list" => {
+                let videos = crate::media_host::list_videos(home_dir);
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    true,
+                    json!({ "videos": videos }),
+                );
+            }
+            "audios_list" => {
+                let audios = crate::media_host::list_audios(home_dir);
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    true,
+                    json!({ "audios": audios }),
+                );
+            }
             "media_read" => {
                 let max_dim = call
                     .params
@@ -744,6 +775,7 @@ impl DitingHost {
                             .map(str::to_string)
                             .unwrap_or(name);
                         let return_app = match call.session.as_str() {
+                            "app-video" => Some(("video".to_string(), "视频".to_string())),
                             "app-photos" => Some(("photos".to_string(), "相册".to_string())),
                             "app-files" => Some(("files".to_string(), "文件".to_string())),
                             "app-jianmu" => Some(("jianmu".to_string(), "建木".to_string())),
@@ -831,6 +863,37 @@ impl DitingHost {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 let st = crate::media_player::bg_audio_pause(paused);
+                let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                NOOP
+            }
+            "audio_seek" => {
+                let pos_ms = call
+                    .params
+                    .get("pos_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let st = crate::media_player::bg_audio_seek(pos_ms);
+                let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                NOOP
+            }
+            "audio_volume" => {
+                let vol = call
+                    .params
+                    .get("volume")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(52)
+                    .min(72) as u8;
+                let st = crate::media_player::bg_audio_set_volume_status(vol);
+                let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                NOOP
+            }
+            "audio_mute" => {
+                let muted = call
+                    .params
+                    .get("muted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let st = crate::media_player::bg_audio_set_muted(muted);
                 let _ = self.send_host_reply(&call.session, &call.id, true, st);
                 NOOP
             }

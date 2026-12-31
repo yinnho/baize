@@ -88,6 +88,8 @@ pub fn is_seamless_core_session(session: &str) -> bool {
         "app-jianmu"
             | "app-camera"
             | "app-photos"
+            | "app-video"
+            | "app-music"
             | "app-files"
             | "app-mail"
             | "app-gzh"
@@ -246,10 +248,15 @@ pub fn paint_top_bar(
     sf: f32,
 ) -> CapsuleGeom {
     let seamless_core = is_seamless_core_session(session);
-    let is_dark_app = session == "app-camera";
+    let is_dark_app = matches!(session, "app-camera" | "app-video" | "app-music");
     let (bar_bg, bar_div, title_ink, time_ink, net_dot) = if is_dark_app {
+        let bg = if session == "app-camera" {
+            0x0000_0000u32
+        } else {
+            0x000B_0E14u32
+        };
         (
-            0x0000_0000u32,
+            bg,
             0x001C_1C1E,
             0x00FF_FFFF,
             0x00D1_D1D6,

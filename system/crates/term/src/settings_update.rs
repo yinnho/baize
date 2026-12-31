@@ -601,6 +601,8 @@ pub fn apply_platform_tarball_to_root(
                 "store",
                 "camera",
                 "photos",
+                "video",
+                "music",
                 "files",
                 "morning-report",
             ] {

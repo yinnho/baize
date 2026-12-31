@@ -728,16 +728,20 @@ impl DitingHost {
             }
         }
 
-        // Live directory mtime watch for 相册 (`app-photos`) and 文件 (`app-files`)
+        // Live directory mtime watch for 相册 (`app-photos`), 视频 (`app-video`), 音乐 (`app-music`), and 文件 (`app-files`)
         if active_now
-            && (cur_session == "app-photos" || cur_session == "app-files")
+            && matches!(
+                cur_session.as_str(),
+                "app-photos" | "app-files" | "app-video" | "app-music"
+            )
             && self.last_vault_watch.elapsed() >= Duration::from_millis(500)
         {
             self.last_vault_watch = Instant::now();
-            let dir = if cur_session == "app-photos" {
-                baize_common::jianmu::photos_dir(home_dir)
-            } else {
-                baize_common::jianmu::files_dir(home_dir)
+            let dir = match cur_session.as_str() {
+                "app-photos" => baize_common::jianmu::photos_dir(home_dir),
+                "app-video" => crate::media_host::videos_dir(home_dir),
+                "app-music" => crate::media_host::music_dir(home_dir),
+                _ => baize_common::jianmu::files_dir(home_dir),
             };
             let mt = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
             if mt != self.last_vault_stamp {

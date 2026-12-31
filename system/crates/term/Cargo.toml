@@ -39,8 +39,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 tar = "0.4"
 sha2 = { workspace = true }
 hex = { workspace = true }
-# Native audio (MP3/AAC/FLAC/WAV/OGG) + MP4 container demuxer (100% pure Rust)
-symphonia = { version = "0.5", default-features = false, features = ["isomp4", "aac", "mp3", "flac", "pcm", "wav", "ogg", "vorbis"] }
-mp4 = "0.14"
-# Native H.264 decoder for MP4 video playback & album cover thumbnails (0.9 enables AArch64 NEON asm)
+# Native audio (MP3/AAC/FLAC/WAV/OGG) + MP4/MKV container demuxer (100% pure Rust)
+symphonia = { version = "0.5", default-features = false, features = ["isomp4", "mkv", "aac", "mp3", "flac", "pcm", "wav", "ogg", "vorbis"] }
+# Fallback SW H.264 decoder when V4L2-M2M hardware decode is unavailable (0.9 enables AArch64 NEON asm)
 openh264 = { version = "0.9", default-features = false, features = ["source"] }

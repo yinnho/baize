@@ -294,10 +294,12 @@ fn resolve_battery_dir(sys_root: &Path, configured: Option<&Path>) -> Option<Pat
     None
 }
 
-fn any_charger_active(sys_root: &Path) -> bool {
+fn charger_summary(sys_root: &Path) -> (bool, bool) {
     let Ok(rd) = fs::read_dir(sys_root) else {
-        return false;
+        return (false, false);
     };
+    let mut has_any_charger = false;
+    let mut any_online = false;
     for ent in rd.flatten() {
         let p = ent.path();
         let Some(ty) = read_trimmed(&p.join("type")) else {
@@ -309,31 +311,45 @@ fn any_charger_active(sys_root: &Path) -> bool {
         {
             continue;
         }
+        has_any_charger = true;
         let online = read_trimmed(&p.join("online")).as_deref() == Some("1");
+        if online {
+            any_online = true;
+        }
         let chg_status = read_trimmed(&p.join("status"))
             .map(|s| s.eq_ignore_ascii_case("charging") || s.eq_ignore_ascii_case("full"))
             .unwrap_or(false);
         if online && chg_status {
-            return true;
+            return (true, true);
         }
     }
-    false
+    (has_any_charger, any_online)
 }
 
 /// Read battery percentage (`0..=100`) and charging flag from sysfs `power_supply`.
 /// Honors `device.toml` `[paths].power_supply` first, then auto-discovers mainline battery nodes.
 /// External USB/Mains/Wireless chargers reporting `online=1` and `status=Charging` also count as
 /// charging so 500mA USB load spikes (where a fuel gauge briefly sees net discharge) do not flicker
-/// the indicator back to "电池供电".
+/// the indicator back to "电池供电". Conversely, if external charger nodes exist and ALL report
+/// `online=0` while `current_now < -50mA` (e.g., mainline `qcom-battery` false "Charging" quirk
+/// during reverse Type-C sourcing), report not-charging accurately.
 pub fn sample_battery_from(sys_root: &Path, configured: Option<&Path>) -> (Option<u8>, bool) {
     let Some(bat_dir) = resolve_battery_dir(sys_root, configured) else {
         return (None, false);
     };
     let pct = read_capacity_u8(&bat_dir);
-    let bat_charging = read_trimmed(&bat_dir.join("status"))
+    let mut bat_charging = read_trimmed(&bat_dir.join("status"))
         .map(|s| s.eq_ignore_ascii_case("charging") || s.eq_ignore_ascii_case("full"))
         .unwrap_or(false);
-    let charging = bat_charging || any_charger_active(sys_root);
+    let (has_chargers, any_online) = charger_summary(sys_root);
+    if has_chargers && !any_online && bat_charging {
+        if let Some(ua) = read_trimmed(&bat_dir.join("current_now")).and_then(|s| s.parse::<i64>().ok())
+            && ua < -50_000
+        {
+            bat_charging = false;
+        }
+    }
+    let charging = bat_charging || any_online;
     (pct, charging)
 }
 
@@ -412,6 +428,16 @@ mod tests {
         // Positive 5: charger plugged back in while gauge Unknown -> charging=true
         fs::write(root.join("pmi8998-charger/online"), "1\n").unwrap();
         fs::write(bq.join("status"), "Unknown\n").unwrap();
+        assert_eq!(sample_battery_from(&root, Some(&bq)), (Some(89), true));
+
+        // Positive 6: mainline qcom-battery false-"Charging" quirk during reverse Type-C sourcing
+        // (battery reports Charging, but ALL external chargers online=0 and current_now = -907mA)
+        // must report charging=false, while online=1 stays charging=true.
+        fs::write(root.join("pmi8998-charger/online"), "0\n").unwrap();
+        fs::write(bq.join("status"), "Charging\n").unwrap();
+        fs::write(bq.join("current_now"), "-907000\n").unwrap();
+        assert_eq!(sample_battery_from(&root, Some(&bq)), (Some(89), false));
+        fs::write(root.join("pmi8998-charger/online"), "1\n").unwrap();
         assert_eq!(sample_battery_from(&root, Some(&bq)), (Some(89), true));
 
         // Negative: DC-only board with only USB/Mains supplies returns (None, false)

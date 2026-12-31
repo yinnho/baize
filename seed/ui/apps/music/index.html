@@ -1,0 +1,1077 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>音乐</title>
+<style>
+  :root {
+    --mu-bg: #0b0e14;
+    --mu-card: #151a24;
+    --mu-card-2: #1d2433;
+    --mu-border: rgba(255, 255, 255, 0.08);
+    --mu-ink: #f8fafc;
+    --mu-ink-2: #94a3b8;
+    --mu-dim: #64748b;
+    --mu-accent: #fb7185;
+    --mu-accent-2: #e11d48;
+    --mu-cyan: #38bdf8;
+    --mu-red: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--mu-bg);
+    color: var(--mu-ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .app {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: radial-gradient(120% 70% at 50% 0%, rgba(225, 29, 72, 0.16) 0%, #0b0e14 58%);
+    position: relative;
+  }
+
+  /* Header + Segmented Switch */
+  .mu-head {
+    padding: 6px 34px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-shrink: 0;
+  }
+  .mu-title { font-size: 52px; font-weight: 800; color: var(--mu-ink); letter-spacing: -1px; }
+  .mu-seg {
+    display: flex;
+    padding: 6px;
+    border-radius: 999px;
+    background: var(--mu-card);
+    border: 1.5px solid var(--mu-border);
+    gap: 6px;
+  }
+  .mu-seg-btn {
+    height: 62px;
+    padding: 0 30px;
+    border-radius: 999px;
+    font-size: 25px;
+    font-weight: 700;
+    color: var(--mu-ink-2);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mu-seg-btn.on {
+    background: linear-gradient(135deg, var(--mu-accent), var(--mu-accent-2));
+    color: #ffffff;
+  }
+
+  /* View containers */
+  .mu-view { flex: 1; min-height: 0; display: none; flex-direction: column; }
+  .mu-view.on { display: flex; }
+
+  /* ================= NOW PLAYING STAGE ================= */
+  .np-wrap {
+    flex: 1;
+    min-height: 0;
+    padding: 18px 42px 44px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .np-disc-stage {
+    position: relative;
+    width: 490px;
+    height: 490px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 16px;
+  }
+  .np-glow {
+    position: absolute;
+    width: 450px;
+    height: 450px;
+    border-radius: 999px;
+    background: radial-gradient(circle, rgba(244, 63, 94, 0.34) 0%, rgba(56, 189, 248, 0.12) 52%, transparent 72%);
+    opacity: 0.45;
+    transition: opacity 0.35s ease;
+  }
+  .np-glow.playing { opacity: 1; }
+  .np-disc {
+    position: relative;
+    width: 432px;
+    height: 432px;
+    border-radius: 999px;
+    background:
+      radial-gradient(circle at center, #0b0e14 0 34px, rgba(255,255,255,0.22) 34px 37px, transparent 37px),
+      radial-gradient(circle at center, #fb7185 0 116px, #be123c 116px 124px, transparent 124px),
+      repeating-radial-gradient(circle at center, #181c26 0 6px, #11151e 6px 12px);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65), inset 0 0 0 2px rgba(255, 255, 255, 0.12);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    animation: muSpin 18s linear infinite;
+    animation-play-state: paused;
+  }
+  .np-disc.playing { animation-play-state: running; }
+  @keyframes muSpin {
+    from { transform: rotate(0deg); }
+    to   { transform: rotate(360deg); }
+  }
+  .np-center-ico {
+    position: absolute;
+    width: 112px;
+    height: 112px;
+    border-radius: 999px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .np-meta {
+    width: 100%;
+    text-align: center;
+    margin-top: 10px;
+  }
+  .np-title {
+    font-size: 46px;
+    font-weight: 800;
+    color: var(--mu-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 0 12px;
+  }
+  .np-sub {
+    margin-top: 12px;
+    font-size: 28px;
+    color: var(--mu-ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .np-badges {
+    margin-top: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+  }
+  .np-badge {
+    padding: 6px 18px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #e2e8f0;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+  }
+  .np-badge.hi {
+    background: rgba(251, 113, 133, 0.18);
+    border-color: rgba(251, 113, 133, 0.36);
+    color: #fda4af;
+  }
+
+  /* Interactive Scrub Progress Bar */
+  .np-prog-wrap { width: 100%; margin-top: 12px; }
+  .np-bar-hit {
+    width: 100%;
+    padding: 24px 0;
+  }
+  .np-bar-bg {
+    position: relative;
+    width: 100%;
+    height: 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+  }
+  .np-bar-fill {
+    position: relative;
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--mu-accent), #f43f5e);
+  }
+  .np-bar-knob {
+    position: absolute;
+    right: -14px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    background: #ffffff;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  }
+  .np-times {
+    display: flex;
+    justify-content: space-between;
+    font-size: 24px;
+    font-weight: 600;
+    color: var(--mu-ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Transport Controls */
+  .np-ctrls {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 8px;
+  }
+  .np-btn {
+    width: 96px;
+    height: 96px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1.5px solid var(--mu-border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .np-btn.sm {
+    width: 82px;
+    height: 82px;
+    background: transparent;
+    border-color: transparent;
+  }
+  .np-btn.active { color: var(--mu-accent); background: rgba(251, 113, 133, 0.14); border-color: rgba(251, 113, 133, 0.32); }
+  .np-play {
+    width: 146px;
+    height: 146px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, var(--mu-accent), var(--mu-accent-2));
+    box-shadow: 0 14px 36px rgba(225, 29, 72, 0.44);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Volume Slider Row */
+  .np-vol-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    padding: 18px 24px;
+    border-radius: 26px;
+    background: var(--mu-card);
+    border: 1.5px solid var(--mu-border);
+    margin-top: 10px;
+  }
+  .np-vol-hit { flex: 1; padding: 18px 0; }
+  .np-vol-bg { width: 100%; height: 10px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); }
+  .np-vol-fill { height: 100%; width: 72%; border-radius: 999px; background: linear-gradient(90deg, var(--mu-cyan), #60a5fa); }
+  .np-vol-pct {
+    min-width: 76px;
+    text-align: right;
+    font-size: 24px;
+    font-weight: 700;
+    color: var(--mu-ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ================= LIBRARY VIEW ================= */
+  .lib-chips {
+    padding: 4px 34px 16px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-shrink: 0;
+  }
+  .lib-chip {
+    height: 60px;
+    padding: 0 26px;
+    border-radius: 999px;
+    background: var(--mu-card);
+    border: 1.5px solid var(--mu-border);
+    color: var(--mu-ink-2);
+    font-size: 24px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    white-space: nowrap;
+  }
+  .lib-chip.on {
+    background: linear-gradient(135deg, var(--mu-accent), var(--mu-accent-2));
+    border-color: transparent;
+    color: #ffffff;
+  }
+  .lib-refresh {
+    margin-left: auto;
+    width: 60px;
+    height: 60px;
+    border-radius: 999px;
+    background: var(--mu-card);
+    border: 1.5px solid var(--mu-border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .lib-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 30px 210px;
+  }
+  .track-row {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    padding: 20px 22px;
+    margin-bottom: 14px;
+    border-radius: 24px;
+    background: var(--mu-card);
+    border: 1.5px solid var(--mu-border);
+  }
+  .track-row.cur {
+    background: linear-gradient(135deg, rgba(251, 113, 133, 0.16), rgba(21, 26, 36, 0.96));
+    border-color: rgba(251, 113, 133, 0.42);
+  }
+  .track-art {
+    width: 88px;
+    height: 88px;
+    border-radius: 20px;
+    background: linear-gradient(135deg, #334155, #1e293b);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .track-row.cur .track-art {
+    background: linear-gradient(135deg, var(--mu-accent), var(--mu-accent-2));
+  }
+  .track-info { flex: 1; min-width: 0; }
+  .track-name {
+    font-size: 30px;
+    font-weight: 700;
+    color: var(--mu-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .track-row.cur .track-name { color: #fda4af; }
+  .track-sub {
+    margin-top: 7px;
+    font-size: 23px;
+    color: var(--mu-ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .track-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-shrink: 0;
+  }
+  .track-dur {
+    font-size: 23px;
+    font-weight: 600;
+    color: var(--mu-ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .track-more {
+    width: 56px;
+    height: 56px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Floating Mini Player on Library View */
+  .mini-bar {
+    position: absolute;
+    left: 26px;
+    right: 26px;
+    bottom: 28px;
+    height: 122px;
+    padding: 0 22px;
+    border-radius: 30px;
+    background: rgba(23, 29, 41, 0.96);
+    border: 1.5px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+    display: none;
+    align-items: center;
+    gap: 18px;
+    z-index: 20;
+  }
+  .mini-bar.show { display: flex; }
+  .mini-disc {
+    width: 78px;
+    height: 78px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, var(--mu-accent), var(--mu-accent-2));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .mini-info { flex: 1; min-width: 0; }
+  .mini-title { font-size: 28px; font-weight: 700; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mini-sub { margin-top: 4px; font-size: 22px; color: var(--mu-ink-2); font-variant-numeric: tabular-nums; }
+  .mini-btn {
+    width: 76px;
+    height: 76px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.10);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* Empty State */
+  .mu-empty {
+    margin: 56px 8px;
+    padding: 56px 36px;
+    border-radius: 30px;
+    background: var(--mu-card);
+    border: 1.5px solid var(--mu-border);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 18px;
+  }
+  .mu-empty-t { font-size: 38px; font-weight: 800; color: var(--mu-ink); }
+  .mu-empty-d { font-size: 26px; line-height: 1.6; color: var(--mu-ink-2); }
+  .mu-empty-btn {
+    margin-top: 8px;
+    height: 80px;
+    padding: 0 44px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, var(--mu-accent), var(--mu-accent-2));
+    color: #ffffff;
+    font-size: 28px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Action Sheet */
+  .mu-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.66);
+    display: none;
+    align-items: flex-end;
+    z-index: 40;
+  }
+  .mu-mask.show { display: flex; }
+  .mu-sheet {
+    width: 100%;
+    background: #171d29;
+    border-top-left-radius: 32px;
+    border-top-right-radius: 32px;
+    border-top: 1.5px solid rgba(255, 255, 255, 0.12);
+    padding: 28px 32px 46px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .mu-sheet-t { font-size: 34px; font-weight: 800; color: var(--mu-ink); word-break: break-all; }
+  .mu-sheet-m { font-size: 24px; line-height: 1.55; color: var(--mu-ink-2); word-break: break-all; }
+  .mu-sheet-row { display: flex; gap: 16px; }
+  .mu-sbtn {
+    flex: 1;
+    height: 84px;
+    border-radius: 22px;
+    background: var(--mu-card-2);
+    color: var(--mu-ink);
+    font-size: 28px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mu-sbtn.primary { background: linear-gradient(135deg, var(--mu-accent), var(--mu-accent-2)); color: #ffffff; }
+  .mu-sbtn.danger { background: rgba(248, 113, 113, 0.16); color: var(--mu-red); border: 1.5px solid rgba(248, 113, 113, 0.35); }
+
+  .mu-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 168px;
+    transform: translateX(-50%);
+    padding: 16px 32px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.94);
+    border: 1.5px solid rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    font-size: 25px;
+    font-weight: 600;
+    display: none;
+    z-index: 60;
+    white-space: nowrap;
+  }
+  .mu-toast.show { display: block; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="mu-head">
+    <div class="mu-title">音乐</div>
+    <div class="mu-seg">
+      <div class="mu-seg-btn on" id="tabNow">正在播放</div>
+      <div class="mu-seg-btn" id="tabLib">曲库</div>
+    </div>
+  </div>
+
+  <!-- Now Playing Stage -->
+  <div class="mu-view on" id="viewNow">
+    <div class="np-wrap">
+      <div class="np-disc-stage">
+        <div class="np-glow" id="npGlow"></div>
+        <div class="np-disc" id="npDisc"></div>
+        <div class="np-center-ico">
+          <svg width="52" height="52" viewBox="0 0 24 24" fill="none">
+            <path d="M9 18V5l12-2v13" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="6" cy="18" r="3" fill="#ffffff"/>
+            <circle cx="18" cy="16" r="3" fill="#ffffff"/>
+          </svg>
+        </div>
+      </div>
+
+      <div class="np-meta">
+        <div class="np-title" id="npTitle">未选择曲目</div>
+        <div class="np-sub" id="npSub">点右上角「曲库」选择音频开始播放</div>
+        <div class="np-badges" id="npBadges"></div>
+      </div>
+
+      <div class="np-prog-wrap">
+        <div class="np-bar-hit" id="npBarHit">
+          <div class="np-bar-bg">
+            <div class="np-bar-fill" id="npBarFill"><div class="np-bar-knob"></div></div>
+          </div>
+        </div>
+        <div class="np-times">
+          <span id="npPos">0:00</span>
+          <span id="npDur">0:00</span>
+        </div>
+      </div>
+
+      <div class="np-ctrls">
+        <div class="np-btn sm" id="btnLoop" aria-label="循环模式"></div>
+        <div class="np-btn" id="btnPrev" aria-label="上一首">
+          <svg width="42" height="42" viewBox="0 0 24 24" fill="none">
+            <path d="M6 5v14M18 6l-9 6 9 6V6z" stroke="#f8fafc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="#f8fafc"/>
+          </svg>
+        </div>
+        <div class="np-play" id="btnPlay" aria-label="播放暂停"></div>
+        <div class="np-btn" id="btnNext" aria-label="下一首">
+          <svg width="42" height="42" viewBox="0 0 24 24" fill="none">
+            <path d="M18 5v14M6 6l9 6-9 6V6z" stroke="#f8fafc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="#f8fafc"/>
+          </svg>
+        </div>
+        <div class="np-btn sm" id="btnMute" aria-label="静音"></div>
+      </div>
+
+      <div class="np-vol-row">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+          <path d="M11 5L6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" stroke="#94a3b8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div class="np-vol-hit" id="npVolHit">
+          <div class="np-vol-bg"><div class="np-vol-fill" id="npVolFill"></div></div>
+        </div>
+        <div class="np-vol-pct" id="npVolPct">72%</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Library View -->
+  <div class="mu-view" id="viewLib">
+    <div class="lib-chips" id="libChips"></div>
+    <div class="lib-scroll" id="libScroll"></div>
+  </div>
+
+  <!-- Mini Player Bar (shown on Library tab when a track is loaded) -->
+  <div class="mini-bar" id="miniBar">
+    <div class="mini-disc">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+        <path d="M9 18V5l12-2v13" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="6" cy="18" r="3" fill="#ffffff"/>
+        <circle cx="18" cy="16" r="3" fill="#ffffff"/>
+      </svg>
+    </div>
+    <div class="mini-info" id="miniInfo">
+      <div class="mini-title" id="miniTitle">未播放</div>
+      <div class="mini-sub" id="miniSub">0:00 / 0:00</div>
+    </div>
+    <div class="mini-btn" id="miniPlay"></div>
+    <div class="mini-btn" id="miniNext">
+      <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
+        <path d="M18 5v14M6 6l9 6-9 6V6z" fill="#ffffff" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<div class="mu-mask" id="muSheetMask">
+  <div class="mu-sheet">
+    <div class="mu-sheet-t" id="sheetTitle">音频信息</div>
+    <div class="mu-sheet-m" id="sheetMeta"></div>
+    <div class="mu-sheet-row">
+      <div class="mu-sbtn primary" id="sheetPlay">立即播放</div>
+      <div class="mu-sbtn danger" id="sheetDel">删除音频</div>
+    </div>
+    <div class="mu-sbtn" id="sheetClose">关闭</div>
+  </div>
+</div>
+<div class="mu-toast" id="muToast"></div>
+
+<script>
+(function () {
+  var tracks = [];
+  var curFilter = "全部";
+  var curTab = "now";
+  var loopMode = "all"; // all | one | shuffle
+  var curPath = "";
+  var status = { playing: false, paused: false, finished: false, pos_ms: 0, dur_ms: 0, volume: 52, muted: false };
+  var handledFinishPath = "";
+  var sheetItem = null;
+  var confirmDel = false;
+  var toastTimer = null;
+
+  function esc(s) {
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function fmtMs(ms) {
+    var s = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+    var m = Math.floor(s / 60);
+    var r = s % 60;
+    return m + ":" + (r < 10 ? "0" + r : "" + r);
+  }
+  function fmtSize(n) {
+    n = Number(n || 0);
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+    if (n >= 1024) return Math.round(n / 1024) + " KB";
+    return n + " B";
+  }
+  function toast(msg) {
+    var el = document.getElementById("muToast");
+    el.textContent = String(msg || "");
+    el.className = "mu-toast show";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.className = "mu-toast"; }, 2000);
+  }
+
+  function findTrack(path) {
+    for (var i = 0; i < tracks.length; i++) {
+      if (tracks[i].path === path) return tracks[i];
+    }
+    return null;
+  }
+  function findTrackIdx(path) {
+    for (var i = 0; i < tracks.length; i++) {
+      if (tracks[i].path === path) return i;
+    }
+    return -1;
+  }
+
+  function playIcon(sz) {
+    return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 24 24" fill="none"><path d="M8 5v14l11-7L8 5z" fill="#ffffff"/></svg>';
+  }
+  function pauseIcon(sz) {
+    return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 24 24" fill="none"><rect x="6" y="5" width="4.2" height="14" rx="1.6" fill="#ffffff"/><rect x="13.8" y="5" width="4.2" height="14" rx="1.6" fill="#ffffff"/></svg>';
+  }
+
+  function setTab(tab) {
+    curTab = tab;
+    document.getElementById("tabNow").className = "mu-seg-btn" + (tab === "now" ? " on" : "");
+    document.getElementById("tabLib").className = "mu-seg-btn" + (tab === "lib" ? " on" : "");
+    document.getElementById("viewNow").className = "mu-view" + (tab === "now" ? " on" : "");
+    document.getElementById("viewLib").className = "mu-view" + (tab === "lib" ? " on" : "");
+    renderMini();
+  }
+
+  function renderLoopBtn() {
+    var b = document.getElementById("btnLoop");
+    var col = loopMode === "all" ? "#94a3b8" : "#fb7185";
+    b.className = "np-btn sm" + (loopMode !== "all" ? " active" : "");
+    if (loopMode === "shuffle") {
+      b.innerHTML = '<svg width="36" height="36" viewBox="0 0 24 24" fill="none"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" stroke="' + col + '" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    } else if (loopMode === "one") {
+      b.innerHTML = '<svg width="36" height="36" viewBox="0 0 24 24" fill="none"><path d="M17 2l4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3" stroke="' + col + '" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15" text-anchor="middle" fill="' + col + '" font-size="9" font-weight="800">1</text></svg>';
+    } else {
+      b.innerHTML = '<svg width="36" height="36" viewBox="0 0 24 24" fill="none"><path d="M17 2l4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3" stroke="' + col + '" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+  }
+
+  function renderMuteBtn() {
+    var b = document.getElementById("btnMute");
+    var m = !!status.muted;
+    b.className = "np-btn sm" + (m ? " active" : "");
+    b.innerHTML = m
+      ? '<svg width="36" height="36" viewBox="0 0 24 24" fill="none"><path d="M11 5L6 9H2v6h4l5 4V5zM23 9l-6 6M17 9l6 6" stroke="#fb7185" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+      : '<svg width="36" height="36" viewBox="0 0 24 24" fill="none"><path d="M11 5L6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M19 5a9.5 9.5 0 0 1 0 14" stroke="#94a3b8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  }
+
+  function renderNowPlaying() {
+    var tr = findTrack(curPath);
+    var active = !!(status.playing && !status.paused);
+    document.getElementById("npDisc").className = "np-disc" + (active ? " playing" : "");
+    document.getElementById("npGlow").className = "np-glow" + (active ? " playing" : "");
+    document.getElementById("btnPlay").innerHTML = active ? pauseIcon(58) : playIcon(58);
+
+    if (tr) {
+      document.getElementById("npTitle").textContent = tr.title || tr.name;
+      var sub = [tr.artist || "本地音频", tr.album].filter(Boolean).join(" · ");
+      document.getElementById("npSub").textContent = sub;
+      var badges = "";
+      if (tr.codec) badges += '<div class="np-badge hi">' + esc(tr.codec) + '</div>';
+      if (tr.sample_rate) badges += '<div class="np-badge">' + (tr.sample_rate / 1000).toFixed(1).replace(/\.0$/, "") + ' kHz</div>';
+      if (tr.channels) badges += '<div class="np-badge">' + (tr.channels >= 2 ? "立体声" : "单声道") + '</div>';
+      if (active) badges += '<div class="np-badge">后台持续播放</div>';
+      document.getElementById("npBadges").innerHTML = badges;
+    } else if (status.title) {
+      document.getElementById("npTitle").textContent = status.title;
+      document.getElementById("npSub").textContent = active ? "正在后台播放" : "已暂停";
+      document.getElementById("npBadges").innerHTML = "";
+    } else {
+      document.getElementById("npTitle").textContent = tracks.length ? "点下方播放开始聆听" : "曲库为空";
+      document.getElementById("npSub").textContent = tracks.length
+        ? ("曲库共 " + tracks.length + " 首 · 支持 MP3 / FLAC / M4A / WAV / OGG")
+        : "把音频放入 /home/music/ 或通过「建木」接收后即可播放";
+      document.getElementById("npBadges").innerHTML = "";
+    }
+
+    var dur = Number(status.dur_ms || (tr && tr.duration_ms) || 0);
+    var pos = Number(status.pos_ms || 0);
+    if (dur > 0 && pos > dur) pos = dur;
+    var pct = dur > 0 ? Math.max(0, Math.min(100, (pos * 100) / dur)) : 0;
+    document.getElementById("npBarFill").style.width = pct.toFixed(2) + "%";
+    document.getElementById("npPos").textContent = fmtMs(pos);
+    document.getElementById("npDur").textContent = fmtMs(dur);
+
+    var vol = typeof status.volume === "number" ? status.volume : 52;
+    var volPct = Math.round((Math.max(0, Math.min(72, vol)) * 100) / 72);
+    document.getElementById("npVolFill").style.width = volPct + "%";
+    document.getElementById("npVolPct").textContent = status.muted ? "静音" : (volPct + "%");
+
+    renderLoopBtn();
+    renderMuteBtn();
+    renderMini();
+  }
+
+  function renderMini() {
+    var bar = document.getElementById("miniBar");
+    var show = curTab === "lib" && !!(curPath || status.playing);
+    bar.className = "mini-bar" + (show ? " show" : "");
+    if (!show) return;
+    var tr = findTrack(curPath);
+    var active = !!(status.playing && !status.paused);
+    document.getElementById("miniTitle").textContent = (tr && (tr.title || tr.name)) || status.title || "正在播放";
+    var dur = Number(status.dur_ms || (tr && tr.duration_ms) || 0);
+    document.getElementById("miniSub").textContent = fmtMs(status.pos_ms || 0) + " / " + fmtMs(dur);
+    document.getElementById("miniPlay").innerHTML = active ? pauseIcon(32) : playIcon(32);
+  }
+
+  function renderLibrary() {
+    document.getElementById("tabLib").textContent = "曲库" + (tracks.length ? " (" + tracks.length + ")" : "");
+    var counts = { "全部": tracks.length, "音乐": 0, "文件": 0, "建木": 0 };
+    for (var i = 0; i < tracks.length; i++) {
+      var s = tracks[i].source || "音乐";
+      counts[s] = (counts[s] || 0) + 1;
+    }
+    var tabs = ["全部", "音乐", "文件", "建木"];
+    var ch = "";
+    for (var j = 0; j < tabs.length; j++) {
+      var t = tabs[j];
+      if (t !== "全部" && !counts[t]) continue;
+      ch += '<div class="lib-chip' + (curFilter === t ? " on" : "") + '" data-chip="' + esc(t) + '">' +
+        esc(t) + ' · ' + counts[t] + '</div>';
+    }
+    ch += '<div class="lib-refresh" id="btnLibRefresh"><svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5M20 4v4.5h-4.5" stroke="#f8fafc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>';
+    document.getElementById("libChips").innerHTML = ch;
+
+    var list = tracks.filter(function (x) { return curFilter === "全部" || x.source === curFilter; });
+    var box = document.getElementById("libScroll");
+    if (!list.length) {
+      box.innerHTML =
+        '<div class="mu-empty">' +
+        '  <div class="mu-empty-t">暂无本地音频</div>' +
+        '  <div class="mu-empty-d">支持 MP3 / FLAC / M4A / AAC / WAV / OGG 无损硬核解码。把歌曲放进 /home/music/ 或通过「建木」接收音频文件即可立即聆听</div>' +
+        '  <div class="mu-empty-btn" id="btnEmptyScan">重新扫描曲库</div>' +
+        '</div>';
+      return;
+    }
+
+    var html = "";
+    for (var k = 0; k < list.length; k++) {
+      var tr = list[k];
+      var isCur = tr.path === curPath;
+      var subParts = [];
+      if (tr.artist) subParts.push(tr.artist);
+      if (tr.codec) subParts.push(tr.codec);
+      subParts.push(fmtSize(tr.size));
+      html +=
+        '<div class="track-row' + (isCur ? " cur" : "") + '" data-track="' + esc(tr.path) + '">' +
+        '  <div class="track-art">' +
+        (isCur && status.playing && !status.paused
+          ? '<svg width="36" height="36" viewBox="0 0 24 24" fill="none"><rect x="4" y="9" width="3" height="10" rx="1.5" fill="#ffffff"/><rect x="10.5" y="4" width="3" height="15" rx="1.5" fill="#ffffff"/><rect x="17" y="7" width="3" height="12" rx="1.5" fill="#ffffff"/></svg>'
+          : '<svg width="34" height="34" viewBox="0 0 24 24" fill="none"><path d="M9 18V5l12-2v13" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3" fill="#ffffff"/><circle cx="18" cy="16" r="3" fill="#ffffff"/></svg>') +
+        '  </div>' +
+        '  <div class="track-info">' +
+        '    <div class="track-name">' + esc(tr.title || tr.name) + '</div>' +
+        '    <div class="track-sub">' + esc(subParts.join(" · ")) + '</div>' +
+        '  </div>' +
+        '  <div class="track-right">' +
+        '    <div class="track-dur">' + esc(fmtMs(tr.duration_ms)) + '</div>' +
+        '    <div class="track-more" data-more="' + esc(tr.path) + '"><svg width="24" height="24" viewBox="0 0 24 24" fill="none"><circle cx="6" cy="12" r="2" fill="#cbd5e1"/><circle cx="12" cy="12" r="2" fill="#cbd5e1"/><circle cx="18" cy="12" r="2" fill="#cbd5e1"/></svg></div>' +
+        '  </div>' +
+        '</div>';
+    }
+    box.innerHTML = html;
+  }
+
+  function playTrack(tr, switchToNow) {
+    if (!tr || !window.baize || !window.baize.audioPlay) return;
+    curPath = tr.path;
+    handledFinishPath = "";
+    window.baize.audioPlay(tr.path, tr.title || tr.name).then(function (st) {
+      if (st) status = st;
+      renderNowPlaying();
+      renderLibrary();
+      if (switchToNow) setTab("now");
+    }).catch(function (err) {
+      toast("播放失败：" + err);
+    });
+  }
+
+  function stepTrack(delta) {
+    if (!tracks.length) { toast("曲库暂无音频"); return; }
+    var idx = findTrackIdx(curPath);
+    if (loopMode === "shuffle" && tracks.length > 1) {
+      var nextIdx = idx;
+      for (var tries = 0; tries < 6 && nextIdx === idx; tries++) {
+        nextIdx = Math.floor(Math.random() * tracks.length);
+      }
+      playTrack(tracks[nextIdx], false);
+      return;
+    }
+    if (idx < 0) idx = 0;
+    else idx = (idx + delta + tracks.length) % tracks.length;
+    playTrack(tracks[idx], false);
+  }
+
+  function togglePlayPause() {
+    if (!window.baize) return;
+    if (status.playing) {
+      window.baize.audioPause(!status.paused).then(function (st) {
+        if (st) status = st;
+        renderNowPlaying();
+        renderLibrary();
+      }).catch(function () {});
+    } else if (curPath && findTrack(curPath)) {
+      playTrack(findTrack(curPath), false);
+    } else if (tracks.length) {
+      playTrack(tracks[0], false);
+    } else {
+      toast("曲库暂无音频");
+    }
+  }
+
+  function pollStatus() {
+    if (!window.baize || !window.baize.audioStatus) return;
+    window.baize.audioStatus().then(function (st) {
+      if (!st) return;
+      status = st;
+      if (st.path) curPath = st.path;
+      if (st.finished && !st.playing && curPath && handledFinishPath !== curPath) {
+        handledFinishPath = curPath;
+        if (loopMode === "one") {
+          var t = findTrack(curPath);
+          if (t) playTrack(t, false);
+        } else if (tracks.length > 0) {
+          stepTrack(1);
+        }
+      }
+      renderNowPlaying();
+    }).catch(function () {});
+  }
+
+  function loadAudios() {
+    if (!window.baize || !window.baize.audiosList) return;
+    window.baize.audiosList().then(function (r) {
+      tracks = (r && Array.isArray(r.audios)) ? r.audios : [];
+      if (!curPath && tracks.length) curPath = tracks[0].path;
+      renderLibrary();
+      renderNowPlaying();
+    }).catch(function (e) {
+      toast("读取曲库失败：" + e);
+    });
+  }
+
+  function openSheet(path) {
+    sheetItem = findTrack(path);
+    if (!sheetItem) return;
+    confirmDel = false;
+    document.getElementById("sheetTitle").textContent = sheetItem.title || sheetItem.name;
+    document.getElementById("sheetMeta").textContent =
+      "文件：" + sheetItem.name +
+      "\n时长：" + fmtMs(sheetItem.duration_ms) + " · 大小：" + fmtSize(sheetItem.size) +
+      (sheetItem.codec ? " · 格式：" + sheetItem.codec : "") +
+      (sheetItem.sample_rate ? " " + (sheetItem.sample_rate / 1000).toFixed(1).replace(/\.0$/, "") + "kHz" : "") +
+      "\n路径：" + sheetItem.path;
+    var delBtn = document.getElementById("sheetDel");
+    delBtn.style.display = sheetItem.deletable ? "flex" : "none";
+    delBtn.textContent = "删除音频";
+    document.getElementById("muSheetMask").className = "mu-mask show";
+  }
+  function closeSheet() {
+    document.getElementById("muSheetMask").className = "mu-mask";
+    sheetItem = null;
+    confirmDel = false;
+  }
+
+  // Event wiring
+  document.getElementById("tabNow").addEventListener("click", function () { setTab("now"); });
+  document.getElementById("tabLib").addEventListener("click", function () { setTab("lib"); });
+  document.getElementById("btnPlay").addEventListener("click", togglePlayPause);
+  document.getElementById("btnPrev").addEventListener("click", function () { stepTrack(-1); });
+  document.getElementById("btnNext").addEventListener("click", function () { stepTrack(1); });
+  document.getElementById("btnLoop").addEventListener("click", function () {
+    if (loopMode === "all") { loopMode = "one"; toast("单曲循环"); }
+    else if (loopMode === "one") { loopMode = "shuffle"; toast("随机播放"); }
+    else { loopMode = "all"; toast("列表循环"); }
+    renderLoopBtn();
+  });
+  document.getElementById("btnMute").addEventListener("click", function () {
+    if (!window.baize || !window.baize.audioMute) return;
+    window.baize.audioMute(!status.muted).then(function (st) {
+      if (st) status = st;
+      renderNowPlaying();
+    }).catch(function () {});
+  });
+
+  // Interactive progress bar seek
+  document.getElementById("npBarHit").addEventListener("click", function (e) {
+    if (!window.baize || !window.baize.audioSeek) return;
+    var tr = findTrack(curPath);
+    var dur = Number(status.dur_ms || (tr && tr.duration_ms) || 0);
+    if (dur <= 0) return;
+    var rect = this.getBoundingClientRect();
+    var ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    var targetMs = Math.round(ratio * dur);
+    if (!status.playing && tr) {
+      playTrack(tr, false);
+      setTimeout(function () { window.baize.audioSeek(targetMs); }, 180);
+    } else {
+      window.baize.audioSeek(targetMs).then(function (st) {
+        if (st) status = st;
+        renderNowPlaying();
+      }).catch(function () {});
+    }
+  });
+
+  // Interactive volume slider (0..72 hardware safe ceiling)
+  document.getElementById("npVolHit").addEventListener("click", function (e) {
+    if (!window.baize || !window.baize.audioVolume) return;
+    var rect = this.getBoundingClientRect();
+    var ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    var vol = Math.round(ratio * 72);
+    window.baize.audioVolume(vol).then(function (st) {
+      if (st) status = st;
+      renderNowPlaying();
+    }).catch(function () {});
+  });
+
+  // Mini player bar controls
+  document.getElementById("miniInfo").addEventListener("click", function () { setTab("now"); });
+  document.getElementById("miniPlay").addEventListener("click", function (e) {
+    e.stopPropagation();
+    togglePlayPause();
+  });
+  document.getElementById("miniNext").addEventListener("click", function (e) {
+    e.stopPropagation();
+    stepTrack(1);
+  });
+
+  // Library events
+  document.getElementById("libChips").addEventListener("click", function (e) {
+    if (e.target.closest("#btnLibRefresh")) { toast("已刷新曲库"); loadAudios(); return; }
+    var c = e.target.closest("[data-chip]");
+    if (!c) return;
+    curFilter = c.getAttribute("data-chip") || "全部";
+    renderLibrary();
+  });
+  document.getElementById("libScroll").addEventListener("click", function (e) {
+    if (e.target.closest("#btnEmptyScan")) { loadAudios(); return; }
+    var m = e.target.closest("[data-more]");
+    if (m) { e.stopPropagation(); openSheet(m.getAttribute("data-more")); return; }
+    var r = e.target.closest("[data-track]");
+    if (!r) return;
+    var tr = findTrack(r.getAttribute("data-track"));
+    if (tr) playTrack(tr, true);
+  });
+
+  // Action sheet events
+  document.getElementById("sheetClose").addEventListener("click", closeSheet);
+  document.getElementById("muSheetMask").addEventListener("click", function (e) {
+    if (e.target === this) closeSheet();
+  });
+  document.getElementById("sheetPlay").addEventListener("click", function () {
+    if (!sheetItem) return;
+    var tr = sheetItem;
+    closeSheet();
+    playTrack(tr, true);
+  });
+  document.getElementById("sheetDel").addEventListener("click", function () {
+    if (!sheetItem || !window.baize || !window.baize.fileDelete) return;
+    if (!confirmDel) { confirmDel = true; this.textContent = "再点确认删除"; return; }
+    var p = sheetItem.path;
+    if (p === curPath && window.baize.audioStop) window.baize.audioStop();
+    window.baize.fileDelete(p).then(function () {
+      if (p === curPath) curPath = "";
+      closeSheet();
+      toast("已删除音频");
+      loadAudios();
+    }).catch(function (err) {
+      toast("删除失败：" + err);
+    });
+  });
+
+  window.addEventListener("baize_host_event", function (ev) {
+    if (ev && ev.detail && ev.detail.event === "vault_updated") loadAudios();
+  });
+
+  // Virtual touch scroll on library list
+  var sc = document.getElementById("libScroll");
+  var tStartY = 0, tStartTop = 0, tMoved = false;
+  sc.addEventListener("touchstart", function (e) {
+    if (!e.touches || !e.touches.length) return;
+    tStartY = e.touches[0].clientY;
+    tStartTop = sc.scrollTop;
+    tMoved = false;
+  }, { passive: true });
+  sc.addEventListener("touchmove", function (e) {
+    if (!e.touches || !e.touches.length) return;
+    var dy = tStartY - e.touches[0].clientY;
+    if (Math.abs(dy) > 8) tMoved = true;
+    var scf = (window.__baizeDisplay && window.__baizeDisplay.scale) || 1;
+    sc.scrollTop = tStartTop + dy / scf;
+  }, { passive: true });
+  sc.addEventListener("click", function (e) {
+    if (tMoved) { e.stopPropagation(); tMoved = false; }
+  }, true);
+
+  loadAudios();
+  pollStatus();
+  setInterval(pollStatus, 450);
+})();
+</script>
+</body>
+</html>

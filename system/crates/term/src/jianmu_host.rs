@@ -36,6 +36,8 @@ pub fn is_system_session(session: &str) -> bool {
             | "app-jianmu"
             | "app-camera"
             | "app-photos"
+            | "app-video"
+            | "app-music"
             | "app-files"
             | "app-sms"
             | "app-mail"
@@ -54,6 +56,8 @@ pub fn is_protected_core_app(id: &str) -> bool {
             | "jianmu"
             | "camera"
             | "photos"
+            | "video"
+            | "music"
             | "files"
             | "sms"
             | "mail"
@@ -1042,6 +1046,8 @@ mod tests {
         assert!(is_system_session("app-jianmu"));
         assert!(is_system_session("app-photos"));
         assert!(is_system_session("app-files"));
+        assert!(is_system_session("app-video"));
+        assert!(is_system_session("app-music"));
         assert!(is_system_session("app-phone"));
         assert!(is_system_session("app-sms"));
         assert!(!is_system_session("app-sudoku"));
@@ -1049,6 +1055,8 @@ mod tests {
         assert!(is_protected_core_app("phone"));
         assert!(is_protected_core_app("jianmu"));
         assert!(is_protected_core_app("sms"));
+        assert!(is_protected_core_app("video"));
+        assert!(is_protected_core_app("music"));
         assert!(is_protected_core_app("store"));
         assert!(!is_protected_core_app("sudoku"));
     }

@@ -185,21 +185,117 @@ struct drm_gem_close {
     pad: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct drm_set_client_cap {
+    capability: u64,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct drm_mode_get_plane_res {
+    plane_id_ptr: u64,
+    count_planes: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct drm_mode_get_plane {
+    plane_id: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    possible_crtcs: u32,
+    gamma_size: u32,
+    count_format_types: u32,
+    format_type_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct drm_mode_obj_get_properties {
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_props: u32,
+    obj_id: u32,
+    obj_type: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct drm_mode_get_property {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; 32],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+impl Default for drm_mode_get_property {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct drm_mode_property_enum {
+    value: u64,
+    name: [u8; 32],
+}
+impl Default for drm_mode_property_enum {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct drm_mode_atomic {
+    flags: u32,
+    count_objs: u32,
+    objs_ptr: u64,
+    count_props_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    reserved: u64,
+    user_data: u64,
+}
+
 const DRM_IOCTL_GEM_CLOSE: u32 = iow::<drm_gem_close>(0x09);
+const DRM_IOCTL_SET_CLIENT_CAP: u32 = iow::<drm_set_client_cap>(0x0D);
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: u32 = iowr::<drm_prime_handle>(0x2E);
 const DRM_IOCTL_MODE_GETRESOURCES: u32 = iowr::<drm_mode_card_res>(0xA0);
 const DRM_IOCTL_MODE_SETCRTC: u32 = iowr::<drm_mode_crtc>(0xA2);
 const DRM_IOCTL_MODE_GETENCODER: u32 = iowr::<drm_mode_get_encoder>(0xA6);
 const DRM_IOCTL_MODE_GETCONNECTOR: u32 = iowr::<drm_mode_get_connector>(0xA7);
+const DRM_IOCTL_MODE_GETPROPERTY: u32 = iowr::<drm_mode_get_property>(0xAA);
 const DRM_IOCTL_MODE_RMFB: u32 = iowr::<u32>(0xAF);
+const DRM_IOCTL_MODE_PAGE_FLIP: u32 = iowr::<drm_mode_crtc_page_flip>(0xB0);
 const DRM_IOCTL_MODE_CREATE_DUMB: u32 = iowr::<drm_mode_create_dumb>(0xB2);
 const DRM_IOCTL_MODE_MAP_DUMB: u32 = iowr::<drm_mode_map_dumb>(0xB3);
+const DRM_IOCTL_MODE_GETPLANERESOURCES: u32 = iowr::<drm_mode_get_plane_res>(0xB5);
+const DRM_IOCTL_MODE_GETPLANE: u32 = iowr::<drm_mode_get_plane>(0xB6);
 const DRM_IOCTL_MODE_ADDFB2: u32 = iowr::<drm_mode_fb_cmd2>(0xB8);
-const DRM_IOCTL_MODE_PAGE_FLIP: u32 = iowr::<drm_mode_crtc_page_flip>(0xB0);
+const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u32 = iowr::<drm_mode_obj_get_properties>(0xB9);
+const DRM_IOCTL_MODE_ATOMIC: u32 = iowr::<drm_mode_atomic>(0xBC);
 const DRM_IOCTL_SET_MASTER: u32 = io(0x1e);
-const DRM_FORMAT_XRGB8888: u32 = 0x34325258;
+
+const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+const DRM_MODE_OBJECT_PLANE: u32 = 0xEEEE_EEEE;
+
+const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
+pub const DRM_FORMAT_NV12: u32 = 0x3231_564E; // 'NV12'
+
 const DRM_MODE_FB_MODIFIERS: u32 = 0x02;
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
+const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
 const DRM_EVENT_VBLANK: u32 = 0x01;
 const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
 const FLIP_MAGIC: u64 = 0xA61B_7E5D_C0DE;
@@ -209,6 +305,56 @@ const FLIP_MAGIC: u64 = 0xA61B_7E5D_C0DE;
 pub struct ImportedDmaBuf {
     pub fb_id: u32,
     pub handle: u32,
+}
+
+/// Kernel DRM framebuffer imported from a V4L2 NV12 / NV12M PRIME DMA-BUF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportedNv12Fb {
+    pub fb_id: u32,
+    pub handles: [u32; 2],
+    pub handle_count: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AtomicPlane {
+    id: u32,
+    prop_fb_id: u32,
+    prop_crtc_id: u32,
+    prop_src_x: u32,
+    prop_src_y: u32,
+    prop_src_w: u32,
+    prop_src_h: u32,
+    prop_crtc_x: u32,
+    prop_crtc_y: u32,
+    prop_crtc_w: u32,
+    prop_crtc_h: u32,
+    prop_zpos: u32,
+    prop_rotation: u32,
+    prop_alpha: u32,
+    prop_color_encoding: u32,
+    rot_0_val: u64,
+    rot_90_val: u64,
+    color_bt601_val: Option<u64>,
+    color_bt709_val: Option<u64>,
+    supports_nv12: bool,
+    supports_ar24: bool,
+    plane_type: u64, // 0 = Overlay, 1 = Primary, 2 = Cursor
+}
+
+struct AtomicOverlayState {
+    primary: AtomicPlane,
+    video: AtomicPlane,
+    hud: Option<AtomicPlane>,
+    black_fb: u32,
+    black_handle: u32,
+    hud_fb: [u32; 2],
+    hud_handle: [u32; 2],
+    hud_maps: [*mut u32; 2],
+    hud_pitch_px: usize,
+    hud_map_len: usize,
+    hud_cur: usize,
+    active: bool,
+    tested_ok: bool,
 }
 
 pub struct Drm {
@@ -228,6 +374,7 @@ pub struct Drm {
     crtc_id: u32,
     conn_id: u32,
     mode: drm_mode_modeinfo,
+    atomic: Option<AtomicOverlayState>,
 }
 
 fn kmsg(s: &str) {
@@ -343,6 +490,7 @@ impl Drm {
         }
 
         let mut crtc_id = 0u32;
+        let mut crtc_idx = 0u32;
         let mut ge = drm_mode_get_encoder {
             encoder_id: enc_id,
             ..Default::default()
@@ -350,10 +498,17 @@ impl Drm {
         if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETENCODER as _, &mut ge) } == 0 {
             if ge.crtc_id != 0 {
                 crtc_id = ge.crtc_id;
+                for c in 0..res.count_crtcs {
+                    if crtcs[c as usize] == crtc_id {
+                        crtc_idx = c;
+                        break;
+                    }
+                }
             } else {
                 for c in 0..res.count_crtcs {
                     if ge.possible_crtcs & (1 << c) != 0 {
                         crtc_id = crtcs[c as usize];
+                        crtc_idx = c;
                         break;
                     }
                 }
@@ -362,6 +517,9 @@ impl Drm {
         if crtc_id == 0 {
             return Err(format!("no crtc for enc {enc_id}"));
         }
+
+        // Probe Atomic KMS + Universal Planes (device-blind; gracefully None on legacy kernels)
+        let atomic = probe_atomic_planes(fd, crtc_idx);
 
         let mut fb = [0u32; 2];
         let mut maps = [std::ptr::null_mut::<u32>(); 2];
@@ -431,6 +589,7 @@ impl Drm {
             crtc_id,
             conn_id,
             mode,
+            atomic,
         })
     }
 
@@ -574,8 +733,376 @@ impl Drm {
         }
     }
 
+    /// Import a V4L2 NV12 (single-plane) or NV12M (2-plane) DMA-BUF fd into this DRM device
+    /// as a hardware-scannable `DRM_FORMAT_NV12` framebuffer (`ADDFB2`).
+    pub fn import_nv12_dmabuf(
+        &self,
+        y_fd: RawFd,
+        uv_fd: RawFd,
+        coded_w: u32,
+        coded_h: u32,
+        y_stride: u32,
+        uv_offset: u32,
+        uv_stride: u32,
+    ) -> Result<ImportedNv12Fb, String> {
+        if y_fd < 0 {
+            return Err("NV12 DMA-BUF fd 无效".into());
+        }
+        let fd = self.file.as_raw_fd();
+        let mut p0 = drm_prime_handle {
+            handle: 0,
+            flags: 0,
+            fd: y_fd,
+        };
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE as _, &mut p0) } != 0
+            || p0.handle == 0
+        {
+            return Err(format!(
+                "PRIME_FD_TO_HANDLE(NV12 Y) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let (h_uv, handle_count) = if uv_fd >= 0 && uv_fd != y_fd {
+            let mut p1 = drm_prime_handle {
+                handle: 0,
+                flags: 0,
+                fd: uv_fd,
+            };
+            if unsafe { libc::ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE as _, &mut p1) } != 0
+                || p1.handle == 0
+            {
+                let err = std::io::Error::last_os_error();
+                let mut close = drm_gem_close {
+                    handle: p0.handle,
+                    pad: 0,
+                };
+                unsafe {
+                    libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut close);
+                }
+                return Err(format!("PRIME_FD_TO_HANDLE(NV12 UV) failed: {err}"));
+            }
+            (p1.handle, 2u8)
+        } else {
+            (p0.handle, 1u8)
+        };
+
+        let mut fb2 = drm_mode_fb_cmd2 {
+            width: coded_w,
+            height: coded_h,
+            pixel_format: DRM_FORMAT_NV12,
+            flags: 0,
+            handles: [p0.handle, h_uv, 0, 0],
+            pitches: [y_stride, uv_stride, 0, 0],
+            offsets: [0, if handle_count == 1 { uv_offset } else { 0 }, 0, 0],
+            modifier: [0; 4],
+            fb_id: 0,
+        };
+        let mut rc = unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_ADDFB2 as _, &mut fb2) };
+        if rc != 0 {
+            // Some kernels require DRM_MODE_FB_MODIFIERS even for DRM_FORMAT_MOD_LINEAR (0)
+            fb2.flags = DRM_MODE_FB_MODIFIERS;
+            rc = unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_ADDFB2 as _, &mut fb2) };
+        }
+        if rc != 0 || fb2.fb_id == 0 {
+            let err = std::io::Error::last_os_error();
+            let mut c0 = drm_gem_close {
+                handle: p0.handle,
+                pad: 0,
+            };
+            unsafe {
+                libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut c0);
+            }
+            if handle_count == 2 && h_uv != p0.handle {
+                let mut c1 = drm_gem_close {
+                    handle: h_uv,
+                    pad: 0,
+                };
+                unsafe {
+                    libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut c1);
+                }
+            }
+            return Err(format!(
+                "ADDFB2(NV12 {coded_w}x{coded_h} stride={y_stride} uv_off={uv_offset}) failed: {err}"
+            ));
+        }
+        Ok(ImportedNv12Fb {
+            fb_id: fb2.fb_id,
+            handles: [p0.handle, if handle_count == 2 { h_uv } else { 0 }],
+            handle_count,
+        })
+    }
+
+    pub fn destroy_nv12_dmabuf(&mut self, imported: ImportedNv12Fb) {
+        self.finish_pending_flip();
+        let fd = self.file.as_raw_fd();
+        let mut fb_id = imported.fb_id;
+        unsafe {
+            libc::ioctl(fd, DRM_IOCTL_MODE_RMFB as _, &mut fb_id);
+        }
+        let mut c0 = drm_gem_close {
+            handle: imported.handles[0],
+            pad: 0,
+        };
+        unsafe {
+            libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut c0);
+        }
+        if imported.handle_count >= 2 && imported.handles[1] != 0 && imported.handles[1] != imported.handles[0] {
+            let mut c1 = drm_gem_close {
+                handle: imported.handles[1],
+                pad: 0,
+            };
+            unsafe {
+                libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut c1);
+            }
+        }
+    }
+
+    /// True if this DRM display controller supports zero-copy Atomic NV12 overlay scanout.
+    pub fn supports_nv12_overlay(&self) -> bool {
+        self.atomic.is_some()
+    }
+
+    /// True if the hardware NV12 video plane advertises native 90° inline rotation.
+    pub fn supports_nv12_hw_rotate90(&self) -> bool {
+        self.atomic
+            .as_ref()
+            .map(|a| a.video.rot_90_val != 0)
+            .unwrap_or(false)
+    }
+
+    /// Lazily allocate the pure-black primary backdrop + double-buffered ARGB8888 HUD planes.
+    fn ensure_overlay_fbs(&mut self) -> Result<(), String> {
+        let fd = self.file.as_raw_fd();
+        let w = self.width;
+        let h = self.height;
+        let Some(ref mut ov) = self.atomic else {
+            return Err("DRM Atomic NV12 Overlay 不可用".into());
+        };
+        if ov.black_fb == 0 {
+            let (fb_id, handle, ptr, _pitch, len) = create_dumb_fb(fd, w, h, DRM_FORMAT_XRGB8888)?;
+            unsafe {
+                std::ptr::write_bytes(ptr as *mut u8, 0, len);
+                libc::munmap(ptr as *mut libc::c_void, len);
+            }
+            ov.black_fb = fb_id;
+            ov.black_handle = handle;
+        }
+        if ov.hud.is_some() && ov.hud_fb[0] == 0 {
+            for b in 0..2 {
+                let (fb_id, handle, ptr, pitch_px, len) =
+                    create_dumb_fb(fd, w, h, DRM_FORMAT_ARGB8888)?;
+                unsafe {
+                    std::ptr::write_bytes(ptr as *mut u8, 0, len);
+                }
+                ov.hud_fb[b] = fb_id;
+                ov.hud_handle[b] = handle;
+                ov.hud_maps[b] = ptr;
+                ov.hud_pitch_px = pitch_px;
+                ov.hud_map_len = len;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writable back buffer (`ARGB8888`, `0x0000_0000` = fully transparent) for the HUD overlay plane.
+    pub fn hud_back_buf(&mut self) -> Option<(&mut [u32], usize)> {
+        self.finish_pending_flip();
+        if self.ensure_overlay_fbs().is_err() {
+            return None;
+        }
+        let ov = self.atomic.as_mut()?;
+        if ov.hud.is_none() || ov.hud_maps[0].is_null() {
+            return None;
+        }
+        let next = 1 - ov.hud_cur;
+        let pitch_px = ov.hud_pitch_px;
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(ov.hud_maps[next], pitch_px * self.height as usize)
+        };
+        Some((slice, pitch_px))
+    }
+
+    /// Commit a zero-copy Atomic multi-plane frame:
+    /// - `primary` (z=0): pure black backdrop (guarantees OLED black letterbox bars on every SoC)
+    /// - `video` (z=1): hardware-scaled `NV12` DMA-BUF video plane (zero CPU pixel copy!)
+    /// - `hud` (z=2): transparent `ARGB8888` HUD overlay (disabled when `hud_visible == false`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_video_overlay(
+        &mut self,
+        video_fb_id: u32,
+        src_x: u32,
+        src_y: u32,
+        src_w: u32,
+        src_h: u32,
+        dst_x: u32,
+        dst_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        bt709: bool,
+        rotate_90: bool,
+        hud_visible: bool,
+        flip_hud_buf: bool,
+    ) -> Result<(), String> {
+        self.finish_pending_flip();
+        self.ensure_overlay_fbs()?;
+        let fd = self.file.as_raw_fd();
+        let crtc_id = self.crtc_id;
+        let sw = self.width;
+        let sh = self.height;
+        let ov = self.atomic.as_mut().ok_or("DRM Atomic 不可用")?;
+        let hud_next = if flip_hud_buf { 1 - ov.hud_cur } else { ov.hud_cur };
+        let hud_fb = if hud_visible && ov.hud.is_some() {
+            ov.hud_fb[hud_next]
+        } else {
+            0
+        };
+
+        let mut builder = AtomicCommitBuilder::new();
+        // 1. Primary plane -> solid black full-screen backdrop at zpos=0
+        builder.push_plane_active(
+            &ov.primary,
+            ov.black_fb,
+            crtc_id,
+            0,
+            0,
+            sw,
+            sh,
+            0,
+            0,
+            sw,
+            sh,
+            Some(0),
+            None,
+            None,
+        );
+        // 2. Video plane -> zero-copy NV12 DMA-BUF at zpos=1
+        let rot_val = if rotate_90 && ov.video.rot_90_val != 0 {
+            Some(ov.video.rot_90_val)
+        } else if ov.video.rot_0_val != 0 {
+            Some(ov.video.rot_0_val)
+        } else {
+            None
+        };
+        let color_val = if bt709 {
+            ov.video.color_bt709_val
+        } else {
+            ov.video.color_bt601_val
+        };
+        builder.push_plane_active(
+            &ov.video,
+            video_fb_id,
+            crtc_id,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            Some(1),
+            rot_val,
+            color_val,
+        );
+        // 3. Optional transparent ARGB8888 HUD overlay plane at zpos=2
+        if let Some(ref hud) = ov.hud {
+            if hud_fb != 0 {
+                builder.push_plane_active(
+                    hud,
+                    hud_fb,
+                    crtc_id,
+                    0,
+                    0,
+                    sw,
+                    sh,
+                    0,
+                    0,
+                    sw,
+                    sh,
+                    Some(2),
+                    if hud.rot_0_val != 0 { Some(hud.rot_0_val) } else { None },
+                    None,
+                );
+            } else {
+                builder.push_plane_disable(hud);
+            }
+        }
+
+        // First commit: pre-flight TEST_ONLY so unsupported driver combos fall back cleanly
+        if !ov.tested_ok {
+            builder.commit(fd, DRM_MODE_ATOMIC_TEST_ONLY, 0)?;
+            ov.tested_ok = true;
+        }
+
+        // Submit non-blocking atomic page flip (fall back to synchronous atomic commit if refused)
+        if builder
+            .commit(
+                fd,
+                DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
+                FLIP_MAGIC,
+            )
+            .is_ok()
+        {
+            self.flip_pending = true;
+            self.pending_external_fb = Some(video_fb_id);
+        } else {
+            builder.commit(fd, 0, 0)?;
+            self.active_external_fb = Some(video_fb_id);
+        }
+        if flip_hud_buf && hud_fb != 0 {
+            ov.hud_cur = hud_next;
+        }
+        ov.active = true;
+        Ok(())
+    }
+
+    /// Cleanly disable all hardware video/HUD overlay planes and restore primary scanout.
+    pub fn disable_video_overlays(&mut self) {
+        self.finish_pending_flip();
+        let fd = self.file.as_raw_fd();
+        let crtc_id = self.crtc_id;
+        let sw = self.width;
+        let sh = self.height;
+        let restore_fb = self.fb[self.cur];
+        let Some(ref mut ov) = self.atomic else {
+            return;
+        };
+        if !ov.active {
+            return;
+        }
+        let mut builder = AtomicCommitBuilder::new();
+        builder.push_plane_active(
+            &ov.primary,
+            restore_fb,
+            crtc_id,
+            0,
+            0,
+            sw,
+            sh,
+            0,
+            0,
+            sw,
+            sh,
+            Some(0),
+            if ov.primary.rot_0_val != 0 {
+                Some(ov.primary.rot_0_val)
+            } else {
+                None
+            },
+            None,
+        );
+        builder.push_plane_disable(&ov.video);
+        if let Some(ref hud) = ov.hud {
+            builder.push_plane_disable(hud);
+        }
+        let _ = builder.commit(fd, 0, 0);
+        ov.active = false;
+        self.active_external_fb = None;
+    }
+
     /// Zero-copy async page flip directly onto an imported DMA-BUF framebuffer.
     pub fn present_external_fb(&mut self, fb_id: u32) -> Result<(), String> {
+        self.disable_video_overlays();
         self.finish_pending_flip();
         let fd = self.file.as_raw_fd();
         if self.flip_ok {
@@ -627,6 +1154,7 @@ impl Drm {
     /// startup initial_modeset, both proven on this panel. Callers must
     /// not present() while blanked (a SETCRTC relatch would re-enable).
     pub fn dpms(&mut self, on: bool) {
+        self.disable_video_overlays();
         self.finish_pending_flip();
         let fd = self.file.as_raw_fd();
         if on {
@@ -697,6 +1225,7 @@ impl Drm {
     }
 
     pub fn present(&mut self) {
+        self.disable_video_overlays();
         self.finish_pending_flip();
         let next = 1 - self.cur;
         let fd = self.file.as_raw_fd();
@@ -728,7 +1257,49 @@ impl Drm {
 
 impl Drop for Drm {
     fn drop(&mut self) {
+        self.disable_video_overlays();
         self.finish_pending_flip();
+        let fd = self.file.as_raw_fd();
+        if let Some(ref mut ov) = self.atomic {
+            for b in 0..2 {
+                if !ov.hud_maps[b].is_null() {
+                    unsafe {
+                        libc::munmap(ov.hud_maps[b] as *mut libc::c_void, ov.hud_map_len);
+                    }
+                    ov.hud_maps[b] = std::ptr::null_mut();
+                }
+                if ov.hud_fb[b] != 0 {
+                    let mut fb_id = ov.hud_fb[b];
+                    unsafe {
+                        libc::ioctl(fd, DRM_IOCTL_MODE_RMFB as _, &mut fb_id);
+                    }
+                }
+                if ov.hud_handle[b] != 0 {
+                    let mut c = drm_gem_close {
+                        handle: ov.hud_handle[b],
+                        pad: 0,
+                    };
+                    unsafe {
+                        libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut c);
+                    }
+                }
+            }
+            if ov.black_fb != 0 {
+                let mut fb_id = ov.black_fb;
+                unsafe {
+                    libc::ioctl(fd, DRM_IOCTL_MODE_RMFB as _, &mut fb_id);
+                }
+            }
+            if ov.black_handle != 0 {
+                let mut c = drm_gem_close {
+                    handle: ov.black_handle,
+                    pad: 0,
+                };
+                unsafe {
+                    libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut c);
+                }
+            }
+        }
         unsafe {
             for m in self.maps {
                 if !m.is_null() {
@@ -736,6 +1307,354 @@ impl Drop for Drm {
                 }
             }
         }
+    }
+}
+
+// ============================================================================
+// Device-Blind DRM Atomic Plane Discovery & Commit Builder
+// ============================================================================
+
+fn create_dumb_fb(
+    fd: RawFd,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+) -> Result<(u32, u32, *mut u32, usize, usize), String> {
+    let mut dumb = drm_mode_create_dumb {
+        width,
+        height,
+        bpp: 32,
+        ..Default::default()
+    };
+    if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB as _, &mut dumb) } != 0 {
+        return Err(format!(
+            "CREATE_DUMB({width}x{height}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut fb2 = drm_mode_fb_cmd2 {
+        width,
+        height,
+        pixel_format,
+        handles: [dumb.handle, 0, 0, 0],
+        pitches: [dumb.pitch, 0, 0, 0],
+        ..Default::default()
+    };
+    if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_ADDFB2 as _, &mut fb2) } != 0 {
+        let err = std::io::Error::last_os_error();
+        let mut c = drm_gem_close {
+            handle: dumb.handle,
+            pad: 0,
+        };
+        unsafe {
+            libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut c);
+        }
+        return Err(format!("ADDFB2({pixel_format:#x}) failed: {err}"));
+    }
+    let mut map = drm_mode_map_dumb {
+        handle: dumb.handle,
+        ..Default::default()
+    };
+    if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB as _, &mut map) } != 0 {
+        return Err("MAP_DUMB failed".into());
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            dumb.size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            map.offset as i64,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err("mmap dumb overlay failed".into());
+    }
+    Ok((
+        fb2.fb_id,
+        dumb.handle,
+        ptr as *mut u32,
+        dumb.pitch as usize / 4,
+        dumb.size as usize,
+    ))
+}
+
+fn cstr_name(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
+    let cap_u = drm_set_client_cap {
+        capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+        value: 1,
+    };
+    if unsafe { libc::ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP as _, &cap_u) } != 0 {
+        return None;
+    }
+    let cap_a = drm_set_client_cap {
+        capability: DRM_CLIENT_CAP_ATOMIC,
+        value: 1,
+    };
+    if unsafe { libc::ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP as _, &cap_a) } != 0 {
+        return None;
+    }
+
+    let mut pres = drm_mode_get_plane_res::default();
+    if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES as _, &mut pres) } != 0
+        || pres.count_planes == 0
+    {
+        return None;
+    }
+    let count = pres.count_planes.min(32) as usize;
+    let mut plane_ids = vec![0u32; count];
+    pres.plane_id_ptr = plane_ids.as_mut_ptr() as u64;
+    pres.count_planes = count as u32;
+    if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES as _, &mut pres) } != 0 {
+        return None;
+    }
+
+    let crtc_mask = 1u32.checked_shl(crtc_idx).unwrap_or(1);
+    let mut planes = Vec::new();
+    for &pid in &plane_ids {
+        if pid == 0 {
+            continue;
+        }
+        let mut fmts = [0u32; 64];
+        let mut gp = drm_mode_get_plane {
+            plane_id: pid,
+            count_format_types: fmts.len() as u32,
+            format_type_ptr: fmts.as_mut_ptr() as u64,
+            ..Default::default()
+        };
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPLANE as _, &mut gp) } != 0 {
+            continue;
+        }
+        if (gp.possible_crtcs & crtc_mask) == 0 {
+            continue;
+        }
+        let nfmt = (gp.count_format_types as usize).min(fmts.len());
+        let mut ap = AtomicPlane {
+            id: pid,
+            supports_nv12: fmts[..nfmt].contains(&DRM_FORMAT_NV12),
+            supports_ar24: fmts[..nfmt].contains(&DRM_FORMAT_ARGB8888),
+            ..Default::default()
+        };
+
+        let mut p_ids = [0u32; 40];
+        let mut p_vals = [0u64; 40];
+        let mut ogp = drm_mode_obj_get_properties {
+            props_ptr: p_ids.as_mut_ptr() as u64,
+            prop_values_ptr: p_vals.as_mut_ptr() as u64,
+            count_props: p_ids.len() as u32,
+            obj_id: pid,
+            obj_type: DRM_MODE_OBJECT_PLANE,
+            pad: 0,
+        };
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES as _, &mut ogp) } != 0 {
+            continue;
+        }
+        let nprops = (ogp.count_props as usize).min(p_ids.len());
+        for i in 0..nprops {
+            let mut enums = [drm_mode_property_enum::default(); 16];
+            let mut pr = drm_mode_get_property {
+                prop_id: p_ids[i],
+                enum_blob_ptr: enums.as_mut_ptr() as u64,
+                count_enum_blobs: enums.len() as u32,
+                ..Default::default()
+            };
+            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY as _, &mut pr) } != 0 {
+                continue;
+            }
+            let name = cstr_name(&pr.name);
+            let nenum = (pr.count_enum_blobs as usize).min(enums.len());
+            match name {
+                "type" => ap.plane_type = p_vals[i],
+                "FB_ID" => ap.prop_fb_id = p_ids[i],
+                "CRTC_ID" => ap.prop_crtc_id = p_ids[i],
+                "SRC_X" => ap.prop_src_x = p_ids[i],
+                "SRC_Y" => ap.prop_src_y = p_ids[i],
+                "SRC_W" => ap.prop_src_w = p_ids[i],
+                "SRC_H" => ap.prop_src_h = p_ids[i],
+                "CRTC_X" => ap.prop_crtc_x = p_ids[i],
+                "CRTC_Y" => ap.prop_crtc_y = p_ids[i],
+                "CRTC_W" => ap.prop_crtc_w = p_ids[i],
+                "CRTC_H" => ap.prop_crtc_h = p_ids[i],
+                "zpos" => ap.prop_zpos = p_ids[i],
+                "alpha" => ap.prop_alpha = p_ids[i],
+                "rotation" => {
+                    ap.prop_rotation = p_ids[i];
+                    for e in &enums[..nenum] {
+                        match cstr_name(&e.name) {
+                            "rotate-0" => ap.rot_0_val = 1u64.checked_shl(e.value as u32).unwrap_or(1),
+                            "rotate-90" => ap.rot_90_val = 1u64.checked_shl(e.value as u32).unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                "COLOR_ENCODING" => {
+                    ap.prop_color_encoding = p_ids[i];
+                    for e in &enums[..nenum] {
+                        let en = cstr_name(&e.name);
+                        if en.contains("601") {
+                            ap.color_bt601_val = Some(e.value);
+                        } else if en.contains("709") {
+                            ap.color_bt709_val = Some(e.value);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ap.prop_fb_id != 0 && ap.prop_crtc_id != 0 && ap.prop_src_w != 0 && ap.prop_crtc_w != 0 {
+            planes.push(ap);
+        }
+    }
+
+    let primary = planes.iter().copied().find(|p| p.plane_type == 1)?;
+    // Prefer an NV12 Overlay plane with hardware rotate-90 if available, otherwise any NV12 Overlay
+    let video = planes
+        .iter()
+        .copied()
+        .find(|p| p.plane_type == 0 && p.supports_nv12 && p.rot_90_val != 0)
+        .or_else(|| planes.iter().copied().find(|p| p.plane_type == 0 && p.supports_nv12))?;
+    // Pick a distinct ARGB8888 Overlay plane for transparent HUD compositing
+    let hud = planes
+        .iter()
+        .copied()
+        .find(|p| p.plane_type == 0 && p.id != video.id && p.supports_ar24);
+
+    eprintln!(
+        "aginx-term: DRM Atomic overlay ready: primary={} video_nv12={} (hw_rot90={}) hud_ar24={:?}",
+        primary.id,
+        video.id,
+        video.rot_90_val != 0,
+        hud.map(|h| h.id)
+    );
+    Some(AtomicOverlayState {
+        primary,
+        video,
+        hud,
+        black_fb: 0,
+        black_handle: 0,
+        hud_fb: [0; 2],
+        hud_handle: [0; 2],
+        hud_maps: [std::ptr::null_mut(); 2],
+        hud_pitch_px: 0,
+        hud_map_len: 0,
+        hud_cur: 0,
+        active: false,
+        tested_ok: false,
+    })
+}
+
+struct AtomicCommitBuilder {
+    objs: Vec<u32>,
+    counts: Vec<u32>,
+    props: Vec<u32>,
+    vals: Vec<u64>,
+}
+
+impl AtomicCommitBuilder {
+    fn new() -> Self {
+        Self {
+            objs: Vec::with_capacity(4),
+            counts: Vec::with_capacity(4),
+            props: Vec::with_capacity(40),
+            vals: Vec::with_capacity(40),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_plane_active(
+        &mut self,
+        p: &AtomicPlane,
+        fb_id: u32,
+        crtc_id: u32,
+        src_x: u32,
+        src_y: u32,
+        src_w: u32,
+        src_h: u32,
+        dst_x: u32,
+        dst_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        zpos: Option<u64>,
+        rotation: Option<u64>,
+        color_encoding: Option<u64>,
+    ) {
+        let start = self.props.len();
+        let mut add = |pid: u32, v: u64| {
+            if pid != 0 {
+                self.props.push(pid);
+                self.vals.push(v);
+            }
+        };
+        add(p.prop_fb_id, fb_id as u64);
+        add(p.prop_crtc_id, crtc_id as u64);
+        add(p.prop_src_x, (src_x as u64) << 16);
+        add(p.prop_src_y, (src_y as u64) << 16);
+        add(p.prop_src_w, (src_w as u64) << 16);
+        add(p.prop_src_h, (src_h as u64) << 16);
+        add(p.prop_crtc_x, dst_x as u64);
+        add(p.prop_crtc_y, dst_y as u64);
+        add(p.prop_crtc_w, dst_w as u64);
+        add(p.prop_crtc_h, dst_h as u64);
+        if let Some(z) = zpos {
+            add(p.prop_zpos, z);
+        }
+        if let Some(r) = rotation {
+            add(p.prop_rotation, r);
+        }
+        if let Some(c) = color_encoding {
+            add(p.prop_color_encoding, c);
+        }
+        if p.prop_alpha != 0 {
+            add(p.prop_alpha, 0xFFFF);
+        }
+        let n = (self.props.len() - start) as u32;
+        if n > 0 {
+            self.objs.push(p.id);
+            self.counts.push(n);
+        }
+    }
+
+    fn push_plane_disable(&mut self, p: &AtomicPlane) {
+        let start = self.props.len();
+        if p.prop_fb_id != 0 {
+            self.props.push(p.prop_fb_id);
+            self.vals.push(0);
+        }
+        if p.prop_crtc_id != 0 {
+            self.props.push(p.prop_crtc_id);
+            self.vals.push(0);
+        }
+        let n = (self.props.len() - start) as u32;
+        if n > 0 {
+            self.objs.push(p.id);
+            self.counts.push(n);
+        }
+    }
+
+    fn commit(&self, fd: RawFd, flags: u32, user_data: u64) -> Result<(), String> {
+        let mut req = drm_mode_atomic {
+            flags,
+            count_objs: self.objs.len() as u32,
+            objs_ptr: self.objs.as_ptr() as u64,
+            count_props_ptr: self.counts.as_ptr() as u64,
+            props_ptr: self.props.as_ptr() as u64,
+            prop_values_ptr: self.vals.as_ptr() as u64,
+            reserved: 0,
+            user_data,
+        };
+        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_ATOMIC as _, &mut req) } != 0 {
+            return Err(format!(
+                "DRM_IOCTL_MODE_ATOMIC(flags={flags:#x}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -755,5 +1674,22 @@ mod tests {
         assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
         assert_eq!(DRM_IOCTL_MODE_ADDFB2, 0xC068_64B8);
         assert_eq!(DRM_IOCTL_MODE_RMFB, 0xC004_64AF);
+
+        // Atomic KMS UAPI struct sizes & ioctl numbers (verified on ARM64 Linux 7.1)
+        assert_eq!(std::mem::size_of::<drm_set_client_cap>(), 16);
+        assert_eq!(std::mem::size_of::<drm_mode_get_plane_res>(), 16);
+        assert_eq!(std::mem::size_of::<drm_mode_get_plane>(), 32);
+        assert_eq!(std::mem::size_of::<drm_mode_obj_get_properties>(), 32);
+        assert_eq!(std::mem::size_of::<drm_mode_get_property>(), 64);
+        assert_eq!(std::mem::size_of::<drm_mode_property_enum>(), 40);
+        assert_eq!(std::mem::size_of::<drm_mode_atomic>(), 56);
+        assert_eq!(DRM_IOCTL_SET_CLIENT_CAP, 0x4010_640D);
+        assert_eq!(DRM_IOCTL_MODE_GETPLANERESOURCES, 0xC010_64B5);
+        assert_eq!(DRM_IOCTL_MODE_GETPLANE, 0xC020_64B6);
+        assert_eq!(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, 0xC020_64B9);
+        assert_eq!(DRM_IOCTL_MODE_GETPROPERTY, 0xC040_64AA);
+        assert_eq!(DRM_IOCTL_MODE_ATOMIC, 0xC038_64BC);
+        assert_eq!(DRM_FORMAT_NV12, 0x3231_564E);
+        assert_eq!(DRM_FORMAT_ARGB8888, 0x3432_5241);
     }
 }
