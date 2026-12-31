@@ -89,8 +89,8 @@ pub fn diting_base_url() -> String {
         .unwrap_or_else(|| DEFAULT_DITING_URL.to_string())
 }
 
-fn diting_post(path: &str, payload: &Value, action: &str) -> Result<Value> {
-    let url = format!("{}{}", diting_base_url(), path);
+fn diting_post_at(base: &str, path: &str, payload: &Value, action: &str) -> Result<Value> {
+    let url = format!("{base}{path}");
     let resp = http_post_json(&url, &[], payload)
         .with_context(|| format!("连接本机谛听（{url}）失败：{action}"))?;
     let body = resp.text();
@@ -109,8 +109,12 @@ fn diting_post(path: &str, payload: &Value, action: &str) -> Result<Value> {
     bail!("{action}失败（谛听 HTTP {}）：{clip}", resp.status)
 }
 
-fn diting_get_text(path: &str, action: &str) -> Result<String> {
-    let url = format!("{}{}", diting_base_url(), path);
+fn diting_post(path: &str, payload: &Value, action: &str) -> Result<Value> {
+    diting_post_at(&diting_base_url(), path, payload, action)
+}
+
+fn diting_get_text_at(base: &str, path: &str, action: &str) -> Result<String> {
+    let url = format!("{base}{path}");
     let resp = http_get(&url, &[], false)
         .with_context(|| format!("连接本机谛听（{url}）失败：{action}"))?;
     let body = resp.text();
@@ -121,8 +125,13 @@ fn diting_get_text(path: &str, action: &str) -> Result<String> {
     bail!("{action}失败（谛听 HTTP {}）：{clip}", resp.status)
 }
 
-fn diting_eval_str(sid: &str, script: &str, timeout_ms: u64) -> Result<String> {
-    let v = diting_post(
+fn diting_get_text(path: &str, action: &str) -> Result<String> {
+    diting_get_text_at(&diting_base_url(), path, action)
+}
+
+fn diting_eval_str_at(base: &str, sid: &str, script: &str, timeout_ms: u64) -> Result<String> {
+    let v = diting_post_at(
+        base,
         &format!("/session/{sid}/eval"),
         &json!({ "script": script, "timeout_ms": timeout_ms }),
         "执行创作者页面脚本",
@@ -137,8 +146,12 @@ fn diting_eval_str(sid: &str, script: &str, timeout_ms: u64) -> Result<String> {
     }
 }
 
-fn diting_eval_json(sid: &str, script: &str, timeout_ms: u64) -> Result<Value> {
-    let raw = diting_eval_str(sid, script, timeout_ms)?;
+fn diting_eval_str(sid: &str, script: &str, timeout_ms: u64) -> Result<String> {
+    diting_eval_str_at(&diting_base_url(), sid, script, timeout_ms)
+}
+
+fn diting_eval_json_at(base: &str, sid: &str, script: &str, timeout_ms: u64) -> Result<Value> {
+    let raw = diting_eval_str_at(base, sid, script, timeout_ms)?;
     if raw.trim().is_empty() {
         return Ok(json!({}));
     }
@@ -146,6 +159,10 @@ fn diting_eval_json(sid: &str, script: &str, timeout_ms: u64) -> Result<Value> {
         let clip: String = raw.chars().take(160).collect();
         format!("解析创作者页面 JSON 失败：{clip}")
     })
+}
+
+fn diting_eval_json(sid: &str, script: &str, timeout_ms: u64) -> Result<Value> {
+    diting_eval_json_at(&diting_base_url(), sid, script, timeout_ms)
 }
 
 fn diting_navigate(sid: &str, url: &str) -> Result<()> {
@@ -800,20 +817,68 @@ fn require_logged_in_session(home: &Path) -> Result<String> {
     bail!("本机谛听尚未登录抖音创作者中心，请先在「绑定号」扫码绑定")
 }
 
+fn extract_snapshot_ref_from_line(line: &str) -> Option<String> {
+    let pos = line.find("[ref=")?;
+    let rest = &line[pos + 5..];
+    let end = rest.find(']')?;
+    let r = rest[..end].trim();
+    if r.is_empty() { None } else { Some(r.to_string()) }
+}
+
 fn extract_snapshot_login_ref(snapshot: &str) -> Option<String> {
     for target in ["登录后使用便捷的互动管理", "登录后使用高效的内容管理", "登录并使用", "登录"] {
         for line in snapshot.lines() {
             if line.contains(target)
-                && let Some(pos) = line.find("[ref=")
+                && let Some(r) = extract_snapshot_ref_from_line(line)
             {
-                let rest = &line[pos + 5..];
-                if let Some(end) = rest.find(']') {
-                    return Some(rest[..end].to_string());
-                }
+                return Some(r);
             }
         }
     }
     None
+}
+
+/// Find the video title textbox ref in a `diting /snapshot?format=text` dump.
+/// Explicitly excludes paid-video secondary title fields ("付费").
+fn extract_snapshot_title_ref(snapshot: &str) -> Option<String> {
+    for kw in ["填写作品标题", "作品标题", "标题"] {
+        for line in snapshot.lines() {
+            let t = line.trim();
+            if !t.contains("textbox") || t.contains("付费") {
+                continue;
+            }
+            if t.contains(kw)
+                && let Some(r) = extract_snapshot_ref_from_line(t)
+            {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+/// Find a button ref by exact quoted accessible name (`button "<label>" [ref=eN]`),
+/// so `"发布"` never accidentally matches `"作品发布"` or `"立即发布"`.
+fn extract_snapshot_button_ref(snapshot: &str, exact_labels: &[&str]) -> Option<(String, String)> {
+    for lbl in exact_labels {
+        let needle = format!("button \"{lbl}\"");
+        for line in snapshot.lines() {
+            let t = line.trim();
+            if t.contains(&needle)
+                && let Some(r) = extract_snapshot_ref_from_line(t)
+            {
+                return Some((r, (*lbl).to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn publish_pause_ms(ms: u64) {
+    #[cfg(test)]
+    let _ = ms;
+    #[cfg(not(test))]
+    thread::sleep(Duration::from_millis(ms));
 }
 
 /* ========================== LIVE CREATOR OPERATIONS (LOCAL DITING) ========================== */
@@ -1815,6 +1880,267 @@ pub fn update_publish_task(
     Ok(out)
 }
 
+/// Fill the Douyin Creator upload form via `diting` native `/snapshot` + `/input` + `/click`
+/// (React/Semi-Design controlled title inputs swallow raw JS `.value` setter writes) and verify
+/// both title and description populated before clicking the exact submit button.
+fn fill_and_submit_publish_form_at(
+    base: &str,
+    sid: &str,
+    title_30: &str,
+    full_desc: &str,
+    final_mode: &str,
+) -> Result<String> {
+    let mut snap = diting_get_text_at(
+        base,
+        &format!("/session/{sid}/snapshot?format=text"),
+        "读取视频投稿表单快照",
+    )
+    .unwrap_or_default();
+
+    // 1. Dismiss any onboarding tooltip ("我知道了") via native /click so it cannot obscure fields.
+    if let Some((know_ref, _)) = extract_snapshot_button_ref(&snap, &["我知道了"]) {
+        let _ = diting_post_at(
+            base,
+            &format!("/session/{sid}/click"),
+            &json!({ "ref": know_ref }),
+            "关闭创作者页引导弹窗",
+        );
+        publish_pause_ms(500);
+        if let Ok(fresh) = diting_get_text_at(
+            base,
+            &format!("/session/{sid}/snapshot?format=text"),
+            "刷新视频投稿表单快照",
+        ) {
+            snap = fresh;
+        }
+    }
+
+    // 2. Fill title via native diting /input (fires real React/Semi-Design input events).
+    let mut title_filled_native = false;
+    if !title_30.is_empty()
+        && let Some(title_ref) = extract_snapshot_title_ref(&snap)
+    {
+        let _ = diting_post_at(
+            base,
+            &format!("/session/{sid}/input"),
+            &json!({ "ref": title_ref, "text": title_30 }),
+            "填写作品标题",
+        )?;
+        title_filled_native = true;
+        publish_pause_ms(300);
+    }
+
+    // 3. Fill description + hashtags (.zone-container EditorKit paste) & read back both fields.
+    let fill_js = serde_json::to_string(&json!({
+        "title": if title_filled_native { "" } else { title_30 },
+        "desc": full_desc,
+    }))?;
+    let fill_res = diting_eval_json_at(
+        base,
+        sid,
+        &format!(
+            r#"(async function(){{
+              const p = {fill_js};
+              const findTitleInp = () => {{
+                const inps = Array.from(document.querySelectorAll("input"));
+                return inps.find(i => (i.placeholder || "").includes("填写作品标题"))
+                  || inps.find(i => (i.placeholder || "").includes("作品标题") && !(i.placeholder || "").includes("付费"))
+                  || inps.find(i => (i.placeholder || "").includes("标题") && !(i.placeholder || "").includes("付费"))
+                  || null;
+              }};
+              const titleInp = findTitleInp();
+              if (titleInp && p.title) {{
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+                setter.call(titleInp, p.title);
+                titleInp.dispatchEvent(new Event("input", {{bubbles: true}}));
+                titleInp.dispatchEvent(new Event("change", {{bubbles: true}}));
+              }}
+
+              const ed = document.querySelector(".zone-container") || document.querySelector("[contenteditable='true']") || document.querySelector("textarea");
+              if (ed && p.desc) {{
+                ed.focus();
+                if (ed.tagName === "TEXTAREA") {{
+                  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+                  setter.call(ed, p.desc);
+                  ed.dispatchEvent(new Event("input", {{bubbles: true}}));
+                }} else {{
+                  let applied = false;
+                  try {{
+                    const dt = new DataTransfer();
+                    dt.setData("text/plain", p.desc);
+                    ed.dispatchEvent(new ClipboardEvent("paste", {{clipboardData: dt, bubbles: true, cancelable: true}}));
+                    await new Promise(r => setTimeout(r, 400));
+                    const cnt = ((document.body.innerText || "").match(/(\d+)\s*\/\s*1000/) || [])[1];
+                    if (cnt && Number(cnt) > 0) applied = true;
+                  }} catch (_) {{}}
+                  if (!applied) {{
+                    document.execCommand("selectAll", false, null);
+                    document.execCommand("insertText", false, p.desc);
+                  }}
+                }}
+              }}
+
+              await new Promise(r => setTimeout(r, 800));
+              const bodyTxt = (document.body && document.body.innerText) ? document.body.innerText : "";
+              const titleVal = titleInp ? String(titleInp.value || "").trim() : "";
+              const titleCnt = (bodyTxt.match(/(\d+)\s*\/\s*30/) || [""])[0].replace(/\s+/g, "");
+              const edTxt = ed ? String(ed.innerText || ed.value || "").trim() : "";
+              const descCnt = (bodyTxt.match(/(\d+)\s*\/\s*1000/) || [""])[0].replace(/\s+/g, "");
+              return JSON.stringify({{
+                ok: true,
+                title_val: titleVal,
+                title_cnt: titleCnt,
+                ed_len: edTxt.length,
+                desc_cnt: descCnt,
+                cover_pending: bodyTxt.includes("智能推荐封面生成中"),
+              }});
+            }})()"#
+        ),
+        25_000,
+    )?;
+
+    // 4. Hard verification gate: NEVER click 发布/存草稿 if React swallowed title or desc.
+    let title_val = fill_res
+        .get("title_val")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+    let title_cnt = fill_res
+        .get("title_cnt")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if !title_30.is_empty() && (title_val.is_empty() || title_cnt == "0/30") {
+        bail!("标题未能正确填入抖音表单（当前值空或 0/30），已中止提交，请重试");
+    }
+    let ed_len = fill_res.get("ed_len").and_then(|x| x.as_u64()).unwrap_or(0);
+    let desc_cnt = fill_res
+        .get("desc_cnt")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if !full_desc.is_empty() && ed_len == 0 && (desc_cnt.is_empty() || desc_cnt.starts_with("0/")) {
+        bail!("作品简介未能正确填入抖音表单，已中止提交，请重试");
+    }
+
+    // 5. Wait briefly if auto cover generation is still running (up to 15s).
+    if fill_res.get("cover_pending").and_then(|x| x.as_bool()) == Some(true) {
+        for _ in 0..5 {
+            publish_pause_ms(3000);
+            let still = diting_eval_str_at(
+                base,
+                sid,
+                "String((document.body && document.body.innerText || '').includes('智能推荐封面生成中'))",
+                5_000,
+            )
+            .unwrap_or_default();
+            if still.trim() == "false" {
+                break;
+            }
+        }
+    }
+
+    // 6. Refresh snapshot and click the exact submit button via native /click.
+    let targets: &[&str] = if final_mode == "publish" {
+        &["发布"]
+    } else {
+        &["暂存离开", "存草稿", "保存草稿"]
+    };
+    let latest_snap = diting_get_text_at(
+        base,
+        &format!("/session/{sid}/snapshot?format=text"),
+        "读取提交前表单按钮快照",
+    )
+    .unwrap_or(snap);
+    let clicked = if let Some((btn_ref, label)) = extract_snapshot_button_ref(&latest_snap, targets) {
+        let _ = diting_post_at(
+            base,
+            &format!("/session/{sid}/click"),
+            &json!({ "ref": btn_ref }),
+            &format!("点击「{label}」按钮"),
+        )?;
+        label
+    } else {
+        // Fallback: exact JS button click only if snapshot omitted the button
+        let targets_json = serde_json::to_string(targets)?;
+        let fb = diting_eval_json_at(
+            base,
+            sid,
+            &format!(
+                r#"(async function(){{
+                  const targets = {targets_json};
+                  const btns = Array.from(document.querySelectorAll("button"));
+                  for (const lbl of targets) {{
+                    const b = btns.find(x => (x.innerText || "").trim() === lbl && !x.disabled);
+                    if (b) {{
+                      b.scrollIntoView({{block: "center"}});
+                      await new Promise(r => setTimeout(r, 250));
+                      b.click();
+                      return JSON.stringify({{ok: true, clicked: lbl}});
+                    }}
+                  }}
+                  return JSON.stringify({{ok: false, err: "未找到投稿/存草稿按钮"}});
+                }})()"#
+            ),
+            15_000,
+        )?;
+        if fb.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+            let err = fb
+                .get("err")
+                .and_then(|x| x.as_str())
+                .unwrap_or("未找到投稿/存草稿按钮");
+            bail!("{err}");
+        }
+        fb.get("clicked")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // 7. Settle after submit; in draft mode confirm modal if shown; check error toast / challenge.
+    publish_pause_ms(3500);
+    if final_mode != "publish" {
+        if let Ok(confirm_snap) = diting_get_text_at(
+            base,
+            &format!("/session/{sid}/snapshot?format=text"),
+            "检查存草稿二次确认弹窗",
+        ) && let Some((ok_ref, _)) =
+            extract_snapshot_button_ref(&confirm_snap, &["确定", "确认", "保存并离开"])
+        {
+            let _ = diting_post_at(
+                base,
+                &format!("/session/{sid}/click"),
+                &json!({ "ref": ok_ref }),
+                "确认保存草稿并离开",
+            );
+            publish_pause_ms(1500);
+        }
+    }
+
+    let post = diting_eval_json_at(
+        base,
+        sid,
+        r#"(() => {
+          const bodyTxt = (document.body && document.body.innerText) ? document.body.innerText : "";
+          const toast = Array.from(document.querySelectorAll("[class*=semi-toast], [class*=toast], [role='alert']"))
+            .map(e => (e.innerText || "").trim())
+            .find(t => t && /失败|限制|验证|异常|错误|重试|请先|敏感|缺失/.test(t)) || "";
+          const hasVerify = /身份验证|安全验证|滑块/.test(bodyTxt);
+          return JSON.stringify({toast: toast.slice(0, 120), has_verify: hasVerify, href: location.href});
+        })()"#,
+        10_000,
+    )?;
+    if let Some(toast) = post
+        .get("toast")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        bail!("抖音提示：{toast}");
+    }
+    if post.get("has_verify").and_then(|x| x.as_bool()) == Some(true) {
+        bail!("抖音触发安全验证，请在手机或浏览器完成验证后再试");
+    }
+    Ok(clicked)
+}
+
 /// Human-approved execution ONLY (never exposed to `aginx-agent`!): uploads MP4 via Pixel 5's
 /// local `diting` `/session/{id}/files` and saves to Douyin Drafts (`mode=draft`) or publishes.
 pub fn submit_publish_task(
@@ -1866,9 +2192,9 @@ pub fn submit_publish_task(
             "通过本机谛听上传视频文件",
         )?;
 
-        // Poll up to 90s in short steps until React has ACTUALLY mounted both the title input
+        // Poll up to 150s in short steps until React has ACTUALLY mounted both the title input
         // AND the action button ("发布" / "暂存离开") and upload is no longer in progress.
-        let wait_deadline = now_secs() + 90;
+        let wait_deadline = now_secs() + 150;
         let mut ready = false;
         while now_secs() < wait_deadline {
             if let Ok(state_str) = diting_eval_str(
@@ -1880,7 +2206,7 @@ pub fn submit_publish_task(
                     const txt = (b.innerText || "").trim();
                     return (txt === "发布" || txt === "暂存离开" || txt === "存草稿") && !b.disabled;
                   });
-                  const busy = t.includes("上传中") && !t.includes("重新上传") && !t.includes("上传成功");
+                  const busy = (t.includes("上传中") || t.includes("正在上传")) && !t.includes("重新上传") && !t.includes("上传成功");
                   return (hasTitle && hasBtn && !busy) ? "ready" : "wait";
                 })()"#,
                 8_000,
@@ -1892,7 +2218,7 @@ pub fn submit_publish_task(
             thread::sleep(Duration::from_secs(2));
         }
         if !ready {
-            bail!("等待视频上传表单就绪超时（90 秒），请检查网络或视频大小后重试");
+            bail!("等待视频上传表单就绪超时（150 秒），请检查网络或视频大小后重试");
         }
 
         let mut full_desc = queue[idx].description.clone();
@@ -1916,92 +2242,7 @@ pub fn submit_publish_task(
 
         // Douyin title input caps at 30 chars; trim safely on char boundaries
         let title_30: String = queue[idx].title.chars().take(30).collect();
-        let fill_js = serde_json::to_string(&json!({
-            "title": title_30,
-            "desc": full_desc,
-            "mode": final_mode,
-        }))?;
-        let clk = diting_eval_json(
-            &sid,
-            &format!(
-                r#"(async function(){{
-                  const p = {fill_js};
-                  const know = Array.from(document.querySelectorAll("button")).find(b => (b.innerText || "").trim() === "我知道了");
-                  if (know) know.click();
-
-                  const titleInp = document.querySelector("input[placeholder*='标题']") || document.querySelector("input[placeholder*='作品标题']");
-                  if (titleInp && p.title) {{
-                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-                    setter.call(titleInp, p.title);
-                    titleInp.dispatchEvent(new Event("input", {{bubbles: true}}));
-                    titleInp.dispatchEvent(new Event("change", {{bubbles: true}}));
-                  }}
-
-                  const ed = document.querySelector(".zone-container") || document.querySelector("[contenteditable='true']") || document.querySelector("textarea");
-                  if (ed && p.desc) {{
-                    ed.focus();
-                    if (ed.tagName === "TEXTAREA") {{
-                      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-                      setter.call(ed, p.desc);
-                      ed.dispatchEvent(new Event("input", {{bubbles: true}}));
-                    }} else {{
-                      // Douyin EditorKit (.zone-container) responds reliably to ClipboardEvent('paste')
-                      let applied = false;
-                      try {{
-                        const dt = new DataTransfer();
-                        dt.setData("text/plain", p.desc);
-                        ed.dispatchEvent(new ClipboardEvent("paste", {{clipboardData: dt, bubbles: true, cancelable: true}}));
-                        const cnt = ((document.body.innerText || "").match(/(\d+)\s*\/\s*1000/) || [])[1];
-                        if (cnt && Number(cnt) > 0) applied = true;
-                      }} catch (_) {{}}
-                      if (!applied) {{
-                        document.execCommand("selectAll", false, null);
-                        document.execCommand("insertText", false, p.desc);
-                      }}
-                    }}
-                  }}
-
-                  await new Promise(r => setTimeout(r, 1500));
-                  const targets = p.mode === "publish" ? ["发布"] : ["暂存离开", "存草稿", "保存草稿"];
-                  const btns = Array.from(document.querySelectorAll("button"));
-                  let clicked = "";
-                  for (const lbl of targets) {{
-                    const b = btns.find(x => (x.innerText || "").trim() === lbl && !x.disabled);
-                    if (b) {{
-                      b.scrollIntoView({{block: "center"}});
-                      await new Promise(r => setTimeout(r, 250));
-                      b.click();
-                      clicked = lbl;
-                      break;
-                    }}
-                  }}
-                  if (!clicked) return JSON.stringify({{ok: false, err: "未找到投稿/存草稿按钮"}});
-                  await new Promise(r => setTimeout(r, 3500));
-                  if (p.mode !== "publish") {{
-                    const okBtn = Array.from(document.querySelectorAll("button")).find(b => ["确定","确认","保存并离开"].includes((b.innerText||"").trim()));
-                    if (okBtn) okBtn.click();
-                    await new Promise(r => setTimeout(r, 1500));
-                  }}
-                  const toast = Array.from(document.querySelectorAll("[class*=semi-toast], [class*=toast], [role='alert']"))
-                    .map(e => (e.innerText || "").trim())
-                    .find(t => t && /失败|限制|验证|异常|错误|重试|请先|敏感|缺失/.test(t));
-                  if (toast) {{
-                    return JSON.stringify({{ok: false, err: "抖音提示：" + toast.slice(0, 100)}});
-                  }}
-                  return JSON.stringify({{ok: true, clicked, href: location.href}});
-                }})()"#
-            ),
-            35_000,
-        )?;
-        if clk.get("ok").and_then(|x| x.as_bool()) != Some(true) {
-            let err = clk.get("err").and_then(|x| x.as_str()).unwrap_or("提交投稿失败");
-            bail!("{err}");
-        }
-        Ok(clk
-            .get("clicked")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string())
+        fill_and_submit_publish_form_at(&diting_base_url(), &sid, &title_30, &full_desc, &final_mode)
     })();
 
     match res {
@@ -2138,6 +2379,35 @@ mod tests {
             Some("e12".into())
         );
 
+        // Publish-form snapshot ref extraction (positive + negative)
+        let real_publish_snap = "\
+url=https://creator.douyin.com/creator-micro/content/post/video?enter_from=publish_page
+- button \"作品发布\" [ref=e0]
+- textbox \"请输入付费场景下的视频标题\" [ref=e10]
+- textbox \"填写作品标题，为作品获得更多流量\" [ref=e16] placeholder=\"填写作品标题，为作品获得更多流量\"
+- button \"立即发布\" [ref=e21]
+- button \"发布\" [ref=e22]
+- button \"暂存离开\" [ref=e23]
+- button \"我知道了\" [ref=e25]
+";
+        assert_eq!(extract_snapshot_title_ref(real_publish_snap), Some("e16".into()));
+        assert_eq!(
+            extract_snapshot_title_ref("- textbox \"请输入付费场景下的视频标题\" [ref=e10]\n- button \"标题\" [ref=e11]"),
+            None
+        );
+        assert_eq!(
+            extract_snapshot_button_ref(real_publish_snap, &["发布"]),
+            Some(("e22".into(), "发布".into()))
+        );
+        assert_eq!(
+            extract_snapshot_button_ref(real_publish_snap, &["暂存离开", "存草稿"]),
+            Some(("e23".into(), "暂存离开".into()))
+        );
+        assert_eq!(
+            extract_snapshot_button_ref("- button \"作品发布\" [ref=e0]\n- button \"立即发布\" [ref=e21]", &["发布"]),
+            None
+        );
+
         fs::create_dir_all(dir.join("knowledge")).unwrap();
         let pad = "a".repeat(2000);
         fs::write(
@@ -2200,5 +2470,150 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Spin up a tiny loopback mock `diting` HTTP server to verify the exact wire sequence of
+    /// `fill_and_submit_publish_form_at` in both positive (native /input + exact /click) and
+    /// negative (React swallows title -> aborts BEFORE clicking 发布) scenarios.
+    fn spawn_mock_diting(
+        swallow_title: bool,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_bg = Arc::clone(&log);
+
+        thread::spawn(move || {
+            let snap = concat!(
+                "url=https://creator.douyin.com/creator-micro/content/post/video\n",
+                "- button \"作品发布\" [ref=e0]\n",
+                "- textbox \"请输入付费场景下的视频标题\" [ref=e10]\n",
+                "- textbox \"填写作品标题，为作品获得更多流量\" [ref=e16]\n",
+                "- button \"发布\" [ref=e22]\n",
+                "- button \"暂存离开\" [ref=e23]\n",
+                "- button \"我知道了\" [ref=e25]\n",
+            );
+            let mut eval_calls = 0usize;
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = s.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && buf.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let hend = header_end.unwrap_or(buf.len());
+                let head = String::from_utf8_lossy(&buf[..hend]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let body = String::from_utf8_lossy(&buf[hend..buf.len().min(hend + content_len)]).to_string();
+                log_bg.lock().unwrap().push((format!("{method} {path}"), body));
+
+                let (ctype, resp_body) = if path.contains("/snapshot") {
+                    ("text/plain", snap.to_string())
+                } else if path.ends_with("/input") || path.ends_with("/click") {
+                    ("application/json", r#"{"ok":true}"#.to_string())
+                } else if path.ends_with("/eval") {
+                    eval_calls += 1;
+                    let res = if eval_calls == 1 {
+                        if swallow_title {
+                            json!({"result": r#"{"ok":true,"title_val":"","title_cnt":"0/30","ed_len":42,"desc_cnt":"42/1000","cover_pending":false}"#})
+                        } else {
+                            json!({"result": r#"{"ok":true,"title_val":"白泽实机演示","title_cnt":"6/30","ed_len":42,"desc_cnt":"42/1000","cover_pending":false}"#})
+                        }
+                    } else {
+                        json!({"result": r#"{"toast":"","has_verify":false,"href":"https://creator.douyin.com/creator-micro/content/manage?enter_from=publish"}"#})
+                    };
+                    ("application/json", res.to_string())
+                } else {
+                    ("application/json", r#"{"ok":true}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        (format!("http://{addr}"), log)
+    }
+
+    #[test]
+    fn publish_form_uses_native_input_and_exact_click_and_aborts_on_swallowed_title() {
+        // Positive case: native /click dismisses e25, native /input fills e16, exact /click hits e22 (never e0!)
+        let (base_ok, log_ok) = spawn_mock_diting(false);
+        let clicked = fill_and_submit_publish_form_at(
+            &base_ok,
+            "s_test",
+            "白泽实机演示",
+            "真实测试简介 #白泽系统",
+            "publish",
+        )
+        .unwrap();
+        assert_eq!(clicked, "发布");
+        let calls = log_ok.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|(r, b)| r == "POST /session/s_test/input" && b.contains("\"ref\":\"e16\"") && b.contains("白泽实机演示")),
+            "expected native /input on e16, got: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(r, b)| r == "POST /session/s_test/click" && b.contains("\"ref\":\"e25\"")),
+            "expected onboarding dismiss /click on e25, got: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(r, b)| r == "POST /session/s_test/click" && b.contains("\"ref\":\"e22\"")),
+            "expected exact submit /click on e22, got: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(r, b)| r == "POST /session/s_test/click" && b.contains("\"ref\":\"e0\"")),
+            "must never click nav button e0 (作品发布), got: {calls:?}"
+        );
+
+        // Negative case: if title is swallowed (title_val="" / 0/30), abort BEFORE clicking 发布 (e22)
+        let (base_bad, log_bad) = spawn_mock_diting(true);
+        let err = fill_and_submit_publish_form_at(
+            &base_bad,
+            "s_test",
+            "白泽实机演示",
+            "真实测试简介 #白泽系统",
+            "publish",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("标题未能正确填入"), "unexpected err: {err}");
+        let bad_calls = log_bad.lock().unwrap().clone();
+        assert!(
+            !bad_calls.iter().any(|(r, b)| r == "POST /session/s_test/click" && b.contains("\"ref\":\"e22\"")),
+            "must NOT click 发布 when title failed validation, got: {bad_calls:?}"
+        );
     }
 }
