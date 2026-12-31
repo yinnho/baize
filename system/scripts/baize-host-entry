@@ -219,13 +219,20 @@ if [ -d /etc/ssl/certs ] && ! is_mounted "$ROOT/etc/ssl/certs"; then
   mount -o remount,ro,bind "$ROOT/etc/ssl/certs" 2>/dev/null || true
 fi
 
-# Share live host DNS (/etc/resolv.conf, works with systemd-resolved 127.0.0.53
-# or NetworkManager/dhcpcd since we share the host network namespace).
-RESOLV_SRC="$(readlink -f /etc/resolv.conf 2>/dev/null || echo /etc/resolv.conf)"
-if [ -f "$RESOLV_SRC" ]; then
-  rm -f "$ROOT/etc/resolv.conf" 2>/dev/null || true
-  : > "$ROOT/etc/resolv.conf"
-  is_mounted "$ROOT/etc/resolv.conf" || mount --bind "$RESOLV_SRC" "$ROOT/etc/resolv.conf" 2>/dev/null || cp "$RESOLV_SRC" "$ROOT/etc/resolv.conf"
+# Share live host DNS safely: NEVER bind-mount systemd-resolved's stub-resolv.conf
+# as a single file because systemd-resolved atomically unlinks & replaces its inode,
+# leaving a 0-byte orphaned bind mount! Writing nameserver 127.0.0.53 (+ public
+# fallbacks) routes all chroot DNS dynamically through host systemd-resolved.
+umount "$ROOT/etc/resolv.conf" 2>/dev/null || true
+rm -f "$ROOT/etc/resolv.conf" 2>/dev/null || true
+if [ -S /run/systemd/resolve/io.systemd.Resolve ] || grep -q '127\.0\.0\.53' /etc/resolv.conf 2>/dev/null; then
+  printf 'nameserver 127.0.0.53\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n' > "$ROOT/etc/resolv.conf"
+elif [ -s /etc/resolv.conf ]; then
+  cp /etc/resolv.conf "$ROOT/etc/resolv.conf" 2>/dev/null || true
+  grep -q '^nameserver ' "$ROOT/etc/resolv.conf" 2>/dev/null || \
+    printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\n' > "$ROOT/etc/resolv.conf"
+else
+  printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\n' > "$ROOT/etc/resolv.conf"
 fi
 
 # ---- 4. Birth-rite /home seed (NEVER overwrite existing personality!) --------
