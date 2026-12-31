@@ -38,34 +38,61 @@
 
   /* Header */
   .vp-head {
-    padding: 8px 34px 18px;
+    padding: 8px 34px 14px;
     display: flex;
     align-items: flex-end;
     justify-content: space-between;
-    gap: 16px;
+    gap: 14px;
     flex-shrink: 0;
   }
-  .vp-title-col { display: flex; flex-direction: column; gap: 6px; }
-  .vp-title { font-size: 56px; font-weight: 800; color: var(--vp-ink); line-height: 1.06; letter-spacing: -1px; }
-  .vp-sub { font-size: 26px; font-weight: 500; color: var(--vp-ink-2); }
-  .vp-acts { display: flex; align-items: center; gap: 14px; }
+  .vp-title-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .vp-title { font-size: 54px; font-weight: 800; color: var(--vp-ink); line-height: 1.06; letter-spacing: -1px; }
+  .vp-sub { font-size: 25px; font-weight: 500; color: var(--vp-ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vp-acts { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+
+  /* Mode Switcher (本地 / 在线) */
+  .vp-seg {
+    height: 68px;
+    padding: 6px;
+    border-radius: 999px;
+    background: var(--vp-card);
+    border: 1.5px solid var(--vp-border);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .vp-seg-btn {
+    height: 54px;
+    padding: 0 24px;
+    border-radius: 999px;
+    font-size: 25px;
+    font-weight: 700;
+    color: var(--vp-ink-2);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vp-seg-btn.on {
+    background: linear-gradient(135deg, var(--vp-accent), var(--vp-accent-2));
+    color: #ffffff;
+  }
+
   .vp-pill {
-    height: 70px;
-    padding: 0 26px;
+    height: 68px;
+    padding: 0 24px;
     border-radius: 999px;
     background: var(--vp-card);
     border: 1.5px solid var(--vp-border);
     color: var(--vp-ink);
-    font-size: 26px;
+    font-size: 25px;
     font-weight: 600;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 10px;
   }
   .vp-circle {
-    width: 70px;
-    height: 70px;
+    width: 68px;
+    height: 68px;
     border-radius: 999px;
     background: var(--vp-card);
     border: 1.5px solid var(--vp-border);
@@ -74,9 +101,64 @@
     justify-content: center;
   }
 
+  /* Quick Web URL Bar (always accessible at top!) */
+  .vp-urlbar {
+    margin: 0 30px 14px;
+    padding: 10px 10px 10px 24px;
+    border-radius: 999px;
+    background: var(--vp-card);
+    border: 1.5px solid rgba(56, 189, 248, 0.28);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .vp-urlbar input {
+    flex: 1;
+    min-width: 0;
+    height: 62px;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--vp-ink);
+    font-size: 26px;
+    font-weight: 500;
+    user-select: text;
+  }
+  .vp-urlbar input::placeholder { color: var(--vp-dim); }
+  .vp-url-clear {
+    width: 50px;
+    height: 50px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--vp-ink-2);
+    font-size: 28px;
+    font-weight: 700;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .vp-url-clear.show { display: flex; }
+  .vp-url-go {
+    height: 64px;
+    padding: 0 32px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, var(--vp-accent), var(--vp-accent-2));
+    color: #ffffff;
+    font-size: 26px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .vp-url-go.busy { opacity: 0.65; }
+
   /* Filter chips */
   .vp-chips {
-    padding: 4px 34px 18px;
+    padding: 2px 34px 16px;
     display: flex;
     align-items: center;
     gap: 14px;
@@ -84,13 +166,13 @@
     overflow-x: auto;
   }
   .vp-chip {
-    height: 62px;
-    padding: 0 26px;
+    height: 60px;
+    padding: 0 24px;
     border-radius: 999px;
     background: var(--vp-card);
     border: 1.5px solid var(--vp-border);
     color: var(--vp-ink-2);
-    font-size: 25px;
+    font-size: 24px;
     font-weight: 600;
     display: flex;
     align-items: center;
@@ -111,7 +193,233 @@
     padding: 4px 30px 140px;
   }
 
-  /* Hero Featured Card */
+  /* Online Status Banner */
+  .vp-status {
+    margin-bottom: 18px;
+    padding: 20px 26px;
+    border-radius: 22px;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1.5px solid rgba(56, 189, 248, 0.34);
+    color: #e0f2fe;
+    font-size: 25px;
+    font-weight: 600;
+    line-height: 1.45;
+  }
+  .vp-status.err {
+    background: rgba(248, 113, 113, 0.12);
+    border-color: rgba(248, 113, 113, 0.38);
+    color: #fecaca;
+  }
+
+  /* Online Resolved Movie / Show Card */
+  .vp-web-card {
+    border-radius: 28px;
+    background: var(--vp-card);
+    border: 1.5px solid var(--vp-border);
+    padding: 24px;
+    margin-bottom: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .vp-web-top {
+    display: flex;
+    gap: 24px;
+    align-items: flex-start;
+  }
+  .vp-web-poster {
+    width: 210px;
+    height: 296px;
+    border-radius: 20px;
+    background: linear-gradient(145deg, #1b2842, #0f172a);
+    border: 1.5px solid rgba(255, 255, 255, 0.10);
+    overflow: hidden;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+  .vp-web-poster img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .vp-web-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .vp-web-title {
+    font-size: 40px;
+    font-weight: 800;
+    color: #ffffff;
+    line-height: 1.2;
+    word-break: break-word;
+  }
+  .vp-web-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .vp-tag {
+    padding: 6px 16px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.16);
+    color: var(--vp-accent);
+    font-size: 22px;
+    font-weight: 700;
+  }
+  .vp-tag.green {
+    background: rgba(52, 211, 153, 0.16);
+    color: var(--vp-green);
+  }
+  .vp-web-desc {
+    font-size: 24px;
+    line-height: 1.5;
+    color: var(--vp-ink-2);
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .vp-web-cta-row {
+    display: flex;
+    gap: 14px;
+    margin-top: 4px;
+  }
+  .vp-web-cta {
+    flex: 1;
+    height: 78px;
+    padding: 0 24px;
+    border-radius: 22px;
+    background: linear-gradient(135deg, var(--vp-accent), var(--vp-accent-2));
+    color: #ffffff;
+    font-size: 27px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+  }
+  .vp-web-cta.sub {
+    flex: 0 0 auto;
+    background: var(--vp-card-2);
+    border: 1.5px solid var(--vp-border);
+    color: var(--vp-ink);
+    font-weight: 700;
+  }
+
+  /* Source Tabs + Episode Grid */
+  .vp-src-tabs {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+  .vp-src-tab {
+    height: 58px;
+    padding: 0 24px;
+    border-radius: 999px;
+    background: var(--vp-card-2);
+    border: 1.5px solid var(--vp-border);
+    color: var(--vp-ink-2);
+    font-size: 24px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .vp-src-tab.on {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: var(--vp-accent);
+    color: #ffffff;
+  }
+
+  .vp-ep-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .vp-ep {
+    height: 78px;
+    padding: 0 12px;
+    border-radius: 18px;
+    background: var(--vp-card-2);
+    border: 1.5px solid var(--vp-border);
+    color: var(--vp-ink);
+    font-size: 25px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .vp-ep.last {
+    border-color: var(--vp-accent);
+    background: rgba(56, 189, 248, 0.16);
+    color: #e0f2fe;
+  }
+  .vp-ep.loading {
+    background: linear-gradient(135deg, var(--vp-accent), var(--vp-accent-2));
+    border-color: transparent;
+    color: #ffffff;
+  }
+
+  /* History rows */
+  .vp-hist-list {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .vp-hist-row {
+    border-radius: 24px;
+    background: var(--vp-card);
+    border: 1.5px solid var(--vp-border);
+    padding: 18px 20px;
+    display: flex;
+    align-items: center;
+    gap: 20px;
+  }
+  .vp-hist-cov {
+    width: 108px;
+    height: 146px;
+    border-radius: 14px;
+    background: linear-gradient(135deg, #172033, #0f1625);
+    overflow: hidden;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .vp-hist-cov img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .vp-hist-mid { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .vp-hist-t { font-size: 30px; font-weight: 800; color: var(--vp-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vp-hist-m { font-size: 23px; color: var(--vp-ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vp-hist-p { font-size: 22px; color: var(--vp-accent); font-weight: 600; }
+  .vp-hist-del {
+    width: 60px;
+    height: 60px;
+    border-radius: 999px;
+    background: rgba(248, 113, 113, 0.14);
+    color: var(--vp-red);
+    font-size: 28px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* Hero Featured Local Card */
   .vp-hero {
     position: relative;
     width: 100%;
@@ -124,7 +432,7 @@
   .vp-hero-thumb {
     position: relative;
     width: 100%;
-    height: 480px;
+    height: 450px;
     background: linear-gradient(135deg, #162033, #0f172a);
     overflow: hidden;
   }
@@ -139,8 +447,8 @@
     left: 50%;
     top: 44%;
     transform: translate(-50%, -50%);
-    width: 120px;
-    height: 120px;
+    width: 118px;
+    height: 118px;
     border-radius: 999px;
     background: rgba(56, 189, 248, 0.24);
     border: 3px solid rgba(255, 255, 255, 0.92);
@@ -209,7 +517,7 @@
 
   /* Section header */
   .vp-sec-title {
-    font-size: 28px;
+    font-size: 27px;
     font-weight: 700;
     color: var(--vp-ink-2);
     margin: 4px 4px 16px;
@@ -232,7 +540,7 @@
   .vp-thumb {
     position: relative;
     width: 100%;
-    height: 296px;
+    height: 286px;
     background: linear-gradient(135deg, #172033, #0f1625);
     overflow: hidden;
   }
@@ -316,8 +624,8 @@
 
   /* Empty state */
   .vp-empty {
-    margin: 72px 8px;
-    padding: 58px 38px;
+    margin: 36px 4px;
+    padding: 50px 34px;
     border-radius: 30px;
     background: var(--vp-card);
     border: 1.5px solid var(--vp-border);
@@ -325,27 +633,27 @@
     flex-direction: column;
     align-items: center;
     text-align: center;
-    gap: 18px;
+    gap: 16px;
   }
   .vp-empty-ico {
-    width: 118px;
-    height: 118px;
-    border-radius: 32px;
+    width: 110px;
+    height: 110px;
+    border-radius: 30px;
     background: linear-gradient(135deg, rgba(56,189,248,0.20), rgba(37,99,235,0.22));
     display: flex;
     align-items: center;
     justify-content: center;
   }
-  .vp-empty-t { font-size: 38px; font-weight: 800; color: var(--vp-ink); }
-  .vp-empty-d { font-size: 27px; line-height: 1.6; color: var(--vp-ink-2); }
+  .vp-empty-t { font-size: 36px; font-weight: 800; color: var(--vp-ink); }
+  .vp-empty-d { font-size: 25px; line-height: 1.6; color: var(--vp-ink-2); }
   .vp-empty-btn {
-    margin-top: 8px;
-    height: 82px;
-    padding: 0 46px;
+    margin-top: 6px;
+    height: 78px;
+    padding: 0 42px;
     border-radius: 999px;
     background: linear-gradient(135deg, var(--vp-accent), var(--vp-accent-2));
     color: #ffffff;
-    font-size: 29px;
+    font-size: 27px;
     font-weight: 700;
     display: flex;
     align-items: center;
@@ -417,9 +725,13 @@
   <div class="vp-head">
     <div class="vp-title-col">
       <div class="vp-title">视频</div>
-      <div class="vp-sub" id="vpSub">正在扫描本地视频…</div>
+      <div class="vp-sub" id="vpSub">本地硬解 · 网页直链解析</div>
     </div>
     <div class="vp-acts">
+      <div class="vp-seg">
+        <div class="vp-seg-btn on" id="tabLocal">本地</div>
+        <div class="vp-seg-btn" id="tabOnline">在线</div>
+      </div>
       <div class="vp-pill" id="btnSort">最新</div>
       <div class="vp-circle" id="btnRefresh" aria-label="刷新">
         <svg width="32" height="32" viewBox="0 0 24 24" fill="none">
@@ -427,6 +739,13 @@
         </svg>
       </div>
     </div>
+  </div>
+
+  <!-- Universal Web Video URL Bar (powered by local diting engine) -->
+  <div class="vp-urlbar">
+    <input id="webUrlInput" type="url" placeholder="输入视频网页链接或直链（如 saohuo.vip / mp4 / m3u8）" autocomplete="off" />
+    <div class="vp-url-clear" id="btnUrlClear">×</div>
+    <div class="vp-url-go" id="btnWebResolve">解析</div>
   </div>
 
   <div class="vp-chips" id="vpChips"></div>
@@ -448,6 +767,7 @@
 
 <script>
 (function () {
+  var activeTab = "local"; // "local" | "online"
   var allVideos = [];
   var curFilter = "全部";
   var sortMode = "mtime"; // mtime | duration | size
@@ -457,6 +777,16 @@
   var sheetItem = null;
   var confirmDel = false;
   var toastTimer = null;
+
+  // Online Web Video state
+  var webHistory = [];
+  var activeWebPage = null;
+  var activeSourceIdx = 0;
+  var resolvingPage = false;
+  var sniffingEpUrl = "";
+  var sniffSeq = 0;
+  var webStatusMsg = "";
+  var webStatusErr = false;
 
   function esc(s) {
     return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -477,13 +807,42 @@
     var ss = s < 10 ? "0" + s : "" + s;
     return h > 0 ? (h + ":" + mm + ":" + ss) : (mm + ":" + ss);
   }
+  function urlHost(u) {
+    try {
+      var m = String(u || "").match(/^https?:\/\/([^\/:?#]+)/i);
+      return m ? m[1] : "";
+    } catch (_) { return ""; }
+  }
   function toast(msg) {
     var el = document.getElementById("vpToast");
     el.textContent = String(msg || "");
     el.className = "vp-toast show";
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { el.className = "vp-toast"; }, 2200);
+    toastTimer = setTimeout(function () { el.className = "vp-toast"; }, 2400);
   }
+
+  function playIconSvg(sz) {
+    return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 24 24" fill="none">' +
+      '<path d="M8 5.5v13l11-6.5-11-6.5z" fill="#ffffff"/></svg>';
+  }
+  function moreIconSvg() {
+    return '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
+      '<circle cx="6" cy="12" r="2" fill="#e2e8f0"/><circle cx="12" cy="12" r="2" fill="#e2e8f0"/><circle cx="18" cy="12" r="2" fill="#e2e8f0"/></svg>';
+  }
+
+  function setTab(tab) {
+    activeTab = tab === "online" ? "online" : "local";
+    document.getElementById("tabLocal").className = "vp-seg-btn" + (activeTab === "local" ? " on" : "");
+    document.getElementById("tabOnline").className = "vp-seg-btn" + (activeTab === "online" ? " on" : "");
+    document.getElementById("btnSort").style.display = activeTab === "local" ? "flex" : "none";
+    document.getElementById("vpChips").style.display = activeTab === "local" ? "flex" : "none";
+    if (window.baize && window.baize.storage && window.baize.storage.set) {
+      window.baize.storage.set("video_tab", activeTab).catch(function () {});
+    }
+    render();
+  }
+
+  // ---- Local Videos ----
 
   function filteredVideos() {
     var list = allVideos.filter(function (v) {
@@ -548,15 +907,6 @@
     document.getElementById("vpChips").innerHTML = html;
   }
 
-  function playIconSvg(sz) {
-    return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 24 24" fill="none">' +
-      '<path d="M8 5.5v13l11-6.5-11-6.5z" fill="#ffffff"/></svg>';
-  }
-  function moreIconSvg() {
-    return '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
-      '<circle cx="6" cy="12" r="2" fill="#e2e8f0"/><circle cx="12" cy="12" r="2" fill="#e2e8f0"/><circle cx="18" cy="12" r="2" fill="#e2e8f0"/></svg>';
-  }
-
   function fmtSpec(v) {
     var parts = [];
     if (v.codec) parts.push(v.codec);
@@ -570,12 +920,12 @@
     return parts.join(" · ");
   }
 
-  function renderList() {
+  function renderLocal() {
     var totalBytes = 0;
     for (var i = 0; i < allVideos.length; i++) totalBytes += Number(allVideos[i].size || 0);
     document.getElementById("vpSub").textContent = allVideos.length
-      ? (allVideos.length + " 个视频 · " + fmtSize(totalBytes))
-      : "支持 MP4 / MKV / WebM · V4L2 硬解直出";
+      ? (allVideos.length + " 个本地视频 · " + fmtSize(totalBytes))
+      : "本地硬解 · 粘贴网页链接也可直接在线播";
 
     renderChips();
     var list = filteredVideos();
@@ -583,9 +933,9 @@
     if (!list.length) {
       box.innerHTML =
         '<div class="vp-empty">' +
-        '  <div class="vp-empty-ico"><svg width="56" height="56" viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="3" stroke="#38bdf8" stroke-width="2"/><path d="M10 9l5 3-5 3V9z" fill="#38bdf8"/></svg></div>' +
+        '  <div class="vp-empty-ico"><svg width="54" height="54" viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="3" stroke="#38bdf8" stroke-width="2"/><path d="M10 9l5 3-5 3V9z" fill="#38bdf8"/></svg></div>' +
         '  <div class="vp-empty-t">暂无本地视频</div>' +
-        '  <div class="vp-empty-d">把 MP4 / MKV / WebM 视频放进 /home/videos/、通过「建木」接收视频，或在「抖音助手」下载无水印视频后即可在此一键硬件零拷贝全屏播放</div>' +
+        '  <div class="vp-empty-d">可在上方直接输入视频网页链接在线解析播放，或将 MP4 / MKV / WebM 视频放入 /home/videos/</div>' +
         '  <div class="vp-empty-btn" id="btnEmptyRefresh">重新扫描</div>' +
         '</div>';
       return;
@@ -608,7 +958,7 @@
       '    <div class="vp-hero-meta">' +
       '      <div class="vp-hero-info">' +
       '        <div class="vp-hero-name">' + esc(hero.title || hero.name) + '</div>' +
-      '        <div class="vp-hero-desc">' + esc(fmtSize(hero.size)) + ' · 硬件直出 · 支持进度条拖点、±10s 与横屏</div>' +
+      '        <div class="vp-hero-desc">' + esc(fmtSize(hero.size)) + ' · V4L2 零拷贝硬解 · 支持横屏与 Seek</div>' +
       '      </div>' +
       '      <div class="vp-more-btn" data-more="' + esc(hero.path) + '">' + moreIconSvg() + '</div>' +
       '    </div>' +
@@ -616,7 +966,7 @@
       '</div>';
 
     if (rest.length) {
-      html += '<div class="vp-sec-title">全部视频 (' + list.length + ')</div><div class="vp-grid">';
+      html += '<div class="vp-sec-title">全部本地视频 (' + list.length + ')</div><div class="vp-grid">';
       for (var k = 0; k < rest.length; k++) {
         var v = rest[k];
         var th = thumbCache[v.path] || "";
@@ -644,6 +994,252 @@
     }
     box.innerHTML = html;
     pumpThumbs();
+  }
+
+  // ---- Online Web Video (diting resolver + V4L2/DRM stream playback) ----
+
+  function renderOnline() {
+    document.getElementById("vpSub").textContent = activeWebPage
+      ? (activeWebPage.title + " · diting 嗅探 + V4L2 零拷贝直出")
+      : ("diting 通用网页解析 · 支持 MP4 / HLS M3U8 在线硬解");
+
+    var box = document.getElementById("vpScroll");
+    var html = "";
+
+    if (webStatusMsg) {
+      html += '<div class="vp-status' + (webStatusErr ? ' err' : '') + '">' + esc(webStatusMsg) + '</div>';
+    }
+
+    if (activeWebPage) {
+      var pg = activeWebPage;
+      var srcs = Array.isArray(pg.sources) ? pg.sources : [];
+      if (activeSourceIdx >= srcs.length) activeSourceIdx = 0;
+      var curSrc = srcs[activeSourceIdx] || { name: "默认", episodes: [] };
+      var eps = Array.isArray(curSrc.episodes) ? curSrc.episodes : [];
+      var host = urlHost(pg.page_url);
+
+      // Find resume or first episode for primary CTA
+      var ctaEp = eps[0] || null;
+      var ctaResume = 0;
+      var ctaLabel = ctaEp ? ("播放 " + ctaEp.title) : "立即播放";
+      if (pg.last_ep_url) {
+        for (var i = 0; i < eps.length; i++) {
+          if (eps[i].play_url === pg.last_ep_url) {
+            ctaEp = eps[i];
+            ctaResume = Number(pg.last_pos_ms || 0);
+            ctaLabel = "续播 " + eps[i].title + (ctaResume >= 5000 ? (" · " + fmtDur(ctaResume / 1000)) : "");
+            break;
+          }
+        }
+      }
+
+      html += '<div class="vp-web-card">';
+      html += '  <div class="vp-web-top">';
+      html += '    <div class="vp-web-poster">';
+      if (pg.cover) {
+        html += '      <img src="' + esc(pg.cover) + '" referrerpolicy="no-referrer" />';
+      } else {
+        html += playIconSvg(56);
+      }
+      html += '    </div>';
+      html += '    <div class="vp-web-info">';
+      html += '      <div class="vp-web-title">' + esc(pg.title) + '</div>';
+      html += '      <div class="vp-web-tags">';
+      if (host) html += '        <span class="vp-tag">' + esc(host) + '</span>';
+      html += '        <span class="vp-tag green">' + eps.length + ' 集 · ' + srcs.length + ' 条线路</span>';
+      html += '      </div>';
+      if (pg.desc) {
+        html += '      <div class="vp-web-desc">' + esc(pg.desc) + '</div>';
+      }
+      html += '    </div>';
+      html += '  </div>';
+
+      if (ctaEp) {
+        html += '  <div class="vp-web-cta-row">';
+        html += '    <div class="vp-web-cta" data-web-ep="' + esc(ctaEp.play_url) + '" data-web-eptitle="' + esc(ctaEp.title) + '" data-web-resume="' + ctaResume + '">' +
+          playIconSvg(30) + '<span>' + esc(ctaLabel) + '</span></div>';
+        html += '    <div class="vp-web-cta sub" id="btnWebCloseCard">返回列表</div>';
+        html += '  </div>';
+      }
+
+      if (srcs.length > 1) {
+        html += '  <div class="vp-src-tabs">';
+        for (var s = 0; s < srcs.length; s++) {
+          html += '<div class="vp-src-tab' + (s === activeSourceIdx ? ' on' : '') + '" data-src-idx="' + s + '">' +
+            esc(srcs[s].name) + ' (' + (srcs[s].episodes ? srcs[s].episodes.length : 0) + ')</div>';
+        }
+        html += '  </div>';
+      }
+
+      if (eps.length) {
+        html += '  <div class="vp-ep-grid">';
+        for (var e = 0; e < eps.length; e++) {
+          var ep = eps[e];
+          var isSniffing = sniffingEpUrl === ep.play_url;
+          var isLast = !isSniffing && pg.last_ep_url && pg.last_ep_url === ep.play_url;
+          var cls = "vp-ep" + (isSniffing ? " loading" : (isLast ? " last" : ""));
+          html += '<div class="' + cls + '" data-web-ep="' + esc(ep.play_url) + '" data-web-eptitle="' + esc(ep.title) + '" data-web-resume="' + (isLast ? Number(pg.last_pos_ms || 0) : 0) + '">' +
+            esc(isSniffing ? "解析中…" : ep.title) + '</div>';
+        }
+        html += '  </div>';
+      }
+      html += '</div>';
+    }
+
+    if (webHistory.length) {
+      html += '<div class="vp-sec-title">追剧 / 最近解析 (' + webHistory.length + ')</div><div class="vp-hist-list">';
+      for (var h = 0; h < webHistory.length; h++) {
+        var it = webHistory[h];
+        var epCnt = (it.sources && it.sources[0] && it.sources[0].episodes) ? it.sources[0].episodes.length : 0;
+        var prog = it.last_ep_title
+          ? ("上次看到：" + it.last_ep_title + (it.last_pos_ms >= 5000 ? (" · " + fmtDur(it.last_pos_ms / 1000)) : ""))
+          : ("共 " + epCnt + " 集 · 点此选集播放");
+        html +=
+          '<div class="vp-hist-row" data-hist-open="' + h + '">' +
+          '  <div class="vp-hist-cov">' + (it.cover ? ('<img src="' + esc(it.cover) + '" referrerpolicy="no-referrer" />') : playIconSvg(34)) + '</div>' +
+          '  <div class="vp-hist-mid">' +
+          '    <div class="vp-hist-t">' + esc(it.title) + '</div>' +
+          '    <div class="vp-hist-m">' + esc(urlHost(it.page_url) || it.page_url) + '</div>' +
+          '    <div class="vp-hist-p">' + esc(prog) + '</div>' +
+          '  </div>' +
+          '  <div class="vp-hist-del" data-hist-del="' + esc(it.page_url) + '">×</div>' +
+          '</div>';
+      }
+      html += '</div>';
+    } else if (!activeWebPage && !resolvingPage) {
+      html +=
+        '<div class="vp-empty">' +
+        '  <div class="vp-empty-ico"><svg width="54" height="54" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="#38bdf8" stroke-width="2"/><path d="M10 8.5l6 3.5-6 3.5v-7z" fill="#38bdf8"/></svg></div>' +
+        '  <div class="vp-empty-t">输入网页链接，直接硬解播放</div>' +
+        '  <div class="vp-empty-d">在顶部输入框粘贴影视详情页、播放页或 MP4 / M3U8 直链，点「解析」由本机 diting 自动提取标题、封面与全部剧集，点击即拉起 V4L2 零拷贝全屏播放器</div>' +
+        '</div>';
+    }
+
+    box.innerHTML = html;
+  }
+
+  function render() {
+    if (activeTab === "online") renderOnline();
+    else renderLocal();
+  }
+
+  function resolveUrlInput() {
+    var inp = document.getElementById("webUrlInput");
+    var raw = (inp.value || "").trim();
+    if (!raw) {
+      toast("请先输入视频网页链接");
+      return;
+    }
+    if (!window.baize || !window.baize.videoWebResolve) {
+      toast("在线解析接口未就绪");
+      return;
+    }
+    if (window.baize.dismissIme) window.baize.dismissIme();
+    resolvingPage = true;
+    webStatusErr = false;
+    webStatusMsg = "diting 正在解析网页标题、封面与选集列表…";
+    document.getElementById("btnWebResolve").className = "vp-url-go busy";
+    document.getElementById("btnWebResolve").textContent = "解析中…";
+    setTab("online");
+
+    window.baize.videoWebResolve(raw).then(function (r) {
+      resolvingPage = false;
+      document.getElementById("btnWebResolve").className = "vp-url-go";
+      document.getElementById("btnWebResolve").textContent = "解析";
+      if (r && r.page) {
+        activeWebPage = r.page;
+        activeSourceIdx = 0;
+        webStatusMsg = "";
+        webStatusErr = false;
+        if (window.baize && window.baize.storage && window.baize.storage.set) {
+          window.baize.storage.set("video_last_page", r.page.page_url || "").catch(function () {});
+        }
+        loadWebHistory(false);
+        renderOnline();
+        toast("已解析：" + r.page.title);
+      } else {
+        webStatusErr = true;
+        webStatusMsg = "解析未返回有效剧集信息";
+        renderOnline();
+      }
+    }).catch(function (e) {
+      resolvingPage = false;
+      document.getElementById("btnWebResolve").className = "vp-url-go";
+      document.getElementById("btnWebResolve").textContent = "解析";
+      webStatusErr = true;
+      webStatusMsg = "解析失败：" + e;
+      renderOnline();
+    });
+  }
+
+  function playWebEpisode(playUrl, epTitle, resumeMs) {
+    if (!playUrl || !activeWebPage) return;
+    if (!window.baize || !window.baize.videoWebResolveStream || !window.baize.playVideoStream) {
+      toast("在线播放接口未就绪");
+      return;
+    }
+    var mySeq = ++sniffSeq;
+    sniffingEpUrl = playUrl;
+    webStatusErr = false;
+    webStatusMsg = "diting 正在嗅探「" + (epTitle || "正片") + "」高清播放流…";
+    renderOnline();
+
+    var pg = activeWebPage;
+    var fullTitle = (epTitle && epTitle !== "立即播放") ? (pg.title + " · " + epTitle) : pg.title;
+
+    window.baize.videoWebResolveStream({
+      play_url: playUrl,
+      page_url: pg.page_url
+    }).then(function (r) {
+      if (mySeq !== sniffSeq) return;
+      sniffingEpUrl = "";
+      if (!r || !r.stream || !r.stream.stream_url) {
+        webStatusErr = true;
+        webStatusMsg = "未嗅探到有效视频流，可尝试切换其它线路";
+        renderOnline();
+        return;
+      }
+      var st = r.stream;
+      webStatusMsg = "已拿到 " + (st.probe_label || "在线") + " 流，正在启动 V4L2 零拷贝播放器…";
+      renderOnline();
+      return window.baize.playVideoStream({
+        stream_url: st.stream_url,
+        stream_kind: st.stream_kind || "http_range",
+        headers: st.headers || [],
+        title: fullTitle,
+        page_url: pg.page_url,
+        ep_url: playUrl,
+        ep_title: epTitle || "",
+        resume_ms: Number(resumeMs || 0)
+      });
+    }).then(function () {
+      if (mySeq === sniffSeq) {
+        webStatusMsg = "";
+        renderOnline();
+      }
+    }).catch(function (e) {
+      if (mySeq !== sniffSeq) return;
+      sniffingEpUrl = "";
+      webStatusErr = true;
+      webStatusMsg = "嗅探或播放失败：" + e + "（可切换另一条线路重试）";
+      renderOnline();
+    });
+  }
+
+  function loadWebHistory(syncActive) {
+    if (!window.baize || !window.baize.videoWebHistory) return;
+    window.baize.videoWebHistory().then(function (r) {
+      webHistory = (r && Array.isArray(r.history)) ? r.history : [];
+      if (syncActive && activeWebPage) {
+        for (var i = 0; i < webHistory.length; i++) {
+          if (webHistory[i].page_url === activeWebPage.page_url) {
+            activeWebPage = webHistory[i];
+            break;
+          }
+        }
+      }
+      if (activeTab === "online") renderOnline();
+    }).catch(function () {});
   }
 
   function openSheet(path) {
@@ -687,30 +1283,111 @@
     if (!window.baize || !window.baize.videosList) return;
     window.baize.videosList().then(function (r) {
       allVideos = (r && Array.isArray(r.videos)) ? r.videos : [];
-      renderList();
+      if (activeTab === "local") renderLocal();
     }).catch(function (e) {
       toast("加载失败：" + e);
     });
   }
 
+  // ---- Events ----
+  document.getElementById("tabLocal").addEventListener("click", function () { setTab("local"); });
+  document.getElementById("tabOnline").addEventListener("click", function () {
+    setTab("online");
+    loadWebHistory(true);
+  });
+
+  var urlInput = document.getElementById("webUrlInput");
+  var btnClear = document.getElementById("btnUrlClear");
+  urlInput.addEventListener("input", function () {
+    btnClear.className = "vp-url-clear" + (urlInput.value ? " show" : "");
+  });
+  urlInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      resolveUrlInput();
+    }
+  });
+  btnClear.addEventListener("click", function () {
+    urlInput.value = "";
+    btnClear.className = "vp-url-clear";
+  });
+  document.getElementById("btnWebResolve").addEventListener("click", resolveUrlInput);
+
   document.getElementById("btnRefresh").addEventListener("click", function () {
-    toast("已刷新视频库");
-    loadVideos();
+    if (activeTab === "online") {
+      loadWebHistory(true);
+      toast("已刷新在线追剧记录");
+    } else {
+      loadVideos();
+      toast("已刷新本地视频库");
+    }
   });
   document.getElementById("btnSort").addEventListener("click", function () {
     if (sortMode === "mtime") { sortMode = "duration"; this.textContent = "时长"; }
     else if (sortMode === "duration") { sortMode = "size"; this.textContent = "大小"; }
     else { sortMode = "mtime"; this.textContent = "最新"; }
-    renderList();
+    renderLocal();
   });
   document.getElementById("vpChips").addEventListener("click", function (e) {
     var c = e.target.closest("[data-chip]");
     if (!c) return;
     curFilter = c.getAttribute("data-chip") || "全部";
-    renderList();
+    renderLocal();
   });
+
   document.getElementById("vpScroll").addEventListener("click", function (e) {
     if (e.target.closest("#btnEmptyRefresh")) { loadVideos(); return; }
+    if (e.target.closest("#btnWebCloseCard")) {
+      activeWebPage = null;
+      webStatusMsg = "";
+      renderOnline();
+      return;
+    }
+    var srcTab = e.target.closest("[data-src-idx]");
+    if (srcTab) {
+      activeSourceIdx = Number(srcTab.getAttribute("data-src-idx") || 0);
+      renderOnline();
+      return;
+    }
+    var epBtn = e.target.closest("[data-web-ep]");
+    if (epBtn) {
+      playWebEpisode(
+        epBtn.getAttribute("data-web-ep"),
+        epBtn.getAttribute("data-web-eptitle") || "",
+        Number(epBtn.getAttribute("data-web-resume") || 0)
+      );
+      return;
+    }
+    var hDel = e.target.closest("[data-hist-del]");
+    if (hDel) {
+      e.stopPropagation();
+      var delUrl = hDel.getAttribute("data-hist-del");
+      if (window.baize && window.baize.videoWebHistoryDelete) {
+        window.baize.videoWebHistoryDelete(delUrl).then(function (r) {
+          webHistory = (r && Array.isArray(r.history)) ? r.history : [];
+          if (activeWebPage && activeWebPage.page_url === delUrl) activeWebPage = null;
+          renderOnline();
+          toast("已移除记录");
+        }).catch(function () {});
+      }
+      return;
+    }
+    var hOpen = e.target.closest("[data-hist-open]");
+    if (hOpen) {
+      var idx = Number(hOpen.getAttribute("data-hist-open"));
+      if (webHistory[idx]) {
+        activeWebPage = webHistory[idx];
+        activeSourceIdx = 0;
+        webStatusMsg = "";
+        urlInput.value = activeWebPage.page_url || "";
+        btnClear.className = "vp-url-clear" + (urlInput.value ? " show" : "");
+        if (window.baize && window.baize.storage && window.baize.storage.set) {
+          window.baize.storage.set("video_last_page", activeWebPage.page_url || "").catch(function () {});
+        }
+        renderOnline();
+      }
+      return;
+    }
     var m = e.target.closest("[data-more]");
     if (m) {
       e.stopPropagation();
@@ -722,6 +1399,7 @@
       launchVideo(card.getAttribute("data-play"), card.getAttribute("data-title"));
     }
   });
+
   document.getElementById("sheetClose").addEventListener("click", closeSheet);
   document.getElementById("vpSheetMask").addEventListener("click", function (e) {
     if (e.target === this) closeSheet();
@@ -750,7 +1428,16 @@
   });
 
   window.addEventListener("baize_host_event", function (ev) {
-    if (ev && ev.detail && ev.detail.event === "vault_updated") loadVideos();
+    if (!ev || !ev.detail) return;
+    if (ev.detail.event === "vault_updated") {
+      loadVideos();
+      loadWebHistory(true);
+    } else if (ev.detail.event === "ime_shown") {
+      var kbH = Number(ev.detail.height || 0);
+      document.getElementById("vpScroll").style.paddingBottom = (kbH + 60) + "px";
+    } else if (ev.detail.event === "ime_dismissed") {
+      document.getElementById("vpScroll").style.paddingBottom = "140px";
+    }
   });
 
   // Virtual touch scroll support for diting-ui compositor
@@ -774,6 +1461,32 @@
   }, true);
 
   loadVideos();
+  if (window.baize && window.baize.storage && window.baize.storage.get) {
+    Promise.all([
+      window.baize.storage.get("video_tab").catch(function () { return null; }),
+      window.baize.storage.get("video_last_page").catch(function () { return null; }),
+      window.baize.videoWebHistory ? window.baize.videoWebHistory().catch(function () { return {}; }) : Promise.resolve({})
+    ]).then(function (res) {
+      var savedTab = res[0];
+      var savedPage = res[1];
+      webHistory = (res[2] && Array.isArray(res[2].history)) ? res[2].history : [];
+      if (savedPage) {
+        for (var i = 0; i < webHistory.length; i++) {
+          if (webHistory[i].page_url === savedPage) {
+            activeWebPage = webHistory[i];
+            urlInput.value = activeWebPage.page_url || "";
+            btnClear.className = "vp-url-clear" + (urlInput.value ? " show" : "");
+            break;
+          }
+        }
+      }
+      if (savedTab === "online") {
+        setTab("online");
+      }
+    });
+  } else {
+    loadWebHistory(false);
+  }
 })();
 </script>
 </body>

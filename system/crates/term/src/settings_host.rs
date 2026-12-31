@@ -515,10 +515,12 @@ pub fn settings_overview(home: &Path) -> Value {
     let cellular_info = crate::settings_cellular::cellular_status_json(Path::new(
         crate::settings_cellular::CELLULAR_CONF_PATH,
     ));
+    let power_info = crate::power_host::power_status_json(home);
 
     json!({
         "wifi": wifi_info,
         "cellular": cellular_info,
+        "power": power_info,
         "llm": {
             "provider": provider,
             "base_url": base_url,

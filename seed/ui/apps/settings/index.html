@@ -164,6 +164,18 @@
   .wifi-dbm { font-size: 23px; color: var(--set-dim); font-variant-numeric: tabular-nums; }
   .pwd-wrap { display: flex; gap: 12px; align-items: center; }
   .pwd-wrap input.inp { flex: 1; }
+  .pwr-head-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .pwr-pct { font-size: 36px; font-weight: 700; color: var(--blue); font-variant-numeric: tabular-nums; }
+  .pwr-bar-hit { padding: 18px 0; touch-action: none; }
+  .pwr-bar-track {
+    width: 100%; height: 34px; border-radius: 999px;
+    background: #e5e7eb; overflow: hidden; position: relative;
+  }
+  .pwr-bar-fill {
+    height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, #f59e0b, #fbbf24);
+    width: 75%;
+  }
   .vscroll[data-scroll="wifi"] .vinner,
   .vscroll[data-scroll="cellular"] .vinner { padding-bottom: 680px; }
 
@@ -272,6 +284,19 @@
 
       <div class="sec-label">系统与设备</div>
       <div class="card">
+        <div class="row-item" id="row-power">
+          <div class="row-left">
+            <div class="row-ico" style="background:linear-gradient(135deg,#f59e0b,#ea580c)">
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            </div>
+            <div class="row-meta">
+              <div class="row-name">显示与电量</div>
+              <div class="row-desc" id="sum-power">加载中…</div>
+            </div>
+          </div>
+          <div class="row-right"><span class="pill" id="pill-power">--</span><span class="chev">›</span></div>
+        </div>
+
         <div class="row-item" id="row-update">
           <div class="row-left">
             <div class="row-ico" style="background:linear-gradient(135deg,#0284c7,#0ea5e9)">
@@ -593,6 +618,51 @@
     </div></div>
   </div>
 
+  <!-- DISPLAY & POWER VIEW -->
+  <div id="view-power" class="view">
+    <div class="nav">
+      <div class="nav-left"><div class="nav-btn" data-back="home">‹ 返回</div></div>
+      <div class="nav-center"><div class="nav-title">显示与电量</div></div>
+      <div class="nav-right"><div class="nav-btn" id="btn-power-refresh">刷新</div></div>
+    </div>
+    <div class="vscroll" data-scroll="power"><div class="vinner">
+      <div class="card">
+        <div class="pwr-head-row">
+          <div class="card-title">屏幕亮度</div>
+          <div class="pwr-pct" id="power-bright-val">75%</div>
+        </div>
+        <div class="pwr-bar-hit" id="power-bright-hit">
+          <div class="pwr-bar-track">
+            <div class="pwr-bar-fill" id="power-bright-fill" style="width:75%"></div>
+          </div>
+        </div>
+        <div class="presets" id="power-bright-presets"></div>
+        <div class="hint" id="hint-power-bl">加载背光信息…</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">自动息屏时间</div>
+        <div class="presets" id="power-idle-presets"></div>
+        <div class="card-sub">空闲超时自动关闭屏幕供电并冻结后台网页动画（音乐继续后台播放）；全屏播放视频、通话、拍照、语音输入与录屏期间自动保持常亮。</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">电池状态与电源保护</div>
+        <div class="kv"><span class="kv-k">当前电量</span><span class="kv-v" id="power-bat-val">--</span></div>
+        <div class="kv"><span class="kv-k">USB Type-C 角色</span><span class="kv-v" id="power-typec-val">--</span></div>
+        <div class="kv">
+          <span class="kv-k">低电量保护（≤3% 自动优雅关机）</span>
+          <span class="chip active" id="btn-power-lowbat-toggle">已开启</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">Type-C 优先受电（防反充）</span>
+          <span class="chip active" id="btn-power-typec-toggle">已开启</span>
+        </div>
+        <div class="status-box" id="box-power-status"></div>
+      </div>
+    </div></div>
+  </div>
+
   <!-- UPDATE VIEW -->
   <div id="view-update" class="view">
     <div class="nav">
@@ -732,9 +802,16 @@
     { id: "cmnet", label: "中国移动 cmnet", apn: "cmnet" },
     { id: "3gnet", label: "中国联通 3gnet", apn: "3gnet" }
   ];
+  var BRIGHT_PRESETS = [25, 50, 70, 90, 100];
+  var IDLE_PRESETS = [
+    { secs: 30,  label: "30 秒" },
+    { secs: 90,  label: "90 秒（推荐）" },
+    { secs: 300, label: "5 分钟" },
+    { secs: 0,   label: "常亮" }
+  ];
 
-  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", curRelayMode: "off", proxyForLlm: true, rebootArmed: false, wifiNetworks: [], wifiScanning: false, wifiJoinUseSaved: false, wifiPskShown: false, cellular: null, cellBusy: false };
-  var scrollY = { home: 0, wifi: 0, cellular: 0, llm: 0, voice: 0, proxy: 0, relay: 0, update: 0, device: 0 };
+  var state = { overview: null, curPreset: "deepseek", curVoice: "auto", curRelayMode: "off", proxyForLlm: true, rebootArmed: false, wifiNetworks: [], wifiScanning: false, wifiJoinUseSaved: false, wifiPskShown: false, cellular: null, cellBusy: false, power: null };
+  var scrollY = { home: 0, wifi: 0, cellular: 0, llm: 0, voice: 0, proxy: 0, relay: 0, power: 0, update: 0, device: 0 };
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -786,7 +863,7 @@
   }
 
   function showView(name) {
-    ["home", "wifi", "cellular", "llm", "voice", "proxy", "relay", "update", "device"].forEach(function (v) {
+    ["home", "wifi", "cellular", "llm", "voice", "proxy", "relay", "power", "update", "device"].forEach(function (v) {
       $("view-" + v).classList.toggle("active", v === name);
     });
     setScroll(name, 0);
@@ -1221,6 +1298,123 @@
     });
   }
 
+  function fmtIdleSecs(secs) {
+    var s = Number(secs || 0);
+    if (s <= 0) return "常亮";
+    if (s >= 60 && s % 60 === 0) return (s / 60) + "分钟息屏";
+    return s + "秒息屏";
+  }
+
+  function renderPowerStatus(p) {
+    p = p || {};
+    state.power = p;
+    var bright = Math.max(10, Math.min(100, Number(p.brightness_pct || 75)));
+    var idle = (typeof p.idle_blank_secs === "number") ? p.idle_blank_secs : 90;
+    var guard = p.low_battery_guard !== false;
+    var preferSink = p.typec_prefer_sink !== false;
+    var hasBat = (typeof p.battery_pct === "number");
+    var bat = hasBat ? p.battery_pct : null;
+    var chg = !!p.charging;
+
+    var parts = [];
+    if (p.backlight_supported) parts.push("亮度 " + bright + "%");
+    parts.push(fmtIdleSecs(idle));
+    if (hasBat) parts.push((chg ? "充电中 " : "电量 ") + bat + "%");
+    $("sum-power").textContent = parts.join(" · ");
+
+    var pp = $("pill-power");
+    if (hasBat) {
+      if (chg) {
+        pp.textContent = "充电 " + bat + "%";
+        pp.className = "pill ok";
+      } else if (bat <= 10) {
+        pp.textContent = "低电 " + bat + "%";
+        pp.className = "pill err";
+      } else if (bat <= 20) {
+        pp.textContent = bat + "%";
+        pp.className = "pill warn";
+      } else {
+        pp.textContent = bat + "%";
+        pp.className = "pill ok";
+      }
+    } else {
+      pp.textContent = fmtIdleSecs(idle);
+      pp.className = "pill";
+    }
+
+    $("power-bright-val").textContent = bright + "%";
+    $("power-bright-fill").style.width = bright + "%";
+    $("hint-power-bl").textContent = p.backlight_supported
+      ? ("硬件背光：" + (p.backlight_node || "sysfs") + " · 最低限制 10% 防止误黑屏，改动立即生效并持久保存。")
+      : "当前机型未暴露 sysfs 背光接口，仅保存亮度偏好；息屏与低电保护全机型通用生效。";
+
+    var bpWrap = $("power-bright-presets");
+    bpWrap.innerHTML = BRIGHT_PRESETS.map(function (v) {
+      var active = Math.abs(bright - v) <= 2;
+      return '<div class="chip' + (active ? ' active' : '') + '" data-bright="' + v + '">' + v + '%</div>';
+    }).join("");
+    bpWrap.querySelectorAll("[data-bright]").forEach(function (el) {
+      el.addEventListener("click", function () {
+        var v = Number(el.getAttribute("data-bright") || 75);
+        savePowerPatch({ brightness_pct: v }, "亮度已调至 " + v + "%");
+      });
+    });
+
+    var ipWrap = $("power-idle-presets");
+    ipWrap.innerHTML = IDLE_PRESETS.map(function (item) {
+      var active = idle === item.secs;
+      return '<div class="chip' + (active ? ' active' : '') + '" data-idle="' + item.secs + '">' + esc(item.label) + '</div>';
+    }).join("");
+    ipWrap.querySelectorAll("[data-idle]").forEach(function (el) {
+      el.addEventListener("click", function () {
+        var s = Number(el.getAttribute("data-idle") || 90);
+        savePowerPatch({ idle_blank_secs: s }, s === 0 ? "已设为屏幕常亮" : ("自动息屏已设为 " + fmtIdleSecs(s)));
+      });
+    });
+
+    $("power-bat-val").textContent = hasBat
+      ? (bat + "% · " + (chg ? "充电中" : "电池供电"))
+      : "无电池 / 外部直流供电";
+
+    if (p.typec_supported) {
+      var roleLabel = p.typec_power_role === "sink"
+        ? "受电 (sink)"
+        : (p.typec_power_role === "source" ? "对外供电 (source)" : (p.typec_power_role || "未知"));
+      var prefLabel = p.typec_preferred_role === "sink" ? "优先受电" : (p.typec_preferred_role || "默认");
+      $("power-typec-val").textContent = roleLabel + " · " + prefLabel;
+    } else {
+      $("power-typec-val").textContent = "内核未暴露 Type-C DRP 节点";
+    }
+
+    var lbBtn = $("btn-power-lowbat-toggle");
+    lbBtn.textContent = guard ? "已开启" : "已关闭";
+    lbBtn.className = "chip" + (guard ? " active" : "");
+
+    var tcBtn = $("btn-power-typec-toggle");
+    tcBtn.textContent = preferSink ? "已开启" : "已关闭";
+    tcBtn.className = "chip" + (preferSink ? " active" : "");
+  }
+
+  function savePowerPatch(patch, okMsg) {
+    rpc("settings_power_save", patch).then(function (r) {
+      if (r) renderPowerStatus(r);
+      var box = $("box-power-status");
+      if (r && r.warning) {
+        box.className = "status-box show err";
+        box.textContent = r.warning;
+      } else {
+        box.className = "status-box";
+        box.textContent = "";
+      }
+      if (okMsg) toast(okMsg);
+    }).catch(function (e) {
+      var box = $("box-power-status");
+      box.className = "status-box show err";
+      box.textContent = "保存失败：" + e;
+      toast("保存失败：" + e);
+    });
+  }
+
   function renderOverview(d) {
     state.overview = d;
     var wifi = d.wifi || {};
@@ -1228,6 +1422,7 @@
     var llm = d.llm || {};
     renderWifiStatus(wifi);
     renderCellularStatus(cellular);
+    renderPowerStatus(d.power || {});
     var voice = d.voice || {};
     var proxy = d.proxy || {};
     var relay = d.relay || {};
@@ -1522,6 +1717,65 @@
   $("row-voice").addEventListener("click", function () { showView("voice"); });
   $("row-proxy").addEventListener("click", function () { showView("proxy"); });
   $("row-relay").addEventListener("click", function () { showView("relay"); });
+  $("row-power").addEventListener("click", function () {
+    showView("power");
+    loadOverview();
+  });
+  $("btn-power-refresh").addEventListener("click", function () {
+    toast("刷新电量与亮度…");
+    loadOverview();
+  });
+  (function bindBrightnessBar() {
+    var hit = $("power-bright-hit");
+    var fill = $("power-bright-fill");
+    var valEl = $("power-bright-val");
+    var dragging = false;
+    var lastPct = 75;
+    var lastTouchAt = 0;
+    function calcPct(clientX) {
+      var rect = hit.getBoundingClientRect();
+      var ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      var raw = Math.round((10 + ratio * 90) / 5) * 5;
+      return Math.max(10, Math.min(100, raw));
+    }
+    hit.addEventListener("click", function (e) {
+      if (Date.now() - lastTouchAt < 450) return;
+      var pct = calcPct(e.clientX);
+      fill.style.width = pct + "%";
+      valEl.textContent = pct + "%";
+      savePowerPatch({ brightness_pct: pct }, "亮度已调至 " + pct + "%");
+    });
+    hit.addEventListener("touchstart", function (e) {
+      if (!e.touches || !e.touches.length) return;
+      e.stopPropagation();
+      dragging = true;
+      lastPct = calcPct(e.touches[0].clientX);
+      fill.style.width = lastPct + "%";
+      valEl.textContent = lastPct + "%";
+    }, { passive: true });
+    hit.addEventListener("touchmove", function (e) {
+      if (!dragging || !e.touches || !e.touches.length) return;
+      e.stopPropagation();
+      lastPct = calcPct(e.touches[0].clientX);
+      fill.style.width = lastPct + "%";
+      valEl.textContent = lastPct + "%";
+    }, { passive: true });
+    hit.addEventListener("touchend", function (e) {
+      if (!dragging) return;
+      e.stopPropagation();
+      dragging = false;
+      lastTouchAt = Date.now();
+      savePowerPatch({ brightness_pct: lastPct }, "亮度已调至 " + lastPct + "%");
+    }, { passive: true });
+  })();
+  $("btn-power-lowbat-toggle").addEventListener("click", function () {
+    var next = !(state.power && state.power.low_battery_guard !== false);
+    savePowerPatch({ low_battery_guard: next }, next ? "已开启低电量自动关机保护" : "已关闭低电量自动关机保护");
+  });
+  $("btn-power-typec-toggle").addEventListener("click", function () {
+    var next = !(state.power && state.power.typec_prefer_sink !== false);
+    savePowerPatch({ typec_prefer_sink: next }, next ? "已开启 Type-C 优先受电防反充" : "已释放 Type-C 默认角色");
+  });
   $("row-update").addEventListener("click", function () { showView("update"); });
   $("row-device").addEventListener("click", function () { showView("device"); });
 

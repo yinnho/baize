@@ -10,6 +10,10 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+/// Seekable byte source abstraction shared by local `File`s and online `HttpRangeReader`s.
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
     H264,
@@ -42,35 +46,46 @@ pub struct VideoTrackInfo {
 pub enum VideoDemuxer {
     Mp4(Mp4Demuxer),
     Mkv(MkvDemuxer),
+    Hls(crate::media_hls::HlsDemuxer),
 }
 
 impl VideoDemuxer {
     /// Detect container by magic bytes (with extension fallback) and open the primary video track.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let mut f = File::open(path).map_err(|e| format!("打开视频失败：{e}"))?;
+        let f = File::open(path).map_err(|e| format!("打开视频失败：{e}"))?;
+        let file_len = f
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| format!("读取视频大小失败：{e}"))?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        Self::open_reader(Box::new(f), file_len, ext)
+    }
+
+    /// Open a video track from any seekable byte stream (local `File` or online `HttpRangeReader`).
+    pub fn open_reader(
+        mut reader: Box<dyn ReadSeek>,
+        total_len: u64,
+        ext_hint: &str,
+    ) -> Result<Self, String> {
         let mut head = [0u8; 16];
-        let n = f.read(&mut head).unwrap_or(0);
-        f.seek(SeekFrom::Start(0))
+        let n = reader.read(&mut head).unwrap_or(0);
+        reader
+            .seek(SeekFrom::Start(0))
             .map_err(|e| format!("定位视频失败：{e}"))?;
         if n >= 4 && head[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
-            Ok(VideoDemuxer::Mkv(MkvDemuxer::open(f)?))
+            Ok(VideoDemuxer::Mkv(MkvDemuxer::open_reader(reader, total_len)?))
         } else {
-            // Try ISO-BMFF MP4/MOV first; if invalid and extension is mkv/webm, retry MKV
-            match Mp4Demuxer::open(f) {
-                Ok(m) => Ok(VideoDemuxer::Mp4(m)),
-                Err(mp4_err) => {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if ext == "mkv" || ext == "webm" {
-                        let f2 = File::open(path).map_err(|e| format!("打开视频失败：{e}"))?;
-                        Ok(VideoDemuxer::Mkv(MkvDemuxer::open(f2)?))
-                    } else {
-                        Err(mp4_err)
-                    }
+            let ext = ext_hint.to_ascii_lowercase();
+            if ext == "mkv" || ext == "webm" {
+                match MkvDemuxer::open_reader(reader, total_len) {
+                    Ok(m) => Ok(VideoDemuxer::Mkv(m)),
+                    Err(e) => Err(e),
                 }
+            } else {
+                Ok(VideoDemuxer::Mp4(Mp4Demuxer::open_reader(reader, total_len)?))
             }
         }
     }
@@ -83,6 +98,7 @@ impl VideoDemuxer {
         match self {
             VideoDemuxer::Mp4(m) => &m.info,
             VideoDemuxer::Mkv(m) => &m.info,
+            VideoDemuxer::Hls(h) => &h.info,
         }
     }
 
@@ -91,6 +107,7 @@ impl VideoDemuxer {
         match self {
             VideoDemuxer::Mp4(m) => m.seek_ms(target_ms),
             VideoDemuxer::Mkv(m) => m.seek_ms(target_ms),
+            VideoDemuxer::Hls(h) => h.seek_ms(target_ms),
         }
     }
 
@@ -100,6 +117,7 @@ impl VideoDemuxer {
         match self {
             VideoDemuxer::Mp4(m) => m.next_sample(out),
             VideoDemuxer::Mkv(m) => m.next_sample(out),
+            VideoDemuxer::Hls(h) => h.next_sample(out),
         }
     }
 }
@@ -236,7 +254,7 @@ struct Mp4SampleEntry {
 }
 
 pub struct Mp4Demuxer {
-    reader: BufReader<File>,
+    reader: BufReader<Box<dyn ReadSeek>>,
     pub info: VideoTrackInfo,
     samples: Vec<Mp4SampleEntry>,
     cursor: usize,
@@ -307,12 +325,81 @@ fn iter_mp4_boxes<'a>(buf: &'a [u8], mut f: impl FnMut([u8; 4], &'a [u8])) {
     }
 }
 
+fn read_i64_be(b: &[u8], off: usize) -> i64 {
+    if off + 8 <= b.len() {
+        i64::from_be_bytes([
+            b[off],
+            b[off + 1],
+            b[off + 2],
+            b[off + 3],
+            b[off + 4],
+            b[off + 5],
+            b[off + 6],
+            b[off + 7],
+        ])
+    } else {
+        0
+    }
+}
+
 struct ParsedMp4Track {
     info: VideoTrackInfo,
     samples: Vec<Mp4SampleEntry>,
 }
 
-fn parse_mp4_trak(trak: &[u8]) -> Option<ParsedMp4Track> {
+/// Parse `edts/elst` edit-list offset `(empty_delay_ms, media_time_ticks)`:
+/// - Leading empty edits (`media_time == -1`) delay presentation by `segment_duration / movie_ts`.
+/// - The first active edit (`media_time >= 0`) trims leading B-frame `ctts` shift so frame 0 aligns to 0 ms.
+fn parse_mp4_elst(trak: &[u8], movie_timescale: u32) -> (i64, i64) {
+    let mut edts_slice: Option<&[u8]> = None;
+    iter_mp4_boxes(trak, |t, body| {
+        if &t == b"edts" {
+            edts_slice = Some(body);
+        }
+    });
+    let Some(edts) = edts_slice else {
+        return (0, 0);
+    };
+    let mut elst_slice: Option<&[u8]> = None;
+    iter_mp4_boxes(edts, |t, body| {
+        if &t == b"elst" {
+            elst_slice = Some(body);
+        }
+    });
+    let Some(body) = elst_slice else {
+        return (0, 0);
+    };
+    if body.len() < 8 {
+        return (0, 0);
+    }
+    let ver = body[0];
+    let count = read_u32_be(body, 4) as usize;
+    let entry_sz = if ver == 1 { 20 } else { 12 };
+    let max_cnt = count.min((body.len() - 8) / entry_sz);
+    let mut empty_delay_ms = 0i64;
+    let mut media_time_ticks = 0i64;
+    for i in 0..max_cnt {
+        let off = 8 + i * entry_sz;
+        let (seg_dur, mtime) = if ver == 1 {
+            (read_u64_be(body, off) as i64, read_i64_be(body, off + 8))
+        } else {
+            (read_u32_be(body, off) as i64, read_i32_be(body, off + 4) as i64)
+        };
+        if mtime < 0 {
+            if movie_timescale > 0 && seg_dur > 0 {
+                empty_delay_ms = empty_delay_ms
+                    .saturating_add(seg_dur.saturating_mul(1000) / movie_timescale as i64);
+            }
+        } else {
+            media_time_ticks = mtime;
+            break;
+        }
+    }
+    (empty_delay_ms, media_time_ticks)
+}
+
+fn parse_mp4_trak(trak: &[u8], movie_timescale: u32) -> Option<ParsedMp4Track> {
+    let (elst_delay_ms, elst_media_time) = parse_mp4_elst(trak, movie_timescale);
     let mut mdia_slice: Option<&[u8]> = None;
     iter_mp4_boxes(trak, |t, body| {
         if &t == b"mdia" {
@@ -572,8 +659,12 @@ fn parse_mp4_trak(trak: &[u8]) -> Option<ParsedMp4Track> {
             } else {
                 0
             };
-            let pts_ticks = (dts as i64).saturating_add(cto).max(0) as u64;
-            let pts_ms = pts_ticks.saturating_mul(1000) / timescale as u64;
+            let pts_ticks = (dts as i64)
+                .saturating_add(cto)
+                .saturating_sub(elst_media_time);
+            let pts_ms = ((pts_ticks.saturating_mul(1000) / timescale as i64)
+                .saturating_add(elst_delay_ms))
+            .max(0) as u64;
             let s1 = (sample_idx + 1) as u32;
             let is_keyframe = if !has_stss {
                 true
@@ -623,11 +714,7 @@ fn parse_mp4_trak(trak: &[u8]) -> Option<ParsedMp4Track> {
 }
 
 impl Mp4Demuxer {
-    pub fn open(mut file: File) -> Result<Self, String> {
-        let file_len = file
-            .metadata()
-            .map(|m| m.len())
-            .map_err(|e| format!("读取视频大小失败：{e}"))?;
+    pub fn open_reader(mut file: Box<dyn ReadSeek>, file_len: u64) -> Result<Self, String> {
         let mut pos = 0u64;
         let mut moov_bytes: Option<Vec<u8>> = None;
         let mut hdr = [0u8; 16];
@@ -666,10 +753,24 @@ impl Mp4Demuxer {
             pos = pos.saturating_add(total_len);
         }
         let moov = moov_bytes.ok_or_else(|| "无效 MP4：未找到 moov 索引".to_string())?;
+        let mut movie_timescale = 1000u32;
+        iter_mp4_boxes(&moov, |t, body| {
+            if &t == b"mvhd" && body.len() >= 16 {
+                let ver = body[0];
+                let ts = if ver == 1 && body.len() >= 24 {
+                    read_u32_be(body, 20)
+                } else {
+                    read_u32_be(body, 12)
+                };
+                if ts > 0 {
+                    movie_timescale = ts;
+                }
+            }
+        });
         let mut parsed: Option<ParsedMp4Track> = None;
         iter_mp4_boxes(&moov, |t, body| {
             if parsed.is_none() && &t == b"trak" {
-                parsed = parse_mp4_trak(body);
+                parsed = parse_mp4_trak(body, movie_timescale);
             }
         });
         let track = parsed.ok_or_else(|| "未找到受支持的视频轨（H.264 / H.265 / VP9）".to_string())?;
@@ -718,6 +819,470 @@ impl Mp4Demuxer {
             .map_err(|e| format!("读取视频帧失败：{e}"))?;
         format_sample_payload(&self.info, &self.raw_buf, entry.is_keyframe, out);
         Ok(Some((entry.pts_ms, entry.is_keyframe)))
+    }
+}
+
+// ============================================================================
+// Pure-Rust ISO-BMFF (MP4 / MOV / M4A) Audio Track Demuxer
+// (Zero video-frame reads, O(log N) exact-ms seek, exact `edts/elst` sync)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mp4AudioCodec {
+    Aac,
+    Mp3,
+}
+
+#[derive(Debug, Clone)]
+pub struct Mp4AudioTrackInfo {
+    pub codec: Mp4AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub timescale: u32,
+    pub dur_ms: u64,
+    pub extra_data: Vec<u8>, // ISO-14496-3 AudioSpecificConfig from `esds`
+}
+
+#[derive(Clone, Copy)]
+struct Mp4AudioSampleEntry {
+    offset: u64,
+    size: u32,
+    pts_ms: u64,
+    dur_ticks: u32,
+}
+
+pub struct Mp4AudioDemuxer {
+    reader: BufReader<Box<dyn ReadSeek>>,
+    pub info: Mp4AudioTrackInfo,
+    samples: Vec<Mp4AudioSampleEntry>,
+    cursor: usize,
+}
+
+/// Read an ISO-14496-1 expandable descriptor length (up to 4 bytes).
+fn read_mp4_descr_len(b: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut len = 0usize;
+    for _ in 0..4 {
+        let byte = *b.get(*pos)?;
+        *pos += 1;
+        len = (len << 7) | ((byte & 0x7F) as usize);
+        if (byte & 0x80) == 0 {
+            return Some(len);
+        }
+    }
+    Some(len)
+}
+
+/// Parse an ISO-14496-1 `esds` FullBox payload into `(codec, audio_specific_config)`.
+pub fn parse_mp4_esds(body: &[u8]) -> Option<(Mp4AudioCodec, Vec<u8>)> {
+    if body.len() < 8 {
+        return None;
+    }
+    let mut pos = 4usize; // skip version(1) + flags(3)
+    let mut codec: Option<Mp4AudioCodec> = None;
+    let mut asc: Vec<u8> = Vec::new();
+
+    while pos < body.len() {
+        let tag = body[pos];
+        pos += 1;
+        let len = read_mp4_descr_len(body, &mut pos)?;
+        let end = pos.saturating_add(len).min(body.len());
+        match tag {
+            0x03 => {
+                // ES_DescrTag: ES_ID(2) + flags(1) + optional fields, then nested descriptors
+                if pos + 3 > end {
+                    break;
+                }
+                let flags = body[pos + 2];
+                pos += 3;
+                if (flags & 0x80) != 0 {
+                    pos = pos.saturating_add(2);
+                }
+                if (flags & 0x40) != 0 {
+                    let ulen = *body.get(pos).unwrap_or(&0) as usize;
+                    pos = pos.saturating_add(1 + ulen);
+                }
+                if (flags & 0x20) != 0 {
+                    pos = pos.saturating_add(2);
+                }
+            }
+            0x04 => {
+                // DecoderConfigDescrTag: objectTypeIndication(1) + 12 bytes, then nested tag 0x05
+                if pos + 13 > end {
+                    break;
+                }
+                let oti = body[pos];
+                codec = match oti {
+                    0x40 | 0x66 | 0x67 | 0x68 => Some(Mp4AudioCodec::Aac),
+                    0x69 | 0x6B => Some(Mp4AudioCodec::Mp3),
+                    _ => None,
+                };
+                pos += 13;
+            }
+            0x05 => {
+                // DecSpecificInfoTag = AudioSpecificConfig
+                asc = body[pos..end].to_vec();
+                pos = end;
+            }
+            _ => {
+                pos = end;
+            }
+        }
+    }
+    Some((codec?, asc))
+}
+
+fn parse_mp4_audio_trak(trak: &[u8], movie_timescale: u32) -> Option<(Mp4AudioTrackInfo, Vec<Mp4AudioSampleEntry>)> {
+    let (elst_delay_ms, elst_media_time) = parse_mp4_elst(trak, movie_timescale);
+    let mut mdia_slice: Option<&[u8]> = None;
+    iter_mp4_boxes(trak, |t, body| {
+        if &t == b"mdia" {
+            mdia_slice = Some(body);
+        }
+    });
+    let mdia = mdia_slice?;
+
+    let mut is_audio = false;
+    let mut timescale = 0u32;
+    let mut mdhd_dur = 0u64;
+    let mut minf_slice: Option<&[u8]> = None;
+    iter_mp4_boxes(mdia, |t, body| match &t {
+        b"hdlr" => {
+            if body.len() >= 12 && &body[8..12] == b"soun" {
+                is_audio = true;
+            }
+        }
+        b"mdhd" => {
+            if body.len() >= 24 {
+                let ver = body[0];
+                if ver == 1 && body.len() >= 32 {
+                    timescale = read_u32_be(body, 20);
+                    mdhd_dur = read_u64_be(body, 24);
+                } else if ver == 0 {
+                    timescale = read_u32_be(body, 12);
+                    mdhd_dur = read_u32_be(body, 16) as u64;
+                }
+            }
+        }
+        b"minf" => minf_slice = Some(body),
+        _ => {}
+    });
+    if !is_audio || timescale == 0 {
+        return None;
+    }
+    let minf = minf_slice?;
+    let mut stbl_slice: Option<&[u8]> = None;
+    iter_mp4_boxes(minf, |t, body| {
+        if &t == b"stbl" {
+            stbl_slice = Some(body);
+        }
+    });
+    let stbl = stbl_slice?;
+
+    let mut codec: Option<Mp4AudioCodec> = None;
+    let mut sample_rate = timescale;
+    let mut channels = 2u16;
+    let mut extra_data = Vec::new();
+    let mut stts: Vec<(u32, u32)> = Vec::new();
+    let mut stsc: Vec<(u32, u32)> = Vec::new();
+    let mut stsz_fixed = 0u32;
+    let mut stsz_count = 0usize;
+    let mut stsz: Vec<u32> = Vec::new();
+    let mut chunk_offsets: Vec<u64> = Vec::new();
+
+    iter_mp4_boxes(stbl, |t, body| match &t {
+        b"stsd" => {
+            if body.len() < 16 {
+                return;
+            }
+            iter_mp4_boxes(&body[8..], |st, entry| {
+                if codec.is_some() || entry.len() < 28 {
+                    return;
+                }
+                if &st == b".mp3" || &st == b"mp3 " {
+                    codec = Some(Mp4AudioCodec::Mp3);
+                } else if &st != b"mp4a" {
+                    return;
+                }
+                let ver = read_u16_be(entry, 8);
+                let ch = read_u16_be(entry, 16);
+                let sr = read_u16_be(entry, 24) as u32;
+                if ch > 0 {
+                    channels = ch;
+                }
+                if sr >= 8_000 {
+                    sample_rate = sr;
+                }
+                let child_off = match ver {
+                    1 => 44,
+                    2 => 64,
+                    _ => 28,
+                };
+                if child_off <= entry.len() {
+                    iter_mp4_boxes(&entry[child_off..], |ct, cbody| match &ct {
+                        b"esds" => {
+                            if let Some((c, asc)) = parse_mp4_esds(cbody) {
+                                codec = Some(c);
+                                extra_data = asc;
+                            }
+                        }
+                        b"wave" => {
+                            iter_mp4_boxes(cbody, |wt, wbody| {
+                                if &wt == b"esds"
+                                    && let Some((c, asc)) = parse_mp4_esds(wbody)
+                                {
+                                    codec = Some(c);
+                                    extra_data = asc;
+                                }
+                            });
+                        }
+                        _ => {}
+                    });
+                }
+            });
+        }
+        b"stts" => {
+            if body.len() >= 8 {
+                let cnt = read_u32_be(body, 4) as usize;
+                let max_cnt = cnt.min((body.len() - 8) / 8);
+                stts.reserve(max_cnt);
+                for i in 0..max_cnt {
+                    stts.push((read_u32_be(body, 8 + i * 8), read_u32_be(body, 12 + i * 8)));
+                }
+            }
+        }
+        b"stsc" => {
+            if body.len() >= 8 {
+                let cnt = read_u32_be(body, 4) as usize;
+                let max_cnt = cnt.min((body.len() - 8) / 12);
+                stsc.reserve(max_cnt);
+                for i in 0..max_cnt {
+                    stsc.push((read_u32_be(body, 8 + i * 12), read_u32_be(body, 12 + i * 12)));
+                }
+            }
+        }
+        b"stsz" => {
+            if body.len() >= 12 {
+                stsz_fixed = read_u32_be(body, 4);
+                stsz_count = read_u32_be(body, 8) as usize;
+                if stsz_fixed == 0 {
+                    let max_cnt = stsz_count.min((body.len() - 12) / 4);
+                    stsz.reserve(max_cnt);
+                    for i in 0..max_cnt {
+                        stsz.push(read_u32_be(body, 12 + i * 4));
+                    }
+                    stsz_count = stsz.len();
+                }
+            }
+        }
+        b"stco" => {
+            if body.len() >= 8 {
+                let cnt = read_u32_be(body, 4) as usize;
+                let max_cnt = cnt.min((body.len() - 8) / 4);
+                chunk_offsets.reserve(max_cnt);
+                for i in 0..max_cnt {
+                    chunk_offsets.push(read_u32_be(body, 8 + i * 4) as u64);
+                }
+            }
+        }
+        b"co64" => {
+            if body.len() >= 8 {
+                let cnt = read_u32_be(body, 4) as usize;
+                let max_cnt = cnt.min((body.len() - 8) / 8);
+                chunk_offsets.reserve(max_cnt);
+                for i in 0..max_cnt {
+                    chunk_offsets.push(read_u64_be(body, 8 + i * 8));
+                }
+            }
+        }
+        _ => {}
+    });
+
+    let codec = codec?;
+    if stsz_count == 0 || chunk_offsets.is_empty() || stsc.is_empty() {
+        return None;
+    }
+
+    let mut samples = Vec::with_capacity(stsz_count);
+    let mut stts_idx = 0usize;
+    let mut stts_rem = stts.first().map(|e| e.0).unwrap_or(0);
+    let mut dts: u64 = 0;
+    let mut sample_idx = 0usize;
+    let mut stsc_cursor = 0usize;
+
+    for (ci, &chunk_off) in chunk_offsets.iter().enumerate() {
+        let chunk_1based = (ci + 1) as u32;
+        while stsc_cursor + 1 < stsc.len() && stsc[stsc_cursor + 1].0 <= chunk_1based {
+            stsc_cursor += 1;
+        }
+        let spc = stsc[stsc_cursor].1;
+        let mut off = chunk_off;
+        for _ in 0..spc {
+            if sample_idx >= stsz_count {
+                break;
+            }
+            let sz = if stsz_fixed > 0 { stsz_fixed } else { stsz[sample_idx] };
+            let delta = if stts_idx < stts.len() {
+                let d = stts[stts_idx].1;
+                if stts_rem <= 1 {
+                    stts_idx += 1;
+                    stts_rem = stts.get(stts_idx).map(|e| e.0).unwrap_or(0);
+                } else {
+                    stts_rem -= 1;
+                }
+                d
+            } else {
+                0
+            };
+            let pts_ticks = (dts as i64).saturating_sub(elst_media_time);
+            let pts_ms = ((pts_ticks.saturating_mul(1000) / timescale as i64)
+                .saturating_add(elst_delay_ms))
+            .max(0) as u64;
+            samples.push(Mp4AudioSampleEntry {
+                offset: off,
+                size: sz,
+                pts_ms,
+                dur_ticks: delta,
+            });
+            off = off.saturating_add(sz as u64);
+            dts = dts.saturating_add(delta as u64);
+            sample_idx += 1;
+        }
+        if sample_idx >= stsz_count {
+            break;
+        }
+    }
+
+    if samples.is_empty() {
+        return None;
+    }
+    let dur_ms = if mdhd_dur > 0 {
+        mdhd_dur.saturating_mul(1000) / timescale as u64
+    } else {
+        dts.saturating_mul(1000) / timescale as u64
+    };
+    Some((
+        Mp4AudioTrackInfo {
+            codec,
+            sample_rate,
+            channels,
+            timescale,
+            dur_ms,
+            extra_data,
+        },
+        samples,
+    ))
+}
+
+impl Mp4AudioDemuxer {
+    /// Open an ISO-BMFF MP4/MOV/M4A audio track (`AAC` / `MP3`) directly from any seekable
+    /// stream (`File` or `HttpRangeReader`). Rejects fragmented fMP4 (`mvex`) so caller falls
+    /// back cleanly to `symphonia::FormatReader`.
+    pub fn open_reader(mut file: Box<dyn ReadSeek>, file_len: u64) -> Result<Self, String> {
+        let mut pos = 0u64;
+        let mut moov_bytes: Option<Vec<u8>> = None;
+        let mut hdr = [0u8; 16];
+        while pos + 8 <= file_len {
+            file.seek(SeekFrom::Start(pos))
+                .map_err(|e| format!("定位 MP4 音轨盒失败：{e}"))?;
+            if file.read_exact(&mut hdr[..8]).is_err() {
+                break;
+            }
+            let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+            let typ = [hdr[4], hdr[5], hdr[6], hdr[7]];
+            let (hdr_len, total_len) = if size32 == 1 {
+                if file.read_exact(&mut hdr[8..16]).is_err() {
+                    break;
+                }
+                (16u64, u64::from_be_bytes(hdr[8..16].try_into().unwrap()))
+            } else if size32 == 0 {
+                (8u64, file_len.saturating_sub(pos))
+            } else {
+                (8u64, size32)
+            };
+            if total_len < hdr_len || pos + total_len > file_len {
+                break;
+            }
+            if &typ == b"moov" {
+                let body_len = (total_len - hdr_len) as usize;
+                if body_len > 64 * 1024 * 1024 {
+                    return Err("MP4 moov 过大".into());
+                }
+                let mut buf = vec![0u8; body_len];
+                file.read_exact(&mut buf)
+                    .map_err(|e| format!("读取 MP4 moov 失败：{e}"))?;
+                moov_bytes = Some(buf);
+                break;
+            }
+            pos = pos.saturating_add(total_len);
+        }
+        let moov = moov_bytes.ok_or_else(|| "未找到 MP4 moov".to_string())?;
+        let mut movie_timescale = 1000u32;
+        let mut is_fragmented = false;
+        iter_mp4_boxes(&moov, |t, body| {
+            if &t == b"mvex" {
+                is_fragmented = true;
+            } else if &t == b"mvhd" && body.len() >= 16 {
+                let ver = body[0];
+                let ts = if ver == 1 && body.len() >= 24 {
+                    read_u32_be(body, 20)
+                } else {
+                    read_u32_be(body, 12)
+                };
+                if ts > 0 {
+                    movie_timescale = ts;
+                }
+            }
+        });
+        if is_fragmented {
+            return Err("fragmented fMP4".into());
+        }
+        let mut parsed: Option<(Mp4AudioTrackInfo, Vec<Mp4AudioSampleEntry>)> = None;
+        iter_mp4_boxes(&moov, |t, body| {
+            if parsed.is_none() && &t == b"trak" {
+                parsed = parse_mp4_audio_trak(body, movie_timescale);
+            }
+        });
+        let (info, samples) = parsed.ok_or_else(|| "未找到 AAC/MP3 音轨".to_string())?;
+        Ok(Self {
+            reader: BufReader::with_capacity(64 * 1024, file),
+            info,
+            samples,
+            cursor: 0,
+        })
+    }
+
+    /// O(log N) exact-millisecond audio track seek. Returns actual sample PTS (ms).
+    pub fn seek_ms(&mut self, target_ms: u64) -> u64 {
+        if target_ms == 0 || self.samples.is_empty() {
+            self.cursor = 0;
+            return self.samples.first().map(|s| s.pts_ms).unwrap_or(0);
+        }
+        let idx = self
+            .samples
+            .partition_point(|s| s.pts_ms <= target_ms)
+            .saturating_sub(1);
+        self.cursor = idx;
+        self.samples[idx].pts_ms
+    }
+
+    /// Read next compressed audio packet into `out`, returning `(pts_ms, dur_ticks)`.
+    pub fn next_sample(&mut self, out: &mut Vec<u8>) -> Result<Option<(u64, u32)>, String> {
+        let Some(&entry) = self.samples.get(self.cursor) else {
+            return Ok(None);
+        };
+        self.cursor += 1;
+        if entry.size == 0 || entry.size > 4 * 1024 * 1024 {
+            out.clear();
+            return Ok(Some((entry.pts_ms, entry.dur_ticks)));
+        }
+        self.reader
+            .seek(SeekFrom::Start(entry.offset))
+            .map_err(|e| format!("读取音频帧定位失败：{e}"))?;
+        out.resize(entry.size as usize, 0);
+        self.reader
+            .read_exact(out)
+            .map_err(|e| format!("读取音频帧失败：{e}"))?;
+        Ok(Some((entry.pts_ms, entry.dur_ticks)))
     }
 }
 
@@ -895,7 +1460,7 @@ struct MkvCue {
 }
 
 pub struct MkvDemuxer {
-    reader: BufReader<File>,
+    reader: BufReader<Box<dyn ReadSeek>>,
     file_len: u64,
     pub info: VideoTrackInfo,
     video_track_num: u64,
@@ -909,11 +1474,7 @@ pub struct MkvDemuxer {
 }
 
 impl MkvDemuxer {
-    pub fn open(file: File) -> Result<Self, String> {
-        let file_len = file
-            .metadata()
-            .map(|m| m.len())
-            .map_err(|e| format!("读取 MKV 大小失败：{e}"))?;
+    pub fn open_reader(file: Box<dyn ReadSeek>, file_len: u64) -> Result<Self, String> {
         let mut reader = BufReader::with_capacity(256 * 1024, file);
 
         // Verify EBML header and find Segment start
@@ -1767,5 +2328,69 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&bad);
+    }
+
+    #[test]
+    fn mp4_elst_aligns_bframe_ctts_and_empty_edit_delay() {
+        let mk_box = |typ: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(8 + body.len());
+            v.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            v.extend_from_slice(typ);
+            v.extend_from_slice(body);
+            v
+        };
+        // Positive 1: standard x264/ByteDance B-frame elst (media_time = 2000 ticks @ 24000Hz)
+        let mut elst_body = vec![0u8, 0, 0, 0]; // version=0, flags=0
+        elst_body.extend_from_slice(&1u32.to_be_bytes()); // entry_count=1
+        elst_body.extend_from_slice(&10000u32.to_be_bytes()); // segment_duration
+        elst_body.extend_from_slice(&2000i32.to_be_bytes()); // media_time = +2000
+        elst_body.extend_from_slice(&[0, 1, 0, 0]); // media_rate = 1.0
+        let trak1 = mk_box(b"edts", &mk_box(b"elst", &elst_body));
+        assert_eq!(parse_mp4_elst(&trak1, 1000), (0, 2000));
+
+        // Positive 2: leading empty edit (delay 150ms @ movie_timescale=1000) + media_time=500
+        let mut elst2 = vec![0u8, 0, 0, 0];
+        elst2.extend_from_slice(&2u32.to_be_bytes());
+        elst2.extend_from_slice(&150u32.to_be_bytes());
+        elst2.extend_from_slice(&(-1i32).to_be_bytes());
+        elst2.extend_from_slice(&[0, 1, 0, 0]);
+        elst2.extend_from_slice(&5000u32.to_be_bytes());
+        elst2.extend_from_slice(&500i32.to_be_bytes());
+        elst2.extend_from_slice(&[0, 1, 0, 0]);
+        let trak2 = mk_box(b"edts", &mk_box(b"elst", &elst2));
+        assert_eq!(parse_mp4_elst(&trak2, 1000), (150, 500));
+
+        // Negative: missing edts/elst returns neutral (0, 0)
+        assert_eq!(parse_mp4_elst(&[], 1000), (0, 0));
+    }
+
+    #[test]
+    fn mp4_esds_parser_extracts_aac_and_mp3_audio_specific_config() {
+        // Positive 1: standard AAC-LC 48kHz stereo ESDS (`AudioSpecificConfig = [0x11, 0x90]`)
+        let esds_aac: Vec<u8> = vec![
+            0, 0, 0, 0, // version + flags
+            0x03, 0x19, // ES_DescrTag len=25
+            0x00, 0x02, 0x00, // ES_ID=2, flags=0
+            0x04, 0x11, // DecoderConfigDescrTag len=17
+            0x40, // objectTypeIndication = MPEG-4 AAC
+            0x15, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, // 12B config
+            0x05, 0x02, 0x11, 0x90, // DecSpecificInfoTag len=2 -> [0x11, 0x90]
+            0x06, 0x01, 0x02, // SLConfigDescriptor
+        ];
+        let (c, asc) = parse_mp4_esds(&esds_aac).expect("parse valid AAC esds");
+        assert_eq!(c, Mp4AudioCodec::Aac);
+        assert_eq!(asc, vec![0x11, 0x90]);
+
+        // Positive 2: MP3 in MP4 (`oti = 0x6B`)
+        let esds_mp3: Vec<u8> = vec![
+            0, 0, 0, 0, 0x03, 0x12, 0x00, 0x01, 0x00, 0x04, 0x0D, 0x6B, 0x15, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ];
+        let (c2, asc2) = parse_mp4_esds(&esds_mp3).expect("parse valid MP3 esds");
+        assert_eq!(c2, Mp4AudioCodec::Mp3);
+        assert!(asc2.is_empty());
+
+        // Negative: truncated / unknown OTI returns None cleanly
+        assert!(parse_mp4_esds(&[0, 0, 0, 0]).is_none());
     }
 }

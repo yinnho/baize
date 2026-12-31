@@ -41,10 +41,13 @@ mod gzh_host;
 mod mail_host;
 mod media_audio;
 mod media_demux;
+mod media_hls;
 mod media_host;
+mod media_http;
 mod media_player;
 mod phone_ui;
 mod pinyin;
+mod power_host;
 mod pty;
 mod recorder;
 mod research_host;
@@ -55,6 +58,7 @@ mod settings_wifi;
 mod store_host;
 mod shop_host;
 mod v4l2_dec;
+mod web_video;
 mod term;
 mod ui_config;
 
@@ -69,7 +73,7 @@ use ppm_tool::{host_ppm, ppm_dump};
 use tui_render::{term_cell_geom, Render};
 use ime_ui::{DictationController, KbInputState, KbTouchAction, KeyboardMode};
 use input::InputEvent;
-use kb::{Kb, KeyReader, Touch, TouchReader, KEY_POWER};
+use kb::{Kb, KeyReader, Touch, TouchReader, VolumeKeyReader, KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
 use pty::{
     child_exited, dispatch_diting_ime_event, inject_child, spawn_shell, spawn_shell_in,
     terminate_child_async, tui_toolbar_height, tui_toolbar_hit, TuiToolbarBtn,
@@ -85,9 +89,25 @@ pub(crate) const GREEN: u32 = 0x0034_D399;
 pub(crate) const WHITE: u32 = 0x00F5_F7FA;
 pub(crate) const ROW_GAP: usize = 8;
 
-// Power management: short press toggles blank; hold >= 1.2s shuts down; 60s idle blanks non-Desktop modes.
+// Power management: short press toggles blank; hold >= 1.2s shuts down;
+// idle timeout is configurable via `/home/ui/power.toml` (default 90s Desktop / 60s TUI).
 const POWER_HOLD: Duration = Duration::from_millis(1200);
-const IDLE_BLANK: Duration = Duration::from_secs(60);
+
+/// Transition display blanking atomically: switches DRM DPMS AND notifies the active
+/// `diting` web surface (`screen_power`) so CSS animations and UI polling freeze while blanked.
+fn set_display_blanked(
+    blanked: &mut bool,
+    d: &mut Drm,
+    diting: &mut diting_host::DitingHost,
+    want_blank: bool,
+) {
+    if *blanked == want_blank {
+        return;
+    }
+    *blanked = want_blank;
+    d.dpms(!want_blank);
+    diting.set_screen_blanked(want_blank);
+}
 
 const VOICE_HOLD: &str = "/run/aginx-voice/hold";
 const BOOT_STATE_PATH: &str = "/run/boot.state";
@@ -163,9 +183,20 @@ enum Mode {
 }
 
 fn power_off(d: &mut Drm, font: &[[u8; 8]; 128], canvas: &mut [u32], blanked: bool) {
+    power_off_with_msg(d, font, canvas, blanked, "POWERING OFF");
+}
+
+fn power_off_with_msg(
+    d: &mut Drm,
+    font: &[[u8; 8]; 128],
+    canvas: &mut [u32],
+    blanked: bool,
+    msg: &str,
+) {
     let (w, h, pitch) = (d.width as usize, d.height as usize, d.pitch_px());
     fill_rect(canvas, pitch, w, h, 0, 0, w as i32, h as i32, BG);
-    draw_centered(canvas, pitch, w, h, font, (h as i32 - 8 * 5) / 2, "POWERING OFF", 5, GREEN);
+    let scale: usize = if msg.len() > 14 { 3 } else { 5 };
+    draw_centered(canvas, pitch, w, h, font, (h as i32 - 8 * scale as i32) / 2, msg, scale, GREEN);
     d.back_buf().copy_from_slice(canvas);
     if blanked {
         d.dpms(true);
@@ -573,6 +604,22 @@ fn main() {
     let ipt = hwd::load_or_exit().input.term.clone();
     let mut touch = TouchReader::open(&ipt.touch_device, w as i32, h as i32);
     let mut pwr = KeyReader::open(&ipt.power_device);
+    let mut vol_keys = VolumeKeyReader::discover(pwr.as_ref().map(|p| p.path()));
+    let mut last_hw_vol_at: Option<Instant> = None;
+    let mut power_cfg = power_host::load_power_settings(&phone_shell.home_dir);
+    let mut power_cfg_mtime = power_host::power_config_mtime(&phone_shell.home_dir);
+    let mut last_power_cfg_check = Instant::now();
+    let mut low_bat_guard = power_host::LowBatteryGuard::new();
+    let mut last_bat_check = Instant::now();
+    if power_cfg.typec_prefer_sink {
+        let _ = power_host::prefer_typec_sink(std::path::Path::new(power_host::SYS_TYPEC_ROOT));
+    }
+    if power_cfg_mtime.is_some() {
+        let _ = power_host::apply_backlight_pct(
+            std::path::Path::new(power_host::SYS_BACKLIGHT_ROOT),
+            power_cfg.brightness_pct,
+        );
+    }
     let mut blanked = false;
     let mut last_input = Instant::now();
     let mut power_down: Option<Instant> = None;
@@ -665,12 +712,12 @@ fn main() {
             }
         }
 
-        // 2. Poll input + PTY + camera inotify + diting wakeup pipe
+        // 2. Poll input + PTY + camera inotify + diting wakeup pipe + hardware volume keys
         let mut fds = [libc::pollfd {
             fd: -1,
             events: libc::POLLIN,
             revents: 0,
-        }; 6];
+        }; 12];
         let mut nfds = 0usize;
         if ino_fd >= 0 && ino_wd < 0 {
             ino_wd = ino_rearm(ino_fd);
@@ -691,6 +738,14 @@ fn main() {
         } else {
             None
         };
+        let vol_idx_start = nfds;
+        for vfd in vol_keys.raw_fds() {
+            if nfds < fds.len() {
+                fds[nfds].fd = vfd;
+                nfds += 1;
+            }
+        }
+        let vol_idx_end = nfds;
         let tui_idx = if let Mode::TuiApp(sess) = &mode {
             let idx = nfds;
             fds[nfds].fd = sess.child.master.as_raw_fd();
@@ -729,7 +784,10 @@ fn main() {
             None
         };
 
-        let mut timeout: libc::c_int = if matches!(mode, Mode::TuiApp(_)) && term.sync_output {
+        let mut timeout: libc::c_int = if blanked {
+            // While OLED is blanked, sleep calmly until power/vol/touch/inotify wakes poll()
+            1000
+        } else if matches!(mode, Mode::TuiApp(_)) && term.sync_output {
             10
         } else if redraw {
             0
@@ -769,8 +827,7 @@ fn main() {
                 for ev in events {
                     last_input = Instant::now();
                     if blanked {
-                        blanked = false;
-                        d.dpms(true);
+                        set_display_blanked(&mut blanked, &mut d, &mut diting, false);
                         redraw = true;
                         continue;
                     }
@@ -1000,7 +1057,11 @@ fn main() {
                                         );
                                     }
                                 }
-                                Mode::VideoPlayer(_) => {}
+                                Mode::VideoPlayer(vid) => {
+                                    if slot == 0 {
+                                        vid.handle_touch_down(x, y);
+                                    }
+                                }
                             }
                         }
                         Touch::Move { slot, x, y } => {
@@ -1181,6 +1242,17 @@ fn main() {
                                             match vid.handle_tap(x, y) {
                                                 media_player::VideoTouchOutcome::Close => {
                                                     vid.release_drm_resources(&mut d);
+                                                    if let Some((pu, eu, et)) = vid.web_track.take() {
+                                                        let (pos, dur) = vid.watch_progress();
+                                                        web_video::save_watch_progress(
+                                                            &phone_shell.home_dir,
+                                                            &pu,
+                                                            &eu,
+                                                            &et,
+                                                            pos,
+                                                            dur,
+                                                        );
+                                                    }
                                                     let ret = vid.return_app.take();
                                                     let prev = std::mem::replace(&mut mode, Mode::Desktop);
                                                     drop(prev);
@@ -1310,7 +1382,11 @@ fn main() {
                                         }
                                     }
                                     Mode::Eye => {}
-                                    Mode::VideoPlayer(_) => {}
+                                    Mode::VideoPlayer(vid) => {
+                                        if slot == 0 {
+                                            vid.handle_touch_up();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1384,23 +1460,37 @@ fn main() {
                                     }
                                 }
                                 Mode::Eye => {}
-                                Mode::VideoPlayer(_) => {}
+                                Mode::VideoPlayer(vid) => {
+                                    if vid.handle_touch_drag(dy, dx, w, h) {
+                                        redraw = true;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+            let mut hw_vol_steps: Vec<i8> = Vec::new();
             if let (Some(idx), Some(p_dev)) = (pwr_idx, pwr.as_mut())
                 && fds[idx].revents & libc::POLLIN != 0
             {
-                for (code, down) in p_dev.poll() {
+                for (code, val) in p_dev.poll() {
                     last_input = Instant::now();
+                    if code == KEY_VOLUMEUP && (val == 1 || val == 2) {
+                        hw_vol_steps.push(1);
+                        continue;
+                    }
+                    if code == KEY_VOLUMEDOWN && (val == 1 || val == 2) {
+                        hw_vol_steps.push(-1);
+                        continue;
+                    }
                     if code != KEY_POWER {
                         continue;
                     }
-                    if down {
+                    if val == 1 {
                         power_down = Some(Instant::now());
-                    } else if let Some(t) = power_down.take()
+                    } else if val == 0
+                        && let Some(t) = power_down.take()
                         && t.elapsed() < POWER_HOLD
                     {
                         if !blanked && cellular_voice::is_ringing_in() {
@@ -1408,14 +1498,37 @@ fn main() {
                             diting.show_toast("来电已静音");
                             redraw = true;
                         } else {
-                            blanked = !blanked;
-                            d.dpms(!blanked);
+                            let next_blank = !blanked;
+                            set_display_blanked(&mut blanked, &mut d, &mut diting, next_blank);
                             if !blanked {
                                 redraw = true;
                             }
                         }
                     }
                 }
+            }
+            if (vol_idx_start..vol_idx_end).any(|i| fds[i].revents & libc::POLLIN != 0) {
+                hw_vol_steps.extend(vol_keys.poll_steps());
+            }
+            for step in hw_vol_steps {
+                last_input = Instant::now();
+                last_hw_vol_at = Some(Instant::now());
+                if blanked {
+                    set_display_blanked(&mut blanked, &mut d, &mut diting, false);
+                }
+                if cellular_voice::is_ringing_in() {
+                    let _ = cellular_voice::phone_silence_ringtone("");
+                    diting.show_toast("来电已静音");
+                } else {
+                    let vol = media_audio::step_media_vol(step);
+                    let pct = media_audio::vol_display_pct(vol);
+                    media_audio::bg_audio_set_volume(vol);
+                    match &mut mode {
+                        Mode::VideoPlayer(vid) => vid.set_volume(vol),
+                        _ => diting.show_toast(format!("音量 {pct}%")),
+                    }
+                }
+                redraw = true;
             }
             if let Some(idx) = tui_idx
                 && fds[idx].revents & (libc::POLLIN | libc::POLLHUP) != 0
@@ -1440,17 +1553,79 @@ fn main() {
             }
         }
 
-        // 3. Power hold shutdown & non-Desktop idle blank
+        // 3. Power hold shutdown, live `power.toml` reload, idle OLED blanking, & low-battery guard
         if let Some(t) = power_down
-            && t.elapsed() >= POWER_HOLD {
-                power_off(&mut d, &font, &mut canvas, blanked);
-            }
-        if !blanked
-            && last_input.elapsed() >= IDLE_BLANK
-            && !matches!(mode, Mode::Desktop | Mode::VideoPlayer(_))
+            && t.elapsed() >= POWER_HOLD
         {
-            blanked = true;
-            d.dpms(false);
+            power_off(&mut d, &font, &mut canvas, blanked);
+        }
+        if last_power_cfg_check.elapsed() >= Duration::from_secs(1) {
+            last_power_cfg_check = Instant::now();
+            let cur_mtime = power_host::power_config_mtime(&phone_shell.home_dir);
+            if cur_mtime != power_cfg_mtime {
+                power_cfg_mtime = cur_mtime;
+                power_cfg = power_host::load_power_settings(&phone_shell.home_dir);
+            }
+        }
+        let keep_screen_awake = match &mode {
+            Mode::VideoPlayer(vid) => vid.is_actively_playing(),
+            Mode::Eye => true,
+            Mode::Desktop => {
+                diting.active_session() == "app-camera"
+                    || dictation.is_active()
+                    || talk_holding
+                    || recorder.is_active()
+                    || cellular_voice::is_call_in_progress()
+            }
+            Mode::TuiApp(_) => {
+                dictation.is_active()
+                    || talk_holding
+                    || recorder.is_active()
+                    || cellular_voice::is_call_in_progress()
+            }
+        };
+        if power_host::should_idle_blank(
+            blanked,
+            last_input.elapsed(),
+            matches!(mode, Mode::TuiApp(_)),
+            keep_screen_awake,
+            power_cfg.idle_blank_secs,
+        ) {
+            set_display_blanked(&mut blanked, &mut d, &mut diting, true);
+        }
+        if last_bat_check.elapsed() >= Duration::from_secs(15) {
+            last_bat_check = Instant::now();
+            let (bat_pct, charging) = power_host::sample_live_battery();
+            match low_bat_guard.evaluate(bat_pct, charging, power_cfg.low_battery_guard) {
+                power_host::LowBatteryAction::None => {}
+                power_host::LowBatteryAction::Warn(pct) => {
+                    if !blanked {
+                        diting.show_toast(format!("电量不足 {pct}%，请及时充电"));
+                        redraw = true;
+                    } else {
+                        eprintln!("aginx-term: low battery warning ({pct}%, screen blanked)");
+                    }
+                }
+                power_host::LowBatteryAction::Shutdown(pct) => {
+                    eprintln!(
+                        "aginx-term: critical battery ({pct}% unplugged x2) — graceful poweroff"
+                    );
+                    if let Mode::VideoPlayer(ref mut vid) = mode {
+                        vid.release_drm_resources(&mut d);
+                        mode = Mode::Desktop;
+                    }
+                    if recorder.is_active() {
+                        let _ = recorder.stop();
+                    }
+                    power_off_with_msg(
+                        &mut d,
+                        &font,
+                        &mut canvas,
+                        blanked,
+                        "LOW BATTERY - POWERING OFF",
+                    );
+                }
+            }
         }
 
         // 4. Key hold-to-repeat (both TUI PTY & Web IME)
@@ -1500,10 +1675,7 @@ fn main() {
         // 5. On-demand QR camera viewfinder frame polling
         if matches!(mode, Mode::Eye) && eye_view.poll_eye(w as u32, h as u32, term_eye.is_some()) {
             last_input = Instant::now();
-            if blanked {
-                blanked = false;
-                d.dpms(true);
-            }
+            set_display_blanked(&mut blanked, &mut d, &mut diting, false);
             redraw = true;
         }
 
@@ -1799,29 +1971,29 @@ fn main() {
         }
         if phone_shell.take_screen_wake() {
             last_input = Instant::now();
-            if blanked {
-                blanked = false;
-                d.dpms(true);
-            }
+            set_display_blanked(&mut blanked, &mut d, &mut diting, false);
             redraw = true;
         }
         if let Some(vol) = phone_shell.take_vol_hud() {
-            last_input = Instant::now();
-            if blanked {
-                blanked = false;
-                d.dpms(true);
-            }
-            if cellular_voice::is_ringing_in() {
-                let _ = cellular_voice::phone_silence_ringtone("");
-                diting.show_toast("来电已静音");
-            } else {
-                media_audio::bg_audio_set_volume(vol);
-                match &mut mode {
-                    Mode::VideoPlayer(vid) => vid.set_volume(vol),
-                    _ => diting.show_toast(format!("音量 {vol}%")),
+            // Skip duplicate `vol.hud` from `aginx-voice` when `aginx-term` just handled the
+            // exact same hardware volume key directly (prevents double-stepping on Pixel 5).
+            if last_hw_vol_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+                last_input = Instant::now();
+                set_display_blanked(&mut blanked, &mut d, &mut diting, false);
+                if cellular_voice::is_ringing_in() {
+                    let _ = cellular_voice::phone_silence_ringtone("");
+                    diting.show_toast("来电已静音");
+                } else {
+                    let clamped = media_audio::persist_media_vol(vol);
+                    let pct = media_audio::vol_display_pct(clamped);
+                    media_audio::bg_audio_set_volume(clamped);
+                    match &mut mode {
+                        Mode::VideoPlayer(vid) => vid.set_volume(clamped),
+                        _ => diting.show_toast(format!("音量 {pct}%")),
+                    }
                 }
+                redraw = true;
             }
-            redraw = true;
         }
         // Keep OLED awake while ringing or in an active voice call, and pop up the Phone app
         // automatically whenever a new incoming cellular call arrives (even from sleep/other apps).
@@ -1830,10 +2002,7 @@ fn main() {
         }
         if let Some(incoming) = cellular_voice::take_incoming_call_alert() {
             last_input = Instant::now();
-            if blanked {
-                blanked = false;
-                d.dpms(true);
-            }
+            set_display_blanked(&mut blanked, &mut d, &mut diting, false);
             match mode {
                 Mode::Eye => {
                     dismiss_eye_mode(
@@ -2001,6 +2170,59 @@ fn main() {
                             }
                         }
                     }
+                    diting_host::HostAction::OpenVideoStream {
+                        url,
+                        kind,
+                        headers,
+                        title,
+                        return_app,
+                        page_url,
+                        ep_url,
+                        ep_title,
+                        resume_ms,
+                    } => {
+                        diting.close();
+                        let web_track = if !page_url.is_empty() {
+                            Some((page_url, ep_url, ep_title))
+                        } else {
+                            None
+                        };
+                        match media_player::VideoSession::open_stream(
+                            url,
+                            kind,
+                            headers,
+                            title,
+                            return_app.clone(),
+                            web_track,
+                            resume_ms,
+                            w,
+                            h,
+                            d.supports_nv12_overlay(),
+                            d.supports_nv12_hw_rotate90(),
+                        ) {
+                            Ok(vid) => {
+                                mode = Mode::VideoPlayer(Box::new(vid));
+                                redraw = true;
+                            }
+                            Err(e) => {
+                                eprintln!("aginx-term: open video stream failed: {e}");
+                                if let Some((aid, atitle)) = return_app {
+                                    let _ = diting.open_app(
+                                        &aid,
+                                        &atitle,
+                                        &phone_shell.home_dir,
+                                        w,
+                                        h,
+                                        &phone_shell.cfg,
+                                    );
+                                } else {
+                                    diting.resume_home();
+                                }
+                                diting.show_toast(format!("无法播放在线视频: {e}"));
+                                redraw = true;
+                            }
+                        }
+                    }
                     diting_host::HostAction::ScanInstall { return_app } => {
                         if term_eye.is_none() {
                             diting.close();
@@ -2041,8 +2263,7 @@ fn main() {
             }
             if let Some(alert) = diting.take_inbound_alert() {
                 if blanked {
-                    blanked = false;
-                    d.dpms(true);
+                    set_display_blanked(&mut blanked, &mut d, &mut diting, false);
                     last_input = Instant::now();
                 }
                 if alert.play_sound {
@@ -2089,18 +2310,17 @@ fn main() {
         }
         web_ime_was_active = web_ime_now;
 
-        // 8e. On-demand direct control command (`/run/aginx-term.cmd`: `open <app>` | `play <path>` | `rotate` | `seek <ms>` | `close`)
+        // 8e. On-demand direct control command (`/run/aginx-term.cmd`: `open <app>` | `play <path>` | `rotate` | `seek <ms>` | `vol` | `brightness <pct>` | `wake` | `blank` | `close`)
         if let Ok(raw_cmd) = std::fs::read_to_string("/run/aginx-term.cmd") {
             let _ = std::fs::remove_file("/run/aginx-term.cmd");
-            if blanked {
-                blanked = false;
-                d.dpms(true);
-                last_input = Instant::now();
-            }
             let line = raw_cmd.lines().next().unwrap_or("").trim();
             let mut parts = line.splitn(2, char::is_whitespace);
             let op = parts.next().unwrap_or("");
             let arg = parts.next().unwrap_or("").trim();
+            if op != "blank" && blanked {
+                set_display_blanked(&mut blanked, &mut d, &mut diting, false);
+                last_input = Instant::now();
+            }
             match op {
                 "open" if !arg.is_empty() => {
                     if let Mode::VideoPlayer(ref mut vid) = mode {
@@ -2123,7 +2343,31 @@ fn main() {
                     }
                     redraw = true;
                 }
+                "wake" => {
+                    last_input = Instant::now();
+                    set_display_blanked(&mut blanked, &mut d, &mut diting, false);
+                    redraw = true;
+                }
+                "blank" => {
+                    set_display_blanked(&mut blanked, &mut d, &mut diting, true);
+                }
+                "brightness" => {
+                    if let Ok(pct) = arg.parse::<u8>()
+                        && let Ok(applied) = power_host::apply_backlight_pct(
+                            std::path::Path::new(power_host::SYS_BACKLIGHT_ROOT),
+                            pct,
+                        )
+                    {
+                        power_cfg.brightness_pct = applied;
+                        let _ = power_host::save_power_settings(&phone_shell.home_dir, &power_cfg);
+                        power_cfg_mtime = power_host::power_config_mtime(&phone_shell.home_dir);
+                        diting.show_toast(format!("亮度 {applied}%"));
+                        redraw = true;
+                    }
+                }
                 "play" if !arg.is_empty() => {
+                    last_input = Instant::now();
+                    set_display_blanked(&mut blanked, &mut d, &mut diting, false);
                     if let Mode::VideoPlayer(ref mut vid) = mode {
                         vid.release_drm_resources(&mut d);
                         mode = Mode::Desktop;
@@ -2149,6 +2393,48 @@ fn main() {
                         Err(e) => eprintln!("aginx-term: cmd play failed: {e}"),
                     }
                 }
+                "play_url" if !arg.is_empty() => {
+                    last_input = Instant::now();
+                    set_display_blanked(&mut blanked, &mut d, &mut diting, false);
+                    if let Mode::VideoPlayer(ref mut vid) = mode {
+                        vid.release_drm_resources(&mut d);
+                        mode = Mode::Desktop;
+                    }
+                    match web_video::resolve_web_page(&phone_shell.home_dir, arg) {
+                        Ok(page) => {
+                            let first_ep = page.sources.first().and_then(|s| s.episodes.first()).cloned();
+                            if let Some(ep) = first_ep {
+                                match web_video::resolve_episode_stream(&ep.play_url, &page.page_url) {
+                                    Ok(stream) => {
+                                        let title = format!("{} · {}", page.title, ep.title);
+                                        match media_player::VideoSession::open_stream(
+                                            stream.stream_url,
+                                            stream.stream_kind,
+                                            stream.headers,
+                                            title,
+                                            Some(("video".into(), "视频".into())),
+                                            Some((page.page_url, ep.play_url, ep.title)),
+                                            0,
+                                            w,
+                                            h,
+                                            d.supports_nv12_overlay(),
+                                            d.supports_nv12_hw_rotate90(),
+                                        ) {
+                                            Ok(vid) => {
+                                                diting.close();
+                                                mode = Mode::VideoPlayer(Box::new(vid));
+                                                redraw = true;
+                                            }
+                                            Err(e) => eprintln!("aginx-term: cmd play_url open failed: {e}"),
+                                        }
+                                    }
+                                    Err(e) => eprintln!("aginx-term: cmd play_url sniff failed: {e}"),
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!("aginx-term: cmd play_url resolve failed: {e}"),
+                    }
+                }
                 "rotate" => {
                     if let Mode::VideoPlayer(ref mut vid) = mode {
                         vid.toggle_rotate();
@@ -2163,9 +2449,38 @@ fn main() {
                         redraw = true;
                     }
                 }
+                "vol" => {
+                    let vol = if arg == "+" {
+                        media_audio::step_media_vol(1)
+                    } else if arg == "-" {
+                        media_audio::step_media_vol(-1)
+                    } else if let Ok(v) = arg.parse::<u8>() {
+                        media_audio::persist_media_vol(v)
+                    } else {
+                        media_audio::current_media_vol()
+                    };
+                    let pct = media_audio::vol_display_pct(vol);
+                    media_audio::bg_audio_set_volume(vol);
+                    match &mut mode {
+                        Mode::VideoPlayer(vid) => vid.set_volume(vol),
+                        _ => diting.show_toast(format!("音量 {pct}%")),
+                    }
+                    redraw = true;
+                }
                 "close" => {
                     if let Mode::VideoPlayer(ref mut vid) = mode {
                         vid.release_drm_resources(&mut d);
+                        if let Some((pu, eu, et)) = vid.web_track.take() {
+                            let (pos, dur) = vid.watch_progress();
+                            web_video::save_watch_progress(
+                                &phone_shell.home_dir,
+                                &pu,
+                                &eu,
+                                &et,
+                                pos,
+                                dur,
+                            );
+                        }
                         let ret = vid.return_app.take();
                         let prev = std::mem::replace(&mut mode, Mode::Desktop);
                         drop(prev);

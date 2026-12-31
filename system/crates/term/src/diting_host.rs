@@ -52,6 +52,17 @@ pub enum HostAction {
         title: String,
         return_app: Option<(String, String)>,
     },
+    OpenVideoStream {
+        url: String,
+        kind: String,
+        headers: Vec<(String, String)>,
+        title: String,
+        return_app: Option<(String, String)>,
+        page_url: String,
+        ep_url: String,
+        ep_title: String,
+        resume_ms: u64,
+    },
 }
 
 /// Incoming external message alert surfaced to `main.rs` for OLED wake + gentle chime + toast.
@@ -181,6 +192,13 @@ impl DitingHost {
         self.shared.lock().map(|s| s.active).unwrap_or(false)
     }
 
+    pub fn active_session(&self) -> String {
+        self.shared
+            .lock()
+            .map(|s| if s.active { s.session.clone() } else { String::new() })
+            .unwrap_or_default()
+    }
+
     pub fn is_fullscreen(&self) -> bool {
         self.shared
             .lock()
@@ -277,6 +295,20 @@ impl DitingHost {
             .map(|s| s.session.clone());
         if let Some(sess) = sess {
             self.send_host_event(&sess, "ime_dismissed", &json!({}));
+        }
+    }
+
+    /// Notify the active web surface when the OLED enters or exits DPMS blanking so CSS
+    /// animations and high-frequency UI polling pause while the screen is off.
+    pub fn set_screen_blanked(&mut self, blanked: bool) {
+        let sess = self
+            .shared
+            .lock()
+            .ok()
+            .filter(|s| s.active && !s.session.is_empty())
+            .map(|s| s.session.clone());
+        if let Some(sess) = sess {
+            self.send_host_event(&sess, "screen_power", &json!({ "blanked": blanked }));
         }
     }
 

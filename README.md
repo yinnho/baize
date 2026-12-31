@@ -14,14 +14,14 @@
 
 ---
 
-## 🆕 `v0.1.9` 最新进展（建议已刷机用户直接热更新）
+## 🆕 `v0.1.10` 最新进展（建议已刷机用户直接热更新）
 
-> **已经刷好白泽的手机无需重刷**：打开桌面 **「设置 → 系统与 diting 更新」** 一键 2 秒热更新即可升至 [`v0.1.9`](https://github.com/yinnho/baize/releases/tag/v0.1.9)（`/home` 记忆、聊天、短信、相册与密钥配置原位不动）。
+> **已经刷好白泽的手机无需重刷**：打开桌面 **「设置 → 系统与 diting 更新」** 一键 2 秒热更新即可升至 [`v0.1.10`](https://github.com/yinnho/baize/releases/tag/v0.1.10)（`/home` 记忆、聊天、短信、相册与密钥配置原位不动）。
 
-- **纯 Rust + Linux V4L2 硬解 + DRM Atomic 零拷贝「视频」播放器**：零第三方 C/FFmpeg 依赖自研 MP4/MOV + **MKV/WebM** 解封装器与 **Stateful V4L2-M2M** 硬解驱动（自动发现高通 Venus/Iris 等所有主线 SoC 硬解节点，支持 **H.264 / H.265(HEVC) / VP9**），通过 PRIME DMA-BUF 直通 **DRM Atomic 多平面 `NV12` 零拷贝覆盖层 + 透明 `ARGB8888` HUD**；支持音频主时钟精准音画同步、**双向帧级 Seek**、**90° 横屏全屏旋转**与 V4L2/NEON/`openh264` 三层自动降级。小米 8（SDM845）实测 **4K H.265 零拷贝播放整机 CPU 仅 4.1%**、1080p60 H.265 MKV 实测 **59.3 fps**。
-- **原生高解析「音乐」播放器**：黑胶舞台深色交互界面，支持 **FLAC / M4A / MP3 / WAV / OGG** 硬件音频播放、进度拖拽、循环/随机、音量/静音与真后台浮窗播放；`baize-host-entry` 新增开机 ALSA UCM2 HiFi 扬声器/麦克风自动初始化与 STMicroelectronics `stmfts` 触控识别。
-- **小米 8 (`xiaomi-dipper`) 实机跑通 + 电量误报修复**：继 Pixel 5、一加 6 后第三台骁龙手机完成上机并实测 4K 硬解；修复主线 `qcom-battery` 反向 Type-C 供电时误报「充电中」问题。
-- **延续 `v0.1.7` 全分辨率 UI 自适应 & 4G VoLTE 通话/短信**：统一 `ui_scale` 适配 720p / 1080p / 2K / 平板、4G 来电亮屏响铃弹窗、独立短信验证码转发与抖音助手独立设置页。
+- **全机型系统级电源管理（D14 零硬编码）**：新增「**设置 → 显示与电量**」页面，自动发现 `/sys/class/backlight/*` 支持 10%–100% 实时亮度调节与开机恢复；桌面/小程序/暂停视频默认 90 秒（可配 30 秒 / 90 秒 / 5 分钟 / 常亮）自动息屏并冻结后台网页 CSS 动画与高频率轮询（后台音乐照常播），播放视频/通话/相机/扫码/语音/录屏期间自动常亮；USB Type-C 双角色口自动优先 `sink` 防止反向给电脑供电；未充电 `≤10%` 低电提醒、连续 `≤3%` 优雅关机防过放。
+- **「视频」App 在线网页播剧 + 硬件音量键 + 手势调音量**：输入任意影视网页链接（基于本机 `diting` 通用解析+嗅探，零站点硬编码），自动抓取高清海报封面、多线路与全集列表并持久化断点续播历史；内置纯 Rust `HttpRangeReader` + HLS/AES-128/MPEG-TS 引擎；全机型自动发现物理音量键 + 全屏右半屏上下滑动无极调音量。
+- **高通全系零 XRUN 直通 ALSA 音频 + 精准口型同步 + 横屏提速**：重写为直连 Linux ALSA UAPI PCM 引擎（`PeriodChunker` 整周期对齐彻底消除高通 `msm-pcm-q6-v2` 假 XRUN，精准 `SNDRV_PCM_IOCTL_DELAY` 硬件时钟）、纯 Rust `Mp4AudioDemuxer` 修复多轨 MP4 续播/拖拽音画偏移、`f32` 三次样条重采样 + 5.1 声道混音 + 软限幅；16 列分块转置让软件 `rotate_90` 横屏提速 ~3.5–4 倍，Pixel 5 实测 0 XRUN / `drop=0` / Seek 后口型偏差 `av=-4ms`。
+- **延续 `v0.1.9` 纯 Rust V4L2 硬解与 DRM Atomic 零拷贝**：小米 8 / 一加 6 / Pixel 5 三款骁龙手机真机验证，4K H.265 零拷贝播放 CPU 仅 4.1%，内置纯 Rust 高解析「音乐」播放器、4G VoLTE 通话/短信与全分辨率自适应 UI。
 
 ---
 
@@ -35,9 +35,9 @@
 
 | 识别到的设备 | AI 自动走的路线 | 预计耗时 |
 |---|---|---|
-| **Google Pixel 5 (`redfin`)** | 下载 [`redfin-v0.2.0`](https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0) 满配手机版（含驱动 + Turnip GPU + `diting`），刷完在手机「设置」一键热更至 `v0.1.9` | **3 分钟** |
-| **20+ 款主线旧手机**（一加 6/6T、小米 8、Pixel 3a、K20、POCO F1/X3、三星 S9 等） | 自动调 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 拉 Nura 开源主线驱动 + `v0.1.9` 平台包 + `diting`，离线注入 `/baize` 一步直刷 | **10 分钟** |
-| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.9`](https://github.com/yinnho/baize/releases/tag/v0.1.9) 通用平台包（国内直连 `duphub.com` / 海外 GitHub 同 SHA-256）免刷机部署至 `/baize` | **2 分钟** |
+| **Google Pixel 5 (`redfin`)** | 下载 [`redfin-v0.2.0`](https://github.com/yinnho/baize/releases/tag/redfin-v0.2.0) 满配手机版（含驱动 + Turnip GPU + `diting`），刷完在手机「设置」一键热更至 `v0.1.10` | **3 分钟** |
+| **20+ 款主线旧手机**（一加 6/6T、小米 8、Pixel 3a、K20、POCO F1/X3、三星 S9 等） | 自动调 [`pack-pmos-image.sh`](system/scripts/pack-pmos-image.sh) 拉 Nura 开源主线驱动 + `v0.1.10` 平台包 + `diting`，离线注入 `/baize` 一步直刷 | **10 分钟** |
+| **ARM64 Linux 盒子 / 开发板 / 服务器** | 下载 [`v0.1.10`](https://github.com/yinnho/baize/releases/tag/v0.1.10) 通用平台包（国内直连 `duphub.com` / 海外 GitHub 同 SHA-256）免刷机部署至 `/baize` | **2 分钟** |
 
 > 完整安全门禁与步骤见 [**`INSTALL.md`**](INSTALL.md)，标准 Agent Skill 见 [**`skills/install-baize/SKILL.md`**](skills/install-baize/SKILL.md)。  
 > **说明**：iPhone（安全启动锁死且无开源基带/GPU 驱动）及无法解锁 Bootloader 的机型暂不支持，请选用可解 BL 锁的 64 位 ARM64 旧机。

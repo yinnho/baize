@@ -50,8 +50,29 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     document.addEventListener("DOMContentLoaded", _applyDisplayScale);
   }
   var _evListeners = [];
+  window.__baizeScreenBlanked = false;
   var _preEl = null;
   var _preText = "";
+  function _setScreenBlanked(blanked) {
+    var on = !!blanked;
+    window.__baizeScreenBlanked = on;
+    var fid = "__baize_power_freeze";
+    var fstyle = document.getElementById(fid);
+    if (on) {
+      if (!fstyle) {
+        fstyle = document.createElement("style");
+        fstyle.id = fid;
+        fstyle.textContent = "*,*::before,*::after{animation-play-state:paused!important;transition-duration:0s!important;}";
+        var parent = document.head || document.documentElement;
+        if (parent) parent.appendChild(fstyle);
+      }
+    } else if (fstyle && fstyle.parentNode) {
+      fstyle.parentNode.removeChild(fstyle);
+    }
+    try {
+      window.dispatchEvent(new CustomEvent("baize_screen_power", { detail: { blanked: on } }));
+    } catch (e) {}
+  }
   function _applyImeComposition(p) {
     var commit = (p && typeof p.commit === "string") ? p.commit : "";
     var pre = (p && typeof p.preedit === "string") ? p.preedit : "";
@@ -93,7 +114,9 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
       if (type === "ime_dismissed" && _preText) {
         _applyImeComposition({ commit: "", preedit: "" });
       }
-      if (type === "ime_shown") {
+      if (type === "screen_power") {
+        _setScreenBlanked(payload && payload.blanked);
+      } else if (type === "ime_shown") {
         if (typeof window.__baizeOnImeHeight === "function") {
           try { window.__baizeOnImeHeight(Number((payload && payload.height) || 0)); } catch (e) {}
         }
@@ -271,7 +294,12 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     phoneHangup: function(callId){ return h.call("phone_hangup", { call_id: String(callId || "") }); },
     phoneSilence: function(callId){ return h.call("phone_silence", { call_id: String(callId || "") }); },
     phoneDtmf: function(callId, tone){ return h.call("phone_dtmf", { call_id: String(callId || ""), tone: String(tone || "") }); },
-    phoneRecents: function(limit){ return h.call("phone_recents", { limit: Number(limit || 50) }); }
+    phoneRecents: function(limit){ return h.call("phone_recents", { limit: Number(limit || 50) }); },
+    videoWebResolve: function(url){ return h.call("video_web_resolve", { url: String(url || "") }); },
+    videoWebResolveStream: function(opts){ return h.call("video_web_resolve_stream", opts || {}); },
+    videoWebHistory: function(){ return h.call("video_web_history", {}); },
+    videoWebHistoryDelete: function(pageUrl){ return h.call("video_web_history_delete", { page_url: String(pageUrl || "") }); },
+    playVideoStream: function(opts){ return h.call("play_video_stream", opts || {}); }
   };
 })();"#;
 

@@ -192,6 +192,24 @@ if [ -n "$CUR_PSY" ] && [ ! -r "$CUR_PSY/capacity" ]; then
 fi
 
 # ---- 3. Prepare chroot mounts (idempotent) -----------------------------------
+# 2d. Prefer USB Type-C Try.SNK (charge phone from laptops/docks, never reverse-discharge)
+for _tp in /sys/class/typec/port*; do
+  [ -w "$_tp/preferred_role" ] || continue
+  case "$(basename "$_tp")" in *-*) continue ;; esac
+  if [ -r "$_tp/port_type" ]; then
+    grep -q 'dual' "$_tp/port_type" 2>/dev/null || continue
+  fi
+  _pr="$(tr -d ' \t\r\n' < "$_tp/preferred_role" 2>/dev/null || true)"
+  case "$_pr" in
+    sink|*"[sink]"*) ;;
+    *)
+      if printf 'sink' > "$_tp/preferred_role" 2>/dev/null; then
+        log "typec $(basename "$_tp"): preferred_role -> sink"
+      fi
+      ;;
+  esac
+done
+
 mkdir -p "$ROOT/dev" "$ROOT/dev/pts" "$ROOT/proc" "$ROOT/sys" "$ROOT/tmp" \
          "$ROOT/run" "$ROOT/var/log/aginx-svc" "$ROOT/var/lib/aginx/gateway" \
          "$ROOT/home" "$ROOT/lib/modules" "$ROOT/lib/firmware" "$ROOT/etc/ssl/certs" \

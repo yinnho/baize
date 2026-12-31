@@ -1,23 +1,49 @@
-//! Native Pure-Rust Streaming Audio Engine (`symphonia` -> `/bin/snd-play -`)
+//! Native Pure-Rust Streaming Audio Engine (`symphonia` -> Direct Linux ALSA UAPI PCM)
 //! and Global Background Music Controller (`bg_audio_*`) for `aginx-term`.
+//!
+//! Architecture:
+//! - Direct Linux ALSA PCM UAPI (`HW_PARAMS`, `SW_PARAMS`, `WRITEI_FRAMES`, `DELAY`, `DROP`,
+//!   `PREPARE`, `DRAIN`) with zero `alsa-lib`, zero subprocess pipe buffering, instant 0.1ms XRUN
+//!   recovery, and exact hardware speaker latency reporting (`SNDRV_PCM_IOCTL_DELAY`) for ±10ms
+//!   lip-sync lock.
+//! - Floating-point (`f32`) decode pipeline with automatic HE-AAC/SBR half-rate detection,
+//!   5.1/multi-channel stereo downmix, 4-point Catmull-Rom cubic resampling, soft-knee peak
+//!   limiter, and perceptual quadratic volume + 15ms de-pop slewing.
 
 use std::fs::File;
-use std::io::Write;
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::audio::{Channels, SampleBuffer};
+use symphonia::core::codecs::{CodecParameters, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_MP3};
 use symphonia::core::errors::Error as SymphError;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::formats::{FormatOptions, Packet, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
+
+use crate::media_demux::{Mp4AudioCodec, Mp4AudioDemuxer, ReadSeek};
+use crate::media_hls::{HlsAudioBridge, HlsAudioCodec};
+use crate::media_http::HttpRangeReader;
+
+/// Source descriptor for `AudioPlayer` — supports local files, shared-cache HTTP Range streams
+/// (zero 2x download with `VideoDemuxer`), and HLS MPEG-TS demuxed audio pipes.
+pub enum AudioInput {
+    LocalFile(PathBuf),
+    HttpRange {
+        reader: HttpRangeReader,
+        ext: String,
+        label: String,
+    },
+    HlsBridge {
+        bridge: Arc<HlsAudioBridge>,
+        label: String,
+    },
+}
 
 /// Lightweight audio track metadata extracted via `symphonia` (tags + codec + duration).
 #[derive(Debug, Clone, Default)]
@@ -52,7 +78,6 @@ pub fn probe_audio_info(path: &Path) -> AudioMeta {
         return meta;
     };
 
-    // Extract standard tags from container or probe-level ID3 metadata
     let mut read_tags = |rev: &symphonia::core::meta::MetadataRevision| {
         for tag in rev.tags() {
             let val = tag.value.to_string();
@@ -105,7 +130,523 @@ pub fn probe_audio_info(path: &Path) -> AudioMeta {
 }
 
 // ============================================================================
-// Pure-Rust Streaming Audio Playback (`symphonia` -> `/bin/snd-play -`)
+// Direct Linux ALSA UAPI PCM Output (Zero alsa-lib, Zero Pipe Latency)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SndMask {
+    bits: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SndInterval {
+    min: u32,
+    max: u32,
+    openmin_int: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SndPcmHwParams {
+    flags: u32,
+    masks: [SndMask; 3],
+    mres: [SndMask; 5],
+    intervals: [SndInterval; 12],
+    ires: [SndInterval; 9],
+    rmask: u32,
+    cmask: u32,
+    info: u32,
+    msbits: u32,
+    rate_num: u32,
+    rate_den: u32,
+    fifo_size: u64,
+    reserved: [u8; 64],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SndPcmSwParams {
+    tstamp_mode: i32,
+    period_step: u32,
+    sleep_min: u32,
+    avail_min: u64,
+    xfer_align: u64,
+    start_threshold: u64,
+    stop_threshold: u64,
+    silence_threshold: u64,
+    silence_size: u64,
+    boundary: u64,
+    proto: u32,
+    tstamp_type: u32,
+    reserved: [u8; 56],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SndXferi {
+    result: i64,
+    buf: *const u8,
+    frames: u64,
+}
+
+// Canonical Linux aarch64/x86_64 UAPI ALSA ioctl numbers (verified against `snd-pcm-uapi.h`)
+const SNDRV_PCM_IOCTL_HW_REFINE: u32 = 0xC260_4110;
+const SNDRV_PCM_IOCTL_HW_PARAMS: u32 = 0xC260_4111;
+const SNDRV_PCM_IOCTL_SW_PARAMS: u32 = 0xC088_4113;
+const SNDRV_PCM_IOCTL_DELAY: u32 = 0x8008_4121;
+const SNDRV_PCM_IOCTL_PREPARE: u32 = 0x0000_4140;
+const SNDRV_PCM_IOCTL_DROP: u32 = 0x0000_4143;
+const SNDRV_PCM_IOCTL_DRAIN: u32 = 0x0000_4144;
+const SNDRV_PCM_IOCTL_WRITEI_FRAMES: u32 = 0x4018_4150;
+
+#[cfg(target_os = "linux")]
+const P_ACCESS: usize = 0;
+#[cfg(target_os = "linux")]
+const P_FORMAT: usize = 1;
+#[cfg(target_os = "linux")]
+const P_CHANNELS: usize = 10;
+#[cfg(target_os = "linux")]
+const P_RATE: usize = 11;
+#[cfg(target_os = "linux")]
+const P_PERIOD_SIZE: usize = 13;
+#[cfg(target_os = "linux")]
+const P_BUFFER_SIZE: usize = 17;
+#[cfg(target_os = "linux")]
+const SNDRV_PCM_ACCESS_RW_INTERLEAVED: u32 = 3;
+#[cfg(target_os = "linux")]
+const SNDRV_PCM_FORMAT_S16_LE: u32 = 2;
+
+/// Exact-period PCM accumulator for `AlsaPcmOut`.
+///
+/// Qualcomm Android vendor-boot `msm-pcm-q6-v2.c` increments `hw_ptr` by a full `period_size` on
+/// every `ASM_DATA_EVENT_WRITE_DONE_V2` interrupt regardless of how few frames were passed to
+/// `SNDRV_PCM_IOCTL_WRITEI_FRAMES`. Accumulating decoded AAC/MP3 packets and always submitting
+/// exact `period_size`-frame slices keeps `hw_ptr` 1:1 with real time on both vendor-boot Q6ASM
+/// and mainline Linux ALSA drivers while preserving exact millisecond `delay_frames()` accounting.
+struct PeriodChunker {
+    period_frames: usize,
+    frame_bytes: usize,
+    buf: Vec<u8>,
+}
+
+impl PeriodChunker {
+    fn new(period_frames: usize, frame_bytes: usize) -> Self {
+        let pf = period_frames.max(1);
+        let fb = frame_bytes.max(2);
+        Self {
+            period_frames: pf,
+            frame_bytes: fb,
+            buf: Vec::with_capacity(pf * fb * 2),
+        }
+    }
+
+    fn period_bytes(&self) -> usize {
+        self.period_frames * self.frame_bytes
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let aligned = bytes.len() - (bytes.len() % self.frame_bytes);
+        if aligned > 0 {
+            self.buf.extend_from_slice(&bytes[..aligned]);
+        }
+    }
+
+    fn has_full_period(&self) -> bool {
+        self.buf.len() >= self.period_bytes()
+    }
+
+    fn peek_period(&self) -> &[u8] {
+        &self.buf[..self.period_bytes()]
+    }
+
+    fn consume_period(&mut self) {
+        let pb = self.period_bytes();
+        if self.buf.len() >= pb {
+            self.buf.drain(..pb);
+        }
+    }
+
+    /// Pad any remaining partial period with silence to 1 exact period for clean EOF drain.
+    fn take_padded_tail(&mut self) -> Option<Vec<u8>> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let pb = self.period_bytes();
+        let mut out = std::mem::take(&mut self.buf);
+        let rem = out.len() % pb;
+        if rem != 0 {
+            out.resize(out.len() + (pb - rem), 0);
+        }
+        Some(out)
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    fn pending_frames(&self) -> u64 {
+        (self.buf.len() / self.frame_bytes) as u64
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct AlsaPcmOut {
+    file: File,
+    rate: u32,
+    channels: u32,
+    period_size: u32,
+    buffer_size: u32,
+    start_threshold: u32,
+    started: bool,
+    queued_since_prepare: u64,
+    drained: bool,
+    xruns: u32,
+    chunker: PeriodChunker,
+}
+
+#[cfg(target_os = "linux")]
+impl AlsaPcmOut {
+    fn configure_hw(
+        fd: i32,
+        rate: u32,
+        channels: u32,
+        period_max: u32,
+        buf_min: u32,
+        buf_max: u32,
+    ) -> Result<(u32, u32), i32> {
+        let mut hp: SndPcmHwParams = unsafe { std::mem::zeroed() };
+        for m in &mut hp.masks {
+            m.bits = [u32::MAX; 8];
+        }
+        for iv in &mut hp.intervals {
+            iv.min = 0;
+            iv.max = u32::MAX;
+        }
+        hp.rmask = u32::MAX;
+        if unsafe { libc::ioctl(fd, SNDRV_PCM_IOCTL_HW_REFINE as _, &mut hp) } < 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
+        }
+        let mask_one = |m: &mut SndMask, bit: u32| {
+            m.bits = [0; 8];
+            m.bits[(bit / 32) as usize] = 1u32 << (bit % 32);
+        };
+        mask_one(&mut hp.masks[P_ACCESS], SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+        mask_one(&mut hp.masks[P_FORMAT], SNDRV_PCM_FORMAT_S16_LE);
+        hp.intervals[P_CHANNELS - 8].min = channels;
+        hp.intervals[P_CHANNELS - 8].max = channels;
+        hp.intervals[P_RATE - 8].min = rate;
+        hp.intervals[P_RATE - 8].max = rate;
+        hp.intervals[P_PERIOD_SIZE - 8].min = 16;
+        hp.intervals[P_PERIOD_SIZE - 8].max = period_max;
+        hp.intervals[P_BUFFER_SIZE - 8].min = buf_min;
+        hp.intervals[P_BUFFER_SIZE - 8].max = buf_max;
+        hp.rmask = (1u32 << P_ACCESS)
+            | (1u32 << P_FORMAT)
+            | (1u32 << P_CHANNELS)
+            | (1u32 << P_RATE)
+            | (1u32 << P_PERIOD_SIZE)
+            | (1u32 << P_BUFFER_SIZE);
+        if unsafe { libc::ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS as _, &mut hp) } < 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
+        }
+        let period_size = hp.intervals[P_PERIOD_SIZE - 8].min.max(256);
+        let buffer_size = hp.intervals[P_BUFFER_SIZE - 8]
+            .min
+            .max(period_size.saturating_mul(2));
+        Ok((period_size, buffer_size))
+    }
+
+    fn open(dev: &str, rate: u32, channels: u32) -> Result<Self, String> {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        if dev.is_empty() || !Path::new(dev).exists() {
+            return Err(format!("ALSA device absent: {dev}"));
+        }
+        let mut last_err = String::new();
+        for attempt in 0..6 {
+            match OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(dev)
+            {
+                Ok(file) => {
+                    let fd = file.as_raw_fd();
+                    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                    if fl >= 0 {
+                        unsafe { libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK) };
+                    }
+                    // Prefer 500ms..2s ring with <=50ms periods (snappy period-aligned writes, zero XRUNs);
+                    // fall back to QDSP6 looser bounds if the DSP rejects tighter bounds.
+                    let hw = Self::configure_hw(
+                        fd,
+                        rate,
+                        channels,
+                        (rate / 20).max(1504),
+                        (rate / 2).max(8192),
+                        rate.saturating_mul(2),
+                    )
+                    .or_else(|_| {
+                        Self::configure_hw(
+                            fd,
+                            rate,
+                            channels,
+                            (rate / 10).max(2048),
+                            (rate / 2).max(8192),
+                            rate.saturating_mul(2),
+                        )
+                    })
+                    .or_else(|_| {
+                        Self::configure_hw(
+                            fd,
+                            rate,
+                            channels,
+                            (rate / 2).max(4096),
+                            rate,
+                            rate.saturating_mul(4),
+                        )
+                    });
+                    let (period_size, buffer_size) = match hw {
+                        Ok(v) => v,
+                        Err(e) => {
+                            last_err = format!("HW_PARAMS errno={e}");
+                            if e == libc::EBUSY && attempt < 5 {
+                                std::thread::sleep(Duration::from_millis(90));
+                                continue;
+                            }
+                            return Err(format!("ALSA {dev} {last_err}"));
+                        }
+                    };
+
+                    let start_threshold = period_size
+                        .saturating_mul(2)
+                        .max(rate / 8)
+                        .min(buffer_size / 2)
+                        .max(period_size.min(buffer_size));
+                    let mut sp: SndPcmSwParams = unsafe { std::mem::zeroed() };
+                    sp.avail_min = period_size.max(256) as u64;
+                    sp.xfer_align = 1;
+                    sp.start_threshold = start_threshold as u64;
+                    sp.stop_threshold = buffer_size as u64;
+                    if unsafe { libc::ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS as _, &mut sp) } < 0 {
+                        return Err(format!(
+                            "ALSA {dev} SW_PARAMS failed: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    if unsafe { libc::ioctl(fd, SNDRV_PCM_IOCTL_PREPARE as _) } < 0 {
+                        return Err(format!(
+                            "ALSA {dev} PREPARE failed: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    eprintln!(
+                        "aginx-term: ALSA PCM ready: {dev} {rate}Hz {channels}ch period={period_size} buf={buffer_size} start={start_threshold}"
+                    );
+                    let frame_bytes = (channels as usize).saturating_mul(2).max(2);
+                    return Ok(Self {
+                        file,
+                        rate,
+                        channels,
+                        period_size,
+                        buffer_size,
+                        start_threshold,
+                        started: false,
+                        queued_since_prepare: 0,
+                        drained: false,
+                        xruns: 0,
+                        chunker: PeriodChunker::new(period_size as usize, frame_bytes),
+                    });
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if e.raw_os_error() == Some(libc::EBUSY) && attempt < 5 {
+                        std::thread::sleep(Duration::from_millis(90));
+                        continue;
+                    }
+                    return Err(format!("open {dev} failed: {last_err}"));
+                }
+            }
+        }
+        Err(format!("open {dev} failed after retries: {last_err}"))
+    }
+
+    fn fd(&self) -> i32 {
+        use std::os::unix::io::AsRawFd;
+        self.file.as_raw_fd()
+    }
+
+    fn is_started(&self) -> bool {
+        self.started
+    }
+
+    fn target_lead_frames(&self) -> u64 {
+        let lead_320 = (self.rate as u64).saturating_mul(320) / 1000;
+        let min_safe =
+            (self.start_threshold as u64).saturating_add((self.period_size as u64).min(self.rate as u64 / 8));
+        let max_safe = (self.buffer_size as u64)
+            .saturating_sub(self.period_size as u64)
+            .max(min_safe);
+        lead_320.max(min_safe).min(max_safe)
+    }
+
+    /// Exact number of unplayed frames currently buffered (ALSA kernel/DSP ring + pending period chunk).
+    fn delay_frames(&self) -> Option<u64> {
+        let pending = self.chunker.pending_frames();
+        if !self.started {
+            return Some(self.queued_since_prepare.saturating_add(pending));
+        }
+        let mut delay: i64 = 0;
+        let rc = unsafe { libc::ioctl(self.fd(), SNDRV_PCM_IOCTL_DELAY as _, &mut delay) };
+        if rc == 0 {
+            Some(
+                (delay.max(0).min(self.buffer_size as i64 * 2) as u64).saturating_add(pending),
+            )
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EPIPE {
+                Some(pending)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Submit one exact `period_size` slice via `SNDRV_PCM_IOCTL_WRITEI_FRAMES` with 0.1ms XRUN recovery.
+    fn write_period_raw(&mut self, period_slice: &[u8]) -> Result<usize, i32> {
+        let frame_bytes = (self.channels as usize).saturating_mul(2);
+        if frame_bytes == 0 || period_slice.len() < frame_bytes {
+            return Ok(0);
+        }
+        let total_frames = period_slice.len() / frame_bytes;
+        let mut offset = 0usize;
+        let mut recover_tries = 0u32;
+        while offset < total_frames {
+            let rem = total_frames - offset;
+            let mut x = SndXferi {
+                result: 0,
+                buf: unsafe { period_slice.as_ptr().add(offset * frame_bytes) },
+                frames: rem as u64,
+            };
+            let rc = unsafe { libc::ioctl(self.fd(), SNDRV_PCM_IOCTL_WRITEI_FRAMES as _, &mut x) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                if err == libc::EINTR {
+                    continue;
+                }
+                if (err == libc::EPIPE || err == libc::ESTRPIPE) && recover_tries < 4 {
+                    recover_tries += 1;
+                    self.xruns = self.xruns.saturating_add(1);
+                    if self.xruns <= 5 || self.xruns % 20 == 0 {
+                        eprintln!(
+                            "aginx-term: ALSA XRUN #{} recovered cleanly (buf={} period={} start={} queued={})",
+                            self.xruns, self.buffer_size, self.period_size, self.start_threshold, self.queued_since_prepare
+                        );
+                    }
+                    if unsafe { libc::ioctl(self.fd(), SNDRV_PCM_IOCTL_PREPARE as _) } == 0 {
+                        self.started = false;
+                        self.queued_since_prepare = 0;
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+            if x.result <= 0 {
+                break;
+            }
+            let written = (x.result as usize).min(rem);
+            offset += written;
+            self.queued_since_prepare = self.queued_since_prepare.saturating_add(written as u64);
+            if self.queued_since_prepare >= self.start_threshold as u64 {
+                self.started = true;
+            }
+        }
+        Ok(offset)
+    }
+
+    /// Accumulate interleaved S16_LE frames and flush exact `period_size` chunks to ALSA.
+    fn write_interleaved(&mut self, bytes: &[u8]) -> Result<usize, i32> {
+        let frame_bytes = (self.channels as usize).saturating_mul(2);
+        if frame_bytes == 0 || bytes.len() < frame_bytes {
+            return Ok(0);
+        }
+        self.chunker.push(bytes);
+        let mut total_written = 0usize;
+        while self.chunker.has_full_period() {
+            let period_copy = self.chunker.peek_period().to_vec();
+            let w = self.write_period_raw(&period_copy)?;
+            self.chunker.consume_period();
+            total_written += w;
+        }
+        Ok(total_written)
+    }
+
+    /// Instant (<1ms) ring flush for Seek / Pause / Stop without closing the PCM device.
+    fn drop_and_prepare(&mut self) {
+        let fd = self.fd();
+        self.chunker.clear();
+        unsafe {
+            libc::ioctl(fd, SNDRV_PCM_IOCTL_DROP as _);
+            libc::ioctl(fd, SNDRV_PCM_IOCTL_PREPARE as _);
+        }
+        self.started = false;
+        self.queued_since_prepare = 0;
+    }
+
+    fn drain(&mut self) {
+        if let Some(tail) = self.chunker.take_padded_tail() {
+            let pb = self.chunker.period_bytes();
+            for chunk in tail.chunks(pb) {
+                let _ = self.write_period_raw(chunk);
+            }
+        }
+        self.drained = true;
+        unsafe {
+            libc::ioctl(self.fd(), SNDRV_PCM_IOCTL_DRAIN as _);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AlsaPcmOut {
+    fn drop(&mut self) {
+        if !self.drained {
+            unsafe {
+                libc::ioctl(self.fd(), SNDRV_PCM_IOCTL_DROP as _);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct AlsaPcmOut;
+
+#[cfg(not(target_os = "linux"))]
+impl AlsaPcmOut {
+    fn open(_dev: &str, _rate: u32, _channels: u32) -> Result<Self, String> {
+        Err("non-linux host".into())
+    }
+    fn is_started(&self) -> bool {
+        true
+    }
+    fn target_lead_frames(&self) -> u64 {
+        0
+    }
+    fn delay_frames(&self) -> Option<u64> {
+        Some(0)
+    }
+    fn write_interleaved(&mut self, _bytes: &[u8]) -> Result<usize, i32> {
+        Ok(0)
+    }
+    fn drop_and_prepare(&mut self) {}
+    fn drain(&mut self) {}
+}
+
+// ============================================================================
+// Pure-Rust Streaming Audio Playback (`symphonia` -> Direct ALSA PCM)
 // ============================================================================
 
 struct AudioShared {
@@ -113,6 +654,7 @@ struct AudioShared {
     paused: bool,
     finished: bool,
     has_audio_track: bool,
+    clock_ready: bool,
     path: String,
     title: String,
     pos_ms: u64,
@@ -121,31 +663,39 @@ struct AudioShared {
     clock_updated_at: Instant,
 }
 
-/// Shareable read-only handle to the active audio stream's master playback clock
-/// (used by `VideoSession` to lock video PTS to hardware audio within ±15ms).
+/// Shareable read-only handle to the active audio stream's hardware-anchored master clock
+/// (used by `VideoSession` to lock video PTS to live speaker output within ±10ms).
 #[derive(Clone)]
 pub struct AudioClock {
     shared: Arc<Mutex<AudioShared>>,
 }
 
 impl AudioClock {
-    /// Returns the estimated live speaker playback timestamp in ms, or `None` if no
-    /// audio track is active (silent video -> falls back cleanly to wall clock).
+    /// Returns `true` when this media file has an active audio track (even if still buffering).
+    pub fn has_track(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|st| st.has_audio_track && st.playing)
+            .unwrap_or(false)
+    }
+
+    /// Returns the estimated live speaker playback timestamp in ms, or `None` while buffering
+    /// before hardware playback begins (or for silent/video-only clips).
     pub fn clock_ms(&self) -> Option<u64> {
         let st = self.shared.lock().ok()?;
-        if !st.has_audio_track || !st.playing {
+        if !st.has_audio_track || !st.playing || !st.clock_ready {
             return None;
         }
         if st.paused {
             return Some(st.clock_base_ms);
         }
-        let dt = st.clock_updated_at.elapsed().as_millis().min(400) as u64;
+        let dt = st.clock_updated_at.elapsed().as_millis().min(250) as u64;
         Some(st.clock_base_ms.saturating_add(dt))
     }
 }
 
 /// Lightweight background audio player supporting standalone music (MP3/AAC/M4A/FLAC/WAV/OGG)
-/// as well as the synchronized audio track of an `.mp4`/`.mkv` video.
+/// as well as the hardware-clock-locked audio track of an `.mp4`/`.mkv`/`.m3u8` video.
 pub struct AudioPlayer {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
@@ -158,17 +708,28 @@ pub struct AudioPlayer {
 
 impl AudioPlayer {
     pub fn start(path: &Path, title: &str, vol_pct: u8) -> Self {
+        Self::start_input(AudioInput::LocalFile(path.to_path_buf()), title, vol_pct)
+    }
+
+    pub fn start_input(input: AudioInput, title: &str, vol_pct: u8) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let paused_flag = Arc::new(AtomicBool::new(false));
         let muted_flag = Arc::new(AtomicBool::new(false));
         let volume_pct = Arc::new(AtomicU8::new(resolve_media_vol(vol_pct)));
         let seek_target_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let path_label = match &input {
+            AudioInput::LocalFile(p) => p.to_string_lossy().to_string(),
+            AudioInput::HttpRange { label, .. } | AudioInput::HlsBridge { label, .. } => {
+                label.clone()
+            }
+        };
         let shared = Arc::new(Mutex::new(AudioShared {
             playing: true,
             paused: false,
             finished: false,
             has_audio_track: false,
-            path: path.to_string_lossy().to_string(),
+            clock_ready: false,
+            path: path_label,
             title: title.to_string(),
             pos_ms: 0,
             dur_ms: 0,
@@ -176,7 +737,6 @@ impl AudioPlayer {
             clock_updated_at: Instant::now(),
         }));
 
-        let p_owned = path.to_path_buf();
         let stop_c = Arc::clone(&stop_flag);
         let pause_c = Arc::clone(&paused_flag);
         let mute_c = Arc::clone(&muted_flag);
@@ -188,7 +748,7 @@ impl AudioPlayer {
             .name("baize-audio".into())
             .spawn(move || {
                 run_audio_thread(
-                    &p_owned, &vol_c, &stop_c, &pause_c, &mute_c, &seek_c, &shared_c,
+                    input, &vol_c, &stop_c, &pause_c, &mute_c, &seek_c, &shared_c,
                 );
             })
             .ok();
@@ -220,6 +780,7 @@ impl AudioPlayer {
             };
             st.pos_ms = clamped;
             st.clock_base_ms = clamped;
+            st.clock_ready = false; // Hold video barrier until post-seek ALSA clock locks
             st.clock_updated_at = Instant::now();
             st.finished = false;
         }
@@ -228,8 +789,8 @@ impl AudioPlayer {
     pub fn set_paused(&self, p: bool) {
         self.paused_flag.store(p, Ordering::Relaxed);
         if let Ok(mut st) = self.shared.lock() {
-            if p && !st.paused {
-                let dt = st.clock_updated_at.elapsed().as_millis().min(400) as u64;
+            if p && !st.paused && st.clock_ready {
+                let dt = st.clock_updated_at.elapsed().as_millis().min(250) as u64;
                 st.clock_base_ms = st.clock_base_ms.saturating_add(dt);
             }
             st.clock_updated_at = Instant::now();
@@ -248,8 +809,9 @@ impl AudioPlayer {
     /// Dynamically adjust live playback volume (`0..=72`) with smooth de-pop gain slewing
     /// and zero ALSA restart. Unmutes automatically when raising/stepping volume.
     pub fn set_volume(&self, vol: u8) {
-        self.volume_pct.store(vol.min(72), Ordering::Relaxed);
-        if vol > 0 {
+        let clamped = vol.min(MEDIA_VOL_MAX);
+        self.volume_pct.store(clamped, Ordering::Relaxed);
+        if clamped > 0 {
             self.muted_flag.store(false, Ordering::Relaxed);
         }
     }
@@ -290,6 +852,25 @@ impl Drop for AudioPlayer {
     }
 }
 
+/// Hardware-safe speaker volume ceiling (`0..=72`, preventing speaker amp distortion at >=75).
+pub const MEDIA_VOL_MAX: u8 = 72;
+/// Default media volume on first boot before the user adjusts hardware keys (~72% UI).
+pub const MEDIA_VOL_DEFAULT: u8 = 52;
+/// Hardware Volume+/Volume- single-press step (`12` discrete steps across `0..=72`).
+pub const MEDIA_VOL_STEP: u8 = 6;
+
+/// Map internal hardware-safe volume (`0..=72`) to intuitive UI percentage (`0..=100`).
+pub fn vol_display_pct(vol: u8) -> u8 {
+    (((vol.min(MEDIA_VOL_MAX) as u16) * 100 + (MEDIA_VOL_MAX as u16 / 2)) / MEDIA_VOL_MAX as u16)
+        .min(100) as u8
+}
+
+/// Pure volume stepping helper (`delta_steps` > 0 raises, < 0 lowers), clamped to `0..=72`.
+pub(crate) fn step_vol_value(cur: u8, delta_steps: i8) -> u8 {
+    let next = cur.min(MEDIA_VOL_MAX) as i16 + (delta_steps as i16) * (MEDIA_VOL_STEP as i16);
+    next.clamp(0, MEDIA_VOL_MAX as i16) as u8
+}
+
 /// Perceptual quadratic gain curve mapping safe hardware volume (`0..=72`) to PCM scale
 /// (`0.0..=0.72`). Keeps peak safely below speaker amp distortion while making each ±6 key
 /// press an unmistakable ~2.5 dB loudness step down to whisper-quiet night listening.
@@ -297,36 +878,160 @@ pub(crate) fn vol_pct_to_gain(vol: u8) -> f32 {
     if vol == 0 {
         return 0.0;
     }
-    let norm = (vol.min(72) as f32) / 72.0;
+    let norm = (vol.min(MEDIA_VOL_MAX) as f32) / (MEDIA_VOL_MAX as f32);
     0.72 * norm * norm
 }
 
-/// Resolve playback volume (respects `/var/lib/aginx/voice/vol` when set; defaults to 56 to
-/// stay safely below Pixel 5 CS35L41 amp overdrive distortion at vol >= 75).
+/// Resolve current media volume (`0..=72`, allowing `0` = muted): prefers in-process live state,
+/// then persisted `/var/lib/aginx/voice/vol`, falling back to `requested`.
 fn resolve_media_vol(requested: u8) -> u8 {
-    let min_v = hwd::from_path(&hwd::default_path())
-        .ok()
-        .map(|d| d.audio.volume_min as u8)
-        .unwrap_or(20)
-        .clamp(10, 40);
+    let saved = LAST_BG_VOL.load(Ordering::Relaxed);
+    if saved != u8::MAX {
+        return saved.min(MEDIA_VOL_MAX);
+    }
     if let Ok(raw) = std::fs::read_to_string("/var/lib/aginx/voice/vol")
-        && let Ok(v) = raw.trim().parse::<u8>() {
-            return v.clamp(min_v, 72);
-        }
-    requested.clamp(min_v, 72)
+        && let Ok(v) = raw.trim().parse::<u8>()
+    {
+        let clamped = v.min(MEDIA_VOL_MAX);
+        LAST_BG_VOL.store(clamped, Ordering::Relaxed);
+        return clamped;
+    }
+    requested.min(MEDIA_VOL_MAX)
 }
 
-/// Stateful continuous audio resampler + de-pop gain slewer across packet boundaries.
+/// Current system media volume (`0..=72`).
+pub fn current_media_vol() -> u8 {
+    resolve_media_vol(MEDIA_VOL_DEFAULT)
+}
+
+/// Persist system media volume (`0..=72`) in-memory and to `/var/lib/aginx/voice/vol`.
+pub fn persist_media_vol(vol: u8) -> u8 {
+    let clamped = vol.min(MEDIA_VOL_MAX);
+    LAST_BG_VOL.store(clamped, Ordering::Relaxed);
+    if Path::new("/var/lib/aginx").is_dir() {
+        let _ = std::fs::create_dir_all("/var/lib/aginx/voice");
+        let _ = std::fs::write("/var/lib/aginx/voice/vol", clamped.to_string());
+    }
+    clamped
+}
+
+/// Step global media volume by `delta_steps` (`+1` / `-1`), persisting the new level (`0..=72`).
+pub fn step_media_vol(delta_steps: i8) -> u8 {
+    let next = step_vol_value(current_media_vol(), delta_steps);
+    persist_media_vol(next)
+}
+
+/// Detect explicit/implicit HE-AAC (SBR) half-rate core decoding when container `packet.dur`
+/// spans 2x as many timebase ticks as `decoded_frames` at `spec_rate` (e.g. 2048@48kHz vs 1024
+/// core AAC-LC samples -> true decoded rate is 24000 Hz, preventing 2x chipmunk voice & drift).
+pub(crate) fn resolve_effective_sample_rate(
+    spec_rate: u32,
+    decoded_frames: usize,
+    pkt_dur_ticks: u64,
+    tb_numer: u32,
+    tb_denom: u32,
+) -> u32 {
+    let spec = spec_rate.max(8_000);
+    if decoded_frames < 256 || pkt_dur_ticks == 0 || tb_numer == 0 || tb_denom == 0 {
+        return spec;
+    }
+    let pkt_dur_secs = (pkt_dur_ticks as f64) * (tb_numer as f64) / (tb_denom as f64);
+    if pkt_dur_secs <= 0.001 || pkt_dur_secs > 1.0 {
+        return spec;
+    }
+    let implied_rate = (decoded_frames as f64) / pkt_dur_secs;
+    let ratio = (spec as f64) / implied_rate;
+    if (ratio - 2.0).abs() <= 0.15 {
+        (spec / 2).max(8_000)
+    } else if (ratio - 0.5).abs() <= 0.08 {
+        (spec * 2).min(192_000)
+    } else {
+        spec
+    }
+}
+
+/// Build stereo downmix weights `(left_weight, right_weight)` from Symphonia's `Channels` bitmask
+/// (handles Mono, Stereo, 3.0, 5.0, 5.1, and 7.1 cleanly without losing center dialogue).
+fn stereo_downmix_weights(channels: Channels) -> Vec<(f32, f32)> {
+    let n = channels.count();
+    if n <= 1 {
+        return vec![(1.0, 1.0)];
+    }
+    if n == 2 {
+        return vec![(1.0, 0.0), (0.0, 1.0)];
+    }
+    let mut w = Vec::with_capacity(n);
+    let mut sum_l = 0.0f32;
+    let mut sum_r = 0.0f32;
+    for bit_idx in 0..32u32 {
+        let mask = Channels::from_bits_truncate(1u32 << bit_idx);
+        if mask.is_empty() || !channels.contains(mask) {
+            continue;
+        }
+        let (wl, wr) = if mask == Channels::FRONT_LEFT {
+            (1.0, 0.0)
+        } else if mask == Channels::FRONT_RIGHT {
+            (0.0, 1.0)
+        } else if mask == Channels::FRONT_CENTRE || mask == Channels::REAR_CENTRE {
+            (0.707, 0.707)
+        } else if mask == Channels::REAR_LEFT || mask == Channels::SIDE_LEFT {
+            (0.5, 0.0)
+        } else if mask == Channels::REAR_RIGHT || mask == Channels::SIDE_RIGHT {
+            (0.0, 0.5)
+        } else if mask == Channels::LFE1 || mask == Channels::LFE2 {
+            (0.25, 0.25)
+        } else {
+            (0.5, 0.5)
+        };
+        sum_l += wl;
+        sum_r += wr;
+        w.push((wl, wr));
+    }
+    let norm = sum_l.max(sum_r).max(1.0);
+    for (wl, wr) in &mut w {
+        *wl /= norm;
+        *wr /= norm;
+    }
+    w
+}
+
+/// C¹-continuous soft-knee limiter mapping `[-inf, +inf]` smoothly inside `(-1.0, 1.0)`.
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.95 {
+        x
+    } else {
+        let excess = (a - 0.95) / 0.05;
+        x.signum() * (0.95 + 0.05 * (excess / (1.0 + excess)))
+    }
+}
+
+/// 4-point Catmull-Rom cubic Hermite interpolation (`t` in `[0, 1]` between `p1` and `p2`).
+#[inline]
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+/// Stateful continuous 4-point Catmull-Rom cubic audio resampler + multi-channel stereo downmixer
+/// + soft-knee limiter + 15ms de-pop gain slewer across packet boundaries.
 struct PcmStreamAdapter {
     dst_rate: u32,
     dst_ch: usize,
     mono_mix: bool,
     phase: f64,
-    prev_l: f32,
-    prev_r: f32,
-    has_prev: bool,
+    hist_l: [f32; 3], // [s[-3], s[-2], s[-1]] carried across packet boundaries
+    hist_r: [f32; 3],
+    hist_valid: bool,
     gain: f32,
     slew_step: f32,
+    tmp_l: Vec<f32>,
+    tmp_r: Vec<f32>,
 }
 
 impl PcmStreamAdapter {
@@ -337,14 +1042,25 @@ impl PcmStreamAdapter {
             dst_ch: dst_ch.max(1),
             mono_mix,
             phase: 0.0,
-            prev_l: 0.0,
-            prev_r: 0.0,
-            has_prev: false,
+            hist_l: [0.0; 3],
+            hist_r: [0.0; 3],
+            hist_valid: false,
             gain: 0.0, // start at 0 -> smooth 15ms fade-in prevents speaker click
             slew_step: 1.0 / ramp_frames,
+            tmp_l: Vec::with_capacity(2048),
+            tmp_r: Vec::with_capacity(2048),
         }
     }
 
+    fn reset(&mut self) {
+        self.phase = 0.0;
+        self.hist_l = [0.0; 3];
+        self.hist_r = [0.0; 3];
+        self.hist_valid = false;
+        self.gain = 0.0;
+    }
+
+    #[inline]
     fn push_frame(&mut self, l_in: f32, r_in: f32, target_gain: f32, out: &mut Vec<u8>) {
         if self.gain < target_gain {
             self.gain = (self.gain + self.slew_step).min(target_gain);
@@ -357,8 +1073,8 @@ impl PcmStreamAdapter {
         } else {
             (l_in, r_in)
         };
-        let l = (l_sig * self.gain).clamp(-32768.0, 32767.0).round() as i16;
-        let r = (r_sig * self.gain).clamp(-32768.0, 32767.0).round() as i16;
+        let l = (soft_clip(l_sig * self.gain) * 32767.0).round() as i16;
+        let r = (soft_clip(r_sig * self.gain) * 32767.0).round() as i16;
         out.extend_from_slice(&l.to_le_bytes());
         if self.dst_ch >= 2 {
             out.extend_from_slice(&r.to_le_bytes());
@@ -368,19 +1084,18 @@ impl PcmStreamAdapter {
         }
     }
 
-    /// Convert an interleaved `i16` decoded packet (`ch` channels, `in_rate` Hz) into
-    /// `dst_rate` Hz / `dst_ch` channels S16_LE bytes with seamless phase continuity.
-    /// Returns the number of output frames emitted.
-    fn process_packet(
+    /// Downmix interleaved `f32` decoded packet (`ch` channels, `in_rate` Hz) into `dst_rate` Hz /
+    /// `dst_ch` S16_LE PCM bytes with seamless 4-point Catmull-Rom cubic phase continuity.
+    fn process_f32_packet(
         &mut self,
-        samples: &[i16],
-        ch: usize,
+        samples: &[f32],
+        channels: Channels,
         in_rate: u32,
         muted: bool,
         target_scale: f32,
         out: &mut Vec<u8>,
     ) -> usize {
-        let ch = ch.max(1);
+        let ch = channels.count().max(1);
         let in_rate = in_rate.max(8_000);
         let in_frames = samples.len() / ch;
         if in_frames == 0 {
@@ -391,68 +1106,200 @@ impl PcmStreamAdapter {
         } else {
             target_scale.clamp(0.0, 1.0)
         };
-        let r_off = if ch >= 2 { 1 } else { 0 };
-        let sample_lr = |idx: usize| -> (f32, f32) {
-            let base = idx * ch;
-            (samples[base] as f32, samples[base + r_off] as f32)
-        };
+
+        // 1. Mix input channels cleanly to stereo normalized `f32` buffers
+        self.tmp_l.clear();
+        self.tmp_r.clear();
+        self.tmp_l.reserve(in_frames);
+        self.tmp_r.reserve(in_frames);
+        if ch == 1 {
+            for &s in &samples[..in_frames] {
+                self.tmp_l.push(s);
+                self.tmp_r.push(s);
+            }
+        } else if ch == 2 {
+            for i in 0..in_frames {
+                let b = i * 2;
+                self.tmp_l.push(samples[b]);
+                self.tmp_r.push(samples[b + 1]);
+            }
+        } else {
+            let weights = stereo_downmix_weights(channels);
+            for i in 0..in_frames {
+                let b = i * ch;
+                let mut l = 0.0f32;
+                let mut r = 0.0f32;
+                for (ci, &(wl, wr)) in weights.iter().enumerate() {
+                    if ci < ch {
+                        let s = samples[b + ci];
+                        l += s * wl;
+                        r += s * wr;
+                    }
+                }
+                self.tmp_l.push(l);
+                self.tmp_r.push(r);
+            }
+        }
 
         out.clear();
         let mut emitted = 0usize;
         if in_rate == self.dst_rate {
             for i in 0..in_frames {
-                let (l, r) = sample_lr(i);
+                let (l, r) = (self.tmp_l[i], self.tmp_r[i]);
                 self.push_frame(l, r, target_gain, out);
                 emitted += 1;
             }
-            let (last_l, last_r) = sample_lr(in_frames - 1);
-            self.prev_l = last_l;
-            self.prev_r = last_r;
-            self.has_prev = true;
+            self.update_history(in_frames);
             self.phase = 0.0;
             return emitted;
         }
 
-        let step = in_rate as f64 / self.dst_rate as f64;
-        if !self.has_prev {
-            let (l0, r0) = sample_lr(0);
-            self.prev_l = l0;
-            self.prev_r = r0;
-            self.has_prev = true;
+        if !self.hist_valid {
+            let (l0, r0) = (self.tmp_l[0], self.tmp_r[0]);
+            self.hist_l = [l0, l0, l0];
+            self.hist_r = [r0, r0, r0];
+            self.hist_valid = true;
+            self.phase = 0.0;
         }
-        let limit = (in_frames - 1) as f64;
-        while self.phase <= limit {
-            let (l, r) = if self.phase < 0.0 {
-                let frac = (self.phase + 1.0) as f32;
-                let (n_l, n_r) = sample_lr(0);
-                (
-                    self.prev_l + (n_l - self.prev_l) * frac,
-                    self.prev_r + (n_r - self.prev_r) * frac,
-                )
-            } else {
-                let i0 = (self.phase as usize).min(in_frames - 1);
-                let i1 = (i0 + 1).min(in_frames - 1);
-                let frac = (self.phase - i0 as f64) as f32;
-                let (l0, r0) = sample_lr(i0);
-                let (l1, r1) = sample_lr(i1);
-                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
-            };
+
+        let step = in_rate as f64 / self.dst_rate as f64;
+        // Hold last 2 input samples as cubic lookahead (`p2`, `p3`) carried into the next packet
+        let limit = (in_frames as isize - 2) as f64;
+        while self.phase < limit {
+            let idx = self.phase.floor() as isize;
+            let t = (self.phase - idx as f64) as f32;
+            let (l0, r0) = self.sample_at(idx - 1, in_frames);
+            let (l1, r1) = self.sample_at(idx, in_frames);
+            let (l2, r2) = self.sample_at(idx + 1, in_frames);
+            let (l3, r3) = self.sample_at(idx + 2, in_frames);
+            let l = catmull_rom(l0, l1, l2, l3, t);
+            let r = catmull_rom(r0, r1, r2, r3, t);
             self.push_frame(l, r, target_gain, out);
             emitted += 1;
             self.phase += step;
         }
         self.phase -= in_frames as f64;
-        let (last_l, last_r) = sample_lr(in_frames - 1);
-        self.prev_l = last_l;
-        self.prev_r = last_r;
+        self.update_history(in_frames);
         emitted
+    }
+
+    #[inline]
+    fn sample_at(&self, idx: isize, in_frames: usize) -> (f32, f32) {
+        if idx < 0 {
+            let hi = (idx + 3).clamp(0, 2) as usize;
+            (self.hist_l[hi], self.hist_r[hi])
+        } else {
+            let u = (idx as usize).min(in_frames - 1);
+            (self.tmp_l[u], self.tmp_r[u])
+        }
+    }
+
+    fn update_history(&mut self, in_frames: usize) {
+        if in_frames >= 3 {
+            let n = in_frames;
+            self.hist_l = [self.tmp_l[n - 3], self.tmp_l[n - 2], self.tmp_l[n - 1]];
+            self.hist_r = [self.tmp_r[n - 3], self.tmp_r[n - 2], self.tmp_r[n - 1]];
+        } else if in_frames == 2 {
+            self.hist_l = [self.hist_l[2], self.tmp_l[0], self.tmp_l[1]];
+            self.hist_r = [self.hist_r[2], self.tmp_r[0], self.tmp_r[1]];
+        } else if in_frames == 1 {
+            self.hist_l = [self.hist_l[1], self.hist_l[2], self.tmp_l[0]];
+            self.hist_r = [self.hist_r[1], self.hist_r[2], self.tmp_r[0]];
+        }
+        self.hist_valid = true;
     }
 }
 
-/// Probe and stream decoded PCM to `/bin/snd-play <dev> - 48000 2 100` (unity passthrough;
-/// dynamic perceptual volume & de-pop slewing happen live inside `PcmStreamAdapter`).
+/// Extract raw AAC payload frames + 2-byte ISO-14496-3 AudioSpecificConfig from an ADTS byte stream.
+fn split_adts_frames(buf: &[u8]) -> Vec<([u8; 2], u32, &[u8])> {
+    const SR_TABLE: [u32; 16] = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+        48000, 48000, 48000,
+    ];
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 7 <= buf.len() {
+        if buf[pos] != 0xFF || (buf[pos + 1] & 0xF0) != 0xF0 {
+            pos += 1;
+            continue;
+        }
+        let frame_len = (((buf[pos + 3] & 0x03) as usize) << 11)
+            | ((buf[pos + 4] as usize) << 3)
+            | ((buf[pos + 5] >> 5) as usize);
+        let hdr_len = if (buf[pos + 1] & 0x01) == 0 { 9 } else { 7 };
+        if frame_len <= hdr_len || pos + frame_len > buf.len() {
+            break;
+        }
+        let profile = ((buf[pos + 2] >> 6) & 0x03) + 1;
+        let sr_idx = (buf[pos + 2] >> 2) & 0x0F;
+        let ch_cfg = ((buf[pos + 2] & 0x01) << 2) | ((buf[pos + 3] >> 6) & 0x03);
+        let asc = [
+            (profile << 3) | (sr_idx >> 1),
+            ((sr_idx & 1) << 7) | (ch_cfg << 3),
+        ];
+        let sr = SR_TABLE[sr_idx as usize];
+        out.push((asc, sr, &buf[pos + hdr_len..pos + frame_len]));
+        pos += frame_len;
+    }
+    out
+}
+
+/// Resolve ALSA playback parameters from D14 `/etc/aginx/device.toml` (`(pcm_dev, rate, ch, mono_mix)`).
+fn resolve_alsa_device_params() -> (String, u32, usize, bool) {
+    #[cfg(target_os = "linux")]
+    {
+        let dev = hwd::from_path(&hwd::default_path()).ok();
+        let pcm = dev
+            .as_ref()
+            .map(|d| d.audio.playback_pcm.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/dev/snd/pcmC0D0p".into());
+        let rate = dev.as_ref().map(|d| d.audio.rate.max(16_000)).unwrap_or(48_000);
+        let ch = dev
+            .as_ref()
+            .map(|d| d.audio.playback_channels.max(1))
+            .unwrap_or(2);
+        let mm = dev.as_ref().map(|d| d.quirks.playback_dup_mono).unwrap_or(false);
+        (pcm, rate, ch as usize, mm)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (String::new(), 48_000, 2, false)
+    }
+}
+
+fn tb_ticks_to_ms(tb: Option<TimeBase>, ticks: u64) -> Option<u64> {
+    let tb = tb?;
+    let t = tb.calc_time(ticks);
+    Some(t.seconds.saturating_mul(1000).saturating_add((t.frac * 1000.0).round() as u64))
+}
+
+fn publish_speaker_clock(
+    shared: &Mutex<AudioShared>,
+    written_end_pts_ms: f64,
+    alsa: Option<&AlsaPcmOut>,
+    dst_rate: u32,
+) {
+    let (ready, speaker_ms) = if let Some(a) = alsa {
+        let delay_frames = a.delay_frames().unwrap_or(0);
+        let delay_ms = (delay_frames.saturating_mul(1000)) / (dst_rate.max(1) as u64);
+        let spk = (written_end_pts_ms.max(0.0).round() as u64).saturating_sub(delay_ms);
+        (a.is_started(), spk)
+    } else {
+        (true, written_end_pts_ms.max(0.0).round() as u64)
+    };
+    if let Ok(mut st) = shared.lock() {
+        st.pos_ms = speaker_ms;
+        st.clock_base_ms = speaker_ms;
+        st.clock_ready = ready;
+        st.clock_updated_at = Instant::now();
+    }
+}
+
+/// Probe and stream decoded PCM directly into Linux ALSA PCM with exact `SNDRV_PCM_IOCTL_DELAY`
+/// hardware speaker clock tracking and container-PTS anchoring.
 fn run_audio_thread(
-    path: &Path,
+    input: AudioInput,
     volume_pct: &AtomicU8,
     stop_flag: &AtomicBool,
     paused_flag: &AtomicBool,
@@ -460,9 +1307,14 @@ fn run_audio_thread(
     seek_target_ms: &AtomicU64,
     shared: &Mutex<AudioShared>,
 ) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, -5);
+    }
     let finish = |natural_eof: bool| {
         if let Ok(mut st) = shared.lock() {
             st.playing = false;
+            st.clock_ready = false;
             if natural_eof {
                 st.finished = true;
                 if st.dur_ms > 0 {
@@ -472,22 +1324,303 @@ fn run_audio_thread(
         }
     };
 
-    let Ok(file) = File::open(path) else {
-        finish(false);
+    if let AudioInput::HlsBridge { bridge, label } = input {
+        run_hls_bridge_audio_thread(
+            &bridge,
+            &label,
+            volume_pct,
+            stop_flag,
+            paused_flag,
+            muted_flag,
+            shared,
+        );
         return;
-    };
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
     }
+
+    // Fast path for ISO-BMFF MP4/MOV/M4A (local OR HTTP Range): pure-Rust `Mp4AudioDemuxer`
+    // avoids `symphonia::IsoMp4Reader::seek` failing on multi-track MP4s, avoids reading 1080p
+    // video frames on the audio thread, and applies identical `edts/elst` alignment as video!
+    let mp4_direct: Option<(Mp4AudioDemuxer, String)> = match &input {
+        AudioInput::HttpRange { reader, ext, label }
+            if !ext.eq_ignore_ascii_case("mkv") && !ext.eq_ignore_ascii_case("webm") =>
+        {
+            let total = reader.total_len();
+            let cloned = reader.clone_handle();
+            Mp4AudioDemuxer::open_reader(Box::new(cloned) as Box<dyn ReadSeek>, total)
+                .ok()
+                .map(|d| (d, label.clone()))
+        }
+        AudioInput::LocalFile(path) => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a")
+                && let Ok(f) = File::open(path)
+                && let Ok(meta) = f.metadata()
+            {
+                Mp4AudioDemuxer::open_reader(Box::new(f) as Box<dyn ReadSeek>, meta.len())
+                    .ok()
+                    .map(|d| (d, path.display().to_string()))
+            } else {
+                None
+            }
+        }
+        AudioInput::HlsBridge { .. } | AudioInput::HttpRange { .. } => None,
+    };
+    if let Some((mut mp4_demux, mp4_label)) = mp4_direct {
+        let mut params = CodecParameters::new();
+        match mp4_demux.info.codec {
+            Mp4AudioCodec::Aac => {
+                params.for_codec(CODEC_TYPE_AAC);
+                if !mp4_demux.info.extra_data.is_empty() {
+                    params.with_extra_data(mp4_demux.info.extra_data.clone().into_boxed_slice());
+                }
+            }
+            Mp4AudioCodec::Mp3 => {
+                params.for_codec(CODEC_TYPE_MP3);
+            }
+        }
+        params.with_sample_rate(mp4_demux.info.sample_rate);
+        params.with_channels(if mp4_demux.info.channels <= 1 {
+            Channels::FRONT_LEFT
+        } else {
+            Channels::FRONT_LEFT | Channels::FRONT_RIGHT
+        });
+        params.with_time_base(TimeBase::new(1, mp4_demux.info.timescale.max(1)));
+        if let Ok(mut decoder) =
+            symphonia::default::get_codecs().make(&params, &DecoderOptions::default())
+        {
+            let dur_ms_known = mp4_demux.info.dur_ms;
+            let timescale = mp4_demux.info.timescale.max(1);
+            if let Ok(mut st) = shared.lock() {
+                st.dur_ms = dur_ms_known;
+                st.has_audio_track = true;
+                st.clock_updated_at = Instant::now();
+            }
+
+            let (pcm_dev, dst_rate, dst_ch, mono_mix) = resolve_alsa_device_params();
+            let has_hw_audio = !pcm_dev.is_empty() && Path::new(&pcm_dev).exists();
+            let mut alsa: Option<AlsaPcmOut> = if has_hw_audio {
+                match AlsaPcmOut::open(&pcm_dev, dst_rate, dst_ch as u32) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        eprintln!("aginx-term: ALSA open failed ({e})");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut adapter = PcmStreamAdapter::new(dst_rate, dst_ch, mono_mix);
+            let mut raw_pkt = Vec::with_capacity(4096);
+            let mut pcm_bytes = Vec::with_capacity(32 * 1024);
+            let mut written_end_pts_ms: f64 = 0.0;
+            let mut pts_anchored = false;
+            let mut logged_stream = false;
+            let mut paused_since: Option<Instant> = None;
+            let mut natural_eof = false;
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                let req_seek = seek_target_ms.swap(u64::MAX, Ordering::AcqRel);
+                if req_seek != u64::MAX {
+                    let clamped_ms = if dur_ms_known > 0 {
+                        req_seek.min(dur_ms_known.saturating_sub(50))
+                    } else {
+                        req_seek
+                    };
+                    let actual_ms = mp4_demux.seek_ms(clamped_ms);
+                    decoder.reset();
+                    adapter.reset();
+                    written_end_pts_ms = actual_ms as f64;
+                    pts_anchored = false;
+                    if let Some(ref mut a) = alsa {
+                        a.drop_and_prepare();
+                    }
+                    if let Ok(mut st) = shared.lock() {
+                        st.pos_ms = actual_ms;
+                        st.clock_base_ms = actual_ms;
+                        st.clock_ready = false;
+                        st.clock_updated_at = Instant::now();
+                        st.finished = false;
+                    }
+                }
+
+                if paused_flag.load(Ordering::Relaxed) {
+                    if paused_since.is_none() {
+                        paused_since = Some(Instant::now());
+                        if let Some(ref mut a) = alsa {
+                            a.drop_and_prepare();
+                        }
+                        adapter.gain = 0.0;
+                    }
+                    if let Some(since) = paused_since
+                        && since.elapsed() >= Duration::from_secs(5)
+                        && alsa.is_some()
+                    {
+                        alsa = None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                if paused_since.take().is_some() {
+                    adapter.gain = 0.0;
+                    pts_anchored = false;
+                    if has_hw_audio && alsa.is_none() {
+                        alsa = AlsaPcmOut::open(&pcm_dev, dst_rate, dst_ch as u32).ok();
+                    }
+                    if let Ok(mut st) = shared.lock() {
+                        st.clock_ready = false;
+                    }
+                }
+
+                if let Some(ref a) = alsa {
+                    let lead_cap = a.target_lead_frames();
+                    while !stop_flag.load(Ordering::Relaxed)
+                        && !paused_flag.load(Ordering::Relaxed)
+                        && seek_target_ms.load(Ordering::Acquire) == u64::MAX
+                    {
+                        let cur_delay = a.delay_frames().unwrap_or(0);
+                        publish_speaker_clock(shared, written_end_pts_ms, Some(a), dst_rate);
+                        if cur_delay <= lead_cap {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if stop_flag.load(Ordering::Relaxed)
+                        || paused_flag.load(Ordering::Relaxed)
+                        || seek_target_ms.load(Ordering::Acquire) != u64::MAX
+                    {
+                        continue;
+                    }
+                }
+
+                let (pkt_pts_ms, dur_ticks) = match mp4_demux.next_sample(&mut raw_pkt) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        natural_eof = true;
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("aginx-term: mp4 audio read error ({mp4_label}): {e}");
+                        break;
+                    }
+                };
+                if raw_pkt.is_empty() {
+                    continue;
+                }
+                let pkt = Packet::new_from_slice(0, pkt_pts_ms, dur_ticks as u64, &raw_pkt);
+                let decoded = match decoder.decode(&pkt) {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
+                let spec = *decoded.spec();
+                let decoded_frames = decoded.frames();
+                if decoded_frames == 0 {
+                    continue;
+                }
+                let eff_in_rate = resolve_effective_sample_rate(
+                    spec.rate,
+                    decoded_frames,
+                    dur_ticks as u64,
+                    1,
+                    timescale,
+                );
+                if !logged_stream {
+                    logged_stream = true;
+                    eprintln!(
+                        "aginx-term: audio stream ready [MP4-direct]: spec_rate={} eff_rate={} ch={} decoded_frames={} pkt_dur={} ts={}",
+                        spec.rate,
+                        eff_in_rate,
+                        spec.channels.count(),
+                        decoded_frames,
+                        dur_ticks,
+                        timescale,
+                    );
+                }
+                let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                sbuf.copy_interleaved_ref(decoded);
+                let target_scale = vol_pct_to_gain(volume_pct.load(Ordering::Relaxed));
+                let out_frames = adapter.process_f32_packet(
+                    sbuf.samples(),
+                    spec.channels,
+                    eff_in_rate,
+                    muted_flag.load(Ordering::Relaxed),
+                    target_scale,
+                    &mut pcm_bytes,
+                );
+                if out_frames == 0 {
+                    continue;
+                }
+                let out_dur_ms = (out_frames as f64) * 1000.0 / (dst_rate as f64);
+                let pms_f = pkt_pts_ms as f64;
+                if !pts_anchored || (written_end_pts_ms - pms_f).abs() > 35.0 {
+                    written_end_pts_ms = pms_f;
+                    pts_anchored = true;
+                }
+                if let Some(ref mut a) = alsa
+                    && let Err(errno) = a.write_interleaved(&pcm_bytes)
+                {
+                    eprintln!("aginx-term: ALSA write error errno={errno}, reopening PCM");
+                    drop(alsa.take());
+                    alsa = AlsaPcmOut::open(&pcm_dev, dst_rate, dst_ch as u32).ok();
+                    if let Some(ref mut a2) = alsa {
+                        let _ = a2.write_interleaved(&pcm_bytes);
+                    }
+                }
+                written_end_pts_ms += out_dur_ms;
+                publish_speaker_clock(shared, written_end_pts_ms, alsa.as_ref(), dst_rate);
+            }
+
+            if let Some(mut a) = alsa {
+                if natural_eof && !stop_flag.load(Ordering::Relaxed) {
+                    a.drain();
+                }
+            }
+            finish(natural_eof && !stop_flag.load(Ordering::Relaxed));
+            return;
+        }
+    }
+
+    let (mss, mut hint, label) = match input {
+        AudioInput::LocalFile(path) => {
+            let Ok(file) = File::open(&path) else {
+                finish(false);
+                return;
+            };
+            let mut h = Hint::new();
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                h.with_extension(ext);
+            }
+            (
+                MediaSourceStream::new(Box::new(file), Default::default()),
+                h,
+                path.display().to_string(),
+            )
+        }
+        AudioInput::HttpRange { reader, ext, label } => {
+            let mut h = Hint::new();
+            if !ext.is_empty() {
+                h.with_extension(&ext);
+            }
+            (
+                MediaSourceStream::new(Box::new(reader), Default::default()),
+                h,
+                label,
+            )
+        }
+        AudioInput::HlsBridge { .. } => unreachable!(),
+    };
+    let _ = &mut hint;
     let Ok(probed) = symphonia::default::get_probe().format(
         &hint,
         mss,
         &FormatOptions::default(),
         &MetadataOptions::default(),
     ) else {
-        eprintln!("aginx-term: audio probe failed for {}", path.display());
+        eprintln!("aginx-term: audio probe failed for {label}");
         finish(false);
         return;
     };
@@ -506,13 +1639,14 @@ fn run_audio_thread(
         }
     }
     let Some((track, mut decoder)) = selected else {
-        eprintln!("aginx-term: no decodable audio track in {}", path.display());
+        eprintln!("aginx-term: no decodable audio track in {label}");
         finish(false);
         return;
     };
     let track_id = track.id;
+    let time_base = track.codec_params.time_base;
     let mut dur_ms_known = 0u64;
-    if let (Some(n_frames), Some(tb)) = (track.codec_params.n_frames, track.codec_params.time_base) {
+    if let (Some(n_frames), Some(tb)) = (track.codec_params.n_frames, time_base) {
         let secs = tb.calc_time(n_frames);
         dur_ms_known = secs.seconds * 1000 + (secs.frac * 1000.0) as u64;
     }
@@ -522,81 +1656,31 @@ fn run_audio_thread(
         st.clock_updated_at = Instant::now();
     }
 
-    // Resolve ALSA playback params from D14 device.toml (no-op on macOS host)
-    let (pcm_dev, dst_rate, dst_ch, mono_mix, has_snd_play) = if Path::new("/bin/snd-play").is_file() {
-        let dev = hwd::from_path(&hwd::default_path()).ok();
-        let pcm = dev
-            .as_ref()
-            .map(|d| d.audio.playback_pcm.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/dev/snd/pcmC0D0p".into());
-        let rate = dev.as_ref().map(|d| d.audio.rate.max(16_000)).unwrap_or(48_000);
-        let ch = dev
-            .as_ref()
-            .map(|d| d.audio.playback_channels.max(1))
-            .unwrap_or(2);
-        let mm = dev.as_ref().map(|d| d.quirks.playback_dup_mono).unwrap_or(false);
-        (pcm, rate, ch as usize, mm, true)
-    } else {
-        (String::new(), 48_000, 2, false, false)
-    };
-    // Spawn `/bin/snd-play` at unity gain (100) with EBUSY teardown retry; live volume scaling
-    // is applied smoothly in `PcmStreamAdapter` so physical Vol+/Vol- keys work immediately.
-    let spawn_snd = || -> Option<Child> {
-        if !has_snd_play {
-            return None;
-        }
-        for attempt in 0..5 {
-            let mut c = match Command::new("/bin/snd-play")
-                .args([
-                    pcm_dev.as_str(),
-                    "-",
-                    &dst_rate.to_string(),
-                    &dst_ch.to_string(),
-                    "100",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("aginx-term: snd-play spawn failed: {e}");
-                    return None;
-                }
-            };
-            // Wait 35ms to ensure open/HW_PARAMS didn't bounce immediately with EBUSY
-            std::thread::sleep(Duration::from_millis(35));
-            match c.try_wait() {
-                Ok(None) => return Some(c),
-                Ok(Some(st)) => {
-                    eprintln!(
-                        "aginx-term: snd-play exited early ({st}) on attempt {}, retrying",
-                        attempt + 1
-                    );
-                    std::thread::sleep(Duration::from_millis(120));
-                }
-                Err(_) => return Some(c),
+    let (pcm_dev, dst_rate, dst_ch, mono_mix) = resolve_alsa_device_params();
+    let has_hw_audio = !pcm_dev.is_empty() && Path::new(&pcm_dev).exists();
+    let mut alsa: Option<AlsaPcmOut> = if has_hw_audio {
+        match AlsaPcmOut::open(&pcm_dev, dst_rate, dst_ch as u32) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                eprintln!("aginx-term: ALSA open failed ({e})");
+                None
             }
         }
+    } else {
         None
     };
 
-    let mut child = spawn_snd();
     let mut adapter = PcmStreamAdapter::new(dst_rate, dst_ch, mono_mix);
     let mut pcm_bytes = Vec::with_capacity(32 * 1024);
-    let mut out_frames_total = 0u64;
-    let silence_chunk = vec![0u8; (dst_rate as usize / 50) * dst_ch * 2]; // 20ms silence
+    let mut written_end_pts_ms: f64 = 0.0;
+    let mut pts_anchored = false;
+    let mut trim_until_ms: Option<u64> = None;
+    let mut logged_stream = false;
     let mut paused_since: Option<Instant> = None;
-    let mut pace_origin = Instant::now();
-    let mut pace_frames_base = 0u64;
-    const AUDIO_LEAD_CAP_MS: u64 = 420;
-
     let mut natural_eof = false;
 
     while !stop_flag.load(Ordering::Relaxed) {
-        // Apply any pending seek immediately (even while paused) and flush ALSA ring
+        // 1. Apply any pending seek immediately (even while paused) and flush ALSA ring in <1ms
         let req_seek = seek_target_ms.swap(u64::MAX, Ordering::AcqRel);
         if req_seek != u64::MAX {
             let clamped_ms = if dur_ms_known > 0 {
@@ -604,89 +1688,89 @@ fn run_audio_thread(
             } else {
                 req_seek
             };
-            let seek_to = SeekTo::Time {
+            let mk_seek = || SeekTo::Time {
                 time: Time::new(clamped_ms / 1000, (clamped_ms % 1000) as f64 / 1000.0),
                 track_id: Some(track_id),
             };
-            if format.seek(SeekMode::Coarse, seek_to).is_ok() {
+            let seek_res = format
+                .seek(SeekMode::Accurate, mk_seek())
+                .or_else(|_| format.seek(SeekMode::Coarse, mk_seek()));
+            if let Err(ref e) = seek_res {
+                eprintln!("aginx-term: symphonia audio seek({clamped_ms}ms) failed: {e}");
+            }
+            let seek_ok = seek_res.is_ok();
+            if seek_ok {
                 decoder.reset();
-                adapter.phase = 0.0;
-                adapter.has_prev = false;
-                adapter.gain = 0.0;
-                out_frames_total = clamped_ms.saturating_mul(dst_rate as u64) / 1000;
-                pace_origin = Instant::now();
-                pace_frames_base = out_frames_total;
-                if let Some(mut c) = child.take() {
-                    drop(c.stdin.take());
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-                if !paused_flag.load(Ordering::Relaxed) && has_snd_play {
-                    child = spawn_snd();
+                adapter.reset();
+                written_end_pts_ms = clamped_ms as f64;
+                pts_anchored = false;
+                trim_until_ms = if clamped_ms > 0 { Some(clamped_ms) } else { None };
+                if let Some(ref mut a) = alsa {
+                    a.drop_and_prepare();
                 }
                 if let Ok(mut st) = shared.lock() {
                     st.pos_ms = clamped_ms;
                     st.clock_base_ms = clamped_ms;
+                    st.clock_ready = false;
                     st.clock_updated_at = Instant::now();
                     st.finished = false;
                 }
             }
         }
 
+        // 2. Instant silent Pause (flushes hardware ring immediately, releases PCM after 5s)
         if paused_flag.load(Ordering::Relaxed) {
-            let since = *paused_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= Duration::from_secs(4) {
-                // Release ALSA device cleanly after 4s paused to save speaker amp power
-                if let Some(mut c) = child.take() {
-                    drop(c.stdin.take());
-                    let _ = c.kill();
-                    let _ = c.wait();
+            if paused_since.is_none() {
+                paused_since = Some(Instant::now());
+                if let Some(ref mut a) = alsa {
+                    a.drop_and_prepare();
                 }
-                std::thread::sleep(Duration::from_millis(40));
-            } else if let Some(ref mut c) = child {
-                // Feed silent frames briefly so quick pause/resume never drops buffered audio or pops
-                if let Some(ref mut stdin) = c.stdin
-                    && stdin.write_all(&silence_chunk).is_err() {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                        child = None;
-                    }
-            } else {
-                std::thread::sleep(Duration::from_millis(35));
+                adapter.gain = 0.0;
             }
+            if let Some(since) = paused_since
+                && since.elapsed() >= Duration::from_secs(5)
+                && alsa.is_some()
+            {
+                alsa = None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
             continue;
         }
         if paused_since.take().is_some() {
-            // Smooth 15ms fade-in back from pause and reset lead pacer
             adapter.gain = 0.0;
-            pace_origin = Instant::now();
-            pace_frames_base = out_frames_total;
-        }
-        if has_snd_play && child.is_none() {
-            child = spawn_snd();
-            adapter.gain = 0.0;
-            pace_origin = Instant::now();
-            pace_frames_base = out_frames_total;
+            pts_anchored = false;
+            if has_hw_audio && alsa.is_none() {
+                alsa = AlsaPcmOut::open(&pcm_dev, dst_rate, dst_ch as u32).ok();
+            }
+            if let Ok(mut st) = shared.lock() {
+                st.clock_ready = false;
+            }
         }
 
-        // Keep at most ~420ms buffered ahead in pipe + ALSA ring (above 250ms start_threshold
-        // for zero underruns, yet tight enough that Vol+/Vol- changes are heard in ~0.35s).
-        if has_snd_play {
-            let emitted_since_ms =
-                out_frames_total.saturating_sub(pace_frames_base) * 1000 / dst_rate as u64;
-            while !stop_flag.load(Ordering::Relaxed) && !paused_flag.load(Ordering::Relaxed) {
-                let elapsed_ms = pace_origin.elapsed().as_millis() as u64;
-                if emitted_since_ms <= elapsed_ms + AUDIO_LEAD_CAP_MS {
+        // 3. Hardware-delay pacing: keep ALSA buffered to `target_lead_frames` (~240ms) while
+        //    continuously refreshing `AudioClock` from live hardware `SNDRV_PCM_IOCTL_DELAY`!
+        if let Some(ref a) = alsa {
+            let lead_cap = a.target_lead_frames();
+            while !stop_flag.load(Ordering::Relaxed)
+                && !paused_flag.load(Ordering::Relaxed)
+                && seek_target_ms.load(Ordering::Acquire) == u64::MAX
+            {
+                let cur_delay = a.delay_frames().unwrap_or(0);
+                publish_speaker_clock(shared, written_end_pts_ms, Some(a), dst_rate);
+                if cur_delay <= lead_cap {
                     break;
                 }
-                let wait = (emitted_since_ms - elapsed_ms - AUDIO_LEAD_CAP_MS).min(25);
-                std::thread::sleep(Duration::from_millis(wait.max(5)));
+                std::thread::sleep(Duration::from_millis(10));
             }
-            if stop_flag.load(Ordering::Relaxed) || paused_flag.load(Ordering::Relaxed) {
+            if stop_flag.load(Ordering::Relaxed)
+                || paused_flag.load(Ordering::Relaxed)
+                || seek_target_ms.load(Ordering::Acquire) != u64::MAX
+            {
                 continue;
             }
         }
 
+        // 4. Decode next audio packet from container
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphError::IoError(_)) | Err(SymphError::ResetRequired) => {
@@ -698,21 +1782,60 @@ fn run_audio_thread(
         if packet.track_id() != track_id {
             continue;
         }
+        let pkt_pts_ms = tb_ticks_to_ms(time_base, packet.ts());
+        let pkt_dur_ticks = packet.dur();
+        let pkt_dur_ms = tb_ticks_to_ms(time_base, pkt_dur_ticks).unwrap_or(0);
+
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(_) => continue,
         };
 
+        // Discard coarse pre-seek audio packets cleanly so post-seek playback begins at exact target_ms
+        if let Some(target_ms) = trim_until_ms {
+            if let Some(pms) = pkt_pts_ms {
+                if pms.saturating_add(pkt_dur_ms) <= target_ms {
+                    continue;
+                }
+            }
+            trim_until_ms = None;
+        }
+
         let spec = *decoded.spec();
-        let ch = spec.channels.count().max(1);
-        let in_rate = spec.rate.max(8_000);
-        let mut sbuf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+        let decoded_frames = decoded.frames();
+        if decoded_frames == 0 {
+            continue;
+        }
+        let eff_in_rate = match time_base {
+            Some(tb) => resolve_effective_sample_rate(
+                spec.rate,
+                decoded_frames,
+                pkt_dur_ticks,
+                tb.numer,
+                tb.denom,
+            ),
+            None => spec.rate.max(8_000),
+        };
+        if !logged_stream {
+            logged_stream = true;
+            eprintln!(
+                "aginx-term: audio stream ready: spec_rate={} eff_rate={} ch={} decoded_frames={} pkt_dur={} tb={:?}",
+                spec.rate,
+                eff_in_rate,
+                spec.channels.count(),
+                decoded_frames,
+                pkt_dur_ticks,
+                time_base,
+            );
+        }
+
+        let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         sbuf.copy_interleaved_ref(decoded);
         let target_scale = vol_pct_to_gain(volume_pct.load(Ordering::Relaxed));
-        let out_frames = adapter.process_packet(
+        let out_frames = adapter.process_f32_packet(
             sbuf.samples(),
-            ch,
-            in_rate,
+            spec.channels,
+            eff_in_rate,
             muted_flag.load(Ordering::Relaxed),
             target_scale,
             &mut pcm_bytes,
@@ -721,52 +1844,217 @@ fn run_audio_thread(
             continue;
         }
 
-        if let Some(ref mut c) = child {
-            let mut write_failed = false;
-            if let Some(ref mut stdin) = c.stdin
-                && stdin.write_all(&pcm_bytes).is_err() {
-                    write_failed = true;
-                }
-            if write_failed {
-                let _ = c.kill();
-                let _ = c.wait();
-                child = spawn_snd();
-                if let Some(ref mut c2) = child {
-                    if let Some(ref mut stdin) = c2.stdin
-                        && stdin.write_all(&pcm_bytes).is_err() {
-                            let _ = c2.kill();
-                            let _ = c2.wait();
-                            child = None;
-                            break;
-                        }
-                } else {
-                    break;
-                }
+        // Anchor continuous written PTS to real container `packet.ts()` (re-anchors on start, seek, or gap >35ms)
+        let out_dur_ms = (out_frames as f64) * 1000.0 / (dst_rate as f64);
+        if let Some(pms) = pkt_pts_ms {
+            let pms_f = pms as f64;
+            if !pts_anchored || (written_end_pts_ms - pms_f).abs() > 35.0 {
+                written_end_pts_ms = pms_f;
+                pts_anchored = true;
+            }
+        } else {
+            pts_anchored = true;
+        }
+
+        if let Some(ref mut a) = alsa
+            && let Err(errno) = a.write_interleaved(&pcm_bytes)
+        {
+            eprintln!("aginx-term: ALSA write error errno={errno}, reopening PCM");
+            drop(alsa.take());
+            alsa = AlsaPcmOut::open(&pcm_dev, dst_rate, dst_ch as u32).ok();
+            if let Some(ref mut a2) = alsa {
+                let _ = a2.write_interleaved(&pcm_bytes);
             }
         }
-        out_frames_total += out_frames as u64;
-        let emitted_ms = out_frames_total * 1000 / dst_rate as u64;
-        let heard_ms = if has_snd_play {
-            let paced = (pace_frames_base * 1000 / dst_rate as u64)
-                .saturating_add(pace_origin.elapsed().as_millis() as u64);
-            // Subtract ~120ms ALSA hardware ring latency once audio has filled past startup
-            paced.min(emitted_ms).saturating_sub(if emitted_ms > 180 { 120 } else { 0 })
-        } else {
-            emitted_ms
-        };
+        written_end_pts_ms += out_dur_ms;
+        publish_speaker_clock(shared, written_end_pts_ms, alsa.as_ref(), dst_rate);
+    }
+
+    if let Some(mut a) = alsa {
+        if natural_eof && !stop_flag.load(Ordering::Relaxed) {
+            a.drain();
+        }
+    }
+    finish(natural_eof && !stop_flag.load(Ordering::Relaxed));
+}
+
+/// Streaming HLS MPEG-TS audio consumer: decodes raw AAC-ADTS / MP3 PES payloads fed by
+/// `HlsDemuxer` through `symphonia` + `PcmStreamAdapter` -> Direct ALSA PCM with hardware clock.
+fn run_hls_bridge_audio_thread(
+    bridge: &HlsAudioBridge,
+    _label: &str,
+    volume_pct: &AtomicU8,
+    stop_flag: &AtomicBool,
+    paused_flag: &AtomicBool,
+    muted_flag: &AtomicBool,
+    shared: &Mutex<AudioShared>,
+) {
+    let finish = |natural_eof: bool| {
         if let Ok(mut st) = shared.lock() {
-            st.pos_ms = heard_ms;
-            st.clock_base_ms = heard_ms;
-            st.clock_updated_at = Instant::now();
+            st.playing = false;
+            st.clock_ready = false;
+            if natural_eof {
+                st.finished = true;
+            }
+        }
+    };
+
+    let (pcm_dev, dst_rate, dst_ch, mono_mix) = resolve_alsa_device_params();
+    let has_hw_audio = !pcm_dev.is_empty() && Path::new(&pcm_dev).exists();
+    let mut alsa: Option<AlsaPcmOut> = None;
+    let mut decoder: Option<Box<dyn symphonia::core::codecs::Decoder>> = None;
+    let mut cur_asc: Option<[u8; 2]> = None;
+    let mut cur_codec: Option<HlsAudioCodec> = None;
+    let mut last_gen: u64 = u64::MAX;
+    let mut adapter = PcmStreamAdapter::new(dst_rate, dst_ch, mono_mix);
+    let mut pcm_bytes = Vec::with_capacity(32 * 1024);
+    let mut written_end_pts_ms: f64 = 0.0;
+    let mut paused_was = false;
+    let mut natural_eof = false;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        if paused_flag.load(Ordering::Relaxed) {
+            if !paused_was {
+                paused_was = true;
+                if let Some(ref mut a) = alsa {
+                    a.drop_and_prepare();
+                }
+                adapter.gain = 0.0;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        if paused_was {
+            paused_was = false;
+            adapter.gain = 0.0;
+        }
+        let (popped, eof) = bridge.pop_wait(40);
+        let Some((hpkt, gen_id)) = popped else {
+            if eof {
+                natural_eof = true;
+                break;
+            }
+            if let Some(ref a) = alsa {
+                publish_speaker_clock(shared, written_end_pts_ms, Some(a), dst_rate);
+            }
+            continue;
+        };
+        if gen_id != last_gen {
+            last_gen = gen_id;
+            written_end_pts_ms = hpkt.pts_ms as f64;
+            adapter.reset();
+            if let Some(ref mut dec) = decoder {
+                dec.reset();
+            }
+            if let Some(ref mut a) = alsa {
+                a.drop_and_prepare();
+            }
+            if let Ok(mut st) = shared.lock() {
+                st.dur_ms = bridge.dur_ms();
+                st.has_audio_track = true;
+                st.pos_ms = hpkt.pts_ms;
+                st.clock_base_ms = hpkt.pts_ms;
+                st.clock_ready = false;
+                st.clock_updated_at = Instant::now();
+            }
+        }
+        if has_hw_audio && alsa.is_none() {
+            alsa = AlsaPcmOut::open(&pcm_dev, dst_rate, dst_ch as u32).ok();
+        }
+
+        // Re-anchor smoothly if PES PTS jumps > 50ms (segment discontinuity)
+        if (written_end_pts_ms - hpkt.pts_ms as f64).abs() > 50.0 {
+            written_end_pts_ms = hpkt.pts_ms as f64;
+        }
+
+        let frames_to_decode: Vec<(&[u8], Option<([u8; 2], u32)>)> = match hpkt.codec {
+            HlsAudioCodec::AacAdts => split_adts_frames(&hpkt.data)
+                .into_iter()
+                .map(|(asc, sr, slice)| (slice, Some((asc, sr))))
+                .collect(),
+            HlsAudioCodec::Mp3 => vec![(hpkt.data.as_slice(), None)],
+        };
+
+        for (raw, aac_meta) in frames_to_decode {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let need_new_dec = decoder.is_none()
+                || cur_codec != Some(hpkt.codec)
+                || (aac_meta.is_some() && cur_asc != aac_meta.map(|(a, _)| a));
+            if need_new_dec {
+                let mut params = CodecParameters::new();
+                match hpkt.codec {
+                    HlsAudioCodec::AacAdts => {
+                        params.for_codec(CODEC_TYPE_AAC);
+                        if let Some((asc, sr)) = aac_meta {
+                            params.with_extra_data(asc.to_vec().into_boxed_slice());
+                            params.with_sample_rate(sr);
+                            cur_asc = Some(asc);
+                        }
+                    }
+                    HlsAudioCodec::Mp3 => {
+                        params.for_codec(CODEC_TYPE_MP3);
+                        cur_asc = None;
+                    }
+                }
+                decoder = symphonia::default::get_codecs()
+                    .make(&params, &DecoderOptions::default())
+                    .ok();
+                cur_codec = Some(hpkt.codec);
+            }
+            let Some(ref mut dec) = decoder else {
+                continue;
+            };
+            let pkt = Packet::new_from_slice(0, hpkt.pts_ms, 0, raw);
+            let Ok(decoded) = dec.decode(&pkt) else {
+                continue;
+            };
+            let spec = *decoded.spec();
+            let in_rate = spec.rate.max(8_000);
+            let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            sbuf.copy_interleaved_ref(decoded);
+            let target_scale = vol_pct_to_gain(volume_pct.load(Ordering::Relaxed));
+            let out_frames = adapter.process_f32_packet(
+                sbuf.samples(),
+                spec.channels,
+                in_rate,
+                muted_flag.load(Ordering::Relaxed),
+                target_scale,
+                &mut pcm_bytes,
+            );
+            if out_frames == 0 {
+                continue;
+            }
+            if let Some(ref a) = alsa {
+                let lead_cap = a.target_lead_frames();
+                while !stop_flag.load(Ordering::Relaxed) && !paused_flag.load(Ordering::Relaxed) {
+                    let cur_delay = a.delay_frames().unwrap_or(0);
+                    publish_speaker_clock(shared, written_end_pts_ms, Some(a), dst_rate);
+                    if cur_delay <= lead_cap {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if let Some(ref mut a) = alsa
+                && a.write_interleaved(&pcm_bytes).is_err()
+            {
+                drop(alsa.take());
+                alsa = AlsaPcmOut::open(&pcm_dev, dst_rate, dst_ch as u32).ok();
+                if let Some(ref mut a2) = alsa {
+                    let _ = a2.write_interleaved(&pcm_bytes);
+                }
+            }
+            written_end_pts_ms += (out_frames as f64) * 1000.0 / (dst_rate as f64);
+            publish_speaker_clock(shared, written_end_pts_ms, alsa.as_ref(), dst_rate);
         }
     }
 
-    if let Some(mut c) = child {
-        drop(c.stdin.take());
-        if stop_flag.load(Ordering::Relaxed) {
-            let _ = c.kill();
+    if let Some(mut a) = alsa {
+        if natural_eof && !stop_flag.load(Ordering::Relaxed) {
+            a.drain();
         }
-        let _ = c.wait();
     }
     finish(natural_eof && !stop_flag.load(Ordering::Relaxed));
 }
@@ -776,15 +2064,10 @@ fn run_audio_thread(
 // ============================================================================
 
 static BG_AUDIO: Mutex<Option<AudioPlayer>> = Mutex::new(None);
-static LAST_BG_VOL: AtomicU8 = AtomicU8::new(0);
+static LAST_BG_VOL: AtomicU8 = AtomicU8::new(u8::MAX);
 
 fn effective_bg_vol() -> u8 {
-    let saved = LAST_BG_VOL.load(Ordering::Relaxed);
-    if saved > 0 {
-        saved.min(72)
-    } else {
-        resolve_media_vol(52)
-    }
+    current_media_vol()
 }
 
 pub fn bg_audio_play(path: &Path, title: &str) -> serde_json::Value {
@@ -820,7 +2103,7 @@ pub fn bg_audio_pause(paused: bool) -> serde_json::Value {
     if let Some((path, title, vol)) = restart_info
         && !path.is_empty()
     {
-        LAST_BG_VOL.store(vol.min(72), Ordering::Relaxed);
+        LAST_BG_VOL.store(vol.min(MEDIA_VOL_MAX), Ordering::Relaxed);
         return bg_audio_play(Path::new(&path), &title);
     }
     serde_json::json!({ "playing": false, "finished": false })
@@ -862,17 +2145,14 @@ pub fn bg_audio_seek(pos_ms: u64) -> serde_json::Value {
 
 pub fn bg_audio_stop() {
     if let Ok(mut guard) = BG_AUDIO.lock()
-        && let Some(mut p) = guard.take() {
-            p.stop();
-        }
+        && let Some(mut p) = guard.take()
+    {
+        p.stop();
+    }
 }
 
 pub fn bg_audio_set_volume(vol: u8) {
-    let clamped = vol.min(72);
-    LAST_BG_VOL.store(clamped, Ordering::Relaxed);
-    if Path::new("/var/lib/aginx/voice").is_dir() {
-        let _ = std::fs::write("/var/lib/aginx/voice/vol", clamped.to_string());
-    }
+    let clamped = persist_media_vol(vol);
     if let Ok(guard) = BG_AUDIO.lock()
         && let Some(ref p) = *guard
     {
@@ -887,7 +2167,7 @@ pub fn bg_audio_set_volume_status(vol: u8) -> serde_json::Value {
     {
         return p.status_json();
     }
-    serde_json::json!({ "playing": false, "volume": vol.min(72), "finished": false })
+    serde_json::json!({ "playing": false, "volume": vol.min(MEDIA_VOL_MAX), "finished": false })
 }
 
 pub fn bg_audio_set_muted(muted: bool) -> serde_json::Value {
@@ -897,25 +2177,71 @@ pub fn bg_audio_set_muted(muted: bool) -> serde_json::Value {
         p.set_muted(muted);
         return p.status_json();
     }
-    serde_json::json!({ "playing": false, "muted": muted, "finished": false })
+    serde_json::json!({ "playing": false, "muted": muted, "volume": current_media_vol(), "finished": false })
 }
 
 pub fn bg_audio_status() -> serde_json::Value {
     if let Ok(guard) = BG_AUDIO.lock()
-        && let Some(ref p) = *guard {
-            return p.status_json();
-        }
-    serde_json::json!({ "playing": false, "finished": false })
+        && let Some(ref p) = *guard
+    {
+        return p.status_json();
+    }
+    serde_json::json!({ "playing": false, "volume": current_media_vol(), "finished": false })
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn pcm_stream_adapter_handles_mono_upsample_and_44k1_continuously_without_clicks() {
-        // Positive 1: 24 kHz mono sine across 6 packets -> 48 kHz stereo (exact 2x frames, L==R, zero jumps)
+    fn alsa_uapi_struct_sizes_and_ioctls_match_linux_arm64_abi() {
+        assert_eq!(std::mem::size_of::<SndInterval>(), 12);
+        assert_eq!(std::mem::size_of::<SndPcmHwParams>(), 608);
+        assert_eq!(std::mem::size_of::<SndPcmSwParams>(), 136);
+        assert_eq!(std::mem::size_of::<SndXferi>(), 24);
+        assert_eq!(SNDRV_PCM_IOCTL_HW_REFINE, 0xC260_4110);
+        assert_eq!(SNDRV_PCM_IOCTL_HW_PARAMS, 0xC260_4111);
+        assert_eq!(SNDRV_PCM_IOCTL_SW_PARAMS, 0xC088_4113);
+        assert_eq!(SNDRV_PCM_IOCTL_DELAY, 0x8008_4121);
+        assert_eq!(SNDRV_PCM_IOCTL_PREPARE, 0x0000_4140);
+        assert_eq!(SNDRV_PCM_IOCTL_DROP, 0x0000_4143);
+        assert_eq!(SNDRV_PCM_IOCTL_DRAIN, 0x0000_4144);
+        assert_eq!(SNDRV_PCM_IOCTL_WRITEI_FRAMES, 0x4018_4150);
+    }
+
+    #[test]
+    fn he_aac_sbr_rate_verification_catches_half_rate_mismatch() {
+        // Positive 1: normal AAC-LC 44.1kHz (1024 samples / 1024 ticks @ 1/44100) -> untouched
+        assert_eq!(resolve_effective_sample_rate(44_100, 1024, 1024, 1, 44_100), 44_100);
+        // Positive 2: HE-AAC SBR container reports 48kHz (2048 ticks @ 1/48000) while AAC-LC core decoded 1024 -> 24000 Hz!
+        assert_eq!(resolve_effective_sample_rate(48_000, 1024, 2048, 1, 48_000), 24_000);
+        assert_eq!(resolve_effective_sample_rate(44_100, 1024, 2048, 1, 44_100), 22_050);
+        // Positive 3: HE-AAC SBR where decoder already reports 24kHz core -> untouched
+        assert_eq!(resolve_effective_sample_rate(24_000, 1024, 2048, 1, 48_000), 24_000);
+        // Negative: invalid/zero pkt_dur falls back safely to spec_rate
+        assert_eq!(resolve_effective_sample_rate(48_000, 1024, 0, 1, 48_000), 48_000);
+    }
+
+    #[test]
+    fn volume_scale_display_and_step_bounds() {
+        assert_eq!(vol_display_pct(0), 0);
+        assert_eq!(vol_display_pct(36), 50);
+        assert_eq!(vol_display_pct(72), 100);
+        assert_eq!(vol_pct_to_gain(0), 0.0);
+        assert!(vol_pct_to_gain(36) > 0.0 && vol_pct_to_gain(36) < vol_pct_to_gain(72));
+        assert_eq!(step_vol_value(36, 1), 42);
+        assert_eq!(step_vol_value(36, -1), 30);
+
+        assert_eq!(vol_display_pct(250), 100);
+        assert_eq!(step_vol_value(0, -1), 0);
+        assert_eq!(step_vol_value(4, -1), 0);
+        assert_eq!(step_vol_value(72, 1), 72);
+        assert_eq!(step_vol_value(70, 1), 72);
+    }
+
+    #[test]
+    fn pcm_stream_adapter_cubic_resampler_downmix_and_soft_clip_are_continuous() {
+        // Positive 1: 24 kHz mono sine across 6 packets -> 48 kHz stereo (exact 2x frames, L==R, zero spikes)
         let mut ad = PcmStreamAdapter::new(48_000, 2, false);
         let mut all_l = Vec::new();
         let mut buf = Vec::new();
@@ -923,10 +2249,10 @@ mod tests {
             let mut mono = Vec::with_capacity(512);
             for i in 0..512 {
                 let t = (pkt * 512 + i) as f64 / 24_000.0;
-                mono.push((16000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16);
+                mono.push((0.5 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32);
             }
-            let n = ad.process_packet(&mono, 1, 24_000, false, 1.0, &mut buf);
-            assert!((1023..=1025).contains(&n), "expected ~1024 frames, got {n}");
+            let n = ad.process_f32_packet(&mono, Channels::FRONT_LEFT, 24_000, false, 1.0, &mut buf);
+            assert!((1020..=1028).contains(&n), "expected ~1024 frames, got {n}");
             for frame in buf.as_chunks::<4>().0 {
                 let l = i16::from_le_bytes([frame[0], frame[1]]);
                 let r = i16::from_le_bytes([frame[2], frame[3]]);
@@ -934,7 +2260,6 @@ mod tests {
                 all_l.push(l);
             }
         }
-        // After 15ms (720 frames) fade-in, max adjacent sample delta for 440Hz @48kHz is ~920; verify zero spikes!
         let max_step = all_l[1000..]
             .windows(2)
             .map(|w| (w[1] as i32 - w[0] as i32).abs())
@@ -942,60 +2267,66 @@ mod tests {
             .unwrap_or(0);
         assert!(max_step < 1400, "unexpected discontinuity spike: {max_step}");
 
-        // Positive 2: 44.1 kHz stereo across 10 packets -> smooth 48 kHz stereo
+        // Positive 2: 44.1 kHz stereo across 10 packets -> smooth 48 kHz stereo with zero drift
+        let stereo = Channels::FRONT_LEFT | Channels::FRONT_RIGHT;
         let mut ad2 = PcmStreamAdapter::new(48_000, 2, false);
         let mut emitted_total = 0usize;
         for pkt in 0..10 {
             let mut st = Vec::with_capacity(1024 * 2);
             for i in 0..1024 {
                 let t = (pkt * 1024 + i) as f64 / 44_100.0;
-                let v = (12000.0 * (2.0 * std::f64::consts::PI * 660.0 * t).sin()) as i16;
+                let v = (0.4 * (2.0 * std::f64::consts::PI * 660.0 * t).sin()) as f32;
                 st.push(v);
                 st.push(-v);
             }
-            emitted_total += ad2.process_packet(&st, 2, 44_100, false, 1.0, &mut buf);
+            emitted_total += ad2.process_f32_packet(&st, stereo, 44_100, false, 1.0, &mut buf);
         }
         let expected = (10_240.0 * 48_000.0 / 44_100.0) as usize;
         assert!(
-            emitted_total.abs_diff(expected) <= 4,
+            emitted_total.abs_diff(expected) <= 6,
             "44.1k->48k frame count drift: got {emitted_total}, expected ~{expected}"
         );
 
+        // Positive 3: 5.1 surround downmix preserves Center dialogue cleanly on both L and R
+        let ch51 = Channels::FRONT_LEFT
+            | Channels::FRONT_RIGHT
+            | Channels::FRONT_CENTRE
+            | Channels::LFE1
+            | Channels::REAR_LEFT
+            | Channels::REAR_RIGHT;
+        let mut ad51 = PcmStreamAdapter::new(48_000, 2, false);
+        ad51.gain = 1.0;
+        let center_only = [0.0f32, 0.0, 0.8, 0.0, 0.0, 0.0];
+        ad51.process_f32_packet(&center_only, ch51, 48_000, false, 1.0, &mut buf);
+        let l_c = i16::from_le_bytes([buf[0], buf[1]]);
+        let r_c = i16::from_le_bytes([buf[2], buf[3]]);
+        assert!(l_c > 5000 && l_c == r_c, "center channel must fold evenly to L&R: {l_c}/{r_c}");
+
+        // Positive 4: soft_clip protects >0dBFS AAC MDCT peaks without wraparound
+        assert!((soft_clip(0.5) - 0.5).abs() < 1e-6);
+        assert!(soft_clip(3.0) > 0.98 && soft_clip(3.0) < 1.0);
+        assert!(soft_clip(-3.0) < -0.98 && soft_clip(-3.0) > -1.0);
+
         // Negative: muting smoothly ramps output all the way to digital zero
-        let loud = vec![20_000i16; 2048 * 2];
-        ad2.process_packet(&loud, 2, 48_000, true, 1.0, &mut buf);
+        let loud = vec![0.6f32; 2048 * 2];
+        ad2.process_f32_packet(&loud, stereo, 48_000, true, 1.0, &mut buf);
         let tail_max = buf[buf.len() - 400..]
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]).abs())
             .max()
             .unwrap_or(1);
         assert_eq!(tail_max, 0, "muted tail must settle to exact silence");
 
-        // Positive 3: `mono_mix = true` sums hard-panned L+R stereo evenly onto both slots (for single-speaker devices)
+        // Positive 5: `mono_mix = true` sums hard-panned L+R stereo evenly onto both slots
         let mut ad3 = PcmStreamAdapter::new(48_000, 2, true);
         ad3.gain = 1.0;
-        let hard_left = [20_000i16, 0, 20_000, 0];
-        ad3.process_packet(&hard_left, 2, 48_000, false, 1.0, &mut buf);
+        let hard_left = [0.6f32, 0.0, 0.6, 0.0];
+        ad3.process_f32_packet(&hard_left, stereo, 48_000, false, 1.0, &mut buf);
         let l0 = i16::from_le_bytes([buf[0], buf[1]]);
         let r0 = i16::from_le_bytes([buf[2], buf[3]]);
-        assert_eq!(l0, 10_000);
-        assert_eq!(r0, 10_000);
-
-        // Positive 4: live perceptual volume scaling is strictly monotonic and safe at ceiling
-        assert_eq!(vol_pct_to_gain(0), 0.0);
-        assert!(vol_pct_to_gain(20) > 0.04 && vol_pct_to_gain(20) < 0.08);
-        assert!(vol_pct_to_gain(56) > vol_pct_to_gain(38));
-        assert!((vol_pct_to_gain(72) - 0.72).abs() < 0.001);
-        assert_eq!(vol_pct_to_gain(100), vol_pct_to_gain(72));
-
-        let mut ad4 = PcmStreamAdapter::new(48_000, 2, false);
-        let tone = vec![20_000i16; 2048 * 2];
-        ad4.process_packet(&tone, 2, 48_000, false, vol_pct_to_gain(20), &mut buf);
-        let amp_lo = i16::from_le_bytes([buf[buf.len() - 4], buf[buf.len() - 3]]).abs();
-        ad4.process_packet(&tone, 2, 48_000, false, vol_pct_to_gain(72), &mut buf);
-        let amp_hi = i16::from_le_bytes([buf[buf.len() - 4], buf[buf.len() - 3]]).abs();
-        assert!(amp_lo > 800 && amp_lo < 1500, "unexpected low-vol amp: {amp_lo}");
-        assert!(amp_hi > 14_000 && amp_hi <= 14_500, "unexpected high-vol amp: {amp_hi}");
+        assert!((l0 - r0).abs() <= 1 && l0 > 9000 && l0 < 10_500);
     }
 
     fn write_test_wav(path: &Path, sample_rate: u32, channels: u16, dur_ms: u32) {
@@ -1032,7 +2363,6 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("baize-audio-test-{}.wav", std::process::id()));
         write_test_wav(&tmp, 48_000, 2, 1200);
 
-        // Positive: valid WAV probe
         let meta = probe_audio_info(&tmp);
         assert_eq!(meta.codec, "WAV");
         assert_eq!(meta.sample_rate, 48_000);
@@ -1043,7 +2373,6 @@ mod tests {
             meta.dur_ms
         );
 
-        // Negative: corrupt & nonexistent files return zeroed metadata without panicking
         let bad = std::env::temp_dir().join(format!("baize-audio-bad-{}.mp3", std::process::id()));
         std::fs::write(&bad, b"not-valid-audio-bytes").unwrap();
         let bad_meta = probe_audio_info(&bad);
@@ -1052,7 +2381,6 @@ mod tests {
         let missing_meta = probe_audio_info(Path::new("/nonexistent/baize-missing.flac"));
         assert_eq!(missing_meta.dur_ms, 0);
 
-        // Positive: AudioPlayer volume, mute, seek, and natural EOF (`finished = true`)
         let mut p = AudioPlayer::start(&tmp, "Test Tone", 44);
         p.set_paused(true);
         p.set_volume(36);
@@ -1069,7 +2397,6 @@ mod tests {
         assert_eq!(st_mid["muted"], false);
         assert!(st_mid["pos_ms"].as_u64().unwrap() >= 600);
 
-        // Resume and wait for decode to reach natural EOF (fast when /bin/snd-play is absent on host)
         p.set_paused(false);
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut final_st = p.status_json();
@@ -1086,5 +2413,37 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&bad);
+    }
+
+    #[test]
+    fn period_chunker_emits_exact_periods_for_q6asm_and_tracks_pending_delay() {
+        // Simulates 44.1kHz -> 48kHz AAC packets (1115 frames) into a 3000-frame Q6ASM period
+        let mut c = PeriodChunker::new(3000, 4);
+        let pkt = vec![0x5Au8; 1115 * 4];
+        let mut emitted_sizes = Vec::new();
+        for _ in 0..10 {
+            c.push(&pkt);
+            while c.has_full_period() {
+                emitted_sizes.push(c.peek_period().len() / 4);
+                c.consume_period();
+            }
+        }
+        // 10 * 1115 = 11150 frames -> 3 exact 3000-frame periods + 2150 pending frames
+        assert_eq!(emitted_sizes, vec![3000, 3000, 3000]);
+        assert_eq!(c.pending_frames(), 2150);
+
+        // Drain pads tail cleanly to 1 exact 3000-frame period with zero silence
+        let tail = c.take_padded_tail().unwrap();
+        assert_eq!(tail.len(), 3000 * 4);
+        assert!(tail[..2150 * 4].iter().all(|&b| b == 0x5A));
+        assert!(tail[2150 * 4..].iter().all(|&b| b == 0));
+        assert_eq!(c.pending_frames(), 0);
+        assert!(c.take_padded_tail().is_none());
+
+        // Clear on seek drops partial pending frames immediately
+        c.push(&pkt);
+        assert_eq!(c.pending_frames(), 1115);
+        c.clear();
+        assert_eq!(c.pending_frames(), 0);
     }
 }

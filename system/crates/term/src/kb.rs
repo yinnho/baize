@@ -858,22 +858,27 @@ fn seed_parser_from_evdev(raw_fd: i32, parser: &mut TouchParser) {
 // ---------------- key events (power / volume) ----------------
 
 const EV_KEY: u16 = 1;
+pub const KEY_VOLUMEDOWN: u16 = 114;
+pub const KEY_VOLUMEUP: u16 = 115;
 pub const KEY_POWER: u16 = 116;
 
 /// Non-touch key events from one evdev node ([input.term] power_device,
-/// D14). On the first target it is the SoC's pon block carrying power +
-/// volume-down; we only act on KEY_POWER, whose presence in the node's KEY
-/// bitmap was confirmed via /proc/bus/input (2026-08-31). pon has no EV_REP,
-/// so every event is a clean press (1) or release (0) — value 2 autorepeat
-/// never appears.
+/// D14). On some SoCs pon carries power + volume-down; we expose all clean
+/// press/release/repeat events so caller handles `KEY_POWER` and volume keys.
 pub struct KeyReader {
     fd: std::fs::File,
+    path: String,
 }
 
 impl KeyReader {
     pub fn open(path: &str) -> Option<KeyReader> {
         Some(KeyReader {
-            fd: OpenOptions::new().read(true).open(path).ok()?,
+            fd: OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(path)
+                .ok()?,
+            path: path.to_string(),
         })
     }
 
@@ -881,7 +886,11 @@ impl KeyReader {
         self.fd.as_raw_fd()
     }
 
-    pub fn poll(&mut self) -> Vec<(u16, bool)> {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn poll(&mut self) -> Vec<(u16, i32)> {
         let mut buf = [0u8; 24 * 8];
         let n = match self.fd.read(&mut buf) {
             Ok(n) => n,
@@ -890,11 +899,101 @@ impl KeyReader {
         let mut out = Vec::new();
         for chunk in buf[..n].as_chunks::<24>().0 {
             let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const input_event) };
-            if ev.type_ == EV_KEY && (ev.value == 0 || ev.value == 1) {
-                out.push((ev.code, ev.value == 1));
+            if ev.type_ == EV_KEY && (ev.value == 0 || ev.value == 1 || ev.value == 2) {
+                out.push((ev.code, ev.value));
             }
         }
         out
+    }
+}
+
+/// Device-blind auto-discovered hardware Volume+/Volume- key reader (`EVIOCGBIT(EV_KEY)`).
+/// Mainline Qualcomm phones commonly split Volume- (`pm8941_resin`) and Volume+ (`gpio-keys`)
+/// across separate `/dev/input/event*` nodes; scanning all nodes advertising `KEY_VOLUMEUP (115)`
+/// or `KEY_VOLUMEDOWN (114)` works across Xiaomi Mi 8, OnePlus 6, Pixel 5, and any Linux phone
+/// without hardcoded device paths (D14).
+pub struct VolumeKeyReader {
+    fds: Vec<std::fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+fn evdev_has_volume_keys(fd: i32) -> bool {
+    // EVIOCGBIT(EV_KEY=1, len=96) = _IOC(_IOC_READ=2, 'E'=0x45, 0x20+1=0x21, 96)
+    const EVIOCGBIT_KEY_96: libc::c_ulong = (2 << 30) | (96 << 16) | (0x45 << 8) | 0x21;
+    let mut bits = [0u8; 96];
+    let rc = unsafe { libc::ioctl(fd, EVIOCGBIT_KEY_96 as _, bits.as_mut_ptr()) };
+    if rc < 0 {
+        return false;
+    }
+    let has_bit = |code: u16| -> bool {
+        let idx = (code as usize) / 8;
+        let bit = 1u8 << ((code as usize) % 8);
+        idx < bits.len() && (bits[idx] & bit) != 0
+    };
+    has_bit(KEY_VOLUMEUP) || has_bit(KEY_VOLUMEDOWN)
+}
+
+impl VolumeKeyReader {
+    /// Auto-discover all `/dev/input/event0..31` carrying `KEY_VOLUMEUP` or `KEY_VOLUMEDOWN`,
+    /// skipping `exclude_path` (e.g. `power_device` already opened by `KeyReader`).
+    pub fn discover(exclude_path: Option<&str>) -> Self {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut fds = Vec::new();
+        #[cfg(target_os = "linux")]
+        {
+            for idx in 0..32u32 {
+                let p = format!("/dev/input/event{idx}");
+                if exclude_path == Some(p.as_str()) {
+                    continue;
+                }
+                let Ok(f) = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(&p)
+                else {
+                    continue;
+                };
+                if evdev_has_volume_keys(f.as_raw_fd()) {
+                    eprintln!("aginx-term: volume key node ready: {p}");
+                    fds.push(f);
+                    if fds.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = exclude_path;
+        Self { fds }
+    }
+
+    pub fn raw_fds(&self) -> Vec<i32> {
+        self.fds.iter().map(|f| f.as_raw_fd()).collect()
+    }
+
+    /// Read pending volume key presses/autorepeats across all discovered nodes.
+    /// Returns `+1` for each `KEY_VOLUMEUP` press/repeat and `-1` for `KEY_VOLUMEDOWN`.
+    pub fn poll_steps(&mut self) -> Vec<i8> {
+        let mut steps = Vec::new();
+        let mut buf = [0u8; 24 * 8];
+        for f in &mut self.fds {
+            while let Ok(n) = f.read(&mut buf) {
+                if n < 24 {
+                    break;
+                }
+                for chunk in buf[..n].as_chunks::<24>().0 {
+                    let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const input_event) };
+                    if ev.type_ == EV_KEY && (ev.value == 1 || ev.value == 2) {
+                        if ev.code == KEY_VOLUMEUP {
+                            steps.push(1);
+                        } else if ev.code == KEY_VOLUMEDOWN {
+                            steps.push(-1);
+                        }
+                    }
+                }
+            }
+        }
+        steps
     }
 }
 

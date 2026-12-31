@@ -102,6 +102,11 @@ impl DitingHost {
         if matches!(
             m,
             "play_video"
+                | "play_video_stream"
+                | "video_web_resolve"
+                | "video_web_resolve_stream"
+                | "video_web_history"
+                | "video_web_history_delete"
                 | "audio_play"
                 | "audio_pause"
                 | "audio_seek"
@@ -806,6 +811,177 @@ impl DitingHost {
                         NOOP
                     }
                 }
+            }
+            "video_web_resolve" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
+                let url = call
+                    .params
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let home = home_dir.to_path_buf();
+                self.spawn_async_reply(&call, move || {
+                    crate::web_video::resolve_web_page(&home, &url)
+                        .map(|page| json!({ "ok": true, "page": page }))
+                });
+                NOOP
+            }
+            "video_web_resolve_stream" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
+                let play_url = call
+                    .params
+                    .get("play_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let page_url = call
+                    .params
+                    .get("page_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.spawn_async_reply(&call, move || {
+                    crate::web_video::resolve_episode_stream(&play_url, &page_url)
+                        .map(|stream| json!({ "ok": true, "stream": stream }))
+                });
+                NOOP
+            }
+            "video_web_history" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
+                let items = crate::web_video::list_web_history(home_dir);
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    true,
+                    json!({ "ok": true, "history": items }),
+                );
+                NOOP
+            }
+            "video_web_history_delete" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
+                let page_url = call
+                    .params
+                    .get("page_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let items = crate::web_video::delete_web_history(home_dir, page_url);
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    true,
+                    json!({ "ok": true, "history": items }),
+                );
+                NOOP
+            }
+            "play_video_stream" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
+                let stream_url = call
+                    .params
+                    .get("stream_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !stream_url.starts_with("http://") && !stream_url.starts_with("https://") {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("无效的视频流地址"),
+                    );
+                    return NOOP;
+                }
+                let kind = call
+                    .params
+                    .get("stream_kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("http_range")
+                    .to_string();
+                let headers: Vec<(String, String)> = call
+                    .params
+                    .get("headers")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|pair| {
+                                let p = pair.as_array()?;
+                                Some((p.first()?.as_str()?.to_string(), p.get(1)?.as_str()?.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let title = call
+                    .params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("在线视频")
+                    .to_string();
+                let page_url = call
+                    .params
+                    .get("page_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ep_url = call
+                    .params
+                    .get("ep_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ep_title = call
+                    .params
+                    .get("ep_title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let resume_ms = call
+                    .params
+                    .get("resume_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let return_app = match call.session.as_str() {
+                    "app-video" => Some(("video".to_string(), "视频".to_string())),
+                    "app-jianmu" => Some(("jianmu".to_string(), "建木".to_string())),
+                    _ => None,
+                };
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                self.home_html_dismissed = true;
+                self.return_to_home_pending = false;
+                self.close();
+                (
+                    true,
+                    Some(HostAction::OpenVideoStream {
+                        url: stream_url,
+                        kind,
+                        headers,
+                        title,
+                        return_app,
+                        page_url,
+                        ep_url,
+                        ep_title,
+                        resume_ms,
+                    }),
+                    true,
+                    false,
+                )
             }
             "audio_play" => {
                 if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
@@ -1829,6 +2005,34 @@ impl DitingHost {
         match call.method.as_str() {
             "settings_overview" => {
                 self.spawn_async_reply(&call, move || Ok(crate::settings_host::settings_overview(&home)));
+            }
+            "settings_power_save" => {
+                let brightness_pct = call
+                    .params
+                    .get("brightness_pct")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.min(255) as u8);
+                let idle_blank_secs = call
+                    .params
+                    .get("idle_blank_secs")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.min(u32::MAX as u64) as u32);
+                let low_battery_guard = call
+                    .params
+                    .get("low_battery_guard")
+                    .and_then(|v| v.as_bool());
+                let typec_prefer_sink = call
+                    .params
+                    .get("typec_prefer_sink")
+                    .and_then(|v| v.as_bool());
+                let res = crate::power_host::settings_save_power(
+                    &home,
+                    brightness_pct,
+                    idle_blank_secs,
+                    low_battery_guard,
+                    typec_prefer_sink,
+                );
+                self.reply_result(&call, res);
             }
             "settings_save_relay" => {
                 let mode = pstr("mode", "off");

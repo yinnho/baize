@@ -884,8 +884,15 @@
     }
   }
 
-  function pollStatus() {
+  var blankPollTick = 0;
+
+  function pollStatus(forceRender) {
     if (!window.baize || !window.baize.audioStatus) return;
+    if (window.__baizeScreenBlanked && !forceRender) {
+      // While screen is blanked, throttle to ~5s (just enough for background auto-next) and skip DOM repaints.
+      blankPollTick = (blankPollTick + 1) % 11;
+      if (blankPollTick !== 0) return;
+    }
     window.baize.audioStatus().then(function (st) {
       if (!st) return;
       status = st;
@@ -899,7 +906,9 @@
           stepTrack(1);
         }
       }
-      renderNowPlaying();
+      if (!window.__baizeScreenBlanked || forceRender) {
+        renderNowPlaying();
+      }
     }).catch(function () {});
   }
 
@@ -1046,6 +1055,12 @@
 
   window.addEventListener("baize_host_event", function (ev) {
     if (ev && ev.detail && ev.detail.event === "vault_updated") loadAudios();
+  });
+  window.addEventListener("baize_screen_power", function (ev) {
+    if (ev && ev.detail && !ev.detail.blanked) {
+      blankPollTick = 0;
+      pollStatus(true);
+    }
   });
 
   // Virtual touch scroll on library list
