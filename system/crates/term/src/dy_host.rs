@@ -231,8 +231,8 @@ pub fn dy_auto_config(
     let cfg = set_auto_reply_config(home, enabled, mode, max_per_run, daily_limit, notify)
         .map_err(|e| log_dy_err("auto_config", e))?;
     eprintln!(
-        "aginx-term: dy_host auto_config ok enabled={} mode={} notify={}",
-        cfg.enabled, cfg.mode, cfg.notify
+        "aginx-term: dy_host auto_config ok enabled={} mode={} max_per_run={} daily_limit={} notify={}",
+        cfg.enabled, cfg.mode, cfg.max_per_run, cfg.daily_limit, cfg.notify
     );
     serde_json::to_value(cfg).map_err(|e| log_dy_err("auto_config_ser", e))
 }
@@ -283,6 +283,44 @@ mod tests {
         assert_eq!(ov["stats"]["has_cookie"], true);
 
         let _ = dy_radar_remove(&dir, "具身智能").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dy_host_auto_config_supports_daily_limit_500_and_rejects_invalid_modes() {
+        let dir = std::env::temp_dir().join(format!(
+            "baize-dy-host-auto-cfg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = dy_auto_config(
+            &dir,
+            Some(true),
+            Some("smart"),
+            Some(8),
+            Some(200),
+            Some("alert_only"),
+        )
+        .unwrap();
+        assert_eq!(cfg["enabled"], true);
+        assert_eq!(cfg["mode"], "smart");
+        assert_eq!(cfg["max_per_run"], 8);
+        assert_eq!(cfg["daily_limit"], 200);
+        assert_eq!(cfg["notify"], "alert_only");
+
+        let clamped = dy_auto_config(&dir, None, None, Some(99), Some(999), None).unwrap();
+        assert_eq!(clamped["max_per_run"], 10);
+        assert_eq!(clamped["daily_limit"], 500);
+
+        let min_clamped = dy_auto_config(&dir, None, None, Some(0), Some(0), None).unwrap();
+        assert_eq!(min_clamped["max_per_run"], 1);
+        assert_eq!(min_clamped["daily_limit"], 1);
+
+        assert!(dy_auto_config(&dir, None, Some("bogus_mode"), None, None, None).is_err());
+        assert!(dy_auto_config(&dir, None, None, None, None, Some("bogus_notify")).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
