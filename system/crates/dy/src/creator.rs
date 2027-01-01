@@ -109,7 +109,7 @@ fn diting_post_at(base: &str, path: &str, payload: &Value, action: &str) -> Resu
     bail!("{action}失败（谛听 HTTP {}）：{clip}", resp.status)
 }
 
-fn diting_post(path: &str, payload: &Value, action: &str) -> Result<Value> {
+pub(crate) fn diting_post(path: &str, payload: &Value, action: &str) -> Result<Value> {
     diting_post_at(&diting_base_url(), path, payload, action)
 }
 
@@ -161,11 +161,11 @@ fn diting_eval_json_at(base: &str, sid: &str, script: &str, timeout_ms: u64) -> 
     })
 }
 
-fn diting_eval_json(sid: &str, script: &str, timeout_ms: u64) -> Result<Value> {
+pub(crate) fn diting_eval_json(sid: &str, script: &str, timeout_ms: u64) -> Result<Value> {
     diting_eval_json_at(&diting_base_url(), sid, script, timeout_ms)
 }
 
-fn diting_navigate(sid: &str, url: &str) -> Result<()> {
+pub(crate) fn diting_navigate(sid: &str, url: &str) -> Result<()> {
     let _ = diting_post(
         &format!("/session/{sid}/navigate"),
         &json!({ "url": url, "wait_until": "networkidle2" }),
@@ -193,7 +193,7 @@ fn prune_orphan_creator_sessions(keep_sid: &str) {
     }
 }
 
-fn ensure_diting_session(home: &Path, force_new: bool, initial_url: &str) -> Result<String> {
+pub(crate) fn ensure_diting_session(home: &Path, force_new: bool, initial_url: &str) -> Result<String> {
     let mut st = load_creator_state(home);
     let old_sid = st.diting_session_id.trim().to_string();
     if !force_new && !old_sid.is_empty() {

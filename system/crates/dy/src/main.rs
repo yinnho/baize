@@ -217,6 +217,16 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    /// 同步抖音 1 对 1 好友私信到建木（自动过滤群聊；对 proxy 模式好友可选自动代回）
+    DmSync {
+        #[arg(long, default_value_t = false)]
+        auto_reply: bool,
+    },
+    /// 从建木向指定抖音好友发送 1 对 1 私信文字消息
+    DmSend {
+        uid: String,
+        text: String,
+    },
 }
 
 fn run() -> Result<serde_json::Value> {
@@ -366,7 +376,16 @@ fn run() -> Result<serde_json::Value> {
             daily_limit,
             notify.as_deref(),
         )?)?),
-        Cmd::AutoRun { force, dry_run } => run_auto_reply(&home, force, dry_run),
+        Cmd::AutoRun { force, dry_run } => {
+            let res = run_auto_reply(&home, force, dry_run);
+            // Best-effort Douyin 1-on-1 DM sync into 建木 (non-fatal to comment auto-reply)
+            let _ = aginx_dy::dm::sync_dms(&home, !dry_run);
+            res
+        }
+        Cmd::DmSync { auto_reply } => Ok(serde_json::to_value(aginx_dy::dm::sync_dms(
+            &home, auto_reply,
+        )?)?),
+        Cmd::DmSend { uid, text } => aginx_dy::dm::send_dm(&home, &uid, &text),
     }
 }
 

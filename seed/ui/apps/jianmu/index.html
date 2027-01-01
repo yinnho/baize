@@ -1228,12 +1228,13 @@
     return "本人直聊";
   }
   function isExternalChannel(tr) {
-    return tr === "weixin_ilink" || tr === "wecom" || tr === "feishu" || tr === "dingtalk";
+    return tr === "weixin_ilink" || tr === "wecom" || tr === "feishu" || tr === "dingtalk" || tr === "douyin_dm" || tr === "douyin";
   }
   function channelIdForThread(t) {
     if (!t) return "weixin";
     if (t.channel_id) return t.channel_id;
     if (t.transport === "weixin_ilink") return "weixin";
+    if (t.transport === "douyin_dm") return "douyin";
     if (t.transport === "agent_uri") return "agent";
     return t.transport || "weixin";
   }
@@ -1265,6 +1266,7 @@
     if (t.transport === "wecom") return { bg: "#2b7bf6", inner: esc((t.title || "企").slice(0, 1)) };
     if (t.transport === "feishu") return { bg: "#3370ff", inner: esc((t.title || "飞").slice(0, 1)) };
     if (t.transport === "dingtalk") return { bg: "#0089ff", inner: esc((t.title || "钉").slice(0, 1)) };
+    if (t.transport === "douyin_dm" || t.transport === "douyin") return { bg: "#fe2c55", inner: esc((t.title || "抖").slice(0, 1)) };
     return { bg: "#5b6cf9", inner: esc((t.title || "友").slice(0, 1)) };
   }
   function myAvatarSpec() {
@@ -1387,6 +1389,7 @@
         if (t.transport === "wecom") badge += '<span class="t-badge" style="background:#2b7bf6">企微</span>';
         else if (t.transport === "feishu") badge += '<span class="t-badge" style="background:#3370ff">飞书</span>';
         else if (t.transport === "dingtalk") badge += '<span class="t-badge" style="background:#0089ff">钉钉</span>';
+        else if (t.transport === "douyin_dm" || t.transport === "douyin") badge += '<span class="t-badge" style="background:#fe2c55">抖音</span>';
         if (!t.connected) badge += '<span class="t-badge warn">' + (t.expired ? "过期" : "扫码") + '</span>';
         else if (t.mode === "assistant") badge += '<span class="t-badge">主人AI</span>';
         else if (t.mode === "proxy") badge += '<span class="t-badge green">沙箱代聊</span>';
@@ -1856,7 +1859,17 @@
     var tid = activeThreadId;
     window.baize.jianmuMessages(tid, 80).then(function (r) {
       if (activeThreadId !== tid) return;
-      messages = (r && Array.isArray(r.messages)) ? r.messages : [];
+      var pending = sending ? messages.filter(function (m) { return m && String(m.id || "").indexOf("tmp_") === 0; }) : [];
+      var fetched = (r && Array.isArray(r.messages)) ? r.messages : [];
+      if (pending.length > 0) {
+        var lastFetched = fetched.length > 0 ? fetched[fetched.length - 1] : null;
+        for (var pi = 0; pi < pending.length; pi++) {
+          var pm = pending[pi];
+          var already = lastFetched && lastFetched.direction === "out" && (lastFetched.text || "") === (pm.text || "");
+          if (!already) fetched.push(pm);
+        }
+      }
+      messages = fetched;
       actedCards = (r && r.acted_cards && typeof r.acted_cards === "object") ? r.acted_cards : {};
       var latestTs = messages.length > 0 ? (messages[messages.length - 1].ts || 0) : 0;
       if (latestTs > (markedReadTs[tid] || 0) && window.baize.jianmuMarkRead) {

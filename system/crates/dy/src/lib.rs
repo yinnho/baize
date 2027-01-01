@@ -8,6 +8,7 @@
 pub mod api;
 pub mod auto_reply;
 pub mod creator;
+pub mod dm;
 pub mod http;
 pub mod store;
 pub mod transcribe;

@@ -232,10 +232,14 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
         }
     }
 
-    // 2b. External outbound-WS channels (`wecom`, `feishu`, `dingtalk`)
-    for chan_id in ["wecom", "feishu", "dingtalk"] {
+    // 2b. External channels (`wecom`, `feishu`, `dingtalk`, `douyin`)
+    for chan_id in ["wecom", "feishu", "dingtalk", "douyin"] {
         let bots = read_channel_bot_sessions(home, chan_id);
-        let bot_connected = !bots.is_empty();
+        let bot_connected = if chan_id == "douyin" {
+            home.join("dy/creator.json").is_file() || home.join("dy/dm_seen.json").is_file()
+        } else {
+            !bots.is_empty()
+        };
         let desc = jianmu::channel_descriptor_for(chan_id);
         for meta in list_external_channel_chats(home, chan_id) {
             let mode = jianmu::effective_channel_mode(home, &profile, chan_id, &meta.uid, false)

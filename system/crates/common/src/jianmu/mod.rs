@@ -42,11 +42,13 @@ pub const TRANSPORT_WEIXIN_ILINK: &str = "weixin_ilink";
 pub const TRANSPORT_WECOM: &str = "wecom";
 pub const TRANSPORT_FEISHU: &str = "feishu";
 pub const TRANSPORT_DINGTALK: &str = "dingtalk";
+pub const TRANSPORT_DOUYIN_DM: &str = "douyin_dm";
 pub const TRANSPORT_AGENT_URI: &str = "agent_uri";
 
 pub fn transport_for_channel(channel_id: &str) -> String {
     match channel_id.trim().to_ascii_lowercase().as_str() {
         "weixin" => TRANSPORT_WEIXIN_ILINK.to_string(),
+        "douyin" => TRANSPORT_DOUYIN_DM.to_string(),
         "agent" => TRANSPORT_AGENT_URI.to_string(),
         other => other.to_string(),
     }
@@ -240,6 +242,16 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "qr_login".into(),
             multi_peer: true,
             hint: "用飞书扫码接入你的建木，默认白泽代聊，随时可切本人直聊".into(),
+        },
+        "douyin" => ChannelDescriptor {
+            id: "douyin".into(),
+            name: "抖音私信".into(),
+            short_name: "抖音".into(),
+            badge: "抖音".into(),
+            color: "#FE2C55".into(),
+            join_kind: "creator_reuse".into(),
+            multi_peer: true,
+            hint: "复用抖音助手创作者登录态统一收发 1 对 1 好友私信（自动过滤群聊）；默认本人直聊，可按好友随时切白泽代聊".into(),
         },
         other => ChannelDescriptor {
             id: other.to_string(),

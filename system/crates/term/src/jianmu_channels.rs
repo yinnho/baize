@@ -190,6 +190,14 @@ pub fn discover_supported_channels(home: &Path) -> Vec<jianmu::ChannelDescriptor
         }
     }
 
+    if (home.join("dy/creator.json").is_file()
+        || home.join("dy/dm_seen.json").is_file()
+        || !list_external_channel_chats(home, "douyin").is_empty())
+        && seen.insert("douyin".into())
+    {
+        out.push(jianmu::channel_descriptor_for("douyin"));
+    }
+
     if seen.insert("agent".into()) {
         out.push(jianmu::channel_descriptor_for("agent"));
     }

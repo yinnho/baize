@@ -237,6 +237,48 @@ pub fn jianmu_send_blocking(
             );
         }
         Ok(json!({ "ok": true }))
+    } else if let Some(uid) = thread_id.strip_prefix("douyin:") {
+        if uid.trim().is_empty() {
+            return Err("抖音私信联系人 ID 无效".into());
+        }
+        if text.is_empty() {
+            return Err("抖音私信暂仅支持发送文字消息".into());
+        }
+        // Persist outbound message immediately so UI & chat list show it with zero wait while
+        // `aginx-dy dm-send` delivers through the Douyin IM session.
+        let _ = jianmu::append_message(
+            home,
+            &JianmuMessage {
+                id: jianmu::new_msg_id(),
+                thread_id: thread_id.to_string(),
+                transport: jianmu::TRANSPORT_DOUYIN_DM.into(),
+                peer_uri: format!("douyin://{uid}"),
+                direction: "out".into(),
+                sender: "我 (本机)".into(),
+                ts: jianmu::now_unix_secs(),
+                kind: "text".into(),
+                text: text.to_string(),
+                saved_path: None,
+                filename: None,
+                size: None,
+            },
+        );
+        let out = Command::new("/var/bin/aginx-dy")
+            .args(["dm-send", uid, text])
+            .output()
+            .map_err(|e| format!("调用 aginx-dy dm-send 失败：{e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout_err = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Err(if !err.is_empty() {
+                err
+            } else if !stdout_err.is_empty() {
+                stdout_err
+            } else {
+                "抖音私信发送失败".into()
+            });
+        }
+        Ok(json!({ "ok": true }))
     } else if let Some((chan_id, uid)) = thread_id
         .split_once(':')
         .filter(|(c, u)| matches!(*c, "wecom" | "feishu" | "dingtalk") && !u.trim().is_empty())
