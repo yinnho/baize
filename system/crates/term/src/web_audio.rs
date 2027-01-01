@@ -12,6 +12,7 @@
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -22,10 +23,191 @@ pub const WEB_AUDIO_CHANNELS: usize = 2;
 pub const WEB_AUDIO_BLOCK_FRAMES: usize = 960; // 20 ms @ 48 kHz
 pub const WEB_AUDIO_BLOCK_SAMPLES: usize = WEB_AUDIO_BLOCK_FRAMES * WEB_AUDIO_CHANNELS; // 1920 f32
 /// Power-of-two SPSC ring buffer capacity: 4096 f32 samples = 2048 stereo frames = 42.67 ms max.
-const RING_CAP_SAMPLES: usize = 4096;
+pub const RING_CAP_SAMPLES: usize = 4096;
 const RING_MASK: usize = RING_CAP_SAMPLES - 1;
+/// Shared `memfd_spsc` control header size in bytes (WEB-AUDIO-CONTRACT.md §2.1).
+pub const MEMFD_RING_HEADER_BYTES: usize = 64;
 /// Soft anti-pop ramp length on underrun or sudden mute (32 stereo frames = 0.67 ms @ 48 kHz).
 const DEPOP_RAMP_FRAMES: usize = 32;
+
+/// 64-byte shared control header at byte offset 0 of a `memfd_spsc` audio ring.
+#[repr(C)]
+pub struct MemfdRingHeader {
+    pub head: AtomicU32,        // updated by consumer (Baize host mixer)
+    pub tail: AtomicU32,        // updated by producer (Diting engine)
+    pub cap_samples: u32,       // power-of-two f32 capacity (e.g. 4096)
+    pub flags: AtomicU32,       // reserved bitflags
+    pub _pad: [u32; 12],        // pad to exact 64 bytes
+}
+
+/// Zero-copy `mmap`-backed SPSC ring buffer received via `SCM_RIGHTS` (`transport: "memfd_spsc"`).
+pub struct MmapAudioRing {
+    ptr: *mut u8,
+    map_len: usize,
+    cap_samples: usize,
+    _fd: OwnedFd,
+}
+
+unsafe impl Send for MmapAudioRing {}
+unsafe impl Sync for MmapAudioRing {}
+
+impl MmapAudioRing {
+    /// Map a shared `memfd` / shm descriptor following `WEB-AUDIO-CONTRACT.md` §2.1.
+    pub fn from_fd(fd: OwnedFd) -> Result<Self, String> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(format!("fstat audio memfd failed: {}", std::io::Error::last_os_error()));
+        }
+        let map_len = st.st_size as usize;
+        if map_len < MEMFD_RING_HEADER_BYTES + 64 * std::mem::size_of::<f32>() {
+            return Err(format!("audio memfd too small: {map_len} bytes"));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(format!("mmap audio memfd failed: {}", std::io::Error::last_os_error()));
+        }
+        let hdr = unsafe { &*(ptr as *const MemfdRingHeader) };
+        let cap = hdr.cap_samples as usize;
+        let required = MEMFD_RING_HEADER_BYTES.saturating_add(cap.saturating_mul(std::mem::size_of::<f32>()));
+        if cap < 64 || !cap.is_power_of_two() || required > map_len {
+            unsafe { libc::munmap(ptr, map_len) };
+            return Err(format!("invalid audio memfd cap_samples={cap} for len={map_len}"));
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            map_len,
+            cap_samples: cap,
+            _fd: fd,
+        })
+    }
+
+    #[inline]
+    fn header(&self) -> &MemfdRingHeader {
+        unsafe { &*(self.ptr as *const MemfdRingHeader) }
+    }
+
+    #[inline]
+    fn data_slice(&self) -> &[f32] {
+        unsafe {
+            let p = self.ptr.add(MEMFD_RING_HEADER_BYTES) as *const f32;
+            std::slice::from_raw_parts(p, self.cap_samples)
+        }
+    }
+
+    pub fn available_read(&self) -> usize {
+        let hdr = self.header();
+        let t = hdr.tail.load(Ordering::Acquire);
+        let h = hdr.head.load(Ordering::Acquire);
+        (t.wrapping_sub(h) as usize).min(self.cap_samples)
+    }
+
+    pub fn buffered_ms(&self) -> f64 {
+        let frames = self.available_read() / WEB_AUDIO_CHANNELS;
+        (frames as f64) * 1000.0 / (WEB_AUDIO_SAMPLE_RATE as f64)
+    }
+
+    pub fn pop(&self, out: &mut [f32]) -> usize {
+        let hdr = self.header();
+        let t = hdr.tail.load(Ordering::Acquire);
+        let h = hdr.head.load(Ordering::Relaxed);
+        let avail = (t.wrapping_sub(h) as usize).min(self.cap_samples);
+        let n = (out.len().min(avail)) & !1;
+        if n == 0 {
+            return 0;
+        }
+        let mask = self.cap_samples - 1;
+        let slice = self.data_slice();
+        let start = (h as usize) & mask;
+        let first = n.min(self.cap_samples - start);
+        out[..first].copy_from_slice(&slice[start..start + first]);
+        if n > first {
+            out[first..n].copy_from_slice(&slice[..n - first]);
+        }
+        hdr.head.store(h.wrapping_add(n as u32), Ordering::Release);
+        n
+    }
+}
+
+impl Drop for MmapAudioRing {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.map_len > 0 {
+            unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.map_len) };
+        }
+    }
+}
+
+/// Unified ring source backing a session: either in-process SPSC or zero-copy `memfd_spsc`.
+enum RingSource {
+    Inline(Arc<SpscRingBuf>),
+    SharedMemfd(Arc<MmapAudioRing>),
+}
+
+impl RingSource {
+    fn pop(&self, out: &mut [f32]) -> usize {
+        match self {
+            RingSource::Inline(r) => r.pop(out),
+            RingSource::SharedMemfd(r) => r.pop(out),
+        }
+    }
+
+    fn buffered_ms(&self) -> f64 {
+        match self {
+            RingSource::Inline(r) => r.buffered_ms(),
+            RingSource::SharedMemfd(r) => r.buffered_ms(),
+        }
+    }
+
+    fn push_inline(&self, samples: &[f32]) -> usize {
+        match self {
+            RingSource::Inline(r) => r.push(samples),
+            RingSource::SharedMemfd(_) => 0,
+        }
+    }
+}
+
+/// Decode base64-encoded interleaved `f32le` PCM (`audio_block` fallback transport).
+pub fn decode_pcm_f32_b64(b64: &str, out: &mut Vec<f32>) -> Result<usize, String> {
+    out.clear();
+    let mut bytes = Vec::with_capacity((b64.len() * 3) / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in b64.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
+        };
+        acc = (acc << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bytes.len() < 8 || bytes.len() % 4 != 0 {
+        return Err(format!("invalid f32le pcm byte length: {}", bytes.len()));
+    }
+    let count = (bytes.len() / 4) & !1; // keep stereo frame alignment
+    out.reserve(count);
+    for chunk in bytes[..count * 4].chunks_exact(4) {
+        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        out.push(if sample.is_finite() { sample.clamp(-2.0, 2.0) } else { 0.0 });
+    }
+    Ok(out.len())
+}
 
 /// Lock-free single-producer, single-consumer `f32` ring buffer.
 pub struct SpscRingBuf {
@@ -116,34 +298,38 @@ pub enum BackgroundPolicy {
 }
 
 struct SessionSlot {
-    ring: Arc<SpscRingBuf>,
+    ring: RingSource,
     gain_bits: AtomicU32, // f32 bits in 0.0..=1.0
     muted: AtomicBool,
     background: AtomicBool,
     bg_policy: BackgroundPolicy,
     closed: AtomicBool,
-    /// Mixer-thread-owned smooth state (no atomic overhead per sample).
-    cur_gain: f32,
-    last_l: f32,
-    last_r: f32,
-    had_audio: bool,
     underruns: AtomicU64,
     overruns: AtomicU64,
 }
 
 impl SessionSlot {
-    fn new(bg_policy: BackgroundPolicy) -> Self {
+    fn new_inline(bg_policy: BackgroundPolicy) -> Self {
         Self {
-            ring: Arc::new(SpscRingBuf::new()),
+            ring: RingSource::Inline(Arc::new(SpscRingBuf::new())),
             gain_bits: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
             background: AtomicBool::new(false),
             bg_policy,
             closed: AtomicBool::new(false),
-            cur_gain: 1.0,
-            last_l: 0.0,
-            last_r: 0.0,
-            had_audio: false,
+            underruns: AtomicU64::new(0),
+            overruns: AtomicU64::new(0),
+        }
+    }
+
+    fn new_memfd(ring: Arc<MmapAudioRing>, bg_policy: BackgroundPolicy) -> Self {
+        Self {
+            ring: RingSource::SharedMemfd(ring),
+            gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            muted: AtomicBool::new(false),
+            background: AtomicBool::new(false),
+            bg_policy,
+            closed: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             overruns: AtomicU64::new(0),
         }
@@ -179,7 +365,7 @@ impl AudioSessionHandle {
         if self.slot.closed.load(Ordering::Acquire) {
             return 0;
         }
-        let written = self.slot.ring.push(interleaved);
+        let written = self.slot.ring.push_inline(interleaved);
         if written < interleaved.len() {
             self.slot.overruns.fetch_add(1, Ordering::Relaxed);
         }
@@ -208,6 +394,113 @@ pub trait AudioSink: Send + 'static {
     /// Attempt to reopen / recover the hardware audio device after hot-plug or XRUN.
     fn recover(&mut self) -> Result<(), String> {
         Ok(())
+    }
+    /// Called when no session produced audible audio for a block (allows lazy hardware release).
+    fn on_idle_block(&mut self) {}
+}
+
+/// Platform hardware sink: lazy-opens direct Linux ALSA UAPI (`AlsaPcmOut`) on demand so it
+/// never steals the sound card from `media_audio::AudioPlayer` / `video_player` while idle.
+pub struct PlatformAudioSink {
+    alsa: Option<crate::media_audio::AlsaPcmOut>,
+    pcm_dev: String,
+    rate: u32,
+    channels: usize,
+    dup_mono: bool,
+    idle_blocks: u32,
+    s16_scratch: Vec<u8>,
+}
+
+impl PlatformAudioSink {
+    pub fn new() -> Self {
+        let (pcm_dev, rate, channels, dup_mono) = crate::media_audio::resolve_alsa_device_params();
+        Self {
+            alsa: None,
+            pcm_dev,
+            rate,
+            channels: channels.max(1),
+            dup_mono,
+            idle_blocks: 0,
+            s16_scratch: Vec::with_capacity(WEB_AUDIO_BLOCK_SAMPLES * 2),
+        }
+    }
+
+    fn ensure_open(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.alsa.is_none() {
+                let alsa = crate::media_audio::AlsaPcmOut::open(
+                    &self.pcm_dev,
+                    self.rate,
+                    self.channels as u32,
+                )?;
+                self.alsa = Some(alsa);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(())
+        }
+    }
+}
+
+impl AudioSink for PlatformAudioSink {
+    fn write_block(&mut self, interleaved_f32: &[f32]) -> Result<(), String> {
+        self.idle_blocks = 0;
+        #[cfg(target_os = "linux")]
+        {
+            self.ensure_open()?;
+            let frames = interleaved_f32.len() / WEB_AUDIO_CHANNELS;
+            self.s16_scratch.clear();
+            self.s16_scratch.reserve(frames * self.channels * 2);
+            for f in 0..frames {
+                let l = interleaved_f32[f * 2];
+                let r = interleaved_f32[f * 2 + 1];
+                if self.channels == 1 {
+                    let m = ((l + r) * 0.5).clamp(-1.0, 1.0);
+                    self.s16_scratch.extend_from_slice(&((m * 32767.0) as i16).to_le_bytes());
+                } else {
+                    let (lo, ro) = if self.dup_mono {
+                        let m = (l + r) * 0.5;
+                        (m, m)
+                    } else {
+                        (l, r)
+                    };
+                    self.s16_scratch.extend_from_slice(&((lo.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+                    self.s16_scratch.extend_from_slice(&((ro.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+                    for _ in 2..self.channels {
+                        self.s16_scratch.extend_from_slice(&0i16.to_le_bytes());
+                    }
+                }
+            }
+            if let Some(alsa) = self.alsa.as_mut() {
+                alsa.write_interleaved(&self.s16_scratch)
+                    .map_err(|e| format!("ALSA write err={e}"))?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = interleaved_f32;
+            Ok(())
+        }
+    }
+
+    fn recover(&mut self) -> Result<(), String> {
+        self.alsa = None;
+        self.ensure_open()
+    }
+
+    fn on_idle_block(&mut self) {
+        if self.alsa.is_some() {
+            self.idle_blocks = self.idle_blocks.saturating_add(1);
+            // Release ALSA handle after ~2 seconds of silence so video/music players never hit EBUSY
+            if self.idle_blocks >= 100 {
+                self.alsa = None;
+                self.idle_blocks = 0;
+            }
+        }
     }
 }
 
@@ -355,28 +648,32 @@ impl WebAudioHost {
                                 *s = s.tanh();
                             }
                         }
-                    }
-
-                    if let Err(_e) = sink.write_block(&mix_buf) {
-                        rec_c.fetch_add(1, Ordering::Relaxed);
-                        // Reset per-session fade state so post-recovery audio ramps in pop-free
-                        for st in local_state.values_mut() {
-                            st.0 = 0.0;
-                            st.1 = 0.0;
-                            st.2 = 0.0;
-                            st.3 = false;
+                        if let Err(_e) = sink.write_block(&mix_buf) {
+                            rec_c.fetch_add(1, Ordering::Relaxed);
+                            // Reset per-session fade state so post-recovery audio ramps in pop-free
+                            for st in local_state.values_mut() {
+                                st.0 = 0.0;
+                                st.1 = 0.0;
+                                st.2 = 0.0;
+                                st.3 = false;
+                            }
+                            if sink.recover().is_err() {
+                                std::thread::sleep(Duration::from_millis(backoff_ms));
+                                backoff_ms = (backoff_ms * 2).min(1000);
+                                next_tick = Instant::now();
+                                continue;
+                            }
+                            backoff_ms = 50;
+                        } else {
+                            backoff_ms = 50;
                         }
-                        if sink.recover().is_err() {
-                            std::thread::sleep(Duration::from_millis(backoff_ms));
-                            backoff_ms = (backoff_ms * 2).min(1000);
-                            next_tick = Instant::now();
-                            continue;
-                        }
-                        backoff_ms = 50;
+                        blocks_c.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        backoff_ms = 50;
+                        sink.on_idle_block();
+                        if !pace_realtime {
+                            std::thread::yield_now();
+                        }
                     }
-                    blocks_c.fetch_add(1, Ordering::Relaxed);
 
                     if pace_realtime {
                         next_tick += block_dur;
@@ -400,8 +697,13 @@ impl WebAudioHost {
         }
     }
 
+    /// Start the host mixer with the default platform sink (Linux ALSA lazy-open / macOS).
+    pub fn start_platform() -> Self {
+        Self::start_with_sink(PlatformAudioSink::new(), true)
+    }
+
     pub fn open_session(&self, session_id: &str, bg_policy: BackgroundPolicy) -> AudioSessionHandle {
-        let slot = Arc::new(SessionSlot::new(bg_policy));
+        let slot = Arc::new(SessionSlot::new_inline(bg_policy));
         if let Ok(mut map) = self.sessions.lock() {
             map.insert(session_id.to_string(), Arc::clone(&slot));
         }
@@ -409,6 +711,40 @@ impl WebAudioHost {
             session_id: session_id.to_string(),
             slot,
         }
+    }
+
+    /// Register a zero-copy `memfd_spsc` audio session received via `SCM_RIGHTS` (`audio_open`).
+    pub fn open_memfd_session(
+        &self,
+        session_id: &str,
+        fd: OwnedFd,
+        bg_policy: BackgroundPolicy,
+    ) -> Result<(), String> {
+        let ring = Arc::new(MmapAudioRing::from_fd(fd)?);
+        let slot = Arc::new(SessionSlot::new_memfd(ring, bg_policy));
+        if let Ok(mut map) = self.sessions.lock() {
+            map.insert(session_id.to_string(), slot);
+        }
+        Ok(())
+    }
+
+    /// Push base64-encoded `f32le` stereo PCM (`audio_block` fallback transport).
+    pub fn push_pcm_b64(&self, session_id: &str, b64: &str) -> Result<usize, String> {
+        let mut samples = Vec::new();
+        decode_pcm_f32_b64(b64, &mut samples)?;
+        let slot = if let Ok(mut map) = self.sessions.lock() {
+            Arc::clone(
+                map.entry(session_id.to_string())
+                    .or_insert_with(|| Arc::new(SessionSlot::new_inline(BackgroundPolicy::Pause))),
+            )
+        } else {
+            return Err("audio sessions mutex poisoned".into());
+        };
+        let written = slot.ring.push_inline(&samples);
+        if written < samples.len() {
+            slot.overruns.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(written)
     }
 
     pub fn set_gain(&self, session_id: &str, gain: f32) {

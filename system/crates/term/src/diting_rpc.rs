@@ -109,6 +109,9 @@ impl DitingHost {
                 | "video_web_history_delete"
                 | "audio_play"
                 | "audio_pause"
+                | "web_audio_set_gain"
+                | "web_audio_set_muted"
+                | "web_audio_metrics"
                 | "audio_seek"
                 | "audio_volume"
                 | "audio_mute"
@@ -1040,6 +1043,42 @@ impl DitingHost {
                     .unwrap_or(true);
                 let st = crate::media_player::bg_audio_pause(paused);
                 let _ = self.send_host_reply(&call.session, &call.id, true, st);
+                NOOP
+            }
+            "web_audio_set_gain" => {
+                let gain = call
+                    .params
+                    .get("gain")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0) as f32;
+                self.web_audio.set_gain(&call.session, gain);
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "gain": gain.clamp(0.0, 1.0) }));
+                NOOP
+            }
+            "web_audio_set_muted" => {
+                let muted = call
+                    .params
+                    .get("muted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.web_audio.set_muted(&call.session, muted);
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "muted": muted }));
+                NOOP
+            }
+            "web_audio_metrics" => {
+                let m = self.web_audio.metrics();
+                let _ = self.send_host_reply(
+                    &call.session,
+                    &call.id,
+                    true,
+                    json!({
+                        "blocks_mixed": m.blocks_mixed,
+                        "total_underruns": m.total_underruns,
+                        "recover_count": m.recover_count,
+                        "active_sessions": m.active_sessions,
+                        "max_buffered_ms": m.max_buffered_ms,
+                    }),
+                );
                 NOOP
             }
             "audio_seek" => {

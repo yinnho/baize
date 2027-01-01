@@ -1,6 +1,6 @@
 # Baize ↔ Diting 低延迟宿主音频通道契约（v1 草案 · Wave 23 对接）
 
-> **状态**：白泽宿主侧已落地纯 Rust 无锁 SPSC 环形缓冲与混音播放引擎（`system/crates/term/src/web_audio.rs`），完成 60 秒连续 440Hz 立体声正弦波、音量/静音/后台降权、设备热插拔恢复与 `<40ms` 延迟自测。待 Diting Wave 23 接入 WebAudio / `<audio>` PCM 输出后可直接联调。
+> **状态**：白泽宿主侧已完成全链路对接：无锁 SPSC / `SCM_RIGHTS` 零拷贝 `memfd_spsc` 共享环 + Linux ALSA UAPI 懒打开硬件输出（`system/crates/term/src/web_audio.rs`），以及 `diting-ui.sock` 控制/数据面（`audio_open` / `audio_block` / `audio_close`、生命周期自动回收、熄屏降权、`window.baize.webAudio*` 控音接口，见 `diting_ipc.rs` / `diting_host.rs` / `diting_rpc.rs`），端到端 IPC + 60 秒连续播放防爆音与 `<40ms` 延迟自测全绿。Diting 引擎侧按本契约发包即可直接出声。
 
 ---
 

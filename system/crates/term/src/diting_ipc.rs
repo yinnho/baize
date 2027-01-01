@@ -198,6 +198,9 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     audioPlay: function(path, title){ return h.call("audio_play", { path: String(path || ""), title: title ? String(title) : "" }); },
     audioPause: function(paused){ return h.call("audio_pause", { paused: !!paused }); },
     audioSeek: function(posMs){ return h.call("audio_seek", { pos_ms: Math.max(0, Math.round(Number(posMs) || 0)) }); },
+    webAudioSetGain: function(gain){ return h.call("web_audio_set_gain", { gain: Math.max(0, Math.min(1, Number(gain))) }); },
+    webAudioSetMuted: function(muted){ return h.call("web_audio_set_muted", { muted: !!muted }); },
+    webAudioMetrics: function(){ return h.call("web_audio_metrics", {}); },
     audioVolume: function(vol){ return h.call("audio_volume", { volume: Math.max(0, Math.min(72, Math.round(Number(vol) || 0))) }); },
     audioMute: function(muted){ return h.call("audio_mute", { muted: !!muted }); },
     audioStop: function(){ return h.call("audio_stop", {}); },
@@ -882,6 +885,7 @@ pub(crate) fn reader_loop(
     session: String,
     surface_gen: u64,
     wake: Option<Arc<WakePipe>>,
+    web_audio: Arc<crate::web_audio::WebAudioHost>,
 ) {
     let mut reader = UnixMsgLineReader::new(stream);
     let mut line = String::new();
@@ -892,6 +896,7 @@ pub(crate) fn reader_loop(
         line.clear();
         let rx_fds = match reader.read_line_with_fds(&mut line) {
             Ok((0, _)) | Err(_) => {
+                web_audio.close_session(&session);
                 if let Ok(mut st) = shared.lock()
                     && st.surface_gen == surface_gen
                     && st.session == session
@@ -1143,7 +1148,33 @@ pub(crate) fn reader_loop(
                 }
                 notify_wake(&wake);
             }
+            "audio_open" => {
+                let policy = match v.get("background_policy").and_then(|s| s.as_str()) {
+                    Some("duck") => crate::web_audio::BackgroundPolicy::Duck,
+                    _ => crate::web_audio::BackgroundPolicy::Pause,
+                };
+                let transport = v
+                    .get("transport")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("inline");
+                if transport == "memfd_spsc"
+                    && let Some(fd) = rx_fds.into_iter().next()
+                {
+                    let _ = web_audio.open_memfd_session(&session, fd, policy);
+                } else {
+                    let _ = web_audio.open_session(&session, policy);
+                }
+            }
+            "audio_block" => {
+                if let Some(b64) = v.get("pcm_b64").and_then(|s| s.as_str()) {
+                    let _ = web_audio.push_pcm_b64(&session, b64);
+                }
+            }
+            "audio_close" => {
+                web_audio.close_session(&session);
+            }
             "close_request" => {
+                web_audio.close_session(&session);
                 if let Ok(mut st) = shared.lock() {
                     st.active = false;
                     st.fullscreen = false;

@@ -116,10 +116,21 @@ pub struct DitingHost {
     dmabuf_session: String,
     dmabuf_import_failed: bool,
     last_scale: f32,
+    pub(crate) web_audio: Arc<crate::web_audio::WebAudioHost>,
 }
 
 impl DitingHost {
     pub fn new(socket_path: PathBuf) -> Self {
+        Self::with_web_audio(
+            socket_path,
+            Arc::new(crate::web_audio::WebAudioHost::start_platform()),
+        )
+    }
+
+    pub fn with_web_audio(
+        socket_path: PathBuf,
+        web_audio: Arc<crate::web_audio::WebAudioHost>,
+    ) -> Self {
         Self {
             socket_path,
             writer: None,
@@ -161,6 +172,7 @@ impl DitingHost {
             dmabuf_session: String::new(),
             dmabuf_import_failed: false,
             last_scale: 1.0,
+            web_audio,
         }
     }
 
@@ -308,6 +320,7 @@ impl DitingHost {
             .filter(|s| s.active && !s.session.is_empty())
             .map(|s| s.session.clone());
         if let Some(sess) = sess {
+            self.web_audio.set_background(&sess, blanked);
             self.send_host_event(&sess, "screen_power", &json!({ "blanked": blanked }));
         }
     }
@@ -1074,8 +1087,9 @@ impl DitingHost {
         let shared = Arc::clone(&self.shared);
         let sess_owned = session.to_string();
         let wake = self.wake.clone();
+        let web_audio = Arc::clone(&self.web_audio);
         std::thread::spawn(move || {
-            reader_loop(read_stream, shared, sess_owned, surface_gen, wake);
+            reader_loop(read_stream, shared, sess_owned, surface_gen, wake, web_audio);
         });
         Ok(())
     }
@@ -1339,6 +1353,9 @@ impl DitingHost {
                 s.session.clone()
             })
             .unwrap_or_default();
+        if !session.is_empty() {
+            self.web_audio.close_session(&session);
+        }
         if session == "app-camera" {
             crate::camera_host::camera_stop();
         }
@@ -2806,6 +2823,199 @@ mod tests {
         assert_eq!(msgs[6]["op"], "wheel");
         assert_eq!(msgs[6]["dy"], 120.0);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diting_host_audio_open_memfd_spsc_and_audio_block_b64_and_close_end_to_end() {
+        use crate::web_audio::{
+            decode_pcm_f32_b64, generate_sine_block, AudioSink, MemfdRingHeader, WebAudioHost,
+            MEMFD_RING_HEADER_BYTES, RING_CAP_SAMPLES, WEB_AUDIO_BLOCK_SAMPLES,
+        };
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+        struct CountingSink {
+            blocks: Arc<AtomicU64>,
+            max_delta: Arc<AtomicU32>,
+            last_l: f32,
+        }
+        impl AudioSink for CountingSink {
+            fn write_block(&mut self, interleaved_f32: &[f32]) -> Result<(), String> {
+                for f in 0..(interleaved_f32.len() / 2) {
+                    let l = interleaved_f32[f * 2];
+                    let d = (l - self.last_l).abs();
+                    let cur = f32::from_bits(self.max_delta.load(Ordering::Relaxed));
+                    if d > cur {
+                        self.max_delta.store(d.to_bits(), Ordering::Relaxed);
+                    }
+                    self.last_l = l;
+                }
+                self.blocks.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        // Negative test: malformed base64 must fail cleanly
+        let mut bad_out = Vec::new();
+        assert!(decode_pcm_f32_b64("!!!not-b64!!!", &mut bad_out).is_err());
+
+        let dir = std::env::temp_dir().join(format!("baize-audio-ipc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/apps/game")).unwrap();
+        fs::write(dir.join("ui/apps/game/index.html"), "<html></html>").unwrap();
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        // Create shared ring file following WEB-AUDIO-CONTRACT.md §2.1
+        let shm_path = dir.join("audio-ring.bin");
+        let ring_bytes = MEMFD_RING_HEADER_BYTES + RING_CAP_SAMPLES * std::mem::size_of::<f32>();
+        let shm_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&shm_path)
+            .unwrap();
+        shm_file.set_len(ring_bytes as u64).unwrap();
+        let map_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ring_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                shm_file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(map_ptr, libc::MAP_FAILED);
+        unsafe {
+            let hdr = &mut *(map_ptr as *mut MemfdRingHeader);
+            hdr.head.store(0, Ordering::Relaxed);
+            hdr.tail.store(0, Ordering::Relaxed);
+            hdr.cap_samples = RING_CAP_SAMPLES as u32;
+            hdr.flags.store(0, Ordering::Relaxed);
+        }
+
+        let blocks = Arc::new(AtomicU64::new(0));
+        let max_delta = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let web_audio = Arc::new(WebAudioHost::start_with_sink(
+            CountingSink {
+                blocks: Arc::clone(&blocks),
+                max_delta: Arc::clone(&max_delta),
+                last_l: 0.0,
+            },
+            false,
+        ));
+
+        let shm_fd = shm_file.as_raw_fd();
+        let map_addr = map_ptr as usize;
+        let srv = std::thread::spawn(move || {
+            let map_ptr = map_addr as *mut libc::c_void;
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut br = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            br.read_line(&mut first).unwrap();
+
+            // 1. Send audio_open with SCM_RIGHTS shared ring fd
+            let open_msg = b"{\"event\":\"audio_open\",\"session\":\"app-game\",\"transport\":\"memfd_spsc\",\"background_policy\":\"duck\"}\n";
+            crate::diting_ipc::send_bytes_with_fds(stream.as_raw_fd(), open_msg, &[shm_fd]).unwrap();
+
+            // Write 4 × 20ms sine blocks into the shared memfd ring (zero-copy producer)
+            let mut phase = 0.0f64;
+            let mut block = vec![0.0f32; WEB_AUDIO_BLOCK_SAMPLES];
+            for _ in 0..4 {
+                generate_sine_block(440.0, 0.5, &mut phase, &mut block);
+                unsafe {
+                    let hdr = &*(map_ptr as *const MemfdRingHeader);
+                    let data = std::slice::from_raw_parts_mut(
+                        (map_ptr as *mut u8).add(MEMFD_RING_HEADER_BYTES) as *mut f32,
+                        RING_CAP_SAMPLES,
+                    );
+                    let mask = RING_CAP_SAMPLES - 1;
+                    loop {
+                        let h = hdr.head.load(Ordering::Acquire);
+                        let t = hdr.tail.load(Ordering::Relaxed);
+                        let free = RING_CAP_SAMPLES.saturating_sub(t.wrapping_sub(h) as usize);
+                        if free >= WEB_AUDIO_BLOCK_SAMPLES {
+                            let start = (t as usize) & mask;
+                            let first_n = WEB_AUDIO_BLOCK_SAMPLES.min(RING_CAP_SAMPLES - start);
+                            data[start..start + first_n].copy_from_slice(&block[..first_n]);
+                            if WEB_AUDIO_BLOCK_SAMPLES > first_n {
+                                data[..WEB_AUDIO_BLOCK_SAMPLES - first_n]
+                                    .copy_from_slice(&block[first_n..]);
+                            }
+                            hdr.tail
+                                .store(t.wrapping_add(WEB_AUDIO_BLOCK_SAMPLES as u32), Ordering::Release);
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            // Wait briefly for consumer to drain memfd ring
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(1) {
+                let pending = unsafe {
+                    let hdr = &*(map_ptr as *const MemfdRingHeader);
+                    hdr.tail.load(Ordering::Acquire).wrapping_sub(hdr.head.load(Ordering::Acquire))
+                };
+                if pending == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            // 2. Send audio_close and verify clean reclaim
+            stream
+                .write_all(b"{\"event\":\"audio_close\",\"session\":\"app-game\"}\n")
+                .unwrap();
+            stream.flush().unwrap();
+
+            // Wait for host.close()
+            let mut rest = String::new();
+            let _ = br.read_line(&mut rest);
+        });
+
+        let mut host = DitingHost::with_web_audio(sock.clone(), Arc::clone(&web_audio));
+        let cfg = PhoneUiConfig::default();
+        host.open_surface(
+            "app-game",
+            "Game",
+            &dir.join("ui/apps/game/index.html"),
+            &dir.join("ui/apps/game"),
+            &dir.join("state.json"),
+            1080,
+            2340,
+            &cfg,
+        )
+        .unwrap();
+
+        let wait_t0 = Instant::now();
+        while blocks.load(Ordering::Relaxed) < 4 && wait_t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            blocks.load(Ordering::Relaxed) >= 4,
+            "expected >=4 mixed memfd_spsc blocks, got {}",
+            blocks.load(Ordering::Relaxed)
+        );
+        let worst = f32::from_bits(max_delta.load(Ordering::Relaxed));
+        assert!(worst < 0.12, "memfd_spsc pop detected: worst_delta={worst}");
+
+        // Wait for audio_close to reclaim session slot
+        let close_t0 = Instant::now();
+        while web_audio.metrics().active_sessions > 0
+            && close_t0.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(web_audio.metrics().active_sessions, 0);
+
+        host.close();
+        srv.join().unwrap();
+        unsafe { libc::munmap(map_ptr, ring_bytes) };
+        drop(shm_file);
         let _ = fs::remove_dir_all(&dir);
     }
 }

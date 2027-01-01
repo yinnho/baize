@@ -292,7 +292,7 @@ impl PeriodChunker {
 }
 
 #[cfg(target_os = "linux")]
-struct AlsaPcmOut {
+pub(crate) struct AlsaPcmOut {
     file: File,
     rate: u32,
     channels: u32,
@@ -358,7 +358,7 @@ impl AlsaPcmOut {
         Ok((period_size, buffer_size))
     }
 
-    fn open(dev: &str, rate: u32, channels: u32) -> Result<Self, String> {
+    pub(crate) fn open(dev: &str, rate: u32, channels: u32) -> Result<Self, String> {
         use std::fs::OpenOptions;
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
@@ -568,7 +568,7 @@ impl AlsaPcmOut {
     }
 
     /// Accumulate interleaved S16_LE frames and flush exact `period_size` chunks to ALSA.
-    fn write_interleaved(&mut self, bytes: &[u8]) -> Result<usize, i32> {
+    pub(crate) fn write_interleaved(&mut self, bytes: &[u8]) -> Result<usize, i32> {
         let frame_bytes = (self.channels as usize).saturating_mul(2);
         if frame_bytes == 0 || bytes.len() < frame_bytes {
             return Ok(0);
@@ -585,7 +585,7 @@ impl AlsaPcmOut {
     }
 
     /// Instant (<1ms) ring flush for Seek / Pause / Stop without closing the PCM device.
-    fn drop_and_prepare(&mut self) {
+    pub(crate) fn drop_and_prepare(&mut self) {
         let fd = self.fd();
         self.chunker.clear();
         unsafe {
@@ -622,11 +622,11 @@ impl Drop for AlsaPcmOut {
 }
 
 #[cfg(not(target_os = "linux"))]
-struct AlsaPcmOut;
+pub(crate) struct AlsaPcmOut;
 
 #[cfg(not(target_os = "linux"))]
 impl AlsaPcmOut {
-    fn open(_dev: &str, _rate: u32, _channels: u32) -> Result<Self, String> {
+    pub(crate) fn open(_dev: &str, _rate: u32, _channels: u32) -> Result<Self, String> {
         Err("non-linux host".into())
     }
     fn is_started(&self) -> bool {
@@ -638,10 +638,10 @@ impl AlsaPcmOut {
     fn delay_frames(&self) -> Option<u64> {
         Some(0)
     }
-    fn write_interleaved(&mut self, _bytes: &[u8]) -> Result<usize, i32> {
+    pub(crate) fn write_interleaved(&mut self, _bytes: &[u8]) -> Result<usize, i32> {
         Ok(0)
     }
-    fn drop_and_prepare(&mut self) {}
+    pub(crate) fn drop_and_prepare(&mut self) {}
     fn drain(&mut self) {}
 }
 
@@ -1245,7 +1245,7 @@ fn split_adts_frames(buf: &[u8]) -> Vec<([u8; 2], u32, &[u8])> {
 }
 
 /// Resolve ALSA playback parameters from D14 `/etc/aginx/device.toml` (`(pcm_dev, rate, ch, mono_mix)`).
-fn resolve_alsa_device_params() -> (String, u32, usize, bool) {
+pub(crate) fn resolve_alsa_device_params() -> (String, u32, usize, bool) {
     #[cfg(target_os = "linux")]
     {
         let dev = hwd::from_path(&hwd::default_path()).ok();
