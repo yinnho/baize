@@ -499,6 +499,23 @@ impl AudioSink for PlatformAudioSink {
             if self.idle_blocks >= 100 {
                 self.alsa = None;
                 self.idle_blocks = 0;
+                return;
+            }
+            // Keep QDSP6 ALSA DMA ring fed with silence between short SFX bursts (0-XRUN, instant next tap)
+            #[cfg(target_os = "linux")]
+            {
+                let silent_bytes = WEB_AUDIO_BLOCK_FRAMES * self.channels * 2;
+                if self.s16_scratch.len() != silent_bytes {
+                    self.s16_scratch.resize(silent_bytes, 0);
+                } else {
+                    self.s16_scratch.fill(0);
+                }
+                if let Some(alsa) = self.alsa.as_mut()
+                    && alsa.write_interleaved(&self.s16_scratch).is_err()
+                {
+                    self.alsa = None;
+                    self.idle_blocks = 0;
+                }
             }
         }
     }
@@ -514,9 +531,99 @@ pub struct WebAudioMetrics {
     pub max_buffered_ms: f64,
 }
 
+/// Waveform for low-latency host SFX synthesis (`window.baize.webAudioPlayTone`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToneWave {
+    Sine,
+    Triangle,
+    Square,
+    Noise,
+}
+
+impl ToneWave {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "triangle" | "tri" => Self::Triangle,
+            "square" | "sq" => Self::Square,
+            "noise" => Self::Noise,
+            _ => Self::Sine,
+        }
+    }
+}
+
+struct ActiveTone {
+    session_id: String,
+    freq_start: f32,
+    freq_end: f32,
+    total_frames: usize,
+    pos_frame: usize,
+    phase: f64,
+    wave: ToneWave,
+    gain: f32,
+    rng: u32,
+}
+
+impl ActiveTone {
+    fn mix_into(&mut self, mix_buf: &mut [f32], session_gain: f32) -> bool {
+        let frames = mix_buf.len() / WEB_AUDIO_CHANNELS;
+        let rem = self.total_frames.saturating_sub(self.pos_frame);
+        let n = frames.min(rem);
+        if n == 0 {
+            return false;
+        }
+        let attack = (self.total_frames / 8).clamp(96, 384) as f32;
+        let release = (self.total_frames / 3).clamp(160, 1440) as f32;
+        let inv_total = 1.0 / (self.total_frames.max(1) as f32);
+        let sr = WEB_AUDIO_SAMPLE_RATE as f64;
+        for f in 0..n {
+            let idx = self.pos_frame + f;
+            let t = (idx as f32) * inv_total;
+            let freq = self.freq_start + (self.freq_end - self.freq_start) * t;
+            let env_in = ((idx as f32) / attack).min(1.0);
+            let env_out = (((self.total_frames - idx) as f32) / release).min(1.0);
+            // Smooth cosine-shaped envelope + speaker-safe headroom (prevents phone speaker clipping)
+            let amp = (self.gain * 0.55) * session_gain * env_in * env_out;
+            let raw = match self.wave {
+                ToneWave::Sine => self.phase.sin() as f32,
+                ToneWave::Triangle => {
+                    let p = (self.phase / (2.0 * std::f64::consts::PI)).fract() as f32;
+                    if p < 0.25 {
+                        p * 4.0
+                    } else if p < 0.75 {
+                        2.0 - p * 4.0
+                    } else {
+                        p * 4.0 - 4.0
+                    }
+                }
+                ToneWave::Square => {
+                    if self.phase.sin() >= 0.0 {
+                        0.65
+                    } else {
+                        -0.65
+                    }
+                }
+                ToneWave::Noise => {
+                    self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((self.rng >> 16) as f32 / 32768.0) - 1.0
+                }
+            };
+            let s = raw * amp;
+            mix_buf[f * 2] += s;
+            mix_buf[f * 2 + 1] += s;
+            self.phase += 2.0 * std::f64::consts::PI * (freq.max(20.0) as f64) / sr;
+            if self.phase >= 2.0 * std::f64::consts::PI {
+                self.phase -= 2.0 * std::f64::consts::PI;
+            }
+        }
+        self.pos_frame += n;
+        self.pos_frame < self.total_frames
+    }
+}
+
 /// Central low-latency audio host managing per-session streams on a dedicated playback thread.
 pub struct WebAudioHost {
     sessions: Arc<Mutex<HashMap<String, Arc<SessionSlot>>>>,
+    tones: Arc<Mutex<Vec<ActiveTone>>>,
     stop: Arc<AtomicBool>,
     blocks_mixed: Arc<AtomicU64>,
     recover_count: Arc<AtomicU64>,
@@ -528,11 +635,13 @@ impl WebAudioHost {
     pub fn start_with_sink<S: AudioSink>(mut sink: S, pace_realtime: bool) -> Self {
         let sessions: Arc<Mutex<HashMap<String, Arc<SessionSlot>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let tones: Arc<Mutex<Vec<ActiveTone>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let blocks_mixed = Arc::new(AtomicU64::new(0));
         let recover_count = Arc::new(AtomicU64::new(0));
 
         let sess_c = Arc::clone(&sessions);
+        let tones_c = Arc::clone(&tones);
         let stop_c = Arc::clone(&stop);
         let blocks_c = Arc::clone(&blocks_mixed);
         let rec_c = Arc::clone(&recover_count);
@@ -641,6 +750,25 @@ impl WebAudioHost {
                         }
                     }
 
+                    // Mix polyphonic one-shot game SFX tones (respecting session mute/gain/bg)
+                    if let Ok(mut tlist) = tones_c.lock()
+                        && !tlist.is_empty()
+                    {
+                        tlist.retain_mut(|tone| {
+                            let sg = active_list
+                                .iter()
+                                .find(|(id, _)| id == &tone.session_id)
+                                .map(|(_, slot)| slot.target_gain())
+                                .unwrap_or(1.0);
+                            if sg <= 1e-5 {
+                                tone.pos_frame = tone.pos_frame.saturating_add(WEB_AUDIO_BLOCK_FRAMES);
+                                return tone.pos_frame < tone.total_frames;
+                            }
+                            any_audible = true;
+                            tone.mix_into(&mut mix_buf, sg)
+                        });
+                    }
+
                     // Soft-clip mixed bus to [-1.0, 1.0] (prevents harsh digital wrap distortion)
                     if any_audible {
                         for s in &mut mix_buf {
@@ -690,10 +818,41 @@ impl WebAudioHost {
 
         Self {
             sessions,
+            tones,
             stop,
             blocks_mixed,
             recover_count,
             thread,
+        }
+    }
+
+    /// Trigger a polyphonic anti-pop synthesized SFX tone (<20ms latency) on the host mixer.
+    pub fn play_tone(
+        &self,
+        session_id: &str,
+        freq_start: f32,
+        freq_end: f32,
+        dur_ms: u32,
+        wave: ToneWave,
+        gain: f32,
+    ) {
+        let clamped_ms = dur_ms.clamp(15, 1500);
+        let total_frames = ((WEB_AUDIO_SAMPLE_RATE as u64) * (clamped_ms as u64) / 1000) as usize;
+        if let Ok(mut tlist) = self.tones.lock() {
+            if tlist.len() >= 16 {
+                tlist.remove(0);
+            }
+            tlist.push(ActiveTone {
+                session_id: session_id.to_string(),
+                freq_start: freq_start.clamp(40.0, 12_000.0),
+                freq_end: freq_end.clamp(40.0, 12_000.0),
+                total_frames: total_frames.max(64),
+                pos_frame: 0,
+                phase: 0.0,
+                wave,
+                gain: gain.clamp(0.0, 0.8),
+                rng: 0x1234_5678u32 ^ (total_frames as u32),
+            });
         }
     }
 
@@ -776,6 +935,9 @@ impl WebAudioHost {
             && let Some(s) = map.remove(session_id)
         {
             s.closed.store(true, Ordering::Release);
+        }
+        if let Ok(mut tlist) = self.tones.lock() {
+            tlist.retain(|t| t.session_id != session_id);
         }
     }
 

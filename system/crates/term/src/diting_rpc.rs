@@ -111,6 +111,7 @@ impl DitingHost {
                 | "audio_pause"
                 | "web_audio_set_gain"
                 | "web_audio_set_muted"
+                | "web_audio_play_tone"
                 | "web_audio_metrics"
                 | "audio_seek"
                 | "audio_volume"
@@ -1063,6 +1064,38 @@ impl DitingHost {
                     .unwrap_or(false);
                 self.web_audio.set_muted(&call.session, muted);
                 let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "muted": muted }));
+                NOOP
+            }
+            "web_audio_play_tone" => {
+                let freq_start = call
+                    .params
+                    .get("freq_start")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(440.0) as f32;
+                let freq_end = call
+                    .params
+                    .get("freq_end")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(freq_start as f64) as f32;
+                let dur_ms = call
+                    .params
+                    .get("dur_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(80) as u32;
+                let wave = crate::web_audio::ToneWave::from_str(
+                    call.params
+                        .get("wave")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("sine"),
+                );
+                let gain = call
+                    .params
+                    .get("gain")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.35) as f32;
+                self.web_audio
+                    .play_tone(&call.session, freq_start, freq_end, dur_ms, wave, gain);
+                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
                 NOOP
             }
             "web_audio_metrics" => {

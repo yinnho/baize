@@ -200,6 +200,15 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     audioSeek: function(posMs){ return h.call("audio_seek", { pos_ms: Math.max(0, Math.round(Number(posMs) || 0)) }); },
     webAudioSetGain: function(gain){ return h.call("web_audio_set_gain", { gain: Math.max(0, Math.min(1, Number(gain))) }); },
     webAudioSetMuted: function(muted){ return h.call("web_audio_set_muted", { muted: !!muted }); },
+    webAudioPlayTone: function(freqStart, freqEnd, durMs, wave, gain){
+      return h.call("web_audio_play_tone", {
+        freq_start: Number(freqStart || 440),
+        freq_end: Number(freqEnd === undefined ? (freqStart || 440) : freqEnd),
+        dur_ms: Math.max(15, Math.min(1500, Math.round(Number(durMs || 80)))),
+        wave: String(wave || "sine"),
+        gain: gain === undefined ? 0.35 : Math.max(0, Math.min(0.8, Number(gain)))
+      });
+    },
     webAudioMetrics: function(){ return h.call("web_audio_metrics", {}); },
     audioVolume: function(vol){ return h.call("audio_volume", { volume: Math.max(0, Math.min(72, Math.round(Number(vol) || 0))) }); },
     audioMute: function(muted){ return h.call("audio_mute", { muted: !!muted }); },
