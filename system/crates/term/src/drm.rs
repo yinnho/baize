@@ -1145,6 +1145,61 @@ impl Drm {
         Ok(())
     }
 
+    /// Zero-copy hardware-rotated (90° CW landscape on portrait panel) presentation of an
+    /// imported DMA-BUF framebuffer via DRM Atomic primary plane rotation.
+    pub fn present_external_fb_rot90(
+        &mut self,
+        fb_id: u32,
+        src_w: u32,
+        src_h: u32,
+    ) -> Result<(), String> {
+        self.finish_pending_flip();
+        let fd = self.file.as_raw_fd();
+        let crtc_id = self.crtc_id;
+        let sw = self.width;
+        let sh = self.height;
+        let Some(ref mut ov) = self.atomic else {
+            return Err("DRM atomic not available for rot90".into());
+        };
+        let rot_val = if ov.primary.rot_90_val != 0 {
+            ov.primary.rot_90_val
+        } else {
+            return Err("primary plane does not advertise 90-degree hardware rotation".into());
+        };
+        let mut builder = AtomicCommitBuilder::new();
+        builder.push_plane_active(
+            &ov.primary,
+            fb_id,
+            crtc_id,
+            0,
+            0,
+            sw,
+            sh,
+            0,
+            0,
+            src_w,
+            src_h,
+            Some(0),
+            Some(rot_val),
+            None,
+            ov.primary.blend_opaque_val,
+        );
+        builder.push_plane_disable(&ov.video);
+        if let Some(ref hud) = ov.hud {
+            builder.push_plane_disable(hud);
+        }
+        if self.flip_ok {
+            builder.commit(fd, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, FLIP_MAGIC)?;
+            self.flip_pending = true;
+            self.pending_external_fb = Some(fb_id);
+        } else {
+            builder.commit(fd, 0, 0)?;
+            self.active_external_fb = Some(fb_id);
+        }
+        ov.active = true;
+        Ok(())
+    }
+
     pub fn back_buf(&mut self) -> &mut [u32] {
         self.finish_pending_flip();
         let p = self.maps[1 - self.cur];

@@ -26,6 +26,38 @@ const MAX_APP_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_APP_EXEC_TIMEOUT_SECS: u64 = 30;
 const MAX_APP_EXEC_TIMEOUT_SECS: u64 = 120;
 
+/// Parsed display/fullscreen/orientation flags from `/home/ui/apps/<id>/app.json` (`baize.app.v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AppDisplayMode {
+    pub fullscreen: bool,
+    pub landscape: bool,
+}
+
+/// Read optional `fullscreen` and `orientation` (`"landscape"` | `"portrait"`) from `app.json`.
+/// Landscape apps automatically enable fullscreen DMA-BUF zero-copy scanout.
+pub fn parse_app_display_mode(app_root: &Path) -> AppDisplayMode {
+    let raw = match std::fs::read_to_string(app_root.join("app.json")) {
+        Ok(s) => s,
+        Err(_) => return AppDisplayMode::default(),
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return AppDisplayMode::default();
+    };
+    let landscape = v
+        .get("orientation")
+        .and_then(|o| o.as_str())
+        .map(|s| s.trim().eq_ignore_ascii_case("landscape"))
+        .unwrap_or(false);
+    let fullscreen = landscape
+        || v.get("fullscreen")
+            .and_then(|f| f.as_bool())
+            .unwrap_or(false);
+    AppDisplayMode {
+        fullscreen,
+        landscape,
+    }
+}
+
 /// Parsed backend contract for a `baize.app.v1` `kind: "hybrid"` app
 /// (HTML UI rendered by `diting` + sandboxed native `aarch64-unknown-linux-musl` binary in `bin/`).
 #[derive(Debug, Clone, PartialEq, Eq)]

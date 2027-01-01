@@ -568,7 +568,7 @@ fn main() {
     let mut clock = read_clock(&tz);
     let mut clock_at = Instant::now();
     let mut diting = diting_host::DitingHost::new(diting_host::resolve_diting_socket());
-    let mut diting_last_xy: (usize, usize) = (0, 0);
+    let mut diting_last_slot_xy: [(usize, usize); 10] = [(0, 0); 10];
     let mut diting_kb_touch = false;
     let mut kb_state = KbInputState::new();
     let mut web_ime_was_active = false;
@@ -887,10 +887,12 @@ fn main() {
                                                 }
                                             }
                                             redraw = true;
-                                        } else if slot == 0 {
-                                            diting_kb_touch = false;
-                                            diting_last_xy = (x, y);
-                                            diting.handle_touch("down", x, y, h);
+                                        } else if (slot as usize) < diting_last_slot_xy.len() {
+                                            if slot == 0 {
+                                                diting_kb_touch = false;
+                                            }
+                                            diting_last_slot_xy[slot as usize] = (x, y);
+                                            diting.handle_touch_slot(slot, "down", x, y, w, h);
                                             redraw = true;
                                         }
                                     } else if slot == 0 && diting.is_fallback_shell() {
@@ -1080,16 +1082,17 @@ fn main() {
                                 }
                                 Mode::Desktop
                                     if diting.is_active()
-                                        && slot == 0
-                                        && !diting_kb_touch
-                                        && !kb_state.is_tracking_slot(0) =>
+                                        && (slot as usize) < diting_last_slot_xy.len()
+                                        && !(slot == 0 && diting_kb_touch)
+                                        && !kb_state.is_tracking_slot(slot) =>
                                 {
-                                    // Forward continuous pointer/touch motion directly without
-                                    // waiting for a coarse drag threshold (critical for 2D games
-                                    // and smooth drag/scroll micro-apps).
-                                    if (x, y) != diting_last_xy {
-                                        diting_last_xy = (x, y);
-                                        diting.handle_touch("move", x, y, h);
+                                    // Forward continuous multi-touch motion directly for every
+                                    // active slot (0..10) so left-thumb joystick + right-thumb
+                                    // camera/skills run simultaneously with zero focus loss.
+                                    let si = slot as usize;
+                                    if (x, y) != diting_last_slot_xy[si] {
+                                        diting_last_slot_xy[si] = (x, y);
+                                        diting.handle_touch_slot(slot, "move", x, y, w, h);
                                     }
                                 }
                                 Mode::TuiApp(_) if kb_visible => {
@@ -1144,8 +1147,9 @@ fn main() {
                                                     diting_kb_touch = false;
                                                 }
                                                 redraw = true;
-                                            } else if slot == 0 {
-                                                diting.handle_touch("up", x, y, h);
+                                            } else if (slot as usize) < diting_last_slot_xy.len() {
+                                                diting_last_slot_xy[slot as usize] = (x, y);
+                                                diting.handle_touch_slot(slot, "up", x, y, w, h);
                                                 redraw = true;
                                             }
                                         }
@@ -1338,9 +1342,9 @@ fn main() {
                                                     diting_kb_touch = false;
                                                 }
                                                 redraw = true;
-                                            } else if slot == 0 {
-                                                let (lx, ly) = diting_last_xy;
-                                                diting.handle_touch("up", lx, ly, h);
+                                            } else if (slot as usize) < diting_last_slot_xy.len() {
+                                                let (lx, ly) = diting_last_slot_xy[slot as usize];
+                                                diting.handle_touch_slot(slot, "up", lx, ly, w, h);
                                                 redraw = true;
                                             }
                                         }

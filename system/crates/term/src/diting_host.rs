@@ -84,10 +84,11 @@ pub struct DitingHost {
     capsule: CapsuleGeom,
     mini_menu_open: bool,
     mini_menu_rects: MiniMenuRects,
-    touch_in_content: bool,
+    touch_slots_in_content: u16,
     home_swipe_start: Option<(usize, usize)>,
     home_swipe_cur: (usize, usize),
     home_swipe_fired: bool,
+    edge_exit_start: Option<(usize, usize)>,
     active_entry: Option<PathBuf>,
     active_entry_mtime: Option<SystemTime>,
     pub(crate) active_state_path: Option<PathBuf>,
@@ -140,10 +141,11 @@ impl DitingHost {
             capsule: CapsuleGeom::default(),
             mini_menu_open: false,
             mini_menu_rects: MiniMenuRects::default(),
-            touch_in_content: false,
+            touch_slots_in_content: 0,
             home_swipe_start: None,
             home_swipe_cur: (0, 0),
             home_swipe_fired: false,
+            edge_exit_start: None,
             active_entry: None,
             active_entry_mtime: None,
             active_state_path: None,
@@ -957,8 +959,9 @@ impl DitingHost {
             return Err(format!("未找到小程序入口: {app_id}"));
         };
         let state_path = app_root.join("state.json");
+        let mode = crate::apps_host::parse_app_display_mode(&app_root);
         self.home_html_dismissed = false;
-        self.open_surface(
+        self.open_surface_with_mode(
             &format!("app-{app_id}"),
             title,
             &entry,
@@ -967,6 +970,8 @@ impl DitingHost {
             screen_w,
             screen_h,
             cfg,
+            mode.fullscreen,
+            mode.landscape,
         )
     }
 
@@ -982,6 +987,34 @@ impl DitingHost {
         screen_h: usize,
         cfg: &PhoneUiConfig,
     ) -> Result<(), String> {
+        self.open_surface_with_mode(
+            session,
+            title,
+            entry,
+            app_root,
+            state_path,
+            screen_w,
+            screen_h,
+            cfg,
+            session == "home",
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_surface_with_mode(
+        &mut self,
+        session: &str,
+        title: &str,
+        entry: &Path,
+        app_root: &Path,
+        state_path: &Path,
+        screen_w: usize,
+        screen_h: usize,
+        cfg: &PhoneUiConfig,
+        req_fullscreen: bool,
+        req_landscape: bool,
+    ) -> Result<(), String> {
         self.close();
         let stream = UnixStream::connect(&self.socket_path).map_err(|e| {
             format!(
@@ -992,10 +1025,15 @@ impl DitingHost {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let read_stream = stream.try_clone().map_err(|e| e.to_string())?;
 
-        let fullscreen = session == "home";
+        let landscape = req_landscape && screen_w < screen_h;
+        let fullscreen = session == "home" || req_fullscreen || landscape;
         let bar_h = if fullscreen { 0 } else { top_bar_height(screen_w, screen_h) };
-        let content_h = screen_h.saturating_sub(bar_h).max(100);
-        let scale = crate::chrome::ui_scale(screen_w, screen_h);
+        let (surf_w, surf_h) = if landscape {
+            (screen_h, screen_w)
+        } else {
+            (screen_w, screen_h.saturating_sub(bar_h).max(100))
+        };
+        let scale = crate::chrome::ui_scale(surf_w, surf_h);
         let cutout = crate::chrome::display_cutout();
         let safe_left_ref = if cutout.left_ref_px > 0 {
             cutout.left_ref_px
@@ -1008,12 +1046,13 @@ impl DitingHost {
             st.surface_gen = st.surface_gen.wrapping_add(1);
             st.active = true;
             st.fullscreen = fullscreen;
+            st.landscape = landscape;
             st.session = session.to_string();
             st.title = title.to_string();
             st.shm_path = None;
-            st.width = screen_w;
-            st.height = content_h;
-            st.stride = screen_w * 4;
+            st.width = surf_w;
+            st.height = surf_h;
+            st.stride = surf_w * 4;
             st.pixels.clear();
             st.dmabuf_active = false;
             st.active_dmabuf_slot = 0;
@@ -1041,31 +1080,33 @@ impl DitingHost {
         self.active_state_path = Some(state_path.to_path_buf());
         self.last_theme_accent = cfg.theme.accent.clone();
         self.last_theme_mode = cfg.theme.mode.clone();
-        if fullscreen {
+        if session == "home" {
             self.last_pushed_sys = None;
             self.last_pushed_apps = None;
             self.last_apps_scan = Instant::now() - Duration::from_secs(10);
         }
 
         let disp_json = json!({
-            "width": screen_w,
-            "height": content_h,
+            "width": surf_w,
+            "height": surf_h,
             "screenWidth": screen_w,
             "screenHeight": screen_h,
+            "orientation": if landscape { "landscape" } else { "portrait" },
+            "fullscreen": fullscreen,
             "scale": ((scale as f64) * 10000.0).round() / 10000.0,
             "safeLeft": safe_left_ref,
             "safeTop": safe_top_ref,
             "barHeight": bar_h,
-            "cssWidth": (screen_w as f32 / scale).round() as usize,
-            "cssHeight": (content_h as f32 / scale).round() as usize,
+            "cssWidth": (surf_w as f32 / scale).round() as usize,
+            "cssHeight": (surf_h as f32 / scale).round() as usize,
         });
         let preload_js = format!("window.__baizeDisplay={disp_json};\n{BAIZE_PRELOAD_JS}");
         let open_cmd = json!({
             "op": "open",
             "session": session,
             "entry": entry.to_string_lossy(),
-            "width": screen_w,
-            "height": content_h,
+            "width": surf_w,
+            "height": surf_h,
             "sandbox": true,
             "app_root": app_root.to_string_lossy(),
             "state_path": state_path.to_string_lossy(),
@@ -1097,23 +1138,72 @@ impl DitingHost {
     /// Forward touch event; handles WeChat mini-program top-right capsule (`• ● • | ◉`),
     /// native mini-menu sheet, hardware-assisted horizontal page swipes on fullscreen Home,
     /// and forwards normal content touches to `diting`.
-    pub fn handle_touch(&mut self, phase: &str, x: usize, y: usize, screen_h: usize) -> bool {
-        if !self.is_active() {
-            self.touch_in_content = false;
-            self.home_swipe_start = None;
-            self.home_swipe_fired = false;
-            return false;
+    /// Map physical portrait touch coordinates into surface coordinates (accounting for top bar
+    /// and 90° CW hardware landscape rotation).
+    pub(crate) fn map_touch_coords(
+        x: usize,
+        y: usize,
+        screen_w: usize,
+        screen_h: usize,
+        bar_h: usize,
+        landscape: bool,
+    ) -> (usize, usize) {
+        if landscape {
+            let lx = y.min(screen_h.saturating_sub(1));
+            let ly = screen_w.saturating_sub(1).saturating_sub(x);
+            (lx, ly)
+        } else {
+            (x, y.saturating_sub(bar_h))
         }
-        let (fullscreen, surface_w) = self
+    }
+
+    /// Forward touch event for slot 0 (legacy single-slot wrapper).
+    pub fn handle_touch(&mut self, phase: &str, x: usize, y: usize, screen_h: usize) -> bool {
+        let surface_w = self
             .shared
             .lock()
-            .map(|s| (s.active && s.fullscreen, s.width.max(1)))
-            .unwrap_or((false, 1080));
+            .map(|s| if s.landscape { s.height } else { s.width }.max(1))
+            .unwrap_or(1080);
+        self.handle_touch_slot(0, phase, x, y, surface_w, screen_h)
+    }
+
+    /// Forward multi-touch event (`slot: 0..10`) to `diting` with `id: slot`, automatic landscape
+    /// coordinate transpose, isolated per-slot tracking, and fullscreen app edge-swipe exit.
+    pub fn handle_touch_slot(
+        &mut self,
+        slot: u8,
+        phase: &str,
+        x: usize,
+        y: usize,
+        screen_w: usize,
+        screen_h: usize,
+    ) -> bool {
+        if !self.is_active() {
+            self.touch_slots_in_content = 0;
+            self.home_swipe_start = None;
+            self.home_swipe_fired = false;
+            self.edge_exit_start = None;
+            return false;
+        }
+        let slot_bit = 1u16 << (slot.min(15));
+        let (fullscreen, landscape, session, surface_w) = self
+            .shared
+            .lock()
+            .map(|s| {
+                (
+                    s.active && s.fullscreen,
+                    s.active && s.landscape,
+                    s.session.clone(),
+                    s.width.max(1),
+                )
+            })
+            .unwrap_or((false, false, String::new(), 1080));
+        let is_home = session == "home";
         let bar_h = if fullscreen { 0 } else { top_bar_height(surface_w, screen_h) };
 
         if self.mini_menu_open {
-            if phase == "down" {
-                self.touch_in_content = false;
+            if slot == 0 && phase == "down" {
+                self.touch_slots_in_content &= !slot_bit;
                 if self.mini_menu_rects.reload.contains(x, y) {
                     self.mini_menu_open = false;
                     self.send_reload();
@@ -1133,8 +1223,8 @@ impl DitingHost {
 
         match phase {
             "down" => {
-                if bar_h > 0 && y < bar_h + 24 {
-                    self.touch_in_content = false;
+                if slot == 0 && bar_h > 0 && y < bar_h + 24 {
+                    self.touch_slots_in_content &= !slot_bit;
                     if self.capsule.hit_close(x, y) {
                         self.close_current_app_to_home();
                     } else if self.capsule.hit_menu(x, y) {
@@ -1145,8 +1235,8 @@ impl DitingHost {
                     }
                     return true;
                 }
-                self.touch_in_content = true;
-                if fullscreen {
+                self.touch_slots_in_content |= slot_bit;
+                if slot == 0 && is_home {
                     let dock_guard = (screen_h * 11 / 100).clamp(180, 270);
                     if y < screen_h.saturating_sub(dock_guard) {
                         self.home_swipe_start = Some((x, y));
@@ -1156,13 +1246,16 @@ impl DitingHost {
                         self.home_swipe_start = None;
                         self.home_swipe_fired = false;
                     }
+                } else if slot == 0 && fullscreen && !is_home {
+                    let on_edge = if landscape { y < 32 } else { x < 32 };
+                    self.edge_exit_start = if on_edge { Some((x, y)) } else { None };
                 }
             }
             "move" => {
-                if !self.touch_in_content {
+                if (self.touch_slots_in_content & slot_bit) == 0 {
                     return true;
                 }
-                if fullscreen {
+                if slot == 0 && is_home {
                     self.home_swipe_cur = (x, y);
                     if self.home_swipe_fired {
                         return true;
@@ -1176,14 +1269,30 @@ impl DitingHost {
                             return true;
                         }
                     }
+                } else if slot == 0 && fullscreen && !is_home
+                    && let Some((sx, sy)) = self.edge_exit_start
+                {
+                    let inward = if landscape {
+                        y as isize - sy as isize
+                    } else {
+                        x as isize - sx as isize
+                    };
+                    if inward >= 130 {
+                        self.edge_exit_start = None;
+                        self.close_current_app_to_home();
+                        return true;
+                    }
                 }
             }
             "up" | "cancel" => {
-                if !self.touch_in_content {
+                if (self.touch_slots_in_content & slot_bit) == 0 {
                     return true;
                 }
-                self.touch_in_content = false;
-                if fullscreen {
+                self.touch_slots_in_content &= !slot_bit;
+                if slot == 0 {
+                    self.edge_exit_start = None;
+                }
+                if slot == 0 && is_home {
                     let start = self.home_swipe_start.take();
                     let already = self.home_swipe_fired;
                     self.home_swipe_fired = false;
@@ -1204,11 +1313,7 @@ impl DitingHost {
             }
             _ => {}
         }
-        let session = self
-            .shared
-            .lock()
-            .map(|s| s.session.clone())
-            .unwrap_or_default();
+        let (tx, ty) = Self::map_touch_coords(x, y, screen_w, screen_h, bar_h, landscape);
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -1217,8 +1322,9 @@ impl DitingHost {
             "op": "touch",
             "session": session,
             "phase": phase,
-            "x": x,
-            "y": y.saturating_sub(bar_h),
+            "id": slot,
+            "x": tx,
+            "y": ty,
             "ts_ms": ts_ms,
         });
         if self.send_json(&cmd).is_err() {
@@ -1330,10 +1436,11 @@ impl DitingHost {
     }
 
     pub fn close(&mut self) {
-        self.touch_in_content = false;
+        self.touch_slots_in_content = 0;
         self.mini_menu_open = false;
         self.home_swipe_start = None;
         self.home_swipe_fired = false;
+        self.edge_exit_start = None;
         self.active_entry = None;
         self.active_entry_mtime = None;
         self.active_state_path = None;
@@ -1344,6 +1451,7 @@ impl DitingHost {
             .map(|mut s| {
                 s.active = false;
                 s.fullscreen = false;
+                s.landscape = false;
                 s.ime_active = false;
                 s.dmabuf_active = false;
                 s.pending_dmabuf = None;
@@ -1443,7 +1551,7 @@ impl DitingHost {
         {
             return false;
         }
-        let slot = match self.shared.lock() {
+        let (slot, landscape, fb_w, fb_h) = match self.shared.lock() {
             Ok(st) => {
                 if !st.active
                     || !st.fullscreen
@@ -1454,12 +1562,22 @@ impl DitingHost {
                 {
                     return false;
                 }
-                st.active_dmabuf_slot
+                (
+                    st.active_dmabuf_slot,
+                    st.landscape,
+                    st.width as u32,
+                    st.height as u32,
+                )
             }
             Err(_) => return false,
         };
         let fb = self.imported_dmabufs[slot % self.imported_dmabufs.len()];
-        match drm.present_external_fb(fb.fb_id) {
+        let res = if landscape {
+            drm.present_external_fb_rot90(fb.fb_id, fb_w, fb_h)
+        } else {
+            drm.present_external_fb(fb.fb_id)
+        };
+        match res {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("aginx-term: dmabuf page flip failed ({e}) — falling back to CPU map");
@@ -3016,6 +3134,100 @@ mod tests {
         srv.join().unwrap();
         unsafe { libc::munmap(map_ptr, ring_bytes) };
         drop(shm_file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diting_host_fullscreen_landscape_game_dmabuf_multitouch_and_edge_exit() {
+        let dir = std::env::temp_dir().join(format!("baize-3d-p0-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app_dir = dir.join("ui/apps/moba3d");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(app_dir.join("index.html"), "<html></html>").unwrap();
+
+        // Negative: missing app.json -> portrait, non-fullscreen
+        let def = crate::apps_host::parse_app_display_mode(&app_dir);
+        assert!(!def.fullscreen && !def.landscape);
+
+        // Negative: invalid orientation -> landscape=false
+        fs::write(app_dir.join("app.json"), r#"{"orientation":"diagonal"}"#).unwrap();
+        let bad = crate::apps_host::parse_app_display_mode(&app_dir);
+        assert!(!bad.fullscreen && !bad.landscape);
+
+        // Positive: landscape orientation enables both landscape and fullscreen DMA-BUF
+        fs::write(
+            app_dir.join("app.json"),
+            r#"{"schema":"baize.app.v1","id":"moba3d","orientation":"landscape"}"#,
+        )
+        .unwrap();
+        let ok = crate::apps_host::parse_app_display_mode(&app_dir);
+        assert!(ok.fullscreen && ok.landscape);
+
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut br = BufReader::new(stream);
+            let mut msgs = Vec::new();
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                    let is_close = v.get("op").and_then(|o| o.as_str()) == Some("close");
+                    msgs.push(v);
+                    if is_close {
+                        break;
+                    }
+                }
+                line.clear();
+            }
+            msgs
+        });
+
+        let mut host = DitingHost::new(sock.clone());
+        let cfg = PhoneUiConfig::default();
+        host.open_app("moba3d", "MOBA 3D", &dir, 1080, 2340, &cfg).unwrap();
+
+        // Simultaneous multi-touch: slot 0 (left joystick) + slot 1 (right skill tap)
+        host.handle_touch_slot(0, "down", 200, 300, 1080, 2340);
+        host.handle_touch_slot(1, "down", 180, 2000, 1080, 2340);
+        host.handle_touch_slot(1, "up", 180, 2000, 1080, 2340);
+        // Lifting slot 1 must NOT drop slot 0's subsequent drag!
+        host.handle_touch_slot(0, "move", 250, 360, 1080, 2340);
+        host.handle_touch_slot(0, "up", 250, 360, 1080, 2340);
+
+        // Edge-swipe exit from top edge (y=10 -> y=160 in landscape) must close app cleanly
+        host.handle_touch_slot(0, "down", 500, 10, 1080, 2340);
+        host.handle_touch_slot(0, "move", 500, 160, 1080, 2340);
+        assert!(!host.is_active(), "edge-swipe exit must close fullscreen game app");
+        assert!(host.return_to_home_pending);
+
+        let msgs = srv.join().unwrap();
+        // Verify landscape open dimensions & dmabuf=true
+        assert_eq!(msgs[0]["op"], "open");
+        assert_eq!(msgs[0]["width"], 2340);
+        assert_eq!(msgs[0]["height"], 1080);
+        assert_eq!(msgs[0]["dmabuf"], true);
+
+        // Verify slot 0 down transposed: (x=200, y=300) -> (lx=300, ly=1079-200=879)
+        assert_eq!(msgs[1]["op"], "touch");
+        assert_eq!(msgs[1]["id"], 0);
+        assert_eq!(msgs[1]["x"], 300);
+        assert_eq!(msgs[1]["y"], 879);
+
+        // Verify slot 1 down/up forwarded independently
+        assert_eq!(msgs[2]["id"], 1);
+        assert_eq!(msgs[2]["phase"], "down");
+        assert_eq!(msgs[2]["x"], 2000);
+        assert_eq!(msgs[2]["y"], 899);
+        assert_eq!(msgs[3]["id"], 1);
+        assert_eq!(msgs[3]["phase"], "up");
+
+        // Verify slot 0 move still arrived after slot 1 lifted
+        assert_eq!(msgs[4]["id"], 0);
+        assert_eq!(msgs[4]["phase"], "move");
+        assert_eq!(msgs[4]["x"], 360);
+        assert_eq!(msgs[4]["y"], 829);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

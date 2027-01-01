@@ -477,6 +477,7 @@ pub(crate) struct SurfaceShared {
     pub active: bool,
     pub surface_gen: u64,
     pub fullscreen: bool,
+    pub landscape: bool,
     pub session: String,
     pub title: String,
     pub shm_path: Option<PathBuf>,
