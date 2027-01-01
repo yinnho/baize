@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bench 05 · Shadow DOM Component Stress (Wave 23 Target)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #070a10; color: #e2e8f0; font-family: system-ui, sans-serif; padding: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+</style>
+</head>
+<body>
+  <div class="grid" id="grid"></div>
+<script>
+(function () {
+  var grid = document.getElementById("grid");
+  var shadowSupported = typeof Element.prototype.attachShadow === "function";
+  var roots = [];
+  for (var i = 0; i < 48; i++) {
+    var host = document.createElement("div");
+    host.className = "widget-host";
+    if (shadowSupported) {
+      var sr = host.attachShadow({ mode: "open" });
+      sr.innerHTML =
+        "<style>" +
+        ".box{background:#0e141e;border:1px solid #1b2433;border-radius:10px;padding:10px;}" +
+        ".title{font-size:12px;color:#94a3b8;}" +
+        ".val{font-family:monospace;font-size:20px;color:#4dd0ff;margin-top:4px;}" +
+        "</style>" +
+        "<div class='box'><div class='title'>Widget #" + i + "</div><div class='val'>" + (i * 7) + "</div></div>";
+      roots.push(sr.querySelector(".val"));
+    } else {
+      host.textContent = "Widget #" + i;
+    }
+    grid.appendChild(host);
+  }
+
+  var tick = 0, frameTimes = [], lastFrame = performance.now();
+  function loop(now) {
+    var dt = now - lastFrame;
+    lastFrame = now;
+    if (dt > 0 && dt < 1000) frameTimes.push(dt);
+    if (frameTimes.length > 600) frameTimes.shift();
+    tick++;
+    for (var k = 0; k < 6 && roots.length; k++) {
+      var idx = (tick + k * 7) % roots.length;
+      if (roots[idx]) roots[idx].textContent = String((tick * 13 + idx) % 999);
+    }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  window.__benchStats = function () {
+    var sorted = frameTimes.slice().sort(function (a, b) { return a - b; });
+    var n = sorted.length, sum = 0, drops = 0;
+    for (var i = 0; i < n; i++) { sum += sorted[i]; if (sorted[i] > 20.0) drops++; }
+    return {
+      scene: "05-shadow-dom",
+      shadow_supported: shadowSupported,
+      widgets: roots.length,
+      frames: n,
+      fps: sum > 0 ? +(n * 1000 / sum).toFixed(2) : 0,
+      p50_ms: n ? +sorted[Math.floor(n * 0.5)].toFixed(2) : 0,
+      p95_ms: n ? +sorted[Math.floor(n * 0.95)].toFixed(2) : 0,
+      drop_rate_pct: n ? +(drops * 100 / n).toFixed(2) : 0
+    };
+  };
+})();
+</script>
+</body>
+</html>

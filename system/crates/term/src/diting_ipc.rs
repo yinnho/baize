@@ -481,6 +481,10 @@ pub(crate) struct SurfaceShared {
     /// preventing any black-frame flash between `opened` and the first painted frame.
     pub has_frame: bool,
     pub dirty: bool,
+    /// Total `frame_ready` events received for the active session.
+    pub frames_received: u64,
+    /// Count of `frame_ready` events that superseded an unpresented dirty frame (host-side coalesce).
+    pub frames_coalesced: u64,
     pub toast: Option<(String, Instant)>,
     pub last_error: Option<String>,
     pub pending_calls: Vec<PendingHostCall>,
@@ -1025,6 +1029,10 @@ pub(crate) fn reader_loop(
                 let slot = v.get("slot").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
                 if dmabuf_mode {
                     if let Ok(mut st) = shared.lock() {
+                        st.frames_received = st.frames_received.saturating_add(1);
+                        if st.dirty {
+                            st.frames_coalesced = st.frames_coalesced.saturating_add(1);
+                        }
                         st.active_dmabuf_slot = slot;
                         st.has_frame = true;
                         st.dirty = true;
@@ -1062,6 +1070,10 @@ pub(crate) fn reader_loop(
                             .is_ok()
                         };
                         if ok {
+                            st.frames_received = st.frames_received.saturating_add(1);
+                            if st.dirty {
+                                st.frames_coalesced = st.frames_coalesced.saturating_add(1);
+                            }
                             st.has_frame = true;
                             st.dirty = true;
                             updated = true;

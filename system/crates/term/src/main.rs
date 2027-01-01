@@ -58,6 +58,8 @@ mod settings_wifi;
 mod store_host;
 mod shop_host;
 mod v4l2_dec;
+#[allow(dead_code)]
+mod web_audio;
 mod web_video;
 mod term;
 mod ui_config;
@@ -1076,6 +1078,20 @@ fn main() {
                                         redraw = true;
                                     }
                                 }
+                                Mode::Desktop
+                                    if diting.is_active()
+                                        && slot == 0
+                                        && !diting_kb_touch
+                                        && !kb_state.is_tracking_slot(0) =>
+                                {
+                                    // Forward continuous pointer/touch motion directly without
+                                    // waiting for a coarse drag threshold (critical for 2D games
+                                    // and smooth drag/scroll micro-apps).
+                                    if (x, y) != diting_last_xy {
+                                        diting_last_xy = (x, y);
+                                        diting.handle_touch("move", x, y, h);
+                                    }
+                                }
                                 Mode::TuiApp(_) if kb_visible => {
                                     if kb_state.on_move(&kg, &mut kb, KeyboardMode::Tui, slot, x, y) {
                                         kb_dirty = true;
@@ -1396,19 +1412,8 @@ fn main() {
                             }
                             match &mut mode {
                                 Mode::Desktop => {
-                                    if diting.is_active()
-                                        && !diting_kb_touch
-                                        && !kb_state.is_tracking_slot(0)
-                                    {
-                                        let nx = (diting_last_xy.0 as isize + dx)
-                                            .clamp(0, w.saturating_sub(1) as isize)
-                                            as usize;
-                                        let ny = (diting_last_xy.1 as isize + dy)
-                                            .clamp(0, h.saturating_sub(1) as isize)
-                                            as usize;
-                                        diting_last_xy = (nx, ny);
-                                        diting.handle_touch("move", nx, ny, h);
-                                    }
+                                    // Continuous `Touch::Move` already delivers exact pixel coords
+                                    // directly to `diting`; avoid duplicate move storms here.
                                 }
                                 Mode::TuiApp(sess) => {
                                     let kb_bot = if kb_visible {
@@ -2532,8 +2537,16 @@ fn main() {
                             } else {
                                 None
                             };
+                            // Direct-to-DRM-backbuffer compositing eliminates a full ~10MB
+                            // `canvas -> d.back_buf()` CPU memcpy on every 60fps micro-app frame.
+                            let target_buf: &mut [u32] = if !recorder.is_active() {
+                                direct = true;
+                                d.back_buf()
+                            } else {
+                                buf
+                            };
                             diting.composite_clipped(
-                                buf,
+                                target_buf,
                                 pitch,
                                 w,
                                 h,
@@ -2548,7 +2561,7 @@ fn main() {
                             );
                             if ime_on {
                                 ime_ui::paint_keyboard(
-                                    buf,
+                                    target_buf,
                                     pitch,
                                     w,
                                     h,
@@ -2692,7 +2705,9 @@ fn main() {
             }
             let dump_src: &[u32] = if dumped_canvas {
                 &canvas
-            } else if matches!(mode, Mode::VideoPlayer(_) | Mode::Eye) {
+            } else if matches!(mode, Mode::VideoPlayer(_) | Mode::Eye)
+                || (matches!(mode, Mode::Desktop) && diting.is_active() && !recorder.is_active())
+            {
                 d.front_buf()
             } else {
                 &canvas

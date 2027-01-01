@@ -356,8 +356,24 @@ impl DitingHost {
         }));
     }
 
-    /// Send a named key (`"Backspace"`, `"Enter"`, `"Tab"`, `"ArrowLeft"`, ...) to `diting`.
+    /// Send a named key press (`"Backspace"`, `"Enter"`, `"Tab"`, `"ArrowLeft"`, ...) to `diting`.
     pub fn send_key(&mut self, key: &str) {
+        self.send_key_event("press", key, None, None, 0, false);
+    }
+
+    /// Forward a full keyboard event (`phase`: `"down"` | `"up"` | `"press"`) with physical `code`,
+    /// optional `text`, modifier bitmask (`Shift=1 | Ctrl=2 | Alt=4 | Meta=8`), and `repeat` flag.
+    /// Preserves multi-key concurrency (`W+D`, `Shift+Arrow`), keydown repeat, and keyup release
+    /// for 2D web games & rich micro-apps without swallowing events in the host shell.
+    pub fn send_key_event(
+        &mut self,
+        phase: &str,
+        key: &str,
+        code: Option<&str>,
+        text: Option<&str>,
+        modifiers: u8,
+        repeat: bool,
+    ) {
         if !self.is_active() {
             return;
         }
@@ -365,17 +381,96 @@ impl DitingHost {
             .shared
             .lock()
             .map(|mut s| {
-                if key == "Backspace" {
+                if key == "Backspace" && phase != "up" {
                     s.ime_value.pop();
                 }
                 s.session.clone()
             })
             .unwrap_or_default();
-        let _ = self.send_json(&json!({
+        let mut cmd = json!({
             "op": "key",
             "session": session,
+            "phase": phase,
             "key": key,
+            "modifiers": modifiers,
+            "repeat": repeat,
+        });
+        if let Some(c) = code {
+            cmd["code"] = json!(c);
+        }
+        if let Some(t) = text {
+            cmd["text"] = json!(t);
+        }
+        let _ = self.send_json(&cmd);
+    }
+
+    /// Forward a continuous mouse/pointer event (`phase`: `"down"` | `"move"` | `"up"`) with
+    /// content-relative Y translation (subtracting the system top bar height when non-fullscreen).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_mouse_event(
+        &mut self,
+        phase: &str,
+        x: usize,
+        y: usize,
+        screen_h: usize,
+        button: Option<&str>,
+        buttons: u8,
+        click_count: u8,
+        modifiers: u8,
+    ) {
+        if !self.is_active() {
+            return;
+        }
+        let (session, fullscreen, surface_w) = self
+            .shared
+            .lock()
+            .map(|s| (s.session.clone(), s.fullscreen, s.width.max(1)))
+            .unwrap_or_default();
+        let bar_h = if fullscreen { 0 } else { top_bar_height(surface_w, screen_h) };
+        let mut cmd = json!({
+            "op": "mouse",
+            "session": session,
+            "phase": phase,
+            "x": x,
+            "y": y.saturating_sub(bar_h),
+            "buttons": buttons,
+            "click_count": click_count,
+            "modifiers": modifiers,
+        });
+        if let Some(b) = button {
+            cmd["button"] = json!(b);
+        }
+        let _ = self.send_json(&cmd);
+    }
+
+    /// Forward a smooth mouse wheel / scroll delta to the active `diting` surface.
+    pub fn send_wheel(&mut self, x: usize, y: usize, screen_h: usize, dx: f64, dy: f64) {
+        if !self.is_active() {
+            return;
+        }
+        let (session, fullscreen, surface_w) = self
+            .shared
+            .lock()
+            .map(|s| (s.session.clone(), s.fullscreen, s.width.max(1)))
+            .unwrap_or_default();
+        let bar_h = if fullscreen { 0 } else { top_bar_height(surface_w, screen_h) };
+        let _ = self.send_json(&json!({
+            "op": "wheel",
+            "session": session,
+            "x": x,
+            "y": y.saturating_sub(bar_h),
+            "dx": dx,
+            "dy": dy,
         }));
+    }
+
+    /// Return `(frames_received, frames_coalesced)` for the active session.
+    #[allow(dead_code)]
+    pub fn frame_metrics(&self) -> (u64, u64) {
+        self.shared
+            .lock()
+            .map(|s| (s.frames_received, s.frames_coalesced))
+            .unwrap_or((0, 0))
     }
 
     #[cfg(test)]
@@ -913,6 +1008,8 @@ impl DitingHost {
             st.dmabuf_maps.clear();
             st.has_frame = false;
             st.dirty = false;
+            st.frames_received = 0;
+            st.frames_coalesced = 0;
             st.last_error = None;
             st.pending_calls.clear();
             st.app_closed_by_page = false;
@@ -2628,6 +2725,86 @@ mod tests {
         let ime2k = &captured[1][1];
         assert_eq!(ime2k["payload"]["height"], 600);
         assert_eq!(ime2k["payload"]["physical_height"], 800);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diting_host_forwards_multikey_repeat_keyup_mouse_and_wheel_without_swallow() {
+        let dir = std::env::temp_dir().join(format!("baize-input-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/apps/game")).unwrap();
+        fs::write(dir.join("ui/apps/game/index.html"), "<html></html>").unwrap();
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut br = BufReader::new(stream);
+            let mut msgs = Vec::new();
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                    let is_close = v.get("op").and_then(|o| o.as_str()) == Some("close");
+                    msgs.push(v);
+                    if is_close {
+                        break;
+                    }
+                }
+                line.clear();
+            }
+            msgs
+        });
+
+        let mut host = DitingHost::new(sock.clone());
+        let cfg = PhoneUiConfig::default();
+        host.open_surface(
+            "app-game",
+            "Game",
+            &dir.join("ui/apps/game/index.html"),
+            &dir.join("ui/apps/game"),
+            &dir.join("ui/apps/game/state.json"),
+            1080,
+            2340,
+            &cfg,
+        )
+        .unwrap();
+        let bar_h = top_bar_height(1080, 2340);
+
+        // Concurrent W + D hold, Shift+ArrowRight repeat, W keyup, continuous mousemove, wheel
+        host.send_key_event("down", "w", Some("KeyW"), Some("w"), 0, false);
+        host.send_key_event("down", "d", Some("KeyD"), Some("d"), 0, false);
+        host.send_key_event("down", "ArrowRight", Some("ArrowRight"), None, 1, true);
+        host.send_key_event("up", "w", Some("KeyW"), None, 0, false);
+        host.send_mouse_event("move", 320, bar_h + 200, 2340, None, 1, 0, 0);
+        host.send_wheel(320, bar_h + 200, 2340, 0.0, 120.0);
+        host.close();
+
+        let msgs = srv.join().unwrap();
+        assert_eq!(msgs[1]["op"], "key");
+        assert_eq!(msgs[1]["phase"], "down");
+        assert_eq!(msgs[1]["key"], "w");
+        assert_eq!(msgs[1]["code"], "KeyW");
+        assert_eq!(msgs[1]["repeat"], false);
+
+        assert_eq!(msgs[2]["phase"], "down");
+        assert_eq!(msgs[2]["key"], "d");
+
+        assert_eq!(msgs[3]["key"], "ArrowRight");
+        assert_eq!(msgs[3]["modifiers"], 1);
+        assert_eq!(msgs[3]["repeat"], true);
+
+        assert_eq!(msgs[4]["phase"], "up");
+        assert_eq!(msgs[4]["key"], "w");
+
+        assert_eq!(msgs[5]["op"], "mouse");
+        assert_eq!(msgs[5]["phase"], "move");
+        assert_eq!(msgs[5]["x"], 320);
+        assert_eq!(msgs[5]["y"], 200);
+        assert_eq!(msgs[5]["buttons"], 1);
+
+        assert_eq!(msgs[6]["op"], "wheel");
+        assert_eq!(msgs[6]["dy"], 120.0);
 
         let _ = fs::remove_dir_all(&dir);
     }

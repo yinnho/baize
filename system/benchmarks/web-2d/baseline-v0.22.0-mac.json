@@ -1,0 +1,119 @@
+{
+  "label": "v0.22.0-mac",
+  "diting_version": "diting 0.22.0",
+  "diting_bin": "/Users/sophiehe/.local/bin/diting",
+  "timestamp": "2027-01-01T00:51:49Z",
+  "scenes": [
+    {
+      "scene": "01-2048",
+      "first_frame_ms": 223.3,
+      "host_frames": 235,
+      "host_fps": 73.38,
+      "host_p50_ms": 17.42,
+      "host_p95_ms": 18.78,
+      "host_drop_pct": 1.71,
+      "peak_rss_mb": 121.45,
+      "page": {
+        "avg_input_ms": 12.04,
+        "drop_rate_pct": 0,
+        "fps": 55.68,
+        "frames": 189,
+        "input_events": 34,
+        "moves": 34,
+        "p50_ms": 18,
+        "p95_ms": 18.88,
+        "scene": "01-2048",
+        "score": 200
+      }
+    },
+    {
+      "scene": "02-flappy-canvas",
+      "first_frame_ms": 212.7,
+      "host_frames": 174,
+      "host_fps": 54.08,
+      "host_p50_ms": 18.32,
+      "host_p95_ms": 19.63,
+      "host_drop_pct": 1.16,
+      "peak_rss_mb": 117.73,
+      "page": {
+        "avg_input_ms": 8.26,
+        "drop_rate_pct": 0,
+        "flaps": 33,
+        "fps": 55.88,
+        "frames": 190,
+        "input_events": 33,
+        "p50_ms": 18,
+        "p95_ms": 19,
+        "scene": "02-flappy-canvas",
+        "score": 2
+      }
+    },
+    {
+      "scene": "03-pixel-action",
+      "first_frame_ms": 213.6,
+      "host_frames": 166,
+      "host_fps": 51.66,
+      "host_p50_ms": 19.54,
+      "host_p95_ms": 20.3,
+      "host_drop_pct": 32.73,
+      "peak_rss_mb": 114.0,
+      "page": {
+        "avg_input_ms": 7.9,
+        "drag_moves": 8,
+        "drop_rate_pct": 0,
+        "fps": 56.13,
+        "frames": 190,
+        "key_down": 19,
+        "key_repeat": 0,
+        "key_up": 8,
+        "max_concurrent_keys": 3,
+        "mouse_clicks": 4,
+        "mouse_moves": 8,
+        "p50_ms": 17.75,
+        "p95_ms": 19,
+        "scene": "03-pixel-action",
+        "shift_combos": 0
+      }
+    },
+    {
+      "scene": "04-charts-list",
+      "first_frame_ms": 231.0,
+      "host_frames": 154,
+      "host_fps": 48.16,
+      "host_p50_ms": 22.44,
+      "host_p95_ms": 29.41,
+      "host_drop_pct": 77.12,
+      "peak_rss_mb": 142.09,
+      "page": {
+        "drop_rate_pct": 16.94,
+        "fps": 54.02,
+        "frames": 183,
+        "p50_ms": 18,
+        "p95_ms": 22,
+        "scene": "04-charts-list",
+        "scroll_events": 68,
+        "scroll_top": 8160
+      }
+    },
+    {
+      "scene": "05-shadow-dom",
+      "first_frame_ms": 221.6,
+      "host_frames": 176,
+      "host_fps": 54.86,
+      "host_p50_ms": 18.05,
+      "host_p95_ms": 19.19,
+      "host_drop_pct": 0.0,
+      "peak_rss_mb": 113.88,
+      "page": {
+        "drop_rate_pct": 0,
+        "fps": 55.95,
+        "frames": 190,
+        "p50_ms": 18,
+        "p95_ms": 18.88,
+        "scene": "05-shadow-dom",
+        "shadow_supported": true,
+        "widgets": 48
+      }
+    }
+  ]
+}

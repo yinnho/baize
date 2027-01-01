@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bench 03 · Pixel Action (Multi-Key Hold + Mouse Drag)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #070a10; color: #e2e8f0; font-family: monospace;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    min-height: 100vh; overflow: hidden;
+  }
+  canvas { border: 1px solid #334155; border-radius: 10px; background: #0b1120; }
+</style>
+</head>
+<body>
+  <canvas id="c" width="640" height="480"></canvas>
+<script>
+(function () {
+  var c = document.getElementById("c");
+  var ctx = c.getContext("2d");
+  var W = c.width, H = c.height;
+  var held = Object.create(null);
+  var keyDownCount = 0, keyUpCount = 0, repeatCount = 0, maxConcurrentKeys = 0, shiftComboCount = 0;
+  var mouseMoves = 0, mouseClicks = 0, dragMoves = 0, mouseDown = false;
+  var px = W / 2, py = H / 2, aimX = W * 0.7, aimY = H * 0.5;
+  var bullets = [];
+  var frameTimes = [], inputLatencies = [], lastFrame = performance.now(), pendingInputAt = 0;
+
+  function activeKeyCount() {
+    var k = 0;
+    for (var name in held) if (held[name]) k++;
+    return k;
+  }
+  window.addEventListener("keydown", function (e) {
+    var k = (e.key || "").toLowerCase();
+    pendingInputAt = performance.now();
+    if (e.repeat) repeatCount++;
+    held[k] = true;
+    keyDownCount++;
+    var cnt = activeKeyCount();
+    if (cnt > maxConcurrentKeys) maxConcurrentKeys = cnt;
+    if (e.shiftKey && (k.indexOf("arrow") === 0 || k === "w" || k === "a" || k === "s" || k === "d")) {
+      shiftComboCount++;
+    }
+    if (e.preventDefault) e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) {
+    var k = (e.key || "").toLowerCase();
+    pendingInputAt = performance.now();
+    delete held[k];
+    keyUpCount++;
+  });
+  c.addEventListener("mousedown", function (e) {
+    mouseDown = true; mouseClicks++; pendingInputAt = performance.now();
+    var r = c.getBoundingClientRect();
+    aimX = e.clientX - r.left; aimY = e.clientY - r.top;
+    var ang = Math.atan2(aimY - py, aimX - px);
+    bullets.push({ x: px, y: py, vx: Math.cos(ang) * 8, vy: Math.sin(ang) * 8 });
+  });
+  window.addEventListener("mouseup", function () { mouseDown = false; });
+  c.addEventListener("mousemove", function (e) {
+    mouseMoves++;
+    if (mouseDown) dragMoves++;
+    pendingInputAt = performance.now();
+    var r = c.getBoundingClientRect();
+    aimX = e.clientX - r.left; aimY = e.clientY - r.top;
+  });
+
+  function loop(now) {
+    var dt = now - lastFrame;
+    lastFrame = now;
+    if (dt > 0 && dt < 1000) frameTimes.push(dt);
+    if (frameTimes.length > 600) frameTimes.shift();
+    if (pendingInputAt > 0) {
+      inputLatencies.push(now - pendingInputAt);
+      if (inputLatencies.length > 300) inputLatencies.shift();
+      pendingInputAt = 0;
+    }
+
+    var spd = held["shift"] ? 6.0 : 3.5;
+    if (held["w"] || held["arrowup"]) py -= spd;
+    if (held["s"] || held["arrowdown"]) py += spd;
+    if (held["a"] || held["arrowleft"]) px -= spd;
+    if (held["d"] || held["arrowright"]) px += spd;
+    px = Math.max(16, Math.min(W - 16, px));
+    py = Math.max(16, Math.min(H - 16, py));
+
+    ctx.fillStyle = "#0b1120";
+    ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = "#1e293b";
+    for (var gx = 0; gx < W; gx += 32) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke(); }
+    for (var gy = 0; gy < H; gy += 32) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); }
+
+    ctx.fillStyle = "#38bdf8";
+    for (var i = bullets.length - 1; i >= 0; i--) {
+      var b = bullets[i];
+      b.x += b.vx; b.y += b.vy;
+      ctx.fillRect(b.x - 3, b.y - 3, 6, 6);
+      if (b.x < 0 || b.x > W || b.y < 0 || b.y > H) bullets.splice(i, 1);
+    }
+
+    ctx.strokeStyle = "rgba(77,208,255,0.45)";
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(aimX, aimY); ctx.stroke();
+    ctx.fillStyle = "#34d399";
+    ctx.fillRect(px - 12, py - 12, 24, 24);
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "13px monospace";
+    ctx.fillText("KEYS:" + activeKeyCount() + " MAX:" + maxConcurrentKeys + " UP:" + keyUpCount + " MOVE:" + mouseMoves, 12, 22);
+
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  window.__benchStats = function () {
+    var sorted = frameTimes.slice().sort(function (a, b) { return a - b; });
+    var n = sorted.length, sum = 0, drops = 0;
+    for (var i = 0; i < n; i++) { sum += sorted[i]; if (sorted[i] > 20.0) drops++; }
+    var latSum = 0;
+    for (var j = 0; j < inputLatencies.length; j++) latSum += inputLatencies[j];
+    return {
+      scene: "03-pixel-action",
+      frames: n,
+      fps: sum > 0 ? +(n * 1000 / sum).toFixed(2) : 0,
+      p50_ms: n ? +sorted[Math.floor(n * 0.5)].toFixed(2) : 0,
+      p95_ms: n ? +sorted[Math.floor(n * 0.95)].toFixed(2) : 0,
+      drop_rate_pct: n ? +(drops * 100 / n).toFixed(2) : 0,
+      key_down: keyDownCount,
+      key_up: keyUpCount,
+      key_repeat: repeatCount,
+      max_concurrent_keys: maxConcurrentKeys,
+      shift_combos: shiftComboCount,
+      mouse_moves: mouseMoves,
+      drag_moves: dragMoves,
+      mouse_clicks: mouseClicks,
+      avg_input_ms: inputLatencies.length ? +(latSum / inputLatencies.length).toFixed(2) : 0
+    };
+  };
+})();
+</script>
+</body>
+</html>

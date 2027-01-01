@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bench 04 · Multi-Chart & Complex List Micro-App</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #070a10; color: #e2e8f0; font-family: system-ui, sans-serif; padding: 14px; }
+  .charts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 14px; }
+  .card { background: #0e141e; border: 1px solid #1b2433; border-radius: 10px; padding: 10px; }
+  .card h3 { font-size: 13px; color: #94a3b8; margin-bottom: 6px; }
+  canvas { width: 100%; height: 96px; display: block; }
+  .list { height: 420px; overflow-y: auto; border: 1px solid #1b2433; border-radius: 10px; background: #0b0f16; }
+  .row {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 9px 14px; border-bottom: 1px solid #141c2a; font-size: 13px;
+  }
+  .badge { font-family: monospace; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(77,208,255,0.12); color: #4dd0ff; }
+</style>
+</head>
+<body>
+  <div class="charts">
+    <div class="card"><h3>CPU &amp; Thermal</h3><canvas id="c0" width="300" height="96"></canvas></div>
+    <div class="card"><h3>Frame Latency</h3><canvas id="c1" width="300" height="96"></canvas></div>
+    <div class="card"><h3>Network Throughput</h3><canvas id="c2" width="300" height="96"></canvas></div>
+    <div class="card"><h3>Memory RSS</h3><canvas id="c3" width="300" height="96"></canvas></div>
+  </div>
+  <div class="list" id="list"></div>
+<script>
+(function () {
+  var listEl = document.getElementById("list");
+  var frag = document.createDocumentFragment();
+  var badges = [];
+  for (var i = 0; i < 400; i++) {
+    var row = document.createElement("div");
+    row.className = "row";
+    var left = document.createElement("span");
+    left.textContent = "Service #" + i + " · agent://node-" + i + ".baize.lan";
+    var b = document.createElement("span");
+    b.className = "badge";
+    b.textContent = (12 + (i % 40)) + " ms";
+    row.appendChild(left);
+    row.appendChild(b);
+    frag.appendChild(row);
+    if (i < 24) badges.push(b);
+  }
+  listEl.appendChild(frag);
+
+  var ctxs = [0, 1, 2, 3].map(function (i) { return document.getElementById("c" + i).getContext("2d"); });
+  var colors = ["#38bdf8", "#34d399", "#f59e0b", "#a78bfa"];
+  var tick = 0, scrollEvents = 0;
+  var frameTimes = [], lastFrame = performance.now();
+
+  listEl.addEventListener("scroll", function () { scrollEvents++; });
+  window.addEventListener("wheel", function (e) { listEl.scrollTop += (e.deltaY || 60); scrollEvents++; });
+
+  function drawChart(ctx, idx, t) {
+    ctx.fillStyle = "#070a10";
+    ctx.fillRect(0, 0, 300, 96);
+    ctx.strokeStyle = colors[idx];
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (var x = 0; x < 300; x += 6) {
+      var y = 48 + Math.sin((x + t * 4 + idx * 35) * 0.04) * 26 + Math.cos((x - t * 2) * 0.09) * 8;
+      if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  function loop(now) {
+    var dt = now - lastFrame;
+    lastFrame = now;
+    if (dt > 0 && dt < 1000) frameTimes.push(dt);
+    if (frameTimes.length > 600) frameTimes.shift();
+    tick++;
+    for (var i = 0; i < 4; i++) drawChart(ctxs[i], i, tick);
+    if (tick % 6 === 0) {
+      badges[tick % badges.length].textContent = (10 + (tick % 30)) + " ms";
+    }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  window.__benchStats = function () {
+    var sorted = frameTimes.slice().sort(function (a, b) { return a - b; });
+    var n = sorted.length, sum = 0, drops = 0;
+    for (var i = 0; i < n; i++) { sum += sorted[i]; if (sorted[i] > 20.0) drops++; }
+    return {
+      scene: "04-charts-list",
+      frames: n,
+      fps: sum > 0 ? +(n * 1000 / sum).toFixed(2) : 0,
+      p50_ms: n ? +sorted[Math.floor(n * 0.5)].toFixed(2) : 0,
+      p95_ms: n ? +sorted[Math.floor(n * 0.95)].toFixed(2) : 0,
+      drop_rate_pct: n ? +(drops * 100 / n).toFixed(2) : 0,
+      scroll_events: scrollEvents,
+      scroll_top: Math.round(listEl.scrollTop)
+    };
+  };
+})();
+</script>
+</body>
+</html>

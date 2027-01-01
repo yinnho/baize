@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bench 01 · 2048 (DOM/CSS + Arrow Keys)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #0f172a; color: #f8fafc; font-family: system-ui, sans-serif;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    min-height: 100vh; padding: 16px; user-select: none;
+  }
+  .hud { width: 380px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .hud h1 { font-size: 28px; font-weight: 800; color: #38bdf8; }
+  .stat { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 6px 12px; font-size: 13px; }
+  .board {
+    position: relative; width: 380px; height: 380px; background: #1e293b;
+    border-radius: 14px; padding: 10px; display: grid;
+    grid-template-columns: repeat(4, 1fr); gap: 10px;
+  }
+  .cell { background: #0f172a; border-radius: 10px; }
+  .tile {
+    position: absolute; width: 82px; height: 82px; border-radius: 10px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 28px; font-weight: 800;
+    transition: transform 90ms ease-out, background-color 90ms ease-out;
+    will-change: transform;
+  }
+  .v2 { background: #334155; color: #f8fafc; }
+  .v4 { background: #475569; color: #f8fafc; }
+  .v8 { background: #0284c7; color: #fff; }
+  .v16 { background: #0ea5e9; color: #fff; }
+  .v32 { background: #2563eb; color: #fff; }
+  .v64 { background: #4f46e5; color: #fff; }
+  .v128 { background: #7c3aed; color: #fff; font-size: 24px; }
+  .v256 { background: #db2777; color: #fff; font-size: 24px; }
+  .v512 { background: #ea580c; color: #fff; font-size: 24px; }
+  .v1024 { background: #d97706; color: #fff; font-size: 20px; }
+  .v2048 { background: #16a34a; color: #fff; font-size: 20px; }
+  #metrics { margin-top: 12px; width: 380px; font-family: monospace; font-size: 12px; color: #94a3b8; text-align: center; }
+</style>
+</head>
+<body>
+  <div class="hud">
+    <h1>2048</h1>
+    <div class="stat">Score: <b id="score">0</b> · Moves: <b id="moves">0</b></div>
+  </div>
+  <div class="board" id="board">
+    <div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div>
+    <div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div>
+    <div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div>
+    <div class="cell"></div><div class="cell"></div><div class="cell"></div><div class="cell"></div>
+  </div>
+  <div id="metrics">waiting for frames...</div>
+<script>
+(function () {
+  var boardEl = document.getElementById("board");
+  var scoreEl = document.getElementById("score");
+  var movesEl = document.getElementById("moves");
+  var metricsEl = document.getElementById("metrics");
+  var grid = [null,null,null,null, null,null,null,null, null,null,null,null, null,null,null,null];
+  var nextTileId = 1;
+  var score = 0, moves = 0, seed = 1337;
+  var frameTimes = [], inputLatencies = [], lastFrame = performance.now(), pendingInputAt = 0;
+
+  function rng() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+  function posStr(r, c) { return "translate(" + (10 + c * 92) + "px," + (10 + r * 92) + "px)"; }
+  function spawn() {
+    var empty = [];
+    for (var i = 0; i < 16; i++) if (!grid[i]) empty.push(i);
+    if (!empty.length) return false;
+    var idx = empty[Math.floor(rng() * empty.length)];
+    var r = (idx / 4) | 0, c = idx % 4;
+    var val = rng() < 0.9 ? 2 : 4;
+    var el = document.createElement("div");
+    el.className = "tile v" + Math.min(val, 2048);
+    el.textContent = String(val);
+    el.style.transform = posStr(r, c);
+    boardEl.appendChild(el);
+    grid[idx] = { id: nextTileId++, val: val, el: el };
+    return true;
+  }
+  function clearBoard() {
+    for (var i = 0; i < 16; i++) {
+      if (grid[i]) { grid[i].el.remove(); grid[i] = null; }
+    }
+  }
+  function render() {
+    for (var r = 0; r < 4; r++) {
+      for (var c = 0; c < 4; c++) {
+        var t = grid[r * 4 + c];
+        if (!t) continue;
+        t.el.className = "tile v" + Math.min(t.val, 2048);
+        t.el.textContent = String(t.val);
+        t.el.style.transform = posStr(r, c);
+      }
+    }
+    scoreEl.textContent = String(score);
+    movesEl.textContent = String(moves);
+  }
+  function slideLine(line) {
+    var arr = line.filter(function (x) { return x !== null; });
+    for (var i = 0; i < arr.length - 1; i++) {
+      if (arr[i].val === arr[i + 1].val) {
+        arr[i].val *= 2;
+        score += arr[i].val;
+        arr[i + 1].el.remove();
+        arr.splice(i + 1, 1);
+      }
+    }
+    while (arr.length < 4) arr.push(null);
+    return arr;
+  }
+  function step(dir) {
+    var moved = false;
+    for (var i = 0; i < 4; i++) {
+      var line = [];
+      for (var j = 0; j < 4; j++) {
+        var idx = dir === "left" ? i * 4 + j : dir === "right" ? i * 4 + (3 - j) : dir === "up" ? j * 4 + i : (3 - j) * 4 + i;
+        line.push(grid[idx]);
+      }
+      var next = slideLine(line);
+      for (var j = 0; j < 4; j++) {
+        var idx = dir === "left" ? i * 4 + j : dir === "right" ? i * 4 + (3 - j) : dir === "up" ? j * 4 + i : (3 - j) * 4 + i;
+        if (grid[idx] !== next[j]) moved = true;
+        grid[idx] = next[j];
+      }
+    }
+    if (!moved) { clearBoard(); spawn(); spawn(); } else { spawn(); }
+    moves++;
+    render();
+  }
+
+  var keyMap = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down", a: "left", d: "right", w: "up", s: "down" };
+  window.addEventListener("keydown", function (e) {
+    var d = keyMap[e.key];
+    if (!d) return;
+    pendingInputAt = performance.now();
+    step(d);
+    if (e.preventDefault) e.preventDefault();
+  });
+
+  spawn(); spawn(); render();
+
+  function raf(now) {
+    var dt = now - lastFrame;
+    lastFrame = now;
+    if (dt > 0 && dt < 1000) frameTimes.push(dt);
+    if (frameTimes.length > 600) frameTimes.shift();
+    if (pendingInputAt > 0) {
+      inputLatencies.push(now - pendingInputAt);
+      if (inputLatencies.length > 200) inputLatencies.shift();
+      pendingInputAt = 0;
+    }
+    if (frameTimes.length % 15 === 0) {
+      metricsEl.textContent = "frames=" + frameTimes.length + " moves=" + moves + " last_dt=" + dt.toFixed(1) + "ms";
+    }
+    requestAnimationFrame(raf);
+  }
+  requestAnimationFrame(raf);
+
+  window.__benchStats = function () {
+    var sorted = frameTimes.slice().sort(function (a, b) { return a - b; });
+    var n = sorted.length;
+    var sum = 0, drops = 0;
+    for (var i = 0; i < n; i++) { sum += sorted[i]; if (sorted[i] > 20.0) drops++; }
+    var latSum = 0;
+    for (var j = 0; j < inputLatencies.length; j++) latSum += inputLatencies[j];
+    return {
+      scene: "01-2048",
+      frames: n,
+      moves: moves,
+      score: score,
+      fps: sum > 0 ? +(n * 1000 / sum).toFixed(2) : 0,
+      p50_ms: n ? +sorted[Math.floor(n * 0.5)].toFixed(2) : 0,
+      p95_ms: n ? +sorted[Math.floor(n * 0.95)].toFixed(2) : 0,
+      drop_rate_pct: n ? +(drops * 100 / n).toFixed(2) : 0,
+      input_events: inputLatencies.length,
+      avg_input_ms: inputLatencies.length ? +(latSum / inputLatencies.length).toFixed(2) : 0
+    };
+  };
+})();
+</script>
+</body>
+</html>
