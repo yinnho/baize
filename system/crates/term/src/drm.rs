@@ -1146,7 +1146,7 @@ impl Drm {
     }
 
     /// Zero-copy hardware-rotated (90° CW landscape on portrait panel) presentation of an
-    /// imported DMA-BUF framebuffer via DRM Atomic primary plane rotation.
+    /// imported DMA-BUF framebuffer via Qualcomm SDE inline-rotator plane (`ov.video`).
     pub fn present_external_fb_rot90(
         &mut self,
         fb_id: u32,
@@ -1158,17 +1158,39 @@ impl Drm {
         let crtc_id = self.crtc_id;
         let sw = self.width;
         let sh = self.height;
+        let bg_fb = self.fb[self.cur];
         let Some(ref mut ov) = self.atomic else {
             return Err("DRM atomic not available for rot90".into());
         };
-        let rot_val = if ov.primary.rot_90_val != 0 {
-            ov.primary.rot_90_val
+        let rot_val = if ov.video.rot_90_val != 0 {
+            ov.video.rot_90_val
         } else {
-            return Err("primary plane does not advertise 90-degree hardware rotation".into());
+            return Err("rotator plane does not advertise 90-degree hardware rotation".into());
         };
         let mut builder = AtomicCommitBuilder::new();
         builder.push_plane_active(
             &ov.primary,
+            bg_fb,
+            crtc_id,
+            0,
+            0,
+            sw,
+            sh,
+            0,
+            0,
+            sw,
+            sh,
+            Some(0),
+            if ov.primary.rot_0_val != 0 {
+                Some(ov.primary.rot_0_val)
+            } else {
+                None
+            },
+            None,
+            ov.primary.blend_opaque_val,
+        );
+        builder.push_plane_active(
+            &ov.video,
             fb_id,
             crtc_id,
             0,
@@ -1179,17 +1201,23 @@ impl Drm {
             0,
             src_w,
             src_h,
-            Some(0),
+            Some(1),
             Some(rot_val),
             None,
-            ov.primary.blend_opaque_val,
+            ov.video.blend_opaque_val,
         );
-        builder.push_plane_disable(&ov.video);
         if let Some(ref hud) = ov.hud {
             builder.push_plane_disable(hud);
         }
-        if self.flip_ok {
-            builder.commit(fd, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, FLIP_MAGIC)?;
+        builder.commit(fd, DRM_MODE_ATOMIC_TEST_ONLY, 0)?;
+        if builder
+            .commit(
+                fd,
+                DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
+                FLIP_MAGIC,
+            )
+            .is_ok()
+        {
             self.flip_pending = true;
             self.pending_external_fb = Some(fb_id);
         } else {

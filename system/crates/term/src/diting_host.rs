@@ -1114,6 +1114,9 @@ impl DitingHost {
             "preload_js": preload_js,
             "dmabuf": fullscreen,
             "double_buffer": true,
+            "watchdog_load_ms": if fullscreen && session != "home" { 5000 } else { 1500 },
+            "watchdog_interact_ms": if fullscreen && session != "home" { 2000 } else { 200 },
+            "heap_cap_mb": if fullscreen && session != "home" { 256 } else { 128 },
         });
         if let Err(e) = self.send_json(&open_cmd) {
             if let Ok(mut st) = self.shared.lock() {
@@ -1641,28 +1644,57 @@ impl DitingHost {
             let bar_h = if fullscreen { 0 } else { top_bar_height(w, h) };
             let blit_limit = clip_bottom.map(|c| c.min(h)).unwrap_or(h);
             if st.has_frame && st.width > 0 && st.height > 0 && blit_limit > bar_h {
-                let copy_h = st.height.min(blit_limit - bar_h);
-                if st.dmabuf_active && !st.dmabuf_maps.is_empty() {
-                    let map = &st.dmabuf_maps[st.active_dmabuf_slot % st.dmabuf_maps.len()];
-                    map.copy_into_xrgb(pix, pitch, w, bar_h, copy_h);
-                } else if !st.pixels.is_empty() {
-                    let copy_w = st.width.min(w);
-                    if pitch == w && st.width == w && copy_w == w {
-                        let dst_start = bar_h * pitch;
-                        let total_px = copy_h * w;
-                        if total_px <= st.pixels.len() && dst_start + total_px <= pix.len() {
-                            pix[dst_start..dst_start + total_px]
-                                .copy_from_slice(&st.pixels[..total_px]);
-                        }
+                if st.landscape && st.width > st.height && w < h {
+                    // 90° CW landscape-to-portrait fallback blit: (lx, ly) -> (px = w - 1 - ly, py = lx)
+                    let src_w = st.width;
+                    let src_h = st.height;
+                    let mut tmp_pixels: Vec<u32> = Vec::new();
+                    let src: &[u32] = if st.dmabuf_active && !st.dmabuf_maps.is_empty() {
+                        tmp_pixels.resize(src_w * src_h, 0);
+                        let map = &st.dmabuf_maps[st.active_dmabuf_slot % st.dmabuf_maps.len()];
+                        map.copy_into_xrgb(&mut tmp_pixels, src_w, src_w, 0, src_h);
+                        &tmp_pixels
                     } else {
-                        for row in 0..copy_h {
-                            let src_off = row * st.width;
-                            let dst_off = (bar_h + row) * pitch;
-                            if src_off + copy_w <= st.pixels.len()
-                                && dst_off + copy_w <= pix.len()
-                            {
-                                pix[dst_off..dst_off + copy_w]
-                                    .copy_from_slice(&st.pixels[src_off..src_off + copy_w]);
+                        &st.pixels
+                    };
+                    if src.len() >= src_w * src_h {
+                        let max_ly = src_h.min(w);
+                        let max_lx = src_w.min(blit_limit);
+                        for ly in 0..max_ly {
+                            let px = w - 1 - ly;
+                            let row_off = ly * src_w;
+                            for lx in 0..max_lx {
+                                let dst_idx = lx * pitch + px;
+                                if dst_idx < pix.len() {
+                                    pix[dst_idx] = src[row_off + lx];
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let copy_h = st.height.min(blit_limit - bar_h);
+                    if st.dmabuf_active && !st.dmabuf_maps.is_empty() {
+                        let map = &st.dmabuf_maps[st.active_dmabuf_slot % st.dmabuf_maps.len()];
+                        map.copy_into_xrgb(pix, pitch, w, bar_h, copy_h);
+                    } else if !st.pixels.is_empty() {
+                        let copy_w = st.width.min(w);
+                        if pitch == w && st.width == w && copy_w == w {
+                            let dst_start = bar_h * pitch;
+                            let total_px = copy_h * w;
+                            if total_px <= st.pixels.len() && dst_start + total_px <= pix.len() {
+                                pix[dst_start..dst_start + total_px]
+                                    .copy_from_slice(&st.pixels[..total_px]);
+                            }
+                        } else {
+                            for row in 0..copy_h {
+                                let src_off = row * st.width;
+                                let dst_off = (bar_h + row) * pitch;
+                                if src_off + copy_w <= st.pixels.len()
+                                    && dst_off + copy_w <= pix.len()
+                                {
+                                    pix[dst_off..dst_off + copy_w]
+                                        .copy_from_slice(&st.pixels[src_off..src_off + copy_w]);
+                                }
                             }
                         }
                     }
