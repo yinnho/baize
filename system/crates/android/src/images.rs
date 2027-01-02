@@ -12,6 +12,41 @@ use serde::{Deserialize, Serialize};
 const EXT4_MAGIC_OFFSET: u64 = 0x438;
 const EXT4_SUPER_MAGIC: [u8; 2] = [0x53, 0xEF];
 
+/// Metadata baked at `/vendor/etc/baize-runtime.json` inside source-built Baize Minimal
+/// Android Runtime images. Lets `aginx-android` skip legacy third-party Waydroid binary
+/// patches and `LD_PRELOAD` shims when running our native pure-64-bit runtime.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BaizeRuntimeMeta {
+    pub runtime: String,
+    pub version: String,
+    #[serde(default)]
+    pub android_api: u32,
+    #[serde(default)]
+    pub abi: String,
+    #[serde(default)]
+    pub pure_64bit: bool,
+    #[serde(default)]
+    pub native_gralloc_align64: bool,
+    #[serde(default)]
+    pub native_gralloc_ion: bool,
+    #[serde(default)]
+    pub native_audio_fifo: bool,
+    #[serde(default)]
+    pub native_baize_clip: bool,
+    #[serde(default)]
+    pub built_at: String,
+}
+
+/// Detect whether `vendor_root` belongs to a source-built Baize Minimal Android Runtime.
+pub fn read_baize_runtime_meta(vendor_root: &Path) -> Option<BaizeRuntimeMeta> {
+    let raw = fs::read_to_string(vendor_root.join("etc/baize-runtime.json")).ok()?;
+    let meta: BaizeRuntimeMeta = serde_json::from_str(&raw).ok()?;
+    if meta.runtime != "baize-android-runtime" {
+        return None;
+    }
+    Some(meta)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerConfig {
     pub state_dir: PathBuf,
@@ -573,6 +608,26 @@ mod tests {
         let patched_rc = inject_allocator_ion_preload_rc(alloc_rc);
         assert!(patched_rc.contains("setenv LD_PRELOAD /vendor/lib64/libbaize_ion_ashmem.so"));
         assert_eq!(inject_allocator_ion_preload_rc(&patched_rc), patched_rc);
+
+        // Native Baize Minimal Android Runtime metadata detection (positive + negative)
+        let ven_meta_dir = dir.join("ven_meta");
+        fs::create_dir_all(ven_meta_dir.join("etc")).unwrap();
+        assert!(read_baize_runtime_meta(&ven_meta_dir).is_none());
+        fs::write(
+            ven_meta_dir.join("etc/baize-runtime.json"),
+            r#"{"runtime":"other-rom","version":"0.1"}"#,
+        )
+        .unwrap();
+        assert!(read_baize_runtime_meta(&ven_meta_dir).is_none());
+        fs::write(
+            ven_meta_dir.join("etc/baize-runtime.json"),
+            r#"{"runtime":"baize-android-runtime","version":"1.0.0","android_api":33,"abi":"arm64-v8a","pure_64bit":true,"native_gralloc_align64":true,"native_gralloc_ion":true,"native_audio_fifo":true,"native_baize_clip":true}"#,
+        )
+        .unwrap();
+        let meta = read_baize_runtime_meta(&ven_meta_dir).unwrap();
+        assert_eq!(meta.version, "1.0.0");
+        assert!(meta.pure_64bit && meta.native_gralloc_align64 && meta.native_gralloc_ion);
+        assert!(meta.native_audio_fifo && meta.native_baize_clip);
 
         let _ = fs::remove_dir_all(&dir);
     }

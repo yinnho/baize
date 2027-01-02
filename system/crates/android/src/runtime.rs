@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::images::ContainerConfig;
+use crate::images::{BaizeRuntimeMeta, ContainerConfig};
 
 #[allow(dead_code)]
 pub const HOST_VETH: &str = "baize-an0";
@@ -90,6 +90,8 @@ pub struct ContainerStatus {
     pub adb_endpoint: String,
     pub memory_bytes: Option<u64>,
     pub data_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<BaizeRuntimeMeta>,
 }
 
 #[cfg(target_os = "linux")]
@@ -99,7 +101,7 @@ mod linux_impl {
         detect_host_turnip_kgsl, generate_baize_asound_conf, generate_baize_init_rc,
         generate_baize_props_with_hw_gpu, generate_baize_settings_script,
         generate_baize_slim_script, inject_allocator_ion_preload_rc, patch_gralloc_default_align64,
-        patch_turnip_fallback_gralloc_linear, validate_ext4_image,
+        patch_turnip_fallback_gralloc_linear, read_baize_runtime_meta, validate_ext4_image,
     };
     use crate::preflight::run_preflight;
     use anyhow::{anyhow, bail, Context, Result};
@@ -747,12 +749,14 @@ mod linux_impl {
             (Some(_), false) => "running",
             (None, _) => "stopped",
         };
+        let runtime = read_baize_runtime_meta(&cfg.state_dir.join("runtime/vendor_ro"));
         ContainerStatus {
             state: state.to_string(),
             init_pid: pid,
             adb_endpoint: format!("{GUEST_IP}:{}", cfg.adb_port),
             memory_bytes,
             data_dir: cfg.data_dir.to_string_lossy().to_string(),
+            runtime,
         }
     }
 
@@ -823,42 +827,49 @@ mod linux_impl {
             let _ = fs::write(&stamp_path, &stamp);
         }
 
-        // 2. Patch `gralloc.default.so` (64x64 alignment)
-        let Ok(mut g_bytes) = fs::read(ven_ro.join("lib64/hw/gralloc.default.so")) else {
-            return false;
-        };
-        if !patch_gralloc_default_align64(&mut g_bytes) {
-            return false;
-        }
-        // 3. Patch `android.hardware.graphics.allocator@2.0-service.rc` (LD_PRELOAD ION shim)
-        let alloc_rc_rel = "etc/init/android.hardware.graphics.allocator@2.0-service.rc";
-        let Ok(orig_alloc_rc) = fs::read_to_string(ven_ro.join(alloc_rc_rel)) else {
-            return false;
-        };
-        let patched_alloc_rc = inject_allocator_ion_preload_rc(&orig_alloc_rc);
-        if !patched_alloc_rc.contains("libbaize_ion_ashmem.so") {
-            return false;
-        }
-
-        // Commit all overlay artifacts + bind-mount cached linear Turnip HAL
+        // Commit host-provided linear Turnip Vulkan HAL (D14: host supplies GPU ICD so one
+        // universal `vendor.img` runs across all ARM64 devices).
         let hw_dir = ven_mnt.join("lib64/hw");
         let init_dir = ven_mnt.join("etc/init");
         if fs::create_dir_all(&hw_dir).is_err() || fs::create_dir_all(&init_dir).is_err() {
             return false;
         }
-        let dst_shim = ven_mnt.join("lib64/libbaize_ion_ashmem.so");
-        let dst_gralloc = hw_dir.join("gralloc.default.so");
-        let dst_alloc_rc = ven_mnt.join(alloc_rc_rel);
-        let dst_turnip = hw_dir.join("vulkan.turnip.so");
-        if fs::write(&dst_shim, BAIZE_ION_ASHMEM_SO).is_err()
-            || fs::set_permissions(&dst_shim, fs::Permissions::from_mode(0o644)).is_err()
-            || fs::write(&dst_gralloc, &g_bytes).is_err()
-            || fs::set_permissions(&dst_gralloc, fs::Permissions::from_mode(0o644)).is_err()
-            || fs::write(&dst_alloc_rc, &patched_alloc_rc).is_err()
-            || fs::set_permissions(&dst_alloc_rc, fs::Permissions::from_mode(0o644)).is_err()
-        {
-            return false;
+
+        // Source-built Baize Minimal Android Runtime bakes native `/dev/ion` DMA-BUF allocation
+        // and 64x64 alignment directly into `gralloc.default.so` (no binary patch or LD_PRELOAD!).
+        let native_gralloc = read_baize_runtime_meta(ven_ro)
+            .is_some_and(|m| m.native_gralloc_align64 && m.native_gralloc_ion);
+        if !native_gralloc {
+            // Legacy Waydroid fallback: binary-patch `gralloc.default.so` (64x64) + ION LD_PRELOAD shim
+            let Ok(mut g_bytes) = fs::read(ven_ro.join("lib64/hw/gralloc.default.so")) else {
+                return false;
+            };
+            if !patch_gralloc_default_align64(&mut g_bytes) {
+                return false;
+            }
+            let alloc_rc_rel = "etc/init/android.hardware.graphics.allocator@2.0-service.rc";
+            let Ok(orig_alloc_rc) = fs::read_to_string(ven_ro.join(alloc_rc_rel)) else {
+                return false;
+            };
+            let patched_alloc_rc = inject_allocator_ion_preload_rc(&orig_alloc_rc);
+            if !patched_alloc_rc.contains("libbaize_ion_ashmem.so") {
+                return false;
+            }
+            let dst_shim = ven_mnt.join("lib64/libbaize_ion_ashmem.so");
+            let dst_gralloc = hw_dir.join("gralloc.default.so");
+            let dst_alloc_rc = ven_mnt.join(alloc_rc_rel);
+            if fs::write(&dst_shim, BAIZE_ION_ASHMEM_SO).is_err()
+                || fs::set_permissions(&dst_shim, fs::Permissions::from_mode(0o644)).is_err()
+                || fs::write(&dst_gralloc, &g_bytes).is_err()
+                || fs::set_permissions(&dst_gralloc, fs::Permissions::from_mode(0o644)).is_err()
+                || fs::write(&dst_alloc_rc, &patched_alloc_rc).is_err()
+                || fs::set_permissions(&dst_alloc_rc, fs::Permissions::from_mode(0o644)).is_err()
+            {
+                return false;
+            }
         }
+
+        let dst_turnip = hw_dir.join("vulkan.turnip.so");
         if !dst_turnip.exists() && File::create(&dst_turnip).is_err() {
             return false;
         }
@@ -901,8 +912,13 @@ mod linux_impl {
         let ven_wk = work.join("overlay/ven_work");
         let rootfs = work.join("rootfs");
 
-        // Ensure clean slate from any prior crash
+        // Ensure clean slate from any prior crash or image upgrade: `/system` & `/vendor` are
+        // immutable read-only partitions (all persistent Android state lives in `userdata.img`),
+        // so resetting overlay upper/work dirs guarantees zero stale file shadowing across upgrades.
         let _ = stop(cfg);
+        for d in [&sys_up, &sys_wk, &ven_up, &ven_wk] {
+            let _ = fs::remove_dir_all(d);
+        }
 
         for d in [&sys_ro, &ven_ro, &sys_up, &sys_wk, &ven_up, &ven_wk, &rootfs] {
             fs::create_dir_all(d)?;
@@ -973,25 +989,27 @@ mod linux_impl {
         let _ = fs::set_permissions(&slim_path, fs::Permissions::from_mode(0o755));
 
         // Inject `/system/etc/asound.conf`, `/vendor/etc/asound.conf`, AND append to
-        // `/vendor/usr/share/alsa/alsa.conf` (whose tail otherwise re-declares `pcm.pulse { type pulse }`)
-        // for zero-daemon ALSA -> host audio FIFO playback!
-        let asound_conf = generate_baize_asound_conf();
-        for asound_dst in [
-            rootfs.join("system/etc/asound.conf"),
-            ven_mnt.join("etc/asound.conf"),
-        ] {
-            if let Some(p) = asound_dst.parent() {
-                let _ = fs::create_dir_all(p);
+        // `/vendor/usr/share/alsa/alsa.conf` only for legacy images without native audio FIFO bridge.
+        let native_audio = read_baize_runtime_meta(&ven_ro).is_some_and(|m| m.native_audio_fifo);
+        if !native_audio {
+            let asound_conf = generate_baize_asound_conf();
+            for asound_dst in [
+                rootfs.join("system/etc/asound.conf"),
+                ven_mnt.join("etc/asound.conf"),
+            ] {
+                if let Some(p) = asound_dst.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let _ = fs::write(&asound_dst, asound_conf);
+                let _ = fs::set_permissions(&asound_dst, fs::Permissions::from_mode(0o644));
             }
-            let _ = fs::write(&asound_dst, asound_conf);
-            let _ = fs::set_permissions(&asound_dst, fs::Permissions::from_mode(0o644));
-        }
-        let vendor_alsa_conf = ven_mnt.join("usr/share/alsa/alsa.conf");
-        if let Ok(mut base) = fs::read_to_string(&vendor_alsa_conf) {
-            if !base.contains("/run/xdg/audio.fifo") {
-                base.push('\n');
-                base.push_str(asound_conf);
-                let _ = fs::write(&vendor_alsa_conf, base);
+            let vendor_alsa_conf = ven_mnt.join("usr/share/alsa/alsa.conf");
+            if let Ok(mut base) = fs::read_to_string(&vendor_alsa_conf) {
+                if !base.contains("/run/xdg/audio.fifo") {
+                    base.push('\n');
+                    base.push_str(asound_conf);
+                    let _ = fs::write(&vendor_alsa_conf, base);
+                }
             }
         }
 
@@ -1509,6 +1527,7 @@ mod linux_impl {
             adb_endpoint: format!("{GUEST_IP}:{}", cfg.adb_port),
             memory_bytes: None,
             data_dir: cfg.data_dir.to_string_lossy().to_string(),
+            runtime: None,
         }
     }
     pub fn start(_cfg: &ContainerConfig) -> Result<ContainerStatus> {

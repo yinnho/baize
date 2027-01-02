@@ -37,6 +37,7 @@ pub const NOTIF_SEEN_FILE: &str = "/home/android/wechat_notif_seen.json";
 pub const FOREGROUND_LOCK: &str = "/run/baize-android/foreground.lock";
 pub const WECHAT_OP_LOCK: &str = "/run/baize-android/wechat.lock";
 const CONTAINER_CLIP_JAR: &str = "/data/local/tmp/baize-clip.jar";
+const VENDOR_CLIP_JAR: &str = "/vendor/framework/baize-clip.jar";
 const FB_MAGIC: u32 = 0x425A_4146; // "BZAF"
 const FB_HEADER_BYTES: usize = 64;
 const BAIZE_CLIP_JAR: &[u8] = include_bytes!("../assets/baize-clip.jar");
@@ -876,15 +877,27 @@ fn ensure_clip_jar_staged(cfg: &ContainerConfig) -> Result<()> {
     Ok(())
 }
 
-pub fn set_clipboard_utf8(cfg: &ContainerConfig, text: &str) -> Result<()> {
+fn resolve_clip_jar(cfg: &ContainerConfig) -> Result<&'static str> {
+    if cfg
+        .state_dir
+        .join("runtime/vendor_ro/framework/baize-clip.jar")
+        .is_file()
+    {
+        return Ok(VENDOR_CLIP_JAR);
+    }
     ensure_clip_jar_staged(cfg)?;
+    Ok(CONTAINER_CLIP_JAR)
+}
+
+pub fn set_clipboard_utf8(cfg: &ContainerConfig, text: &str) -> Result<()> {
+    let jar = resolve_clip_jar(cfg)?;
     let (rc, out) = runtime::exec_capture_as_shell(
         cfg,
         &[
             "/system/bin/sh".into(),
             "-c".into(),
             format!(
-                "ANDROID_DATA=/data/local/tmp CLASSPATH={CONTAINER_CLIP_JAR} /system/bin/app_process /system/bin BaizeClip set \"$1\"",
+                "ANDROID_DATA=/data/local/tmp CLASSPATH={jar} /system/bin/app_process /system/bin BaizeClip set \"$1\"",
             ),
             "--".into(),
             text.to_string(),
