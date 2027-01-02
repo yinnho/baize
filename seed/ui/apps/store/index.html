@@ -205,6 +205,7 @@
 
   function colorFor(id) {
     var k = String(id || "").toLowerCase();
+    if (k.indexOf("taixu") >= 0) return "#4f46e5";
     if (k.indexOf("waimai") >= 0) return "#ea580c";
     if (k.indexOf("sysmon") >= 0) return "#0891b2";
     if (k.indexOf("pomodoro") >= 0) return "#dc2626";
@@ -214,6 +215,13 @@
 
   function iconGlyph(id, name) {
     var k = String(id || "").toLowerCase();
+    if (k.indexOf("taixu") >= 0) {
+      return '<svg width="48" height="48" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="32" r="21" stroke="#c7d2fe" stroke-width="3.6"/>' +
+        '<ellipse cx="32" cy="32" rx="22" ry="9" transform="rotate(-28 32 32)" stroke="#ffffff" stroke-width="3.6"/>' +
+        '<circle cx="32" cy="32" r="6.5" fill="#ffffff"/>' +
+        '<circle cx="47" cy="21" r="3.4" fill="#38bdf8"/></svg>';
+    }
     if (k.indexOf("waimai") >= 0) {
       return '<svg width="48" height="48" viewBox="0 0 64 64" fill="none">' +
         '<path d="M14 34 C14 23 22 16 32 16 C42 16 50 23 50 34 Z" fill="#ffffff"/>' +

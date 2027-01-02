@@ -506,10 +506,14 @@ pub fn store_install(home_dir: &Path, url: &str, sha256: &str) -> Result<Value, 
 
 /// Safely uninstall a third-party app from the Phone Store (protects core apps incl. `store`).
 pub fn store_remove(home_dir: &Path, id: &str) -> Result<Value, String> {
-    let apps = delete_app_jailed(home_dir, id)?;
+    let clean_id = id.trim();
+    if clean_id == "taixu" {
+        crate::taixu_host::cleanup_runtime_on_store_uninstall();
+    }
+    let apps = delete_app_jailed(home_dir, clean_id)?;
     Ok(json!({
         "ok": true,
-        "id": id.trim(),
+        "id": clean_id,
         "apps": apps,
     }))
 }

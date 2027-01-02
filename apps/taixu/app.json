@@ -1,0 +1,10 @@
+{
+  "schema": "baize.app.v1",
+  "id": "taixu",
+  "name": "太虚",
+  "version": "1.0.0",
+  "kind": "web",
+  "icon": "taixu",
+  "author": "baize",
+  "description": "按需启用的纯 64 位极简安卓运行空间，支持微信接入建木瞬时收发，不用则零占用"
+}

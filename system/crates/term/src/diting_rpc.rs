@@ -145,6 +145,9 @@ impl DitingHost {
         if m.starts_with("store_") {
             return self.rpc_store(call, home_dir);
         }
+        if m.starts_with("taixu_") {
+            return self.rpc_taixu(call, home_dir);
+        }
         if m == "flow_snapshot" || m.starts_with("research_") {
             return self.rpc_flow(call, home_dir);
         }
@@ -2621,6 +2624,73 @@ impl DitingHost {
             }
             _ => {
                 self.reply_result(&call, Err(format!("未知商店接口：{}", call.method)));
+            }
+        }
+        NOOP
+    }
+
+    fn rpc_taixu(&mut self, call: PendingHostCall, home_dir: &Path) -> RpcOutcome {
+        if call.session != "app-taixu" {
+            self.reply_result(
+                &call,
+                Err("权限拒绝：仅「太虚」应用可调用 taixu_* 接口".into()),
+            );
+            return NOOP;
+        }
+        let home = home_dir.to_path_buf();
+        let pstr = |k: &str, d: &str| -> String {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or(d)
+                .to_string()
+        };
+        let pbool = |k: &str, d: bool| -> bool {
+            call.params
+                .get(k)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(d)
+        };
+        match call.method.as_str() {
+            "taixu_status" => {
+                self.spawn_async_reply(&call, move || crate::taixu_host::taixu_status(&home));
+            }
+            "taixu_setup_start" => {
+                let keep_alive = pbool("keep_alive", true);
+                let res = crate::taixu_host::taixu_setup_start(keep_alive);
+                self.reply_result(&call, res);
+            }
+            "taixu_action" => {
+                let action = pstr("action", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::taixu_host::taixu_action(&home, &action)
+                });
+            }
+            "taixu_set_keep_alive" => {
+                let enabled = pbool("enabled", true);
+                let res = crate::taixu_host::taixu_set_keep_alive(&home, enabled);
+                self.reply_result(&call, res);
+            }
+            "taixu_install_apk" => {
+                let path = pstr("path", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::taixu_host::taixu_install_apk(&home, &path)
+                });
+            }
+            "taixu_uninstall_app" => {
+                let package = pstr("package", "");
+                self.spawn_async_reply(&call, move || {
+                    crate::taixu_host::taixu_uninstall_app(&home, &package)
+                });
+            }
+            "taixu_uninstall_runtime" => {
+                let purge_data = pbool("purge_data", false);
+                self.spawn_async_reply(&call, move || {
+                    crate::taixu_host::taixu_uninstall_runtime(&home, purge_data)
+                });
+            }
+            _ => {
+                self.reply_result(&call, Err(format!("未知太虚接口：{}", call.method)));
             }
         }
         NOOP

@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>太虚</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #090b12; color: #f8fafc;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  .wrap {
+    width: 100%; height: 100%;
+    display: flex; flex-direction: column;
+    padding: 46px 32px 32px;
+  }
+  .head {
+    padding-left: 92px;
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 26px; flex-shrink: 0;
+  }
+  .title-group { display: flex; align-items: baseline; gap: 16px; }
+  .title { font-size: 40px; font-weight: 800; letter-spacing: 2px; color: #f8fafc; }
+  .subtitle { font-size: 23px; color: #94a3b8; font-weight: 600; }
+  .pill {
+    padding: 10px 22px; border-radius: 999px;
+    font-size: 23px; font-weight: 700;
+    background: #1e2436; color: #94a3b8;
+    border: 1.5px solid rgba(148,163,184,0.22);
+  }
+  .pill.run { background: rgba(16,185,129,0.16); color: #34d399; border-color: rgba(52,211,153,0.45); }
+  .pill.frz { background: rgba(56,189,248,0.16); color: #38bdf8; border-color: rgba(56,189,248,0.45); }
+  .pill.busy { background: rgba(129,140,248,0.20); color: #a5b4fc; border-color: rgba(129,140,248,0.55); }
+
+  .scroll {
+    flex: 1; min-height: 0; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 22px;
+    padding-bottom: 28px;
+  }
+  .card {
+    background: linear-gradient(180deg, #131826 0%, #101420 100%);
+    border: 1.5px solid rgba(148,163,184,0.14);
+    border-radius: 28px; padding: 28px;
+  }
+  .card.hero {
+    background: linear-gradient(145deg, #1a1738 0%, #111626 60%, #0f172a 100%);
+    border-color: rgba(129,140,248,0.34);
+  }
+  .card-h {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 18px;
+  }
+  .card-title { font-size: 28px; font-weight: 800; color: #f1f5f9; }
+  .card-sub { font-size: 22px; color: #94a3b8; }
+  .desc { font-size: 24px; color: #cbd5e1; line-height: 1.55; margin-bottom: 22px; }
+
+  .meta-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 14px;
+    margin-bottom: 22px;
+  }
+  .meta-box {
+    background: rgba(15,23,42,0.65);
+    border: 1px solid rgba(148,163,184,0.12);
+    border-radius: 18px; padding: 16px 20px;
+  }
+  .meta-k { font-size: 20px; color: #94a3b8; margin-bottom: 6px; }
+  .meta-v { font-size: 25px; font-weight: 700; color: #f8fafc; }
+
+  .prog-wrap { margin: 16px 0 20px; }
+  .prog-head { display: flex; justify-content: space-between; font-size: 23px; color: #c7d2fe; margin-bottom: 10px; font-weight: 700; }
+  .prog-track {
+    width: 100%; height: 18px; border-radius: 999px;
+    background: rgba(30,41,59,0.9); overflow: hidden;
+  }
+  .prog-bar {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg, #6366f1 0%, #a855f7 50%, #38bdf8 100%);
+    border-radius: 999px; transition: width 0.25s ease;
+  }
+
+  .btn-row { display: flex; gap: 14px; flex-wrap: wrap; }
+  .btn {
+    flex: 1; min-width: 180px;
+    padding: 20px 24px; border-radius: 20px; border: none;
+    font-size: 26px; font-weight: 800; color: #ffffff;
+    background: linear-gradient(135deg, #6366f1 0%, #4f46e5 100%);
+    text-align: center;
+  }
+  .btn:disabled { opacity: 0.45; }
+  .btn.green { background: linear-gradient(135deg, #10b981 0%, #059669 100%); }
+  .btn.sky { background: linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%); }
+  .btn.sec { background: #1e293b; color: #e2e8f0; border: 1px solid rgba(148,163,184,0.2); }
+  .btn.danger { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1.5px solid rgba(239,68,68,0.45); }
+  .btn.sm { flex: 0 0 auto; min-width: 0; padding: 12px 22px; font-size: 22px; border-radius: 14px; }
+
+  .toggle-row {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 18px 20px; border-radius: 18px; margin-top: 18px;
+    background: rgba(15,23,42,0.65); border: 1px solid rgba(148,163,184,0.12);
+  }
+  .toggle-text { padding-right: 16px; }
+  .toggle-title { font-size: 25px; font-weight: 700; color: #f1f5f9; }
+  .toggle-desc { font-size: 20px; color: #94a3b8; margin-top: 4px; }
+  .switch {
+    width: 96px; height: 52px; border-radius: 999px; flex-shrink: 0;
+    background: #334155; position: relative; border: none;
+  }
+  .switch.on { background: #10b981; }
+  .switch::after {
+    content: ""; position: absolute; top: 6px; left: 6px;
+    width: 40px; height: 40px; border-radius: 50%; background: #ffffff;
+    transition: transform 0.2s ease;
+  }
+  .switch.on::after { transform: translateX(44px); }
+
+  .list { display: flex; flex-direction: column; gap: 12px; }
+  .row-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 14px;
+    padding: 16px 20px; border-radius: 18px;
+    background: rgba(15,23,42,0.65); border: 1px solid rgba(148,163,184,0.10);
+  }
+  .row-info { min-width: 0; flex: 1; }
+  .row-name { font-size: 25px; font-weight: 700; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-sub { font-size: 20px; color: #94a3b8; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty { font-size: 23px; color: #64748b; padding: 12px 4px; }
+
+  .input-row { display: flex; gap: 12px; margin-top: 14px; }
+  .apk-input {
+    flex: 1; min-width: 0; padding: 16px 20px; border-radius: 16px;
+    background: #0b101d; border: 1.5px solid rgba(148,163,184,0.22);
+    color: #f8fafc; font-size: 23px; user-select: text;
+  }
+
+  .warn-box {
+    background: rgba(245,158,11,0.14); border: 1.5px solid rgba(245,158,11,0.45);
+    color: #fde68a; border-radius: 18px; padding: 16px 20px; font-size: 22px;
+    line-height: 1.5; margin-bottom: 18px;
+  }
+  .err-box {
+    background: rgba(239,68,68,0.14); border: 1.5px solid rgba(239,68,68,0.45);
+    color: #fecaca; border-radius: 18px; padding: 16px 20px; font-size: 22px;
+    line-height: 1.5; margin-bottom: 18px;
+  }
+  .toast {
+    position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%);
+    background: rgba(15,23,42,0.96); color: #f8fafc;
+    border: 1.5px solid rgba(129,140,248,0.5);
+    padding: 16px 28px; border-radius: 999px; font-size: 24px; font-weight: 700;
+    display: none; z-index: 99; max-width: 90%; text-align: center;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div class="title-group">
+      <div class="title">太虚</div>
+      <div class="subtitle">极简安卓空间</div>
+    </div>
+    <div class="pill" id="statePill">检测中…</div>
+  </div>
+
+  <div class="scroll" id="content">
+    <div class="card hero">
+      <div class="card-h">
+        <div class="card-title">正在读取太虚状态…</div>
+      </div>
+      <div class="desc">纯 64 位极简安卓运行空间 · 按需启用，不用则零占用。</div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  var state = null;
+  var busyAction = false;
+  var confirmKey = "";
+  var pollTimer = null;
+  var toastTimer = null;
+
+  function call(m, p) {
+    if (!window.__ditingHost || !window.__ditingHost.call) {
+      return Promise.resolve({
+        ok: true,
+        binary_present: true,
+        images_ready: false,
+        state: "not_installed",
+        keep_alive: false,
+        setup_running: false,
+        preflight: { ready: true, binder_mode: "binderfs", kernel_release: "preview", missing: [] },
+        apps: [],
+        local_apks: []
+      });
+    }
+    return window.__ditingHost.call(m, p || {});
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function toast(msg) {
+    var el = document.getElementById("toast");
+    el.textContent = msg;
+    el.style.display = "block";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.style.display = "none"; }, 3400);
+  }
+
+  function setPoll(fast) {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(refresh, fast ? 800 : 5000);
+  }
+
+  function stateLabel(st) {
+    if (!st) return { text: "检测中", cls: "pill" };
+    if (st.setup_running) return { text: "安装中…", cls: "pill busy" };
+    if (!st.images_ready) return { text: "未安装", cls: "pill" };
+    if (st.state === "running") {
+      var mem = st.memory_mb != null ? " · " + st.memory_mb + " MB" : "";
+      return { text: "运行中" + mem, cls: "pill run" };
+    }
+    if (st.state === "frozen") return { text: "已冻结 · 0 CPU", cls: "pill frz" };
+    return { text: "已停止", cls: "pill" };
+  }
+
+  function render() {
+    var st = state;
+    var pill = document.getElementById("statePill");
+    var lb = stateLabel(st);
+    pill.textContent = lb.text;
+    pill.className = lb.cls;
+    if (!st) return;
+
+    var pre = st.preflight || {};
+    var prog = st.setup_progress || null;
+    var isInstalling = !!st.setup_running;
+    var html = "";
+
+    // ---- Card 1: Hero / Setup / Lifecycle ----
+    html += '<div class="card hero">';
+    html += '<div class="card-h"><div class="card-title">' +
+      (st.images_ready ? "太虚运行空间" : "启用太虚运行空间") +
+      '</div><div class="card-sub">' + esc(st.runtime_version || "纯 64 位 Android 13") + '</div></div>';
+
+    if (!st.binary_present) {
+      html += '<div class="err-box">当前白泽系统版本缺少 aginx-android，请先前往「设置 → 系统更新」一键升级至最新版本。</div>';
+    } else if (pre.ready === false && pre.missing && pre.missing.length) {
+      html += '<div class="err-box">当前内核缺少必要特性：' + esc(pre.missing.join("；")) + '</div>';
+    }
+
+    if (isInstalling || (prog && prog.phase && prog.phase !== "done" && !st.images_ready)) {
+      var pct = prog ? Number(prog.percent || 0) : 5;
+      var msg = (prog && prog.message) ? prog.message : "正在准备下载太虚镜像…";
+      if (prog && prog.phase === "error") {
+        html += '<div class="err-box">' + esc(prog.error || msg) + '</div>';
+      } else {
+        html += '<div class="prog-wrap">' +
+          '<div class="prog-head"><span>' + esc(msg) + '</span><span>' + pct + '%</span></div>' +
+          '<div class="prog-track"><div class="prog-bar" style="width:' + pct + '%"></div></div>' +
+          '</div>';
+      }
+    }
+
+    if (!st.images_ready) {
+      html += '<div class="desc">按需下载约 415 MB 极简纯 64 位安卓镜像（国内 DupHub 直连），内嵌 BaizeCapsule v2.0，可直接安装微信并接入「建木」瞬时收发消息。未启用时零后台、零内存占用。</div>';
+      html += '<div class="meta-grid">' +
+        '<div class="meta-box"><div class="meta-k">内核检测</div><div class="meta-v">' +
+        (pre.ready ? ('✓ 就绪 (' + esc(pre.binder_mode || "ok") + ')') : '待检查') + '</div></div>' +
+        '<div class="meta-box"><div class="meta-k">内核版本</div><div class="meta-v">' +
+        esc(pre.kernel_release || "-") + '</div></div>' +
+        '</div>';
+      html += '<div class="btn-row">' +
+        '<button class="btn" id="btnSetup" ' + ((isInstalling || !st.binary_present || pre.ready === false) ? 'disabled' : '') + '>' +
+        (isInstalling ? '正在下载与配置…' : '一键下载并启用太虚（415 MB）') + '</button>' +
+        '</div>';
+    } else {
+      html += '<div class="meta-grid">' +
+        '<div class="meta-box"><div class="meta-k">容器状态</div><div class="meta-v">' + esc(lb.text) + '</div></div>' +
+        '<div class="meta-box"><div class="meta-k">Binder 模式</div><div class="meta-v">' + esc(pre.binder_mode || "binderfs") + '</div></div>' +
+        '<div class="meta-box"><div class="meta-k">PID</div><div class="meta-v">' + esc(st.init_pid || "-") + '</div></div>' +
+        '<div class="meta-box"><div class="meta-k">运行版本</div><div class="meta-v">' + esc(st.runtime_version || "v1.0.0") + '</div></div>' +
+        '</div>';
+
+      html += '<div class="btn-row">';
+      if (st.state === "running") {
+        html += '<button class="btn sky" data-act="freeze" ' + (busyAction ? 'disabled' : '') + '>冻结省电</button>';
+        html += '<button class="btn sec" data-act="stop" ' + (busyAction ? 'disabled' : '') + '>停止容器</button>';
+      } else if (st.state === "frozen") {
+        html += '<button class="btn green" data-act="thaw" ' + (busyAction ? 'disabled' : '') + '>唤醒恢复</button>';
+        html += '<button class="btn sec" data-act="stop" ' + (busyAction ? 'disabled' : '') + '>停止容器</button>';
+      } else {
+        html += '<button class="btn green" data-act="start" ' + (busyAction ? 'disabled' : '') + '>启动太虚</button>';
+      }
+      html += '</div>';
+
+      html += '<div class="toggle-row">' +
+        '<div class="toggle-text">' +
+        '<div class="toggle-title">开机自启 · 建木微信瞬时接收</div>' +
+        '<div class="toggle-desc">保持极简容器就绪，微信消息毫秒级直达建木</div>' +
+        '</div>' +
+        '<button class="switch ' + (st.keep_alive ? 'on' : '') + '" id="btnKeepAlive"></button>' +
+        '</div>';
+
+      if (st.state === "running") {
+        html += '<div class="btn-row" style="margin-top:16px">' +
+          '<button class="btn sec sm" style="flex:1" data-act="capsule_setup" ' + (busyAction ? 'disabled' : '') + '>校准 BaizeCapsule</button>' +
+          '<button class="btn sec sm" style="flex:1" data-act="sync_apps" ' + (busyAction ? 'disabled' : '') + '>同步桌面图标</button>' +
+          '</div>';
+      }
+    }
+    html += '</div>';
+
+    // ---- Card 2: Installed Android Apps ----
+    if (st.images_ready) {
+      var apps = st.apps || [];
+      html += '<div class="card">';
+      html += '<div class="card-h"><div class="card-title">已安装的安卓应用</div><div class="card-sub">' + apps.length + ' 个</div></div>';
+      if (apps.length === 0) {
+        html += '<div class="empty">还没有安装第三方安卓应用（可在下方直接安装本地 APK，装完自动出现在白泽桌面）</div>';
+      } else {
+        html += '<div class="list">';
+        for (var i = 0; i < apps.length; i++) {
+          var a = apps[i];
+          var ck = "rmapp:" + a.package;
+          html += '<div class="row-item">' +
+            '<div class="row-info"><div class="row-name">' + esc(a.name) + '</div><div class="row-sub">' + esc(a.package) + '</div></div>' +
+            '<button class="btn green sm" data-open-id="' + esc(a.id) + '" data-open-name="' + esc(a.name) + '">打开</button>' +
+            '<button class="btn danger sm" data-uninst-pkg="' + esc(a.package) + '">' + (confirmKey === ck ? '确认卸载' : '卸载') + '</button>' +
+            '</div>';
+        }
+        html += '</div>';
+      }
+      html += '</div>';
+
+      // ---- Card 3: Local APK Installer ----
+      var apks = st.local_apks || [];
+      html += '<div class="card">';
+      html += '<div class="card-h"><div class="card-title">安装本地 APK</div><div class="card-sub">自动扫描 /home/Downloads</div></div>';
+      if (st.state !== "running") {
+        html += '<div class="empty">请先启动太虚容器后再安装 APK</div>';
+      } else {
+        if (apks.length > 0) {
+          html += '<div class="list">';
+          for (var j = 0; j < apks.length; j++) {
+            var k = apks[j];
+            html += '<div class="row-item">' +
+              '<div class="row-info"><div class="row-name">' + esc(k.name) + '</div><div class="row-sub">' + esc(k.path) + ' · ' + esc(k.size_mb) + ' MB</div></div>' +
+              '<button class="btn sm" data-apk-path="' + esc(k.path) + '" ' + (busyAction ? 'disabled' : '') + '>安装</button>' +
+              '</div>';
+          }
+          html += '</div>';
+        } else {
+          html += '<div class="empty">暂未在下载目录发现 .apk 文件，可在下方输入路径安装：</div>';
+        }
+        html += '<div class="input-row">' +
+          '<input class="apk-input" id="apkPathInput" placeholder="/home/Downloads/weixin.apk" />' +
+          '<button class="btn sm" id="btnInstallCustomApk" ' + (busyAction ? 'disabled' : '') + '>安装</button>' +
+          '</div>';
+      }
+      html += '</div>';
+
+      // ---- Card 4: Runtime Removal & Cleanup ----
+      html += '<div class="card">';
+      html += '<div class="card-h"><div class="card-title">空间清理与卸载</div><div class="card-sub">释放约 1.1 GB</div></div>';
+      html += '<div class="desc" style="margin-bottom:16px">不用安卓时可随时卸载运行镜像，瞬间恢复零占用；不影响白泽原生系统与记忆。</div>';
+      html += '<div class="btn-row">' +
+        '<button class="btn sec" id="btnRmRuntime" ' + (busyAction ? 'disabled' : '') + '>' +
+        (confirmKey === "rmrt" ? "再次点击确认卸载镜像" : "卸载镜像（保留数据）") + '</button>' +
+        '<button class="btn danger" id="btnPurgeRuntime" ' + (busyAction ? 'disabled' : '') + '>' +
+        (confirmKey === "purge" ? "确认彻底清空全部数据" : "彻底清空（含微信数据）") + '</button>' +
+        '</div>';
+      html += '</div>';
+    }
+
+    document.getElementById("content").innerHTML = html;
+    bindEvents();
+  }
+
+  function bindEvents() {
+    var btnSetup = document.getElementById("btnSetup");
+    if (btnSetup) {
+      btnSetup.addEventListener("click", function () {
+        toast("开始下载太虚极简安卓镜像…");
+        call("taixu_setup_start", { keep_alive: true }).then(function () {
+          setPoll(true);
+          refresh();
+        }).catch(function (e) { toast("启动安装失败：" + (e.message || e)); });
+      });
+    }
+
+    var btnKeep = document.getElementById("btnKeepAlive");
+    if (btnKeep) {
+      btnKeep.addEventListener("click", function () {
+        var next = !(state && state.keep_alive);
+        call("taixu_set_keep_alive", { enabled: next }).then(function (r) {
+          state = r;
+          toast(next ? "已开启开机自启" : "已关闭开机自启");
+          render();
+        }).catch(function (e) { toast("设置失败：" + (e.message || e)); });
+      });
+    }
+
+    var actBtns = document.querySelectorAll("[data-act]");
+    for (var i = 0; i < actBtns.length; i++) {
+      actBtns[i].addEventListener("click", function (ev) {
+        var act = ev.currentTarget.getAttribute("data-act");
+        if (!act || busyAction) return;
+        busyAction = true;
+        render();
+        toast("正在执行 " + act + "…");
+        call("taixu_action", { action: act }).then(function (r) {
+          busyAction = false;
+          state = r;
+          toast("操作已完成");
+          render();
+        }).catch(function (e) {
+          busyAction = false;
+          toast("操作失败：" + (e.message || e));
+          refresh();
+        });
+      });
+    }
+
+    var openBtns = document.querySelectorAll("[data-open-id]");
+    for (var j = 0; j < openBtns.length; j++) {
+      openBtns[j].addEventListener("click", function (ev) {
+        var id = ev.currentTarget.getAttribute("data-open-id");
+        var title = ev.currentTarget.getAttribute("data-open-name") || id;
+        call("open_app", { id: id, title: title }).catch(function (e) {
+          toast("打开失败：" + (e.message || e));
+        });
+      });
+    }
+
+    var unBtns = document.querySelectorAll("[data-uninst-pkg]");
+    for (var k = 0; k < unBtns.length; k++) {
+      unBtns[k].addEventListener("click", function (ev) {
+        var pkg = ev.currentTarget.getAttribute("data-uninst-pkg");
+        var ck = "rmapp:" + pkg;
+        if (confirmKey !== ck) {
+          confirmKey = ck;
+          render();
+          return;
+        }
+        confirmKey = "";
+        busyAction = true;
+        render();
+        toast("正在卸载 " + pkg + "…");
+        call("taixu_uninstall_app", { package: pkg }).then(function (r) {
+          busyAction = false;
+          state = r;
+          toast("已卸载");
+          render();
+        }).catch(function (e) {
+          busyAction = false;
+          toast("卸载失败：" + (e.message || e));
+          refresh();
+        });
+      });
+    }
+
+    var apkBtns = document.querySelectorAll("[data-apk-path]");
+    for (var m = 0; m < apkBtns.length; m++) {
+      apkBtns[m].addEventListener("click", function (ev) {
+        installApk(ev.currentTarget.getAttribute("data-apk-path"));
+      });
+    }
+
+    var btnCustom = document.getElementById("btnInstallCustomApk");
+    if (btnCustom) {
+      btnCustom.addEventListener("click", function () {
+        var inp = document.getElementById("apkPathInput");
+        installApk(inp ? inp.value : "");
+      });
+    }
+
+    var btnRm = document.getElementById("btnRmRuntime");
+    if (btnRm) {
+      btnRm.addEventListener("click", function () {
+        if (confirmKey !== "rmrt") { confirmKey = "rmrt"; render(); return; }
+        confirmKey = "";
+        doUninstallRuntime(false);
+      });
+    }
+
+    var btnPurge = document.getElementById("btnPurgeRuntime");
+    if (btnPurge) {
+      btnPurge.addEventListener("click", function () {
+        if (confirmKey !== "purge") { confirmKey = "purge"; render(); return; }
+        confirmKey = "";
+        doUninstallRuntime(true);
+      });
+    }
+  }
+
+  function installApk(path) {
+    var p = String(path || "").trim();
+    if (!p) { toast("请输入 APK 文件路径"); return; }
+    if (busyAction) return;
+    busyAction = true;
+    render();
+    toast("正在安装 APK，请稍候…");
+    call("taixu_install_apk", { path: p }).then(function (r) {
+      busyAction = false;
+      state = r;
+      toast("安装成功，图标已同步到白泽桌面");
+      render();
+    }).catch(function (e) {
+      busyAction = false;
+      toast("安装失败：" + (e.message || e));
+      refresh();
+    });
+  }
+
+  function doUninstallRuntime(purge) {
+    if (busyAction) return;
+    busyAction = true;
+    render();
+    toast(purge ? "正在彻底清空太虚镜像与数据…" : "正在卸载太虚运行镜像…");
+    call("taixu_uninstall_runtime", { purge_data: purge }).then(function (r) {
+      busyAction = false;
+      state = r;
+      toast("已清理完成");
+      render();
+    }).catch(function (e) {
+      busyAction = false;
+      toast("清理失败：" + (e.message || e));
+      refresh();
+    });
+  }
+
+  function refresh() {
+    call("taixu_status", {}).then(function (r) {
+      var wasInstalling = state && state.setup_running;
+      state = r;
+      render();
+      if (r && r.setup_running) {
+        if (!wasInstalling) setPoll(true);
+      } else if (wasInstalling) {
+        setPoll(false);
+        if (r && r.images_ready) toast("太虚已安装并就绪！");
+      }
+    }).catch(function () {});
+  }
+
+  setPoll(false);
+  refresh();
+})();
+</script>
+</body>
+</html>

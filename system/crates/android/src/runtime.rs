@@ -334,8 +334,12 @@ mod linux_impl {
         cfg.run_dir.join("loops.txt")
     }
 
-    fn cgroup_v2_dir() -> PathBuf {
-        PathBuf::from("/sys/fs/cgroup").join(CGROUP_NAME)
+    fn cgroup_v2_dir(cfg: &ContainerConfig) -> PathBuf {
+        if Path::new("/sys/fs/cgroup/cgroup.procs").exists() {
+            PathBuf::from("/sys/fs/cgroup").join(CGROUP_NAME)
+        } else {
+            cfg.run_dir.join("cgroup2").join(CGROUP_NAME)
+        }
     }
 
     fn cgroup_v1_freezer_root(cfg: &ContainerConfig) -> PathBuf {
@@ -347,15 +351,29 @@ mod linux_impl {
     }
 
     fn ensure_freezer_cgroup_mounted(cfg: &ContainerConfig) {
-        // Prefer cgroup v2 if already mounted with `cgroup.freeze` support (Linux 5.2+).
+        // 1. Prefer host-mounted cgroup v2 if visible inside current root
         if Path::new("/sys/fs/cgroup/cgroup.procs").exists() {
-            let _ = fs::create_dir_all(cgroup_v2_dir());
-            if cgroup_v2_dir().join("cgroup.freeze").exists() {
+            let d = PathBuf::from("/sys/fs/cgroup").join(CGROUP_NAME);
+            let _ = fs::create_dir_all(&d);
+            if d.join("cgroup.freeze").exists() {
                 return;
             }
         }
-        // Linux 4.19 (Pixel 5) ships cgroup v1 `freezer`: mount privately under run_dir so we
-        // never depend on `/sys/fs/cgroup` having a tmpfs mounted on host.
+        // 2. In chroot (`pmos-ride` /baize), `/sys/fs/cgroup` may be empty even when the kernel
+        //    supports cgroup2 — mount cgroup2 privately under `run_dir/cgroup2`.
+        let priv_v2 = cfg.run_dir.join("cgroup2");
+        if !priv_v2.join("cgroup.procs").exists() {
+            let _ = fs::create_dir_all(&priv_v2);
+            let _ = mount_call(Some("cgroup2"), &priv_v2, Some("cgroup2"), 0, None);
+        }
+        if priv_v2.join("cgroup.procs").exists() {
+            let d = priv_v2.join(CGROUP_NAME);
+            let _ = fs::create_dir_all(&d);
+            if d.join("cgroup.freeze").exists() {
+                return;
+            }
+        }
+        // 3. Linux 4.19 (Pixel 5) ships cgroup v1 `freezer`: mount privately under run_dir.
         let v1_root = cgroup_v1_freezer_root(cfg);
         if !v1_root.join("tasks").exists() {
             let _ = fs::create_dir_all(&v1_root);
@@ -377,9 +395,113 @@ mod linux_impl {
         }
     }
 
+    #[repr(C)]
+    struct LoopInfo64 {
+        lo_device: u64,
+        lo_inode: u64,
+        lo_rdevice: u64,
+        lo_offset: u64,
+        lo_sizelimit: u64,
+        lo_number: u32,
+        lo_encrypt_type: u32,
+        lo_encrypt_key_size: u32,
+        lo_flags: u32,
+        lo_file_name: [u8; 64],
+        lo_crypt_name: [u8; 64],
+        lo_encrypt_key: [u8; 32],
+        lo_init: [u64; 2],
+    }
+
+    const LOOP_SET_FD: libc::c_ulong = 0x4C00;
+    const LOOP_CLR_FD: libc::c_ulong = 0x4C01;
+    const LOOP_SET_STATUS64: libc::c_ulong = 0x4C04;
+    const LOOP_CTL_GET_FREE: libc::c_ulong = 0x4C82;
+    const LO_FLAGS_READ_ONLY: u32 = 1;
+
+    /// Pure-Rust loop device attachment via `/dev/loop-control` + `LOOP_SET_FD` ioctl
+    /// (zero dependency on external `losetup` binary inside chroot/BusyBox environments).
+    fn attach_loop_ioctl(img: &Path, readonly: bool) -> Result<String> {
+        let ctrl = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/loop-control")
+            .context("open /dev/loop-control")?;
+        let idx = unsafe { libc::ioctl(ctrl.as_raw_fd(), LOOP_CTL_GET_FREE as libc::Ioctl) };
+        if idx < 0 {
+            bail!(
+                "LOOP_CTL_GET_FREE failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let dev_path = format!("/dev/loop{idx}");
+        if !Path::new(&dev_path).exists() {
+            if let Ok(cp) = cpath(Path::new(&dev_path)) {
+                unsafe {
+                    let dev = libc::makedev(7, idx as u32);
+                    libc::mknod(cp.as_ptr(), libc::S_IFBLK | 0o660, dev);
+                }
+            }
+        }
+        let loop_fd = OpenOptions::new()
+            .read(true)
+            .write(!readonly)
+            .open(&dev_path)
+            .or_else(|_| OpenOptions::new().read(true).write(true).open(&dev_path))
+            .with_context(|| format!("open {dev_path}"))?;
+        let img_fd = OpenOptions::new()
+            .read(true)
+            .write(!readonly)
+            .open(img)
+            .with_context(|| format!("open loop backing image {}", img.display()))?;
+
+        let rc = unsafe {
+            libc::ioctl(
+                loop_fd.as_raw_fd(),
+                LOOP_SET_FD as libc::Ioctl,
+                img_fd.as_raw_fd(),
+            )
+        };
+        if rc != 0 {
+            bail!(
+                "LOOP_SET_FD({dev_path}, {}) failed: {}",
+                img.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        let mut info: LoopInfo64 = unsafe { std::mem::zeroed() };
+        if readonly {
+            info.lo_flags = LO_FLAGS_READ_ONLY;
+        }
+        let name_bytes = img.as_os_str().as_bytes();
+        let n = name_bytes.len().min(63);
+        info.lo_file_name[..n].copy_from_slice(&name_bytes[..n]);
+        let _ = unsafe {
+            libc::ioctl(
+                loop_fd.as_raw_fd(),
+                LOOP_SET_STATUS64 as libc::Ioctl,
+                &info as *const LoopInfo64,
+            )
+        };
+        Ok(dev_path)
+    }
+
+    fn detach_loop_dev(dev: &str) {
+        if let Ok(f) = OpenOptions::new().read(true).write(true).open(dev)
+            .or_else(|_| OpenOptions::new().read(true).open(dev))
+        {
+            let rc = unsafe { libc::ioctl(f.as_raw_fd(), LOOP_CLR_FD as libc::Ioctl, 0) };
+            if rc == 0 {
+                return;
+            }
+        }
+        let _ = Command::new("losetup").args(["-d", dev]).status();
+    }
+
     fn attach_loop_ro(img: &Path) -> Result<String> {
+        if let Ok(dev) = attach_loop_ioctl(img, true) {
+            return Ok(dev);
+        }
         let img_s = img.to_string_lossy();
-        // BusyBox losetup supports `losetup -f` + `losetup -r /dev/loopN file`
         let dev = run_cmd("losetup", &["-f"])?;
         if dev.is_empty() {
             bail!("losetup -f returned empty device path");
@@ -391,6 +513,9 @@ mod linux_impl {
     }
 
     fn attach_loop_rw(img: &Path) -> Result<String> {
+        if let Ok(dev) = attach_loop_ioctl(img, false) {
+            return Ok(dev);
+        }
         let img_s = img.to_string_lossy();
         let dev = run_cmd("losetup", &["-f"])?;
         if dev.is_empty() {
@@ -418,14 +543,14 @@ mod linux_impl {
         }
         let tmp = img.with_extension("img.tmp");
         let _ = fs::remove_file(&tmp);
-        let f = File::create(&tmp)
-            .with_context(|| format!("create sparse userdata image {}", tmp.display()))?;
-        // 16 GiB sparse ext4 volume (allocates only actual written blocks on host filesystem)
-        f.set_len(16u64 * 1024 * 1024 * 1024)?;
-        drop(f);
+
+        // Prefer real e2fsprogs `mke2fs`/`mkfs.ext4` when installed; otherwise inflate our
+        // embedded 27 KB gzipped 16 GiB sparse ext4 template (zero `e2fsprogs` dependency!).
         let tmp_s = tmp.to_string_lossy().to_string();
-        // Prefer real e2fsprogs `mke2fs`/`mkfs.ext4` (BusyBox `/bin/mke2fs` is ext2-only without `-t ext4`).
-        let formatted = if Path::new("/system_a/system/bin/mke2fs").exists() {
+        let ext_res = if Path::new("/system_a/system/bin/mke2fs").exists() {
+            let f = File::create(&tmp)?;
+            f.set_len(16u64 * 1024 * 1024 * 1024)?;
+            drop(f);
             Command::new("/system_a/system/bin/mke2fs")
                 .env(
                     "LD_LIBRARY_PATH",
@@ -434,15 +559,26 @@ mod linux_impl {
                 .args(["-t", "ext4", "-F", "-q", "-L", "baize-adata", &tmp_s])
                 .status()
                 .map_err(|e| anyhow!("mke2fs: {e}"))
-                .and_then(|s| if s.success() { Ok(String::new()) } else { bail!("mke2fs exit {s}") })
+                .and_then(|s| if s.success() { Ok(()) } else { bail!("mke2fs exit {s}") })
         } else if Path::new("/sbin/mkfs.ext4").exists() || Path::new("/usr/sbin/mkfs.ext4").exists() {
-            run_cmd("mkfs.ext4", &["-F", "-q", "-L", "baize-adata", &tmp_s])
+            let f = File::create(&tmp)?;
+            f.set_len(16u64 * 1024 * 1024 * 1024)?;
+            drop(f);
+            run_cmd("mkfs.ext4", &["-F", "-q", "-L", "baize-adata", &tmp_s]).map(|_| ())
         } else {
-            run_cmd("mke2fs", &["-t", "ext4", "-F", "-q", "-L", "baize-adata", &tmp_s])
+            crate::setup::inflate_sparse_ext4_template(
+                crate::setup::EMPTY_USERDATA_EXT4_SPARSE_GZ,
+                &tmp,
+            )
         };
-        if let Err(e) = formatted {
+        if let Err(e) = ext_res {
             let _ = fs::remove_file(&tmp);
-            return Err(e.context("format sparse userdata.img as ext4"));
+            // Final fallback: inflate embedded template even if host mkfs failed
+            crate::setup::inflate_sparse_ext4_template(
+                crate::setup::EMPTY_USERDATA_EXT4_SPARSE_GZ,
+                &tmp,
+            )
+            .with_context(|| format!("format sparse userdata.img as ext4 (primary error: {e:#})"))?;
         }
         fs::rename(&tmp, img)?;
         Ok(())
@@ -453,7 +589,7 @@ mod linux_impl {
             for line in raw.lines() {
                 let dev = line.trim();
                 if !dev.is_empty() {
-                    let _ = Command::new("losetup").args(["-d", dev]).status();
+                    detach_loop_dev(dev);
                 }
             }
             let _ = fs::remove_file(loops_file(cfg));
@@ -483,37 +619,83 @@ mod linux_impl {
         let _ = mount_call(Some(host_dev), &dst, None, libc::MS_BIND, None);
     }
 
-    fn setup_binderfs_in_container() -> Result<()> {
+    /// Probe host static `/dev/{binder,hwbinder,vndbinder}` char device `st_rdev`s so kernels
+    /// built with `CONFIG_ANDROID_BINDER_IPC=y` without `CONFIG_ANDROID_BINDERFS` (e.g. mainline
+    /// postmarketOS/Nura 7.1 on OnePlus 6) still run the Android container cleanly.
+    fn probe_static_binder_rdevs() -> Option<[(String, libc::dev_t); 3]> {
+        use std::os::unix::fs::MetadataExt;
+        let mut out = Vec::with_capacity(3);
+        for name in ["binder", "hwbinder", "vndbinder"] {
+            let p = PathBuf::from("/dev").join(name);
+            let meta = fs::metadata(&p).ok()?;
+            let mode = meta.mode();
+            if (mode & libc::S_IFMT) != libc::S_IFCHR {
+                return None;
+            }
+            out.push((name.to_string(), meta.rdev() as libc::dev_t));
+        }
+        out.try_into().ok()
+    }
+
+    fn setup_binderfs_in_container(static_rdevs: Option<&[(String, libc::dev_t); 3]>) -> Result<()> {
         let bdir = Path::new("/dev/binderfs");
         fs::create_dir_all(bdir)?;
-        mount_call(Some("binder"), bdir, Some("binder"), 0, None)?;
-        let ctrl = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/binderfs/binder-control")
-            .context("open /dev/binderfs/binder-control")?;
-        for name in ["binder", "hwbinder", "vndbinder"] {
-            let mut dev = BinderfsDevice {
-                name: [0u8; 256],
-                major: 0,
-                minor: 0,
-            };
-            let bytes = name.as_bytes();
-            dev.name[..bytes.len()].copy_from_slice(bytes);
-            let rc = unsafe { libc::ioctl(ctrl.as_raw_fd(), BINDER_CTL_ADD as libc::Ioctl, &mut dev) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::EEXIST) {
-                    bail!("BINDER_CTL_ADD({name}) failed: {err}");
+        if mount_call(Some("binder"), bdir, Some("binder"), 0, None).is_ok() {
+            let ctrl = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/binderfs/binder-control")
+                .context("open /dev/binderfs/binder-control")?;
+            for name in ["binder", "hwbinder", "vndbinder"] {
+                let mut dev = BinderfsDevice {
+                    name: [0u8; 256],
+                    major: 0,
+                    minor: 0,
+                };
+                let bytes = name.as_bytes();
+                dev.name[..bytes.len()].copy_from_slice(bytes);
+                let rc =
+                    unsafe { libc::ioctl(ctrl.as_raw_fd(), BINDER_CTL_ADD as libc::Ioctl, &mut dev) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EEXIST) {
+                        bail!("BINDER_CTL_ADD({name}) failed: {err}");
+                    }
                 }
+                let node = bdir.join(name);
+                let _ = fs::set_permissions(&node, fs::Permissions::from_mode(0o666));
+                let link = Path::new("/dev").join(name);
+                let _ = fs::remove_file(&link);
+                let _ = std::os::unix::fs::symlink(&node, &link);
             }
-            let node = bdir.join(name);
-            let _ = fs::set_permissions(&node, fs::Permissions::from_mode(0o666));
-            let link = Path::new("/dev").join(name);
-            let _ = fs::remove_file(&link);
-            let _ = std::os::unix::fs::symlink(&node, &link);
+            return Ok(());
+        }
+
+        // Static binder fallback (CONFIG_ANDROID_BINDER_IPC=y without CONFIG_ANDROID_BINDERFS)
+        let Some(rdevs) = static_rdevs else {
+            bail!("binderfs mount failed and no static /dev/{{binder,hwbinder,vndbinder}} nodes available");
+        };
+        for (name, rdev) in rdevs {
+            let dst = Path::new("/dev").join(name);
+            let _ = fs::remove_file(&dst);
+            let cp = cpath(&dst)?;
+            let rc = unsafe { libc::mknod(cp.as_ptr(), libc::S_IFCHR | 0o666, *rdev) };
+            if rc != 0 {
+                bail!(
+                    "mknod({}) failed: {}",
+                    dst.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o666));
         }
         Ok(())
+    }
+
+    fn has_iptables_bin() -> bool {
+        Path::new("/system_a/system/bin/iptables").exists()
+            || Path::new("/sbin/iptables").exists()
+            || Path::new("/usr/sbin/iptables").exists()
     }
 
     fn ip_cmd() -> Command {
@@ -563,10 +745,12 @@ mod linux_impl {
 
     fn start_host_dhcpd(cfg: &ContainerConfig) -> bool {
         stop_host_dhcpd(cfg);
-        let udhcpd = if Path::new("/bin/udhcpd").exists() {
-            "/bin/udhcpd"
+        let (prog, extra_arg): (&str, Option<&str>) = if Path::new("/bin/udhcpd").exists() {
+            ("/bin/udhcpd", None)
         } else if Path::new("/usr/sbin/udhcpd").exists() {
-            "/usr/sbin/udhcpd"
+            ("/usr/sbin/udhcpd", None)
+        } else if Path::new("/bin/busybox").exists() {
+            ("/bin/busybox", Some("udhcpd"))
         } else {
             return false;
         };
@@ -596,7 +780,11 @@ mod linux_impl {
             mtu = CONTAINER_MTU,
         );
         if fs::write(&conf_path, conf).is_ok() {
-            return Command::new(udhcpd)
+            let mut cmd = Command::new(prog);
+            if let Some(sub) = extra_arg {
+                cmd.arg(sub);
+            }
+            return cmd
                 .arg(&conf_path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -608,19 +796,23 @@ mod linux_impl {
     }
 
     /// Idempotently ensure host `baize-an0` IP/MTU, IPv4 forwarding, loose rp_filter,
-    /// `iptables` FORWARD + MASQUERADE + TCPMSS clamping (required for 4G `rmnet_data0` MTU!),
+    /// `iptables` OR pure-Rust `nf_tables` FORWARD + MASQUERADE (+ TCPMSS on iptables),
     /// and `udhcpd` are active. Called on BOTH `start` and `thaw` so switching Wi-Fi <-> 4G
     /// or recovering from host network changes never leaves Android offline.
     fn ensure_host_nat_ready(cfg: &ContainerConfig) -> bool {
         if !Path::new(&format!("/sys/class/net/{HOST_VETH}")).exists() {
             return false;
         }
-        let _ = ip_cmd()
-            .args(["addr", "replace", HOST_IP_CIDR, "dev", HOST_VETH])
-            .status();
-        let _ = ip_cmd()
-            .args(["link", "set", HOST_VETH, "mtu", CONTAINER_MTU, "up"])
-            .status();
+        if crate::netlink::replace_ipv4_addr(HOST_VETH, [192, 168, 240, 1], 24).is_err() {
+            let _ = ip_cmd()
+                .args(["addr", "replace", HOST_IP_CIDR, "dev", HOST_VETH])
+                .status();
+        }
+        if crate::netlink::set_link_up_and_mtu(HOST_VETH, Some(1400)).is_err() {
+            let _ = ip_cmd()
+                .args(["link", "set", HOST_VETH, "mtu", CONTAINER_MTU, "up"])
+                .status();
+        }
         let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
         for rp in [
             "/proc/sys/net/ipv4/conf/all/rp_filter",
@@ -629,92 +821,99 @@ mod linux_impl {
         ] {
             let _ = fs::write(rp, "0\n");
         }
-        let _ = iptables_cmd().args(["-P", "FORWARD", "ACCEPT"]).status();
-        for flag in ["-i", "-o"] {
+        if has_iptables_bin() {
+            let _ = iptables_cmd().args(["-P", "FORWARD", "ACCEPT"]).status();
+            for flag in ["-i", "-o"] {
+                let _ = iptables_cmd()
+                    .args(["-C", "FORWARD", flag, HOST_VETH, "-j", "ACCEPT"])
+                    .status()
+                    .map(|st| {
+                        if !st.success() {
+                            let _ = iptables_cmd()
+                                .args(["-I", "FORWARD", "1", flag, HOST_VETH, "-j", "ACCEPT"])
+                                .status();
+                        }
+                    });
+            }
             let _ = iptables_cmd()
-                .args(["-C", "FORWARD", flag, HOST_VETH, "-j", "ACCEPT"])
+                .args([
+                    "-t",
+                    "nat",
+                    "-C",
+                    "POSTROUTING",
+                    "-s",
+                    "192.168.240.0/24",
+                    "!",
+                    "-o",
+                    HOST_VETH,
+                    "-j",
+                    "MASQUERADE",
+                ])
                 .status()
                 .map(|st| {
                     if !st.success() {
                         let _ = iptables_cmd()
-                            .args(["-I", "FORWARD", "1", flag, HOST_VETH, "-j", "ACCEPT"])
+                            .args([
+                                "-t",
+                                "nat",
+                                "-A",
+                                "POSTROUTING",
+                                "-s",
+                                "192.168.240.0/24",
+                                "!",
+                                "-o",
+                                HOST_VETH,
+                                "-j",
+                                "MASQUERADE",
+                            ])
                             .status();
                     }
                 });
-        }
-        let _ = iptables_cmd()
-            .args([
-                "-t",
-                "nat",
-                "-C",
-                "POSTROUTING",
-                "-s",
-                "192.168.240.0/24",
-                "!",
-                "-o",
+            let _ = iptables_cmd()
+                .args([
+                    "-t",
+                    "mangle",
+                    "-C",
+                    "FORWARD",
+                    "-p",
+                    "tcp",
+                    "--tcp-flags",
+                    "SYN,RST",
+                    "SYN",
+                    "-j",
+                    "TCPMSS",
+                    "--clamp-mss-to-pmtu",
+                ])
+                .status()
+                .map(|st| {
+                    if !st.success() {
+                        let _ = iptables_cmd()
+                            .args([
+                                "-t",
+                                "mangle",
+                                "-I",
+                                "FORWARD",
+                                "1",
+                                "-p",
+                                "tcp",
+                                "--tcp-flags",
+                                "SYN,RST",
+                                "SYN",
+                                "-j",
+                                "TCPMSS",
+                                "--clamp-mss-to-pmtu",
+                            ])
+                            .status();
+                    }
+                });
+        } else {
+            // Pure-Rust NETLINK_NETFILTER nf_tables path (postmarketOS/Nura/Debian/Arch)
+            let _ = crate::netlink::setup_nftables_nat(
                 HOST_VETH,
-                "-j",
-                "MASQUERADE",
-            ])
-            .status()
-            .map(|st| {
-                if !st.success() {
-                    let _ = iptables_cmd()
-                        .args([
-                            "-t",
-                            "nat",
-                            "-A",
-                            "POSTROUTING",
-                            "-s",
-                            "192.168.240.0/24",
-                            "!",
-                            "-o",
-                            HOST_VETH,
-                            "-j",
-                            "MASQUERADE",
-                        ])
-                        .status();
-                }
-            });
-        // Clamp TCP MSS to Path MTU so HTTPS/TLS over 4G cellular (`rmnet_data0` MTU ~1400)
-        // never blackholes after SYN-ACK!
-        let _ = iptables_cmd()
-            .args([
-                "-t",
-                "mangle",
-                "-C",
-                "FORWARD",
-                "-p",
-                "tcp",
-                "--tcp-flags",
-                "SYN,RST",
-                "SYN",
-                "-j",
-                "TCPMSS",
-                "--clamp-mss-to-pmtu",
-            ])
-            .status()
-            .map(|st| {
-                if !st.success() {
-                    let _ = iptables_cmd()
-                        .args([
-                            "-t",
-                            "mangle",
-                            "-I",
-                            "FORWARD",
-                            "1",
-                            "-p",
-                            "tcp",
-                            "--tcp-flags",
-                            "SYN,RST",
-                            "SYN",
-                            "-j",
-                            "TCPMSS",
-                            "--clamp-mss-to-pmtu",
-                        ])
-                        .status();
-                }
-            });
+                [192, 168, 240, 0],
+                [255, 255, 255, 0],
+            );
+        }
         let dhcp_alive = fs::read_to_string(udhcpd_pid_file(cfg))
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
@@ -727,18 +926,24 @@ mod linux_impl {
     }
 
     fn setup_host_veth(cfg: &ContainerConfig, child_pid: i32) -> bool {
-        let _ = ip_cmd().args(["link", "del", HOST_VETH]).status();
-        let pid_s = child_pid.to_string();
-        if ip_cmd()
-            .args([
-                "link", "add", HOST_VETH, "type", "veth", "peer", "name", GUEST_VETH,
-            ])
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            let _ = ip_cmd()
-                .args(["link", "set", GUEST_VETH, "netns", &pid_s])
-                .status();
+        let _ = crate::netlink::delete_link(HOST_VETH);
+        let created = if crate::netlink::create_veth_pair(HOST_VETH, GUEST_VETH).is_ok() {
+            crate::netlink::move_link_to_netns(GUEST_VETH, child_pid).is_ok()
+        } else {
+            let _ = ip_cmd().args(["link", "del", HOST_VETH]).status();
+            let pid_s = child_pid.to_string();
+            ip_cmd()
+                .args([
+                    "link", "add", HOST_VETH, "type", "veth", "peer", "name", GUEST_VETH,
+                ])
+                .status()
+                .is_ok_and(|s| s.success())
+                && ip_cmd()
+                    .args(["link", "set", GUEST_VETH, "netns", &pid_s])
+                    .status()
+                    .is_ok_and(|s| s.success())
+        };
+        if created {
             return ensure_host_nat_ready(cfg);
         }
         false
@@ -746,7 +951,7 @@ mod linux_impl {
 
     fn add_to_cgroup(cfg: &ContainerConfig, pid: i32) {
         ensure_freezer_cgroup_mounted(cfg);
-        let v2 = cgroup_v2_dir();
+        let v2 = cgroup_v2_dir(cfg);
         if v2.join("cgroup.procs").exists() {
             let _ = fs::write(v2.join("cgroup.procs"), format!("{pid}\n"));
         }
@@ -757,7 +962,7 @@ mod linux_impl {
     }
 
     fn is_frozen(cfg: &ContainerConfig) -> bool {
-        if let Ok(s) = fs::read_to_string(cgroup_v2_dir().join("cgroup.freeze")) {
+        if let Ok(s) = fs::read_to_string(cgroup_v2_dir(cfg).join("cgroup.freeze")) {
             if s.trim() == "1" {
                 return true;
             }
@@ -773,7 +978,7 @@ mod linux_impl {
     pub fn status(cfg: &ContainerConfig) -> ContainerStatus {
         let pid = read_alive_pid(cfg);
         let frozen = is_frozen(cfg);
-        let memory_bytes = fs::read_to_string(cgroup_v2_dir().join("memory.current"))
+        let memory_bytes = fs::read_to_string(cgroup_v2_dir(cfg).join("memory.current"))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
         let state = match (pid, frozen) {
@@ -961,7 +1166,7 @@ mod linux_impl {
         let ven_loop = match attach_loop_ro(&ven_img) {
             Ok(v) => v,
             Err(e) => {
-                let _ = Command::new("losetup").args(["-d", &sys_loop]).status();
+                detach_loop_dev(&sys_loop);
                 return Err(e);
             }
         };
@@ -970,8 +1175,8 @@ mod linux_impl {
         let data_loop = match attach_loop_rw(&ud_img) {
             Ok(v) => v,
             Err(e) => {
-                let _ = Command::new("losetup").args(["-d", &ven_loop]).status();
-                let _ = Command::new("losetup").args(["-d", &sys_loop]).status();
+                detach_loop_dev(&ven_loop);
+                detach_loop_dev(&sys_loop);
                 return Err(e);
             }
         };
@@ -1194,6 +1399,8 @@ mod linux_impl {
             }
         }
 
+        let static_binder_rdevs = probe_static_binder_rdevs();
+
         // Sync pipe so parent configures netns & cgroup before child execs Android `/system/bin/init`
         let mut pipe_fds = [0i32; 2];
         if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
@@ -1254,7 +1461,12 @@ mod linux_impl {
                 }
             }
 
-            if let Err(err) = child_enter_and_exec(&rootfs, cfg.enable_network, dhcp_active) {
+            if let Err(err) = child_enter_and_exec(
+                &rootfs,
+                cfg.enable_network,
+                dhcp_active,
+                static_binder_rdevs.as_ref(),
+            ) {
                 eprintln!("aginx-android child PID 1 fatal: {err:#}");
             }
             unsafe { libc::_exit(127) };
@@ -1282,44 +1494,70 @@ mod linux_impl {
         Ok(st)
     }
 
-    fn child_enter_and_exec(rootfs: &Path, enable_network: bool, dhcp_active: bool) -> Result<()> {
-        // Bring up container netns interfaces while host `ip` binary is still accessible.
+    fn child_enter_and_exec(
+        rootfs: &Path,
+        enable_network: bool,
+        dhcp_active: bool,
+        static_binder_rdevs: Option<&[(String, libc::dev_t); 3]>,
+    ) -> Result<()> {
+        // Bring up container netns interfaces via pure-Rust NETLINK_ROUTE (zero `/sbin/ip` dep).
         // When host `udhcpd` is running, bring `eth0` UP with MTU 1400 WITHOUT pre-binding
         // `192.168.240.2` so Android `DhcpClient` leases cleanly into `netd` & `ConnectivityService`
         // with zero ARP conflict! Only fall back to static IP if host has no `udhcpd`.
         if enable_network {
-            let _ = ip_cmd().args(["link", "set", "lo", "up"]).status();
-            let _ = ip_cmd()
-                .args(["link", "set", GUEST_VETH, "mtu", CONTAINER_MTU, "up"])
-                .status();
+            if crate::netlink::set_link_up_and_mtu("lo", None).is_err() {
+                let _ = ip_cmd().args(["link", "set", "lo", "up"]).status();
+            }
+            if crate::netlink::set_link_up_and_mtu(GUEST_VETH, Some(1400)).is_err() {
+                let _ = ip_cmd()
+                    .args(["link", "set", GUEST_VETH, "mtu", CONTAINER_MTU, "up"])
+                    .status();
+            }
             if !dhcp_active {
-                let _ = ip_cmd()
-                    .args(["addr", "add", GUEST_IP_CIDR, "dev", GUEST_VETH])
-                    .status();
-                let _ = ip_cmd()
-                    .args(["route", "add", "default", "via", HOST_IP])
-                    .status();
+                if crate::netlink::replace_ipv4_addr(GUEST_VETH, [192, 168, 240, 2], 24).is_err() {
+                    let _ = ip_cmd()
+                        .args(["addr", "add", GUEST_IP_CIDR, "dev", GUEST_VETH])
+                        .status();
+                }
+                if crate::netlink::add_default_ipv4_route([192, 168, 240, 1]).is_err() {
+                    let _ = ip_cmd()
+                        .args(["route", "add", "default", "via", HOST_IP])
+                        .status();
+                }
             }
         }
 
-        // Isolate mount propagation before pivot_root
-        mount_call(
+        // Isolate mount propagation before switching root. Note: when invoked inside a chroot
+        // (`pmos-ride` `/baize`), `/` is not a mountpoint so MS_PRIVATE on `/` returns EINVAL;
+        // applying MS_PRIVATE directly on `rootfs` (an overlay mountpoint) always succeeds.
+        let _ = mount_call(
             None,
             Path::new("/"),
             None,
             libc::MS_REC | libc::MS_PRIVATE,
             None,
-        )?;
+        );
+        let _ = mount_call(None, rootfs, None, libc::MS_REC | libc::MS_PRIVATE, None);
         std::env::set_current_dir(rootfs)?;
         let dot = cstr(".")?;
         let old = cstr(".old_root")?;
         let rc = unsafe { libc::syscall(libc::SYS_pivot_root, dot.as_ptr(), old.as_ptr()) };
-        if rc != 0 {
-            bail!("pivot_root failed: {}", std::io::Error::last_os_error());
+        if rc == 0 {
+            std::env::set_current_dir("/")?;
+            umount_lazy(Path::new("/.old_root"));
+            let _ = fs::remove_dir("/.old_root");
+        } else {
+            // `pmos-ride` chroot fallback: current root `/baize` is not a mountpoint -> chroot(".")
+            let c_rc = unsafe { libc::chroot(dot.as_ptr()) };
+            if c_rc != 0 {
+                bail!(
+                    "pivot_root and chroot fallback both failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            std::env::set_current_dir("/")?;
+            let _ = fs::remove_dir("/.old_root");
         }
-        std::env::set_current_dir("/")?;
-        umount_lazy(Path::new("/.old_root"));
-        let _ = fs::remove_dir("/.old_root");
 
         // Fresh container virtual filesystems
         mount_call(Some("proc"), Path::new("/proc"), Some("proc"), 0, None)?;
@@ -1329,7 +1567,7 @@ mod linux_impl {
         let _ = std::os::unix::fs::symlink("pts/ptmx", "/dev/ptmx");
         mount_call(Some("tmpfs"), Path::new("/dev/shm"), Some("tmpfs"), 0, Some("mode=1777"))?;
         mount_call(Some("tmpfs"), Path::new("/tmp"), Some("tmpfs"), 0, Some("mode=1777"))?;
-        setup_binderfs_in_container()?;
+        setup_binderfs_in_container(static_binder_rdevs)?;
 
         let hostname = b"baize-android";
         unsafe {
@@ -1395,7 +1633,7 @@ mod linux_impl {
             let _ = ensure_host_nat_ready(cfg);
         }
         ensure_freezer_cgroup_mounted(cfg);
-        let v2_path = cgroup_v2_dir().join("cgroup.freeze");
+        let v2_path = cgroup_v2_dir(cfg).join("cgroup.freeze");
         if v2_path.exists() {
             fs::write(&v2_path, if do_freeze { "1\n" } else { "0\n" })
                 .with_context(|| format!("write {}", v2_path.display()))?;
@@ -1412,7 +1650,7 @@ mod linux_impl {
 
     pub fn stop(cfg: &ContainerConfig) -> Result<ContainerStatus> {
         // Thaw first so SIGTERM/SIGKILL is delivered immediately
-        let _ = fs::write(cgroup_v2_dir().join("cgroup.freeze"), "0\n");
+        let _ = fs::write(cgroup_v2_dir(cfg).join("cgroup.freeze"), "0\n");
         let _ = fs::write(cgroup_v1_freezer_dir(cfg).join("freezer.state"), "THAWED\n");
         if let Some(pid) = read_alive_pid(cfg) {
             unsafe {
@@ -1434,7 +1672,12 @@ mod linux_impl {
         let _ = fs::remove_file(pid_file(cfg));
         stop_host_dhcpd(cfg);
         stop_wayland_bridge(cfg);
-        let _ = ip_cmd().args(["link", "del", HOST_VETH]).status();
+        if crate::netlink::delete_link(HOST_VETH).is_err() {
+            let _ = ip_cmd().args(["link", "del", HOST_VETH]).status();
+        }
+        if !has_iptables_bin() {
+            crate::netlink::teardown_nftables_nat();
+        }
 
         let work = cfg.state_dir.join("runtime");
         let rootfs = work.join("rootfs");
@@ -1513,6 +1756,16 @@ mod linux_impl {
                     libc::close(out_pipe[1]);
                 }
             }
+            // Open `/proc/{pid}/root` BEFORE `setns` so chroot-rooted containers (`pmos-ride`)
+            // also land cleanly inside the container rootfs after `setns(mnt)`.
+            let root_c = cstr(&format!("/proc/{pid}/root")).unwrap();
+            let root_fd = unsafe {
+                libc::open(
+                    root_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+
             let mut ns_files = Vec::new();
             for ns in ["uts", "ipc", "net", "pid", "mnt"] {
                 let p = format!("/proc/{pid}/ns/{ns}");
@@ -1533,6 +1786,15 @@ mod linux_impl {
                 unsafe { libc::_exit(125) };
             }
             if inner == 0 {
+                if root_fd >= 0 {
+                    unsafe {
+                        if libc::fchdir(root_fd) == 0 {
+                            let dot = b".\0";
+                            let _ = libc::chroot(dot.as_ptr() as *const libc::c_char);
+                        }
+                        libc::close(root_fd);
+                    }
+                }
                 let _ = std::env::set_current_dir("/");
                 // Collect container env as root BEFORE dropping to uid=2000 so Android 13's
                 // `/data/system/environ/classpath` (0600 system:system) is readable and
@@ -1837,6 +2099,12 @@ mod linux_impl {
             runtime: None,
         }
     }
+    pub fn userdata_img_path(cfg: &ContainerConfig) -> std::path::PathBuf {
+        cfg.data_dir
+            .parent()
+            .unwrap_or(&cfg.data_dir)
+            .join("userdata.img")
+    }
     pub fn start(_cfg: &ContainerConfig) -> Result<ContainerStatus> {
         bail!("aginx-android start is Linux-only")
     }
@@ -1862,7 +2130,7 @@ mod linux_impl {
 
 pub use linux_impl::{
     exec_capture_as_shell, exec_capture_in_container, exec_in_container,
-    exec_in_container_as_shell, freeze, setup_capsule, start, status, stop,
+    exec_in_container_as_shell, freeze, setup_capsule, start, status, stop, userdata_img_path,
 };
 
 #[cfg(test)]

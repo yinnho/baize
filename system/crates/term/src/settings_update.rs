@@ -456,7 +456,7 @@ fn is_whitelisted_platform_path(rel: &str) -> bool {
                 | "aginx-net-scan"
         );
     }
-    if rel == "usr/libexec/aginx/aginx-svcd" {
+    if rel == "usr/libexec/aginx/aginx-svcd" || rel == "usr/libexec/baize-host-entry" {
         return true;
     }
     if rel == "etc/aginx/platform.json" || rel == "etc/aginx/groups.desc" {

@@ -189,8 +189,11 @@ install_bin() {
   INSTALLED_BINS+=("$2")
 }
 
-# L0 base plumbing (/usr/bin + /usr/libexec/aginx)
+# L0 base plumbing (/usr/bin + /usr/libexec/aginx + pmos-ride host launcher)
 install_bin "aginx-svcd"     "usr/libexec/aginx/aginx-svcd"
+if [ -f "${ROOT}/scripts/baize-host-entry" ]; then
+  install -m 755 "${ROOT}/scripts/baize-host-entry" "${TREE}/usr/libexec/baize-host-entry"
+fi
 install_bin "aginx-svc"      "usr/bin/aginx-svc"
 install_bin "aginx-boot-ok"  "usr/bin/aginx-boot-ok"
 install_bin "aginx-pkg"      "usr/bin/aginx-pkg"

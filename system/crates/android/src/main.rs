@@ -13,8 +13,10 @@
 mod apps;
 mod audio_bridge;
 mod images;
+mod netlink;
 mod preflight;
 mod runtime;
+mod setup;
 mod wayland_stub;
 mod wechat;
 
@@ -174,6 +176,27 @@ fn run() -> Result<()> {
                     "launched": launched,
                 }))?
             );
+            Ok(())
+        }
+        "setup-runtime" => {
+            let mut opts = setup::SetupRuntimeOpts::default();
+            opts.custom_url = flag_val(&args, "--url");
+            opts.custom_sha256 = flag_val(&args, "--sha256");
+            opts.no_start = args.iter().any(|a| a == "--no-start");
+            if args.iter().any(|a| a == "--no-keep-alive") {
+                opts.keep_alive = false;
+            }
+            if let Some(p) = flag_val(&args, "--progress-file") {
+                opts.progress_path = PathBuf::from(p);
+            }
+            let res = setup::setup_runtime(&cfg, &opts)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        "uninstall-runtime" => {
+            let purge_data = args.iter().any(|a| a == "--purge-data");
+            let res = setup::uninstall_runtime(&cfg, purge_data)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
         "uninstall" => {

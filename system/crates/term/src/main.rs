@@ -57,6 +57,7 @@ mod settings_update;
 mod settings_wifi;
 mod store_host;
 mod shop_host;
+mod taixu_host;
 mod v4l2_dec;
 #[allow(dead_code)]
 mod web_audio;

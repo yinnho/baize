@@ -160,15 +160,12 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
             };
             rt.block_on(async move {
                 tokio::spawn(async move {
-                    if let Err(e) = serve_android_notif_socket(
+                    supervise_android_notif_socket(
                         notif_hub,
                         PathBuf::from(ANDROID_NOTIF_SOCK),
                         notif_flag,
                     )
-                    .await
-                    {
-                        warn!(error = %e, "android instant notif socket exited");
-                    }
+                    .await;
                 });
                 if let Err(e) = serve_uds(server_hub, sock_path).await {
                     error!(error = %e, "jianmu bus server exited with error");
@@ -199,6 +196,12 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
             maybe_autostart_android_mode_a(&wx_hub.home);
             std::thread::sleep(Duration::from_secs(4));
             loop {
+                // Zero-trace idle when optional Taixu Android runtime is not installed.
+                if !android_runtime_installed() {
+                    wx_push_live.store(false, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_secs(30));
+                    continue;
+                }
                 // Only run legacy dumpsys polling when BaizeNotifListener instant push is NOT live.
                 // Once BaizeNotifListener connects over /run/baize-android/xdg/notif.sock, all WeChat
                 // messages arrive in <300ms with zero subprocess fork overhead and zero duplicate risk.
@@ -1772,6 +1775,52 @@ fn dispatch_wx_proxy_reply_blocking(hub: &BusHub, task: PendingWxProxyReply) {
         if !rep.is_empty() {
             let _ = bus_send_blocking(hub, &hub.agent_sock, &task.tid, rep, None, None);
         }
+    }
+}
+
+fn android_runtime_installed() -> bool {
+    Path::new(ANDROID_SYSTEM_IMG_PATH).is_file()
+}
+
+/// Zero-trace supervisor for `/run/baize-android/xdg/notif.sock`:
+/// - Never creates `/run/baize-android` while the optional Taixu runtime is not installed.
+/// - Automatically binds the socket within seconds once the user installs Taixu from the App Store.
+/// - Cleanly tears down and returns to zero-trace sleep if Taixu is uninstalled.
+async fn supervise_android_notif_socket(
+    hub: Arc<BusHub>,
+    sock_path: PathBuf,
+    push_live: Arc<AtomicBool>,
+) {
+    loop {
+        if !android_runtime_installed() {
+            push_live.store(false, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+        let sock_watch = sock_path.clone();
+        let hub_c = hub.clone();
+        let flag_c = push_live.clone();
+        tokio::select! {
+            res = serve_android_notif_socket(hub_c, sock_path.clone(), flag_c) => {
+                if let Err(e) = res {
+                    warn!(error = %e, "android instant notif socket exited");
+                }
+            }
+            _ = async move {
+                // Wait briefly for initial bind, then detect runtime uninstallation or socket removal
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if !android_runtime_installed() || !sock_watch.exists() {
+                        break;
+                    }
+                }
+            } => {
+                info!("android runtime uninstalled or notif.sock removed; returning to zero-trace idle");
+            }
+        }
+        push_live.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
 

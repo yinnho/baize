@@ -645,6 +645,7 @@
   function paletteFor(app) {
     var key = (app.icon || app.id || "").toLowerCase();
     if (key.indexOf("store") >= 0) return ["#10b981", "#047857", "#ffffff"];
+    if (key.indexOf("taixu") >= 0) return ["#6366f1", "#312e81", "#ffffff"];
     if (key.indexOf("waimai") >= 0) return ["#fb923c", "#ea580c", "#ffffff"];
     if (key.indexOf("sysmon") >= 0) return ["#22d3ee", "#0891b2", "#ffffff"];
     if (key.indexOf("pomodoro") >= 0) return ["#f87171", "#dc2626", "#ffffff"];
@@ -694,6 +695,13 @@
         '<rect x="13" y="21" width="38" height="33" rx="9" fill="#ffffff"/>' +
         '<path d="M23 21 V17 C23 12.6 27 9 32 9 C37 9 41 12.6 41 17 V21" stroke="#ffffff" stroke-width="4.4" stroke-linecap="round"/>' +
         '<path d="M25 36 L30 41 L40 31" stroke="#059669" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (id.indexOf("taixu") >= 0 || title.indexOf("太虚") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<circle cx="32" cy="32" r="21" stroke="#c7d2fe" stroke-width="3.4"/>' +
+        '<ellipse cx="32" cy="32" rx="22" ry="9" transform="rotate(-28 32 32)" stroke="#ffffff" stroke-width="3.4"/>' +
+        '<circle cx="32" cy="32" r="6.5" fill="#ffffff"/>' +
+        '<circle cx="47" cy="21" r="3.4" fill="#38bdf8"/></svg>';
     }
     if (id.indexOf("waimai") >= 0 || title.indexOf("外卖") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
