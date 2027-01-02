@@ -21,8 +21,26 @@ pub const ANDROID_BIN: &str = "/var/bin/aginx-android";
 pub const ANDROID_FB_PATH: &str = "/run/baize-android/fb.bin";
 pub const ANDROID_INPUT_SOCK: &str = "/run/baize-android/input.sock";
 pub const ANDROID_INIT_PID: &str = "/run/baize-android/init.pid";
+pub const ANDROID_FOREGROUND_LOCK: &str = "/run/baize-android/foreground.lock";
+pub const ANDROID_KEEP_ALIVE_FLAG: &str = "/home/android/keep_alive";
 const FB_MAGIC: u32 = 0x425A_4146; // "BZAF"
 const FB_HEADER_BYTES: usize = 64;
+
+pub(crate) fn should_keep_alive_in_background(flag_path: &Path) -> bool {
+    flag_path.is_file()
+}
+
+fn set_foreground_lock(active: bool) {
+    let p = Path::new(ANDROID_FOREGROUND_LOCK);
+    if active {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, format!("{}\n", std::process::id()));
+    } else {
+        let _ = std::fs::remove_file(p);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AndroidTouchAction {
@@ -136,6 +154,7 @@ impl AndroidSession {
     /// Open the Android runtime directly into a specific installed package (e.g. `com.tencent.mm` / 「微信」),
     /// or the container overview when `package` is `None`.
     pub fn open_app(package: Option<String>, title: Option<String>) -> Self {
+        set_foreground_lock(true);
         let input_sock = UnixDatagram::unbound().ok().inspect(|s| {
             let _ = s.set_nonblocking(true);
         });
@@ -393,22 +412,33 @@ impl AndroidSession {
     }
 
     /// Sync newly installed Android apps to `<home>/android/apps.json`, then freeze container
-    /// in background when user exits to Baize Desktop (0% CPU wakeup).
+    /// in background when user exits to Baize Desktop (0% CPU wakeup) — UNLESS Mode A keep-alive
+    /// (`/home/android/keep_alive`) is enabled so WeChat background push & Jianmu bridge stay live.
     pub fn freeze_in_background(&self) {
-        std::thread::spawn(|| {
+        set_foreground_lock(false);
+        let keep_alive = should_keep_alive_in_background(Path::new(ANDROID_KEEP_ALIVE_FLAG));
+        std::thread::spawn(move || {
             let _ = Command::new(ANDROID_BIN)
                 .arg("sync-apps")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            let _ = Command::new(ANDROID_BIN)
-                .arg("freeze")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if !keep_alive {
+                let _ = Command::new(ANDROID_BIN)
+                    .arg("freeze")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         });
+    }
+}
+
+impl Drop for AndroidSession {
+    fn drop(&mut self) {
+        set_foreground_lock(false);
     }
 }
 
@@ -552,6 +582,12 @@ mod tests {
             sess.handle_touch_move(0, 540, 2150, 1080, 2340),
             AndroidTouchAction::ExitToDesktop
         );
+
+        // Positive + Negative: Mode A keep-alive flag controls whether background freeze is skipped
+        let keep_flag = dir.join("keep_alive");
+        assert!(!should_keep_alive_in_background(&keep_flag));
+        std::fs::write(&keep_flag, "mode=A\n").unwrap();
+        assert!(should_keep_alive_in_background(&keep_flag));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

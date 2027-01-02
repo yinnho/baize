@@ -21,7 +21,7 @@ use baize_common::jianmu::bus::{
 };
 use baize_common::jianmu::{
     self, service as jm_svc, JianmuMessage, THREAD_SELF_BAIZE, TRANSPORT_AGENT_URI,
-    TRANSPORT_DOUYIN_DM, TRANSPORT_LOCAL_AGENT, TRANSPORT_WEIXIN_ILINK,
+    TRANSPORT_DOUYIN_DM, TRANSPORT_LOCAL_AGENT, TRANSPORT_WECHAT_APP, TRANSPORT_WEIXIN_ILINK,
 };
 use baize_common::{send_agent_prompt, DEFAULT_AGENT_SOCKET};
 use serde_json::{json, Value};
@@ -151,7 +151,7 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
             }
         });
 
-    let poll_hub = hub;
+    let poll_hub = hub.clone();
     let _ = std::thread::Builder::new()
         .name("jianmu-merchant-poll".into())
         .spawn(move || {
@@ -162,6 +162,20 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
                     info!(added, "merchant events/poll ingested new notifications");
                 }
                 std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+
+    let wx_hub = hub;
+    let _ = std::thread::Builder::new()
+        .name("jianmu-wechat-poll".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            loop {
+                let added = poll_wechat_notifications_once(&wx_hub);
+                if added > 0 {
+                    info!(added, "mode-A wechat notification poller ingested inbound messages");
+                }
+                std::thread::sleep(Duration::from_secs(6));
             }
         });
 }
@@ -469,6 +483,32 @@ fn dispatch_request(hub: &BusHub, req: &BusRequest) -> Result<Value, String> {
             let added = poll_merchant_events_once(hub);
             Ok(json!({ "ok": true, "added": added }))
         }
+        "jianmu_wechat_sync_contacts" => {
+            let max_pages = params
+                .get("max_pages")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30)
+                .clamp(1, 60);
+            let out = Command::new("/var/bin/aginx-android")
+                .args(["wechat", "sync-contacts", "--max-pages", &max_pages.to_string()])
+                .output()
+                .map_err(|e| format!("调用 aginx-android wechat sync-contacts 失败：{e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let sout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Err(if !err.is_empty() {
+                    err
+                } else if !sout.is_empty() {
+                    sout
+                } else {
+                    "微信好友同步失败".into()
+                });
+            }
+            let val: Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|_| json!({ "ok": true, "count": 0 }));
+            hub.emit("contact_updated", "wechat");
+            Ok(val)
+        }
         other => Err(format!("未知建木总线方法：{other}")),
     }
 }
@@ -743,6 +783,56 @@ fn bus_send_blocking(
         );
         hub.emit("message_appended", thread_id);
         Ok(json!({ "ok": true }))
+    } else if let Some(uid) = thread_id.strip_prefix("wechat:") {
+        if uid.trim().is_empty() {
+            return Err("微信联系人 ID 无效".into());
+        }
+        if text.is_empty() {
+            return Err("本机微信通道暂仅支持发送文字消息".into());
+        }
+        let target_name = resolve_wechat_target_name(home, thread_id, uid);
+        let out = Command::new("/var/bin/aginx-android")
+            .args(["wechat", "send", &target_name, text])
+            .output()
+            .map_err(|e| format!("调用 aginx-android wechat send 失败：{e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout_err = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Err(if !err.is_empty() {
+                err
+            } else if !stdout_err.is_empty() {
+                stdout_err
+            } else {
+                "本机微信发送失败".into()
+            });
+        }
+        let resp_val = serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null);
+        let resolved_name = resp_val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&target_name)
+            .to_string();
+        let _ = jianmu::ensure_channel_chat_meta(home, "wechat", "android", uid, &resolved_name);
+        let _ = jianmu::append_message(
+            home,
+            &JianmuMessage {
+                id: jianmu::new_msg_id(),
+                thread_id: thread_id.to_string(),
+                transport: TRANSPORT_WECHAT_APP.into(),
+                peer_uri: format!("wechat://{resolved_name}"),
+                direction: "out".into(),
+                sender: "我 (本机)".into(),
+                ts: jianmu::now_unix_secs(),
+                kind: "text".into(),
+                text: text.to_string(),
+                status: Some(jianmu::MSG_STATUS_SENT.into()),
+                ..Default::default()
+            },
+        );
+        hub.emit("message_appended", thread_id);
+        Ok(json!({ "ok": true, "name": resolved_name }))
     } else if let Some((chan_id, uid)) = thread_id
         .split_once(':')
         .filter(|(c, u)| matches!(*c, "wecom" | "feishu" | "dingtalk") && !u.trim().is_empty())
@@ -1317,6 +1407,128 @@ fn poll_merchant_events_once(hub: &BusHub) -> usize {
     total_new
 }
 
+fn resolve_wechat_target_name(home: &Path, thread_id: &str, uid: &str) -> String {
+    let meta = jianmu::read_chat_meta(home, thread_id);
+    if !meta.alias.trim().is_empty() {
+        return meta.alias.trim().to_string();
+    }
+    if let Some(c) = jm_svc::read_wechat_app_contacts(home)
+        .into_iter()
+        .find(|c| c.uid == uid)
+    {
+        if !c.name.trim().is_empty() {
+            return c.name;
+        }
+    }
+    uid.to_string()
+}
+
+/// Mode A lightweight background notification poller (every 6s, <50ms):
+/// Reads new Android WeChat notifications via `/var/bin/aginx-android wechat poll-notifications`
+/// without ever touching the UI or stealing focus, ingests them into 建木, and triggers
+/// sandboxed `guest_proxy` auto-reply ONLY for contacts explicitly toggled to `proxy` mode.
+fn poll_wechat_notifications_once(hub: &BusHub) -> usize {
+    let home = &hub.home;
+    let (_, mode_a, running, _) = jm_svc::read_wechat_app_status(home);
+    if !mode_a || !running || !Path::new("/var/bin/aginx-android").is_file() {
+        return 0;
+    }
+    let Ok(out) = Command::new("/var/bin/aginx-android")
+        .args(["wechat", "poll-notifications"])
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let Ok(items) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
+        return 0;
+    };
+    if items.is_empty() {
+        return 0;
+    }
+    let profile = jianmu::read_profile(home);
+    let mut added = 0usize;
+    for it in items {
+        let uid = it.get("uid").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let chat_title = it
+            .get("chat_title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let sender = it
+            .get("sender")
+            .and_then(|v| v.as_str())
+            .unwrap_or(chat_title)
+            .trim();
+        let text = it.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let key = it.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let is_group = it.get("is_group").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ts = it
+            .get("ts")
+            .and_then(|v| v.as_u64())
+            .filter(|&t| t > 0)
+            .unwrap_or_else(jianmu::now_unix_secs);
+        if uid.is_empty() || text.is_empty() {
+            continue;
+        }
+        let tid = format!("wechat:{uid}");
+        let display_title = if chat_title.is_empty() { uid } else { chat_title };
+        let _ = jianmu::ensure_channel_chat_meta(home, "wechat", "android", uid, display_title);
+        let ext_id = format!("wx:{key}:{ts}:{}", text.len());
+        let inserted = jianmu::append_message_idempotent(
+            home,
+            &JianmuMessage {
+                id: jianmu::new_msg_id(),
+                thread_id: tid.clone(),
+                transport: TRANSPORT_WECHAT_APP.into(),
+                peer_uri: format!("wechat://{display_title}"),
+                direction: "in".into(),
+                sender: if sender.is_empty() {
+                    display_title.to_string()
+                } else {
+                    sender.to_string()
+                },
+                ts,
+                kind: "text".into(),
+                text: text.to_string(),
+                external_id: Some(ext_id),
+                status: Some(jianmu::MSG_STATUS_SENT.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_or(false);
+        if !inserted {
+            continue;
+        }
+        added += 1;
+        hub.emit("message_appended", &tid);
+
+        // Optional sandboxed `guest_proxy` auto-reply ONLY if contact was explicitly switched to `proxy`
+        let mode = jianmu::effective_channel_mode(home, &profile, "wechat", uid, false);
+        if !is_group && mode == jianmu::WX_MODE_PROXY {
+            let prompt = format!(
+                "你是主人的白泽代聊助手（严格零工具沙箱，不泄露任何隐私）。微信好友「{display_title}」发来消息：\n{text}\n请用自然简短的中文直接回复对方一句话："
+            );
+            if let Ok(done) = send_agent_prompt(
+                &hub.agent_sock,
+                jianmu::GUEST_PROXY_AGENT,
+                &format!("wx-proxy-{uid}"),
+                &prompt,
+                Duration::from_secs(45),
+                |_| {},
+            ) {
+                let rep = done.reply.trim();
+                if !rep.is_empty() {
+                    let _ = bus_send_blocking(hub, &hub.agent_sock, &tid, rep, None, None);
+                }
+            }
+        }
+    }
+    added
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1476,6 +1688,55 @@ mod tests {
         let other = dir.join("other-home");
         let mismatch = bus::call(&sock, Some(&other), "jianmu_bus_status", json!({}), Duration::from_secs(2));
         assert!(mismatch.is_err());
+
+        // Positive + Negative: native Android `wechat` contacts surface in overview with default `direct` mode
+        // and refuse `assistant` privilege escalation over bus
+        fs::create_dir_all(dir.join("android")).unwrap();
+        fs::write(
+            dir.join("android/apps.json"),
+            r#"[{"id":"android:com.tencent.mm","package":"com.tencent.mm","title":"微信","icon":"wechat"}]"#,
+        )
+        .unwrap();
+        fs::write(dir.join("android/keep_alive"), "mode=A\n").unwrap();
+        fs::write(
+            dir.join("android/wechat_contacts.json"),
+            r#"[{"uid":"wx_001122334455","name":"测试好友","is_group":false,"last_seen_ts":1798875000}]"#,
+        )
+        .unwrap();
+        let ov_wx = bus::call(
+            &sock,
+            Some(&dir),
+            "jianmu_overview",
+            json!({ "default_nickname": "测试白泽" }),
+            Duration::from_secs(2),
+        )
+        .expect("overview with wechat");
+        assert_eq!(ov_wx["wechat_mode_a"], true);
+        let wx_contacts = ov_wx["wechat_contacts"].as_array().unwrap();
+        assert_eq!(wx_contacts.len(), 1);
+        assert_eq!(wx_contacts[0]["name"], "测试好友");
+        assert_eq!(wx_contacts[0]["mode"], "direct");
+        let wx_ch = ov_wx["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "wechat")
+            .expect("wechat channel descriptor present");
+        assert_eq!(wx_ch["capabilities"]["delivery_mode"], "android_wechat");
+        let wx_denied = bus::call(
+            &sock,
+            Some(&dir),
+            "jianmu_set_contact",
+            json!({
+                "channel_id": "wechat",
+                "uid": "wx_001122334455",
+                "alias": "测试好友",
+                "mode": "assistant",
+                "note": ""
+            }),
+            Duration::from_secs(2),
+        );
+        assert!(wx_denied.is_err(), "native wechat assistant mode must be denied");
 
         let _ = fs::remove_dir_all(&dir);
     }

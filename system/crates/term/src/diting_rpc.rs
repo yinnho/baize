@@ -773,6 +773,23 @@ impl DitingHost {
                     crate::jianmu_host::poll_merchant_events_rpc(&home_owned)
                 });
             }
+            "jianmu_wechat_sync_contacts" => {
+                let home_owned = home_dir.to_path_buf();
+                let max_pages = call
+                    .params
+                    .get("max_pages")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30);
+                self.spawn_async_reply(&call, move || {
+                    crate::jianmu_host::proxy_bus_or_local(
+                        &home_owned,
+                        "jianmu_wechat_sync_contacts",
+                        json!({ "max_pages": max_pages }),
+                        Duration::from_secs(180),
+                        || Err("建木总线服务未启动，无法同步微信好友".into()),
+                    )
+                });
+            }
             "jianmu_delete_peer" => {
                 let id = pstr("id", "");
                 let res = crate::jianmu_host::proxy_bus_or_local(

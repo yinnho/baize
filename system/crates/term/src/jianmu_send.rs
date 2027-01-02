@@ -262,6 +262,56 @@ pub fn jianmu_send_blocking(
         Ok(json!({ "ok": true }))
     } else if let Some(uid) = thread_id.strip_prefix("douyin:") {
         send_douyin_dm_with_bin(home, "/var/bin/aginx-dy", thread_id, uid, text)
+    } else if let Some(uid) = thread_id.strip_prefix("wechat:") {
+        if uid.trim().is_empty() {
+            return Err("微信联系人 ID 无效".into());
+        }
+        if text.is_empty() {
+            return Err("本机微信通道暂仅支持发送文字消息".into());
+        }
+        let meta = jianmu::read_chat_meta(home, thread_id);
+        let target_name = if !meta.alias.trim().is_empty() {
+            meta.alias.trim().to_string()
+        } else {
+            jianmu::service::read_wechat_app_contacts(home)
+                .into_iter()
+                .find(|c| c.uid == uid)
+                .map(|c| c.name)
+                .unwrap_or_else(|| uid.to_string())
+        };
+        let out = Command::new("/var/bin/aginx-android")
+            .args(["wechat", "send", &target_name, text])
+            .output()
+            .map_err(|e| format!("调用 aginx-android wechat send 失败：{e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let sout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Err(if !err.is_empty() {
+                err
+            } else if !sout.is_empty() {
+                sout
+            } else {
+                "本机微信发送失败".into()
+            });
+        }
+        let _ = jianmu::ensure_channel_chat_meta(home, "wechat", "android", uid, &target_name);
+        let _ = jianmu::append_message(
+            home,
+            &JianmuMessage {
+                id: jianmu::new_msg_id(),
+                thread_id: thread_id.to_string(),
+                transport: jianmu::TRANSPORT_WECHAT_APP.into(),
+                peer_uri: format!("wechat://{target_name}"),
+                direction: "out".into(),
+                sender: "我 (本机)".into(),
+                ts: jianmu::now_unix_secs(),
+                kind: "text".into(),
+                text: text.to_string(),
+                status: Some(jianmu::MSG_STATUS_SENT.into()),
+                ..Default::default()
+            },
+        );
+        Ok(json!({ "ok": true, "name": target_name }))
     } else if let Some((chan_id, uid)) = thread_id
         .split_once(':')
         .filter(|(c, u)| matches!(*c, "wecom" | "feishu" | "dingtalk") && !u.trim().is_empty())

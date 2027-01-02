@@ -36,6 +36,43 @@
     if (res.hint) hintEl.textContent = res.hint;
     if (res.svg && res.svg !== st.lastQrSvg) { st.lastQrSvg = res.svg; stage.innerHTML = res.svg; }
 
+    if (res.join_kind === "android_app") {
+      J.stopQrPoll();
+      var wxOk = !!res.connected || res.status === "connected";
+      stEl.textContent = wxOk
+        ? ("本机微信在线（" + (res.mode_a ? "模式A常驻" : "按需唤醒") + " · " + (res.contacts_count || 0) + " 好友）")
+        : "需先在桌面打开「微信」登录";
+      stEl.style.color = wxOk ? "#07c160" : "#f59e0b";
+      stage.innerHTML =
+        '<div style="padding:32px 24px;text-align:center;color:' + (wxOk ? "#07c160" : "#f59e0b") + ';font-size:30px;font-weight:700">' +
+        (wxOk ? "✓ 已连接本机微信（模式A）" : "请先登录本机微信") +
+        '<div style="margin-top:14px;font-size:23px;font-weight:400;color:#555;line-height:1.5">' + J.esc(res.message || "") + "</div>" +
+        '<div style="margin-top:24px;display:flex;justify-content:center;gap:16px">' +
+        '<button id="btnSyncWxContacts" style="padding:14px 28px;border:none;border-radius:14px;background:#07c160;color:#fff;font-size:25px;font-weight:600">同步好友名单</button>' +
+        '<button id="btnOpenWxApp" style="padding:14px 28px;border:1px solid #d1d5db;border-radius:14px;background:#fff;color:#191919;font-size:25px;font-weight:600">打开微信</button>' +
+        "</div></div>";
+      var syncBtn = document.getElementById("btnSyncWxContacts");
+      if (syncBtn) syncBtn.addEventListener("click", function () {
+        if (!window.baize || !window.baize.jianmuWechatSyncContacts) return;
+        syncBtn.textContent = "后台同步中…";
+        window.baize.jianmuWechatSyncContacts(30).then(function (sr) {
+          J.closeQrModal();
+          J.refreshOverview(function () {
+            J.toast("已同步 " + ((sr && sr.count) || 0) + " 位本机微信好友/群");
+          });
+        }).catch(function (e) {
+          syncBtn.textContent = "同步好友名单";
+          J.toast("同步失败：" + e);
+        });
+      });
+      var openBtn = document.getElementById("btnOpenWxApp");
+      if (openBtn) openBtn.addEventListener("click", function () {
+        J.closeQrModal();
+        if (window.baize && window.baize.openApp) window.baize.openApp("android:com.tencent.mm", "微信");
+      });
+      return;
+    }
+
     if (res.join_kind === "creator_reuse") {
       J.stopQrPoll();
       var ok = !!res.connected || res.status === "connected";
@@ -105,8 +142,8 @@
     J.state.lastQrSvg = "";
     J.stopQrPoll();
     renderCodeTabs();
-    var isAgent = ch.id === "agent", isStatic = ch.join_kind === "static_qr", isReuse = ch.join_kind === "creator_reuse";
-    document.getElementById("qrStage").innerHTML = '<div style="color:#888;font-size:27px">' + (isReuse ? "正在读取「抖音助手」登录态…" : ("正在生成「" + J.esc(ch.short_name || ch.name) + "」码…")) + "</div>";
+    var isAgent = ch.id === "agent", isStatic = ch.join_kind === "static_qr", isReuse = ch.join_kind === "creator_reuse" || ch.join_kind === "android_app";
+    document.getElementById("qrStage").innerHTML = '<div style="color:#888;font-size:27px">' + (ch.join_kind === "android_app" ? "正在读取本机微信状态…" : (isReuse ? "正在读取「抖音助手」登录态…" : ("正在生成「" + J.esc(ch.short_name || ch.name) + "」码…"))) + "</div>";
     document.getElementById("qrStatus").textContent = isReuse ? "检查登录态…" : (isStatic ? "生成中…" : "正在申请实时二维码…");
     document.getElementById("qrHint").textContent = ch.hint || "";
     document.getElementById("qrNickRow").style.display = isAgent ? "grid" : "none";

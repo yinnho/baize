@@ -57,6 +57,26 @@ pub fn resolve_container_dns_servers(resolv_conf: &str) -> Vec<String> {
     out
 }
 
+/// Parse Android `init`-style `export KEY VALUE` lines (from `/init.environ.rc` and
+/// Android 13's `/data/system/environ/classpath` containing `BOOTCLASSPATH`).
+pub(crate) fn merge_android_environ_lines(pairs: &mut Vec<(String, String)>, raw: &str) {
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("export ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                if !k.is_empty() && !v.is_empty() {
+                    if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek == k) {
+                        existing.1 = v.to_string();
+                    } else {
+                        pairs.push((k.to_string(), v.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Bitmask of low-32 Linux capabilities forbidden inside the Android container:
 /// `CAP_SYS_MODULE` (16), `CAP_SYS_RAWIO` (17), `CAP_SYS_BOOT` (22), `CAP_SYS_TIME` (25).
 pub fn forbidden_cap_mask_lo() -> u32 {
@@ -1314,7 +1334,8 @@ mod linux_impl {
     }
 
     /// Collect container Android environment (`BOOTCLASSPATH`, `ANDROID_ART_ROOT`, `PATH`, etc.)
-    /// from `/init.environ.rc` so `am`, `pm`, `monkey`, `cmd`, `settings`, and `input` run cleanly.
+    /// from `/init.environ.rc` AND Android 13's `/data/system/environ/classpath` (which is `0600
+    /// system:system`, so this MUST be called as root BEFORE dropping to uid=2000).
     fn collect_android_env() -> Vec<CString> {
         let mut pairs: Vec<(String, String)> = vec![
             (
@@ -1327,21 +1348,9 @@ mod linux_impl {
             ("ANDROID_STORAGE".into(), "/storage".into()),
             ("EXTERNAL_STORAGE".into(), "/sdcard".into()),
         ];
-        if let Ok(raw) = fs::read_to_string("/init.environ.rc") {
-            for line in raw.lines() {
-                let t = line.trim();
-                if let Some(rest) = t.strip_prefix("export ") {
-                    let mut parts = rest.split_whitespace();
-                    if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-                        if !k.is_empty() && !v.is_empty() {
-                            if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek == k) {
-                                existing.1 = v.to_string();
-                            } else {
-                                pairs.push((k.to_string(), v.to_string()));
-                            }
-                        }
-                    }
-                }
+        for path in ["/init.environ.rc", "/data/system/environ/classpath"] {
+            if let Ok(raw) = fs::read_to_string(path) {
+                merge_android_environ_lines(&mut pairs, &raw);
             }
         }
         pairs
@@ -1406,6 +1415,10 @@ mod linux_impl {
             }
             if inner == 0 {
                 let _ = std::env::set_current_dir("/");
+                // Collect container env as root BEFORE dropping to uid=2000 so Android 13's
+                // `/data/system/environ/classpath` (0600 system:system) is readable and
+                // `BOOTCLASSPATH` is populated for `uiautomator`, `app_process`, `monkey`.
+                let env_strs = collect_android_env();
                 if as_shell_uid {
                     // Android 13 `AppOpsService.checkPackage` maps uid=2000 -> `com.android.shell`
                     // (whereas uid=0 has no package and throws NPE in `settings put` / `am start`).
@@ -1426,7 +1439,6 @@ mod linux_impl {
                 let mut ptrs: Vec<*const libc::c_char> =
                     c_args.iter().map(|s| s.as_ptr()).collect();
                 ptrs.push(std::ptr::null());
-                let env_strs = collect_android_env();
                 let mut envp: Vec<*const libc::c_char> =
                     env_strs.iter().map(|s| s.as_ptr()).collect();
                 envp.push(std::ptr::null());
@@ -1556,5 +1568,21 @@ mod tests {
         // Negative: empty or loopback-only resolv.conf falls back cleanly to AliDNS + DNSPod
         let fb = resolve_container_dns_servers("nameserver 127.0.0.1\nnameserver 0.0.0.0\n");
         assert_eq!(fb, vec!["223.5.5.5", "119.29.29.29"]);
+    }
+
+    #[test]
+    fn merge_android_environ_lines_parses_android13_bootclasspath_and_ignores_comments() {
+        let mut pairs = vec![("ANDROID_ROOT".to_string(), "/system".to_string())];
+        merge_android_environ_lines(
+            &mut pairs,
+            "# comment\non early-init\n    export BOOTCLASSPATH /apex/core-oj.jar:/system/framework/framework.jar\n    export ANDROID_ROOT /system_override\n    export EMPTY_ONLY\n",
+        );
+        assert!(pairs
+            .iter()
+            .any(|(k, v)| k == "BOOTCLASSPATH" && v.contains("framework.jar")));
+        assert!(pairs
+            .iter()
+            .any(|(k, v)| k == "ANDROID_ROOT" && v == "/system_override"));
+        assert!(!pairs.iter().any(|(k, _)| k == "EMPTY_ONLY"));
     }
 }

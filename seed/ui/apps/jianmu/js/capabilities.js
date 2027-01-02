@@ -5,9 +5,37 @@
 
   J.currentThread = function () {
     var ov = J.state.overview;
-    if (!ov || !Array.isArray(ov.threads)) return null;
-    for (var i = 0; i < ov.threads.length; i++) {
-      if (ov.threads[i].id === J.state.activeThreadId) return ov.threads[i];
+    if (!ov) return null;
+    if (Array.isArray(ov.threads)) {
+      for (var i = 0; i < ov.threads.length; i++) {
+        if (ov.threads[i].id === J.state.activeThreadId) return ov.threads[i];
+      }
+    }
+    if (J.state.activeThreadId && String(J.state.activeThreadId).indexOf("wechat:") === 0 && Array.isArray(ov.wechat_contacts)) {
+      var targetUid = String(J.state.activeThreadId).slice("wechat:".length);
+      for (var j = 0; j < ov.wechat_contacts.length; j++) {
+        var c = ov.wechat_contacts[j];
+        if (c && c.uid === targetUid) {
+          var ch = J.findChannelExact("wechat");
+          return {
+            id: c.id || ("wechat:" + c.uid),
+            channel_id: "wechat",
+            title: c.name || c.uid,
+            subtitle: c.is_group ? "微信群 · 本人直聊" : "微信 · 本人直聊",
+            transport: "wechat_app",
+            peer_uri: "wechat://" + (c.name || c.uid),
+            uid: c.uid,
+            is_group: !!c.is_group,
+            mode: c.mode || "direct",
+            connected: c.connected !== false,
+            capabilities: (ch && ch.capabilities) || {
+              can_send_text: true, can_send_image: false, can_send_video: false, can_send_file: false,
+              supports_auto_reply: true, supports_owner_assistant: false, supports_qr_login: false,
+              delivery_mode: "android_wechat"
+            }
+          };
+        }
+      }
     }
     return null;
   };
@@ -54,6 +82,7 @@
     if (!t) return "weixin";
     if (t.channel_id) return t.channel_id;
     if (t.transport === "weixin_ilink") return "weixin";
+    if (t.transport === "wechat_app") return "wechat";
     if (t.transport === "douyin_dm") return "douyin";
     if (t.transport === "agent_uri") return "agent";
     return t.transport || "weixin";
@@ -78,7 +107,7 @@
       can_send_file: isWx,
       supports_auto_reply: true,
       supports_owner_assistant: t.transport === "weixin_ilink",
-      supports_qr_login: t.transport !== "douyin_dm" && t.transport !== "douyin" && t.transport !== "agent_uri",
+      supports_qr_login: t.transport !== "douyin_dm" && t.transport !== "douyin" && t.transport !== "wechat_app" && t.transport !== "wechat" && t.transport !== "agent_uri",
       delivery_mode: "direct_ws"
     };
   };
@@ -125,7 +154,7 @@
 
   J.channelIconSvg = function (ch) {
     var col = (ch && ch.color) || "#07c160";
-    if (ch && ch.id === "weixin") {
+    if (ch && (ch.id === "weixin" || ch.id === "wechat")) {
       return '<svg width="52" height="52" viewBox="0 0 24 24" fill="none"><path d="M9.5 4.5 C5.4 4.5 2.2 7.2 2.2 10.6 C2.2 12.4 3.1 14 4.6 15.1 L4 17.5 L6.8 16.2 C7.6 16.5 8.5 16.6 9.5 16.6 C13.6 16.6 16.8 13.9 16.8 10.6 C16.8 7.2 13.6 4.5 9.5 4.5 Z" stroke="' + col + '" stroke-width="1.9" stroke-linejoin="round"/><circle cx="7.2" cy="9.8" r="1.1" fill="' + col + '"/><circle cx="11.8" cy="9.8" r="1.1" fill="' + col + '"/></svg>';
     }
     if (ch && ch.id === "wecom") {

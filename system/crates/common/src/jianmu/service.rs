@@ -216,6 +216,15 @@ pub fn discover_supported_channels_with_legs(
         out.push(jianmu::channel_descriptor_for("douyin"));
     }
 
+    let (wx_installed, _, _, wx_contacts_n) = read_wechat_app_status(home);
+    if (wx_installed
+        || wx_contacts_n > 0
+        || !list_external_channel_chats(home, "wechat").is_empty())
+        && seen.insert("wechat".into())
+    {
+        out.push(jianmu::channel_descriptor_for("wechat"));
+    }
+
     if seen.insert("agent".into()) {
         out.push(jianmu::channel_descriptor_for("agent"));
     }
@@ -303,6 +312,39 @@ pub fn read_douyin_creator_status(home: &Path) -> (bool, String, String) {
     (logged_in, nickname, douyin_id)
 }
 
+/// Synced native WeChat contact entry stored by `aginx-android wechat sync-contacts` at
+/// `<home>/android/wechat_contacts.json`.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct WechatAppContact {
+    pub uid: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default)]
+    pub last_seen_ts: u64,
+}
+
+pub fn read_wechat_app_contacts(home: &Path) -> Vec<WechatAppContact> {
+    fs::read_to_string(home.join("android/wechat_contacts.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<WechatAppContact>>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Returns `(installed, mode_a_keep_alive, container_running, contacts_count)`.
+pub fn read_wechat_app_status(home: &Path) -> (bool, bool, bool, usize) {
+    let installed = fs::read_to_string(home.join("android/apps.json"))
+        .map(|s| s.contains("com.tencent.mm"))
+        .unwrap_or(false);
+    let mode_a = home.join("android/keep_alive").is_file();
+    let container_running = fs::read_to_string("/run/baize-android/init.pid")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .is_some_and(|pid| pid > 1 && Path::new(&format!("/proc/{pid}/stat")).is_file());
+    let contacts_n = read_wechat_app_contacts(home).len();
+    (installed, mode_a, container_running, contacts_n)
+}
+
 pub fn read_generic_channel_peers(
     home: &Path,
     channel_id: &str,
@@ -322,14 +364,29 @@ pub fn read_generic_channel_peers(
             Vec::new()
         };
         (list, logged_in)
+    } else if channel_id == "wechat" {
+        let (installed, mode_a, running, contacts_n) = read_wechat_app_status(home);
+        let ok = installed && (running || contacts_n > 0);
+        let list = if ok {
+            vec![if mode_a {
+                "微信(模式A常驻)".to_string()
+            } else {
+                "本机微信".to_string()
+            }]
+        } else {
+            Vec::new()
+        };
+        (list, ok)
     } else {
         let b = read_channel_bot_sessions(home, channel_id);
         let conn = !b.is_empty();
         (b, conn)
     };
     let chats = list_external_channel_chats(home, channel_id);
+    let mut seen_uids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for meta in chats {
+        seen_uids.insert(meta.uid.clone());
         let mode = jianmu::effective_channel_mode(home, profile, channel_id, &meta.uid, false);
         let title = jianmu::effective_channel_alias(home, channel_id, &meta.uid, &meta.uid);
         out.push(json!({
@@ -342,6 +399,24 @@ pub fn read_generic_channel_peers(
             "is_owner": false,
             "is_primary": false,
         }));
+    }
+    if channel_id == "wechat" {
+        for c in read_wechat_app_contacts(home) {
+            if seen_uids.insert(c.uid.clone()) {
+                let mode = jianmu::effective_channel_mode(home, profile, "wechat", &c.uid, false);
+                out.push(json!({
+                    "id": format!("wechat:{}", c.uid),
+                    "uid": c.uid,
+                    "title": c.name,
+                    "is_group": c.is_group,
+                    "mode": mode,
+                    "connected": bot_connected,
+                    "expired": false,
+                    "is_owner": false,
+                    "is_primary": false,
+                }));
+            }
+        }
     }
     (bots.len(), bots, out)
 }
@@ -565,6 +640,37 @@ pub fn jianmu_channel_code_with_legs(
             "message": format!("请先在 /home/channels/{}/channel.toml 配置 join_uri", desc.id),
             "hint": desc.hint,
             "default_mode": default_mode,
+        }));
+    }
+
+    if desc.join_kind == "android_app" {
+        let (installed, mode_a, running, contacts_n) = read_wechat_app_status(home);
+        let connected = installed && (running || contacts_n > 0);
+        return Ok(json!({
+            "ok": true,
+            "channel_id": desc.id,
+            "name": desc.name,
+            "short_name": desc.short_name,
+            "color": desc.color,
+            "join_kind": desc.join_kind,
+            "capabilities": desc.capabilities,
+            "status": if connected { "connected" } else { "unconfigured" },
+            "connected": connected,
+            "installed": installed,
+            "mode_a": mode_a,
+            "running": running,
+            "contacts_count": contacts_n,
+            "message": if connected {
+                format!(
+                    "已连接本机微信（{}），已同步 {} 位好友/群；通知实时入建木，发送全程后台无感不抢屏",
+                    if mode_a { "模式 A 后台常驻" } else { "按需唤醒" },
+                    contacts_n
+                )
+            } else {
+                "请先在桌面打开「微信」完成登录，登录成功后即可一键同步好友名单进入建木".to_string()
+            },
+            "hint": desc.hint,
+            "default_mode": WX_MODE_DIRECT,
         }));
     }
 
@@ -834,11 +940,20 @@ pub fn jianmu_overview_with_opts(
         }
     }
 
-    // 2b. External channels (`wecom`, `feishu`, `dingtalk`, `douyin`)
-    for chan_id in ["wecom", "feishu", "dingtalk", "douyin"] {
+    // 2b. External channels (`wecom`, `feishu`, `dingtalk`, `douyin`, `wechat`)
+    let wx_app_contacts_raw = read_wechat_app_contacts(home);
+    let (wx_app_installed, wx_app_mode_a, wx_app_running, _) = read_wechat_app_status(home);
+    let wx_app_connected = wx_app_installed && (wx_app_running || !wx_app_contacts_raw.is_empty());
+    let wx_app_name_by_uid: std::collections::HashMap<String, (String, bool)> = wx_app_contacts_raw
+        .iter()
+        .map(|c| (c.uid.clone(), (c.name.clone(), c.is_group)))
+        .collect();
+    for chan_id in ["wecom", "feishu", "dingtalk", "douyin", "wechat"] {
         let bots = read_channel_bot_sessions(home, chan_id);
         let bot_connected = if chan_id == "douyin" {
             read_douyin_creator_status(home).0
+        } else if chan_id == "wechat" {
+            wx_app_connected
         } else {
             !bots.is_empty()
         };
@@ -846,7 +961,15 @@ pub fn jianmu_overview_with_opts(
         for meta in list_external_channel_chats(home, chan_id) {
             let mode = jianmu::effective_channel_mode(home, &profile, chan_id, &meta.uid, false)
                 .to_string();
-            let alias = jianmu::effective_channel_alias(home, chan_id, &meta.uid, &meta.uid);
+            let fallback_name = if chan_id == "wechat" {
+                wx_app_name_by_uid
+                    .get(&meta.uid)
+                    .map(|(n, _)| n.as_str())
+                    .unwrap_or(&meta.uid)
+            } else {
+                &meta.uid
+            };
+            let alias = jianmu::effective_channel_alias(home, chan_id, &meta.uid, fallback_name);
             let mode_sub = match mode.as_str() {
                 WX_MODE_ASSISTANT => format!("{} · 个人助手（自动应答）", desc.short_name),
                 WX_MODE_PROXY => format!("{} · 白泽代聊（零工具沙箱）", desc.short_name),
@@ -861,12 +984,17 @@ pub fn jianmu_overview_with_opts(
                     "channel_id": chan_id,
                     "title": alias,
                     "subtitle": mode_sub,
-                    "transport": chan_id,
+                    "transport": jianmu::transport_for_channel(chan_id),
                     "peer_uri": meta.peer_uri,
                     "pinned": false,
                     "connected": bot_connected,
                     "expired": false,
                     "uid": meta.uid,
+                    "is_group": if chan_id == "wechat" {
+                        wx_app_name_by_uid.get(&meta.uid).map(|(_, g)| *g).unwrap_or(false)
+                    } else {
+                        false
+                    },
                     "is_owner": false,
                     "mode": mode,
                     "note": meta.note,
@@ -1030,11 +1158,31 @@ pub fn jianmu_overview_with_opts(
         }));
     }
 
+    let wechat_contacts_json: Vec<Value> = wx_app_contacts_raw
+        .iter()
+        .map(|c| {
+            let mode = jianmu::effective_channel_mode(home, &profile, "wechat", &c.uid, false);
+            let title = jianmu::effective_channel_alias(home, "wechat", &c.uid, &c.name);
+            json!({
+                "id": format!("wechat:{}", c.uid),
+                "uid": c.uid,
+                "name": title,
+                "is_group": c.is_group,
+                "mode": mode,
+                "connected": wx_app_connected,
+                "last_seen_ts": c.last_seen_ts,
+            })
+        })
+        .collect();
+
     let mut out = json!({
         "threads": threads,
         "channels": channels_json,
         "weixin_bound": weixin_active,
         "weixin_accounts": enriched_wx,
+        "wechat_contacts": wechat_contacts_json,
+        "wechat_mode_a": wx_app_mode_a,
+        "wechat_connected": wx_app_connected,
         "owner_weixin_uid": profile.owner_weixin_uid,
         "auto_reply": profile.default_primary_auto_reply,
         "notify_sound": profile.notify_sound,

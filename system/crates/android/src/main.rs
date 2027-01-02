@@ -16,6 +16,7 @@ mod images;
 mod preflight;
 mod runtime;
 mod wayland_stub;
+mod wechat;
 
 use std::path::PathBuf;
 
@@ -181,6 +182,71 @@ fn run() -> Result<()> {
                 }))?
             );
             Ok(())
+        }
+        "wechat" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            let force = args.iter().any(|a| a == "--force");
+            match sub {
+                "enable-mode-a" => {
+                    let st = wechat::enable_mode_a(&cfg)?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                    Ok(())
+                }
+                "status" => {
+                    let st = wechat::wechat_status(&cfg);
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                    Ok(())
+                }
+                "contacts" => {
+                    let list = wechat::load_contacts_from(std::path::Path::new(
+                        wechat::CONTACTS_FILE,
+                    ));
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                    Ok(())
+                }
+                "sync-contacts" => {
+                    let max_pages = flag_val(&args, "--max-pages")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(30);
+                    let list = wechat::sync_contacts(&cfg, max_pages, force)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "count": list.len(),
+                            "contacts": list,
+                        }))?
+                    );
+                    Ok(())
+                }
+                "send" => {
+                    let target = args
+                        .get(2)
+                        .ok_or_else(|| anyhow!("usage: aginx-android wechat send <name_or_uid> <text> [--force]"))?;
+                    let text = args
+                        .get(3)
+                        .ok_or_else(|| anyhow!("usage: aginx-android wechat send <name_or_uid> <text> [--force]"))?;
+                    let res = wechat::send_message(&cfg, target, text, force)?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    Ok(())
+                }
+                "poll-notifications" => {
+                    let list = wechat::poll_notifications(&cfg)?;
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                    Ok(())
+                }
+                "clip" => {
+                    let text = args
+                        .get(2)
+                        .ok_or_else(|| anyhow!("usage: aginx-android wechat clip <text>"))?;
+                    wechat::set_clipboard_utf8(&cfg, text)?;
+                    println!("{}", serde_json::to_string_pretty(&json!({ "ok": true }))?);
+                    Ok(())
+                }
+                other => anyhow::bail!(
+                    "unknown wechat subcommand '{other}' (expected: enable-mode-a | status | contacts | sync-contacts | send | poll-notifications | clip)"
+                ),
+            }
         }
         "exec" => {
             let (as_shell, rest) = if args.get(1).map(|s| s.as_str()) == Some("--shell") {

@@ -46,12 +46,14 @@ pub const TRANSPORT_WECOM: &str = "wecom";
 pub const TRANSPORT_FEISHU: &str = "feishu";
 pub const TRANSPORT_DINGTALK: &str = "dingtalk";
 pub const TRANSPORT_DOUYIN_DM: &str = "douyin_dm";
+pub const TRANSPORT_WECHAT_APP: &str = "wechat_app";
 pub const TRANSPORT_AGENT_URI: &str = "agent_uri";
 
 pub fn transport_for_channel(channel_id: &str) -> String {
     match channel_id.trim().to_ascii_lowercase().as_str() {
         "weixin" => TRANSPORT_WEIXIN_ILINK.to_string(),
         "douyin" => TRANSPORT_DOUYIN_DM.to_string(),
+        "wechat" => TRANSPORT_WECHAT_APP.to_string(),
         "agent" => TRANSPORT_AGENT_URI.to_string(),
         other => other.to_string(),
     }
@@ -454,6 +456,26 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
                 supports_owner_assistant: false,
                 supports_qr_login: false,
                 delivery_mode: "browser_dm".into(),
+            },
+        },
+        "wechat" => ChannelDescriptor {
+            id: "wechat".into(),
+            name: "微信 (本机原生)".into(),
+            short_name: "微信".into(),
+            badge: "微信".into(),
+            color: "#07C160".into(),
+            join_kind: "android_app".into(),
+            multi_peer: true,
+            hint: "直连本机安卓容器里的官方微信（模式 A 后台常驻、不抢屏）；支持同步好友名单、通知实时入建木及后台发消息，默认本人直聊".into(),
+            capabilities: ChannelCapabilities {
+                can_send_text: true,
+                can_send_image: false,
+                can_send_video: false,
+                can_send_file: false,
+                supports_auto_reply: true,
+                supports_owner_assistant: false,
+                supports_qr_login: false,
+                delivery_mode: "android_wechat".into(),
             },
         },
         other => ChannelDescriptor {
@@ -987,6 +1009,11 @@ pub fn effective_channel_mode(
         return normalized;
     }
     if !profile.default_primary_auto_reply {
+        return WX_MODE_DIRECT;
+    }
+    // Personal native WeChat contacts & groups always default to `direct` (never auto-reply
+    // to friends/groups unless explicitly switched to `proxy` per contact).
+    if channel_id.eq_ignore_ascii_case("wechat") {
         return WX_MODE_DIRECT;
     }
     if allow_assistant {

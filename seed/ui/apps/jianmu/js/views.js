@@ -92,7 +92,7 @@
           var shortTag = ch.id === "wecom" ? "企微" : (ch.short_name || ch.badge || cid);
           badge += '<span class="t-badge" style="background:' + J.esc(ch.color || "#576b95") + '">' + J.esc(shortTag) + "</span>";
         }
-        if (!t.connected) badge += '<span class="t-badge warn">' + (t.expired ? "过期" : (ch && ch.join_kind === "creator_reuse" ? "未登录" : "扫码")) + "</span>";
+        if (!t.connected) badge += '<span class="t-badge warn">' + (t.expired ? "过期" : (ch && (ch.join_kind === "creator_reuse" || ch.join_kind === "android_app") ? "未登录" : "扫码")) + "</span>";
         else if (t.mode === "assistant") badge += '<span class="t-badge">主人AI</span>';
         else if (t.mode === "proxy") badge += '<span class="t-badge green">沙箱代聊</span>';
       } else if (t.transport === "agent_uri" && t.kind === "merchant") {
@@ -120,6 +120,7 @@
     if (!ov) return;
     var box = document.getElementById("contactsBody");
     var wxList = ov.weixin_accounts || [];
+    var wxAppContacts = ov.wechat_contacts || [];
     var peers = (ov.threads || []).filter(function (t) { return t.transport === "agent_uri" && t.kind !== "merchant"; });
     var merchants = (ov.threads || []).filter(function (t) { return t.transport === "agent_uri" && t.kind === "merchant"; });
     var html =
@@ -130,7 +131,17 @@
         '<div class="g-sep"></div>' +
         '<div class="g-row" id="cMyCard"><div class="g-ico" style="background:#2782d7"><svg width="36" height="36" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="14" y="4" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="4" y="14" width="6" height="6" rx="1" stroke="#FFFFFF" stroke-width="2"/><rect x="14" y="14" width="6" height="6" rx="1" fill="#FFFFFF"/></svg></div><div class="g-info"><div class="g-title">我的白泽名片</div></div><div class="g-right">' + J.chevSvg() + "</div></div>" +
       "</div>" +
-      '<div class="grp-label">微信联系人</div><div class="grp">';
+      '<div class="grp-label" style="display:flex;align-items:center;justify-content:space-between"><span>本机微信好友（' + wxAppContacts.length + '）</span><span id="cSyncWechat" style="color:#07c160;font-weight:600;padding:4px 12px">同步好友 ↻</span></div><div class="grp">';
+    if (wxAppContacts.length === 0) {
+      html += '<div class="g-row" id="cSyncWechatEmpty"><div class="g-info"><div class="g-sub">暂未同步本机微信好友，点右上角「同步好友」读取通讯录</div></div></div>';
+    } else {
+      for (var wc = 0; wc < wxAppContacts.length; wc++) {
+        var c = wxAppContacts[wc];
+        html += '<div class="g-row" data-cwechat="' + J.esc(c.id || ("wechat:" + c.uid)) + '"><div class="g-ico" style="background:#07c160">' + J.esc((c.name || "微").slice(0, 1)) + '</div><div class="g-info"><div class="g-title">' + J.esc(c.name || c.uid) + '</div>' + (c.is_group ? '<div class="g-sub">微信群聊</div>' : "") + '</div><div class="g-right"><span>' + J.esc(J.modeLabel(c.mode || "direct")) + "</span>" + J.chevSvg() + "</div></div>";
+        if (wc < wxAppContacts.length - 1) html += '<div class="g-sep"></div>';
+      }
+    }
+    html += '</div><div class="grp-label">微信 iLink 联系人</div><div class="grp">';
     if (wxList.length === 0) {
       html += '<div class="g-row"><div class="g-info"><div class="g-sub">暂未接入微信，点上方扫码连接</div></div></div>';
     } else {
@@ -167,6 +178,24 @@
     document.getElementById("cMyCard").addEventListener("click", function () { J.openChannelCodeModal("agent", false); });
     var wxRows = box.querySelectorAll("[data-cwx]");
     for (var k = 0; k < wxRows.length; k++) wxRows[k].addEventListener("click", function () { J.openThread("weixin:" + this.getAttribute("data-cwx")); });
+    var wxAppRows = box.querySelectorAll("[data-cwechat]");
+    for (var wa = 0; wa < wxAppRows.length; wa++) wxAppRows[wa].addEventListener("click", function () { J.openThread(this.getAttribute("data-cwechat")); });
+    var syncWxBtn = document.getElementById("cSyncWechat");
+    if (syncWxBtn) syncWxBtn.addEventListener("click", function () {
+      if (!window.baize || !window.baize.jianmuWechatSyncContacts) return;
+      var el = this;
+      el.textContent = "同步中…";
+      J.toast("后台静默读取微信好友中（不会抢屏）…");
+      window.baize.jianmuWechatSyncContacts(30).then(function (res) {
+        el.textContent = "同步好友 ↻";
+        J.refreshOverview(function () {
+          J.toast("已同步 " + ((res && res.count) || 0) + " 位本机微信好友/群");
+        });
+      }).catch(function (e) {
+        el.textContent = "同步好友 ↻";
+        J.toast("同步失败：" + e);
+      });
+    });
     var pRows = box.querySelectorAll("[data-cpeer]");
     for (var m = 0; m < pRows.length; m++) pRows[m].addEventListener("click", function () { J.openThread(this.getAttribute("data-cpeer")); });
   };
@@ -210,10 +239,10 @@
       var ch = channels[i];
       if (i > 0) chanRows.push('<div class="g-sep sm"></div>');
       var cnt = ch.bound_count || 0;
-      var chipLabel = ch.join_kind === "creator_reuse" ? "状态" : "亮码";
+      var chipLabel = (ch.join_kind === "creator_reuse" || ch.join_kind === "android_app") ? "状态" : "亮码";
       var statusTxt = cnt > 0
-        ? ("已连入 " + cnt + " 路 · 默认" + (autoReply ? "白泽代聊" : "本人直聊"))
-        : ((ch.join_kind === "creator_reuse" ? "复用抖音助手" : "扫码接入") + " · 默认" + (autoReply ? "白泽代聊" : "本人直聊"));
+        ? ("已连入 " + cnt + " 路 · 默认" + (ch.id === "wechat" ? "本人直聊" : (autoReply ? "白泽代聊" : "本人直聊")))
+        : ((ch.join_kind === "creator_reuse" ? "复用抖音助手" : (ch.join_kind === "android_app" ? "本机原生微信(模式A)" : "扫码接入")) + " · 默认" + (ch.id === "wechat" ? "本人直聊" : (autoReply ? "白泽代聊" : "本人直聊")));
       chanRows.push(
         '<div class="g-row" data-chan-mgr="' + J.esc(ch.id) + '">' +
           '<div class="g-ico-sm">' + J.channelIconSvg(ch) + "</div>" +

@@ -172,6 +172,7 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
     jianmuCardAction: function(threadId, cardId, actionId, label){ return h.call("jianmu_card_action", { thread_id: String(threadId || ""), card_id: String(cardId || ""), action_id: String(actionId || ""), label: String(label || "") }); },
     jianmuInstallMerchantApp: function(peerId){ return h.call("jianmu_install_merchant_app", { peer_id: String(peerId || "") }); },
     jianmuPollMerchants: function(){ return h.call("jianmu_poll_merchants", {}); },
+    jianmuWechatSyncContacts: function(maxPages){ return h.call("jianmu_wechat_sync_contacts", { max_pages: Number(maxPages || 30) }); },
     jianmuDeletePeer: function(id){ return h.call("jianmu_delete_peer", { id: String(id || "") }); },
     jianmuSaveToPhotos: function(path){ return h.call("jianmu_save_to_photos", { path: String(path || "") }); },
     jianmuSaveToFiles: function(path){ return h.call("jianmu_save_to_files", { path: String(path || "") }); },
