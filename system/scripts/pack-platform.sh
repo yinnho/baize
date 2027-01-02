@@ -69,6 +69,7 @@ CORE_PKGS=(
   -p aginx-cli
   -p aginx-term
   -p channels
+  -p aginx-android
 )
 
 EXTRA_PKGS=(
@@ -225,6 +226,7 @@ install_var_bin "aginx-agent"    "aginx-agent"    "native agent kernel daemon an
 install_var_bin "aginx-gateway"  "aginx-gateway"  "native agent:// mandatory-TLS protocol gateway"     "net"   "false"
 install_var_bin "aginx-term"     "aginx-term"     "pure-Rust DRM phone shell and terminal runtime"     "sys"   "true"
 install_var_bin "aginx-channels" "aginx-channels" "outbound multi-channel hub (weixin/wecom/feishu/dingtalk)" "agent" "false"
+install_var_bin "aginx-android"  "aginx-android"  "lightweight pure-Rust Android container sandbox runtime" "sys" "false"
 install_var_bin "aginx-secretd"  "aginx-secretd"  "local secret store daemon"                          "sec"   "true"
 
 if [ "${PROFILE}" = "full" ]; then
