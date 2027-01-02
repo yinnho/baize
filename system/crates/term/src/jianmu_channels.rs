@@ -255,9 +255,53 @@ pub(crate) fn list_external_channel_chats(home: &Path, channel_id: &str) -> Vec<
     out
 }
 
+/// Read live Douyin Creator login state from `<home>/dy/creator.json` so 建木 reuses the
+/// existing「抖音助手」creator session instead of looking for a nonexistent `aginx-channels` bot.
+pub(crate) fn read_douyin_creator_status(home: &Path) -> (bool, String, String) {
+    let raw = match fs::read_to_string(home.join("dy/creator.json")) {
+        Ok(s) => s,
+        Err(_) => return (false, String::new(), String::new()),
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return (false, String::new(), String::new());
+    };
+    let logged_in = v.get("logged_in").and_then(|b| b.as_bool()) == Some(true)
+        || v.get("state").and_then(|s| s.as_str()) == Some("logged_in");
+    let nickname = v
+        .get("nickname")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let douyin_id = v
+        .get("douyin_id")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    (logged_in, nickname, douyin_id)
+}
+
 pub(crate) fn read_generic_channel_peers(home: &Path, channel_id: &str, profile: &jianmu::JianmuProfile) -> (usize, Vec<String>, Vec<Value>) {
-    let bots = read_channel_bot_sessions(home, channel_id);
-    let bot_connected = !bots.is_empty();
+    let (bots, bot_connected) = if channel_id == "douyin" {
+        let (logged_in, nick, dy_id) = read_douyin_creator_status(home);
+        let list = if logged_in {
+            vec![if !nick.is_empty() {
+                nick
+            } else if !dy_id.is_empty() {
+                dy_id
+            } else {
+                "douyin_creator".to_string()
+            }]
+        } else {
+            Vec::new()
+        };
+        (list, logged_in)
+    } else {
+        let b = read_channel_bot_sessions(home, channel_id);
+        let conn = !b.is_empty();
+        (b, conn)
+    };
     let chats = list_external_channel_chats(home, channel_id);
     let mut out = Vec::new();
     for meta in chats {
@@ -509,6 +553,36 @@ pub fn jianmu_channel_code(
             "join_kind": desc.join_kind,
             "status": "error",
             "message": format!("请先在 /home/channels/{}/channel.toml 配置 join_uri", desc.id),
+            "hint": desc.hint,
+            "default_mode": default_mode,
+        }));
+    }
+
+    if desc.join_kind == "creator_reuse" {
+        let (logged_in, nickname, douyin_id) = read_douyin_creator_status(home);
+        let label = if !nickname.is_empty() {
+            nickname.clone()
+        } else if !douyin_id.is_empty() {
+            douyin_id.clone()
+        } else {
+            "抖音创作者中心".to_string()
+        };
+        return Ok(json!({
+            "ok": true,
+            "channel_id": desc.id,
+            "name": desc.name,
+            "short_name": desc.short_name,
+            "color": desc.color,
+            "join_kind": desc.join_kind,
+            "status": if logged_in { "connected" } else { "unconfigured" },
+            "connected": logged_in,
+            "nickname": nickname,
+            "douyin_id": douyin_id,
+            "message": if logged_in {
+                format!("已复用「抖音助手」创作者登录态（{label}），1对1 私信自动同步中")
+            } else {
+                "尚未登录抖音创作者中心：请先在桌面打开「抖音助手」扫码登录，登录成功后建木将自动复用该会话同步私信".to_string()
+            },
             "hint": desc.hint,
             "default_mode": default_mode,
         }));

@@ -2196,6 +2196,24 @@
     if (res.hint) hintEl.textContent = res.hint;
     if (res.svg && res.svg !== lastQrSvg) { lastQrSvg = res.svg; stage.innerHTML = res.svg; }
 
+    if (res.join_kind === "creator_reuse") {
+      stopQrPoll();
+      var ok = !!res.connected || res.status === "connected";
+      st.textContent = ok
+        ? ((res.nickname ? res.nickname + " · " : "") + "已复用抖音助手登录态")
+        : "尚未登录抖音创作者中心";
+      st.style.color = ok ? "#07c160" : (res.color || "#fe2c55");
+      stage.innerHTML = ok
+        ? '<div style="padding:36px 24px;text-align:center;color:#07c160;font-size:32px;font-weight:700">✓ 已连接抖音私信<div style="margin-top:16px;font-size:24px;font-weight:400;color:#555">' + esc(res.message || "") + '</div></div>'
+        : '<div style="padding:32px 24px;text-align:center;color:#fe2c55;font-size:28px;font-weight:600">需先在「抖音助手」登录<div style="margin-top:16px;font-size:23px;font-weight:400;color:#555;line-height:1.5">' + esc(res.message || "") + '</div><button id="btnOpenDyHelper" style="margin-top:24px;padding:14px 32px;border:none;border-radius:14px;background:#fe2c55;color:#fff;font-size:26px;font-weight:600">打开抖音助手</button></div>';
+      var dyBtn = document.getElementById("btnOpenDyHelper");
+      if (dyBtn) dyBtn.addEventListener("click", function () {
+        closeQrModal();
+        if (window.baize && window.baize.openApp) window.baize.openApp("douyin", "抖音助手");
+      });
+      return;
+    }
+
     if (res.join_kind === "static_qr") {
       stopQrPoll();
       st.textContent = res.channel_id === "agent" ? ((res.nickname || "小白泽") + " · 扫码直连") : ((res.name || res.channel_id) + " · 扫码加入");
@@ -2241,18 +2259,18 @@
     lastQrSvg = "";
     stopQrPoll();
     renderCodeTabs();
-    var isAgent = ch.id === "agent", isStatic = ch.join_kind === "static_qr";
-    document.getElementById("qrStage").innerHTML = '<div style="color:#888;font-size:27px">正在生成「' + esc(ch.short_name || ch.name) + '」码…</div>';
-    document.getElementById("qrStatus").textContent = isStatic ? "生成中…" : "正在申请实时二维码…";
+    var isAgent = ch.id === "agent", isStatic = ch.join_kind === "static_qr", isReuse = ch.join_kind === "creator_reuse";
+    document.getElementById("qrStage").innerHTML = '<div style="color:#888;font-size:27px">' + (isReuse ? "正在读取「抖音助手」登录态…" : ('正在生成「' + esc(ch.short_name || ch.name) + '」码…')) + '</div>';
+    document.getElementById("qrStatus").textContent = isReuse ? "检查登录态…" : (isStatic ? "生成中…" : "正在申请实时二维码…");
     document.getElementById("qrHint").textContent = ch.hint || "";
     document.getElementById("qrNickRow").style.display = isAgent ? "grid" : "none";
     if (isAgent) document.getElementById("myNickInput").value = (overview && overview.my_card && overview.my_card.nickname) || "";
-    document.getElementById("btnRefreshQr").textContent = isStatic ? "重新生成" : "刷新接入码";
+    document.getElementById("btnRefreshQr").textContent = isReuse ? "刷新状态" : (isStatic ? "重新生成" : "刷新接入码");
     document.getElementById("modalQr").className = "modal-bg open";
     if (window.baize && window.baize.jianmuChannelCode) {
-      window.baize.jianmuChannelCode(ch.id, !isStatic && !!forceStart).then(function (res) {
+      window.baize.jianmuChannelCode(ch.id, !isStatic && !isReuse && !!forceStart).then(function (res) {
         renderChannelCodeState(res);
-        if (!isStatic) { startQrPoll(); setTimeout(pollQrState, 650); }
+        if (!isStatic && !isReuse) { startQrPoll(); setTimeout(pollQrState, 650); }
       }).catch(function (e) { document.getElementById("qrStatus").textContent = "申请失败：" + e; });
     }
   }

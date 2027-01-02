@@ -236,7 +236,7 @@ pub fn jianmu_overview(home: &Path, default_nickname: &str) -> Value {
     for chan_id in ["wecom", "feishu", "dingtalk", "douyin"] {
         let bots = read_channel_bot_sessions(home, chan_id);
         let bot_connected = if chan_id == "douyin" {
-            home.join("dy/creator.json").is_file() || home.join("dy/dm_seen.json").is_file()
+            crate::jianmu_channels::read_douyin_creator_status(home).0
         } else {
             !bots.is_empty()
         };
@@ -1314,6 +1314,58 @@ mod tests {
         assert_ne!(guest_acc["mode"], "assistant");
         assert_eq!(owner_acc["is_owner"], true);
         assert_eq!(owner_acc["mode"], "assistant");
+
+        // Douyin `creator_reuse` channel status & code flow:
+        // 1. Negative: before creator login (or logged_in=false), bot_count=0, connected=false,
+        //    and jianmu_channel_code("douyin", true) returns `unconfigured` without invoking aginx-channels.
+        fs::create_dir_all(h.join("dy")).unwrap();
+        fs::write(h.join("dy/creator.json"), r#"{"logged_in":false,"state":"idle"}"#).unwrap();
+        jianmu::ensure_channel_chat_meta(&h, "douyin", "douyin", "c_abcd1234", "抖音好友").unwrap();
+        let ov_dy_off = jianmu_overview(&h, "小白泽");
+        let dy_chan_off = ov_dy_off["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "douyin")
+            .unwrap();
+        assert_eq!(dy_chan_off["bot_count"], 0);
+        assert_eq!(dy_chan_off["active_count"], 0);
+        assert!(ov_dy_off["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "douyin:c_abcd1234" && t["connected"] == false));
+        let dy_code_off = jianmu_channel_code(&h, "小白泽", "douyin", true).unwrap();
+        assert_eq!(dy_code_off["join_kind"], "creator_reuse");
+        assert_eq!(dy_code_off["status"], "unconfigured");
+        assert_eq!(dy_code_off["connected"], false);
+
+        // 2. Positive: once creator.json has logged_in=true, bot_count=1, thread & peer connected=true,
+        //    and jianmu_channel_code returns status="connected" with creator nickname.
+        fs::write(
+            h.join("dy/creator.json"),
+            r#"{"logged_in":true,"state":"logged_in","nickname":"测试创作者","douyin_id":"demo_dy"}"#,
+        )
+        .unwrap();
+        let ov_dy_on = jianmu_overview(&h, "小白泽");
+        let dy_chan_on = ov_dy_on["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "douyin")
+            .unwrap();
+        assert_eq!(dy_chan_on["bot_count"], 1);
+        assert_eq!(dy_chan_on["active_count"], 1);
+        assert_eq!(dy_chan_on["peers"][0]["connected"], true);
+        assert!(ov_dy_on["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "douyin:c_abcd1234" && t["connected"] == true));
+        let dy_code_on = jianmu_channel_code(&h, "小白泽", "douyin", false).unwrap();
+        assert_eq!(dy_code_on["status"], "connected");
+        assert_eq!(dy_code_on["connected"], true);
+        assert_eq!(dy_code_on["nickname"], "测试创作者");
 
         let _ = fs::remove_dir_all(&h);
     }

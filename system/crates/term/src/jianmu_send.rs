@@ -238,47 +238,7 @@ pub fn jianmu_send_blocking(
         }
         Ok(json!({ "ok": true }))
     } else if let Some(uid) = thread_id.strip_prefix("douyin:") {
-        if uid.trim().is_empty() {
-            return Err("抖音私信联系人 ID 无效".into());
-        }
-        if text.is_empty() {
-            return Err("抖音私信暂仅支持发送文字消息".into());
-        }
-        // Persist outbound message immediately so UI & chat list show it with zero wait while
-        // `aginx-dy dm-send` delivers through the Douyin IM session.
-        let _ = jianmu::append_message(
-            home,
-            &JianmuMessage {
-                id: jianmu::new_msg_id(),
-                thread_id: thread_id.to_string(),
-                transport: jianmu::TRANSPORT_DOUYIN_DM.into(),
-                peer_uri: format!("douyin://{uid}"),
-                direction: "out".into(),
-                sender: "我 (本机)".into(),
-                ts: jianmu::now_unix_secs(),
-                kind: "text".into(),
-                text: text.to_string(),
-                saved_path: None,
-                filename: None,
-                size: None,
-            },
-        );
-        let out = Command::new("/var/bin/aginx-dy")
-            .args(["dm-send", uid, text])
-            .output()
-            .map_err(|e| format!("调用 aginx-dy dm-send 失败：{e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout_err = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return Err(if !err.is_empty() {
-                err
-            } else if !stdout_err.is_empty() {
-                stdout_err
-            } else {
-                "抖音私信发送失败".into()
-            });
-        }
-        Ok(json!({ "ok": true }))
+        send_douyin_dm_with_bin(home, "/var/bin/aginx-dy", thread_id, uid, text)
     } else if let Some((chan_id, uid)) = thread_id
         .split_once(':')
         .filter(|(c, u)| matches!(*c, "wecom" | "feishu" | "dingtalk") && !u.trim().is_empty())
@@ -657,9 +617,99 @@ pub fn draft_reply_blocking(
     Ok(json!({ "ok": true, "draft": done.reply.trim() }))
 }
 
+/// Deliver a 1-on-1 Douyin DM via `aginx-dy dm-send` and persist to `messages.jsonl` ONLY
+/// after verified delivery (matching weixin/wecom/feishu/dingtalk; frontend already renders an
+/// immediate optimistic bubble and rolls back on error, preventing phantom sent bubbles).
+fn send_douyin_dm_with_bin(
+    home: &Path,
+    dy_bin: &str,
+    thread_id: &str,
+    uid: &str,
+    text: &str,
+) -> Result<Value, String> {
+    if uid.trim().is_empty() {
+        return Err("抖音私信联系人 ID 无效".into());
+    }
+    if text.is_empty() {
+        return Err("抖音私信暂仅支持发送文字消息".into());
+    }
+    let out = Command::new(dy_bin)
+        .args(["dm-send", uid, text])
+        .output()
+        .map_err(|e| format!("调用 aginx-dy dm-send 失败：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout_err = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(if !err.is_empty() {
+            err
+        } else if !stdout_err.is_empty() {
+            stdout_err
+        } else {
+            "抖音私信发送失败".into()
+        });
+    }
+    let _ = jianmu::append_message(
+        home,
+        &JianmuMessage {
+            id: jianmu::new_msg_id(),
+            thread_id: thread_id.to_string(),
+            transport: jianmu::TRANSPORT_DOUYIN_DM.into(),
+            peer_uri: format!("douyin://{uid}"),
+            direction: "out".into(),
+            sender: "我 (本机)".into(),
+            ts: jianmu::now_unix_secs(),
+            kind: "text".into(),
+            text: text.to_string(),
+            saved_path: None,
+            filename: None,
+            size: None,
+        },
+    );
+    Ok(json!({ "ok": true }))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::build_agc_send_args;
+    use super::{build_agc_send_args, send_douyin_dm_with_bin};
+    use baize_common::jianmu;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn douyin_send_only_persists_after_verified_delivery() {
+        let dir = std::env::temp_dir().join(format!("baize-dy-send-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fail_bin = dir.join("fake-dy-fail.sh");
+        fs::write(&fail_bin, "#!/bin/sh\necho '会话失效' >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ok_bin = dir.join("fake-dy-ok.sh");
+        fs::write(&ok_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tid = "douyin:c_1122334455667788";
+        // Negative: failed delivery MUST NOT leave a phantom outbound bubble in messages.jsonl
+        let err = send_douyin_dm_with_bin(&dir, fail_bin.to_str().unwrap(), tid, "c_1122334455667788", "你好")
+            .unwrap_err();
+        assert!(err.contains("会话失效"), "err={err}");
+        assert!(
+            jianmu::read_chat_messages(&dir, tid, 10).is_empty(),
+            "failed Douyin send must not persist phantom outbound message"
+        );
+
+        // Positive: verified delivery appends outbound message cleanly
+        let ok = send_douyin_dm_with_bin(&dir, ok_bin.to_str().unwrap(), tid, "c_1122334455667788", "已发送测试")
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+        let msgs = jianmu::read_chat_messages(&dir, tid, 10);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].direction, "out");
+        assert_eq!(msgs[0].text, "已发送测试");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn agc_send_args_use_positional_uri_and_double_dash_guard() {

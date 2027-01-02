@@ -11,7 +11,8 @@
 //!   Douyin comment auto-reply is never disrupted.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,6 +42,10 @@ pub struct DouyinDmRow {
     pub preview: String,
     pub time_label: String,
     pub unread: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub conv_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sec_uid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -60,6 +65,18 @@ struct DmSeenState {
     /// message NEVER causes earlier inbound previews to be re-ingested on the next sync.
     #[serde(default)]
     seen_keys: BTreeMap<String, Vec<String>>,
+    /// Permanent ByteDance PCIM `conversationId` (e.g. `"0:1:<uidA>:<uidB>"`) -> local `<uid>`.
+    #[serde(default)]
+    conv_to_uid: BTreeMap<String, String>,
+    /// Permanent ByteDance PCIM `toParticipantSecUserId` (`"MS4wLjABAAAA..."`) -> local `<uid>`.
+    #[serde(default)]
+    sec_to_uid: BTreeMap<String, String>,
+    /// Reverse lookup: local `<uid>` -> PCIM `conversationId`.
+    #[serde(default)]
+    uid_to_conv: BTreeMap<String, String>,
+    /// Reverse lookup: local `<uid>` -> PCIM `toParticipantSecUserId`.
+    #[serde(default)]
+    uid_to_sec: BTreeMap<String, String>,
 }
 
 fn record_seen_key(seen: &mut DmSeenState, uid: &str, key: &str) {
@@ -125,6 +142,15 @@ fn save_seen_state(home: &Path, st: &DmSeenState) -> Result<()> {
     Ok(())
 }
 
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in input.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Deterministic, path-safe channel UID derived from a Douyin nickname or peer key.
 /// Never contains `/`, `..`, or shell/path metacharacters.
 pub fn peer_uid_for_name(name: &str) -> String {
@@ -137,13 +163,80 @@ pub fn peer_uid_for_name(name: &str) -> String {
     {
         return trimmed.to_ascii_lowercase();
     }
-    // FNV-1a 64-bit hash -> stable 16-hex ASCII uid
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in trimmed.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
+    format!("u_{}", fnv1a_64_hex(trimmed))
+}
+
+/// Derive a permanent path-safe UID from ByteDance PCIM's immutable `conversationId` or `sec_uid`.
+/// Falls back to `peer_uid_for_name` only when neither immutable identifier is present.
+pub fn stable_uid_for_identity(conv_id: &str, sec_uid: &str, fallback_name: &str) -> String {
+    let conv = conv_id.trim();
+    if !conv.is_empty() {
+        return format!("c_{}", fnv1a_64_hex(conv));
     }
-    format!("u_{h:016x}")
+    let sec = sec_uid.trim();
+    if !sec.is_empty() {
+        return format!("s_{}", fnv1a_64_hex(sec));
+    }
+    peer_uid_for_name(fallback_name)
+}
+
+/// Resolve a contact's local 建木 `<uid>` using permanent PCIM identifiers (`conv_id` / `sec_uid`)
+/// while seamlessly binding existing legacy nickname-hashed chats on first sync so upgrading never
+/// splits chat history or drops per-contact `proxy` settings.
+fn resolve_peer_uid(
+    home: &Path,
+    seen: &mut DmSeenState,
+    name: &str,
+    conv_id: &str,
+    sec_uid: &str,
+) -> String {
+    let conv = conv_id.trim();
+    let sec = sec_uid.trim();
+
+    let uid = if !conv.is_empty()
+        && let Some(existing) = seen.conv_to_uid.get(conv)
+    {
+        existing.clone()
+    } else if !sec.is_empty()
+        && let Some(existing) = seen.sec_to_uid.get(sec)
+    {
+        existing.clone()
+    } else {
+        let legacy = peer_uid_for_name(name);
+        let legacy_tid = format!("douyin:{legacy}");
+        let legacy_exists = jianmu::chat_meta_path(home, &legacy_tid).is_file()
+            || seen.seen_keys.contains_key(&legacy)
+            || seen.last_fingerprint.contains_key(&legacy);
+        let legacy_bound_elsewhere = (!conv.is_empty()
+            && seen.uid_to_conv.get(&legacy).is_some_and(|c| c != conv))
+            || (!sec.is_empty() && seen.uid_to_sec.get(&legacy).is_some_and(|s| s != sec));
+
+        if legacy_exists && !legacy_bound_elsewhere {
+            legacy
+        } else {
+            stable_uid_for_identity(conv, sec, name)
+        }
+    };
+
+    if !conv.is_empty() {
+        seen.conv_to_uid.insert(conv.to_string(), uid.clone());
+        seen.uid_to_conv.insert(uid.clone(), conv.to_string());
+    }
+    if !sec.is_empty() {
+        seen.sec_to_uid.insert(sec.to_string(), uid.clone());
+        seen.uid_to_sec.insert(uid.clone(), sec.to_string());
+    }
+    uid
+}
+
+/// Deterministic group-chat predicate backed by PCIM React fiber metadata plus text/system heuristics.
+pub fn is_group_or_system_identity(name: &str, preview: &str, conv_id: &str, sec_uid: &str, fiber_is_group: bool) -> bool {
+    let conv = conv_id.trim();
+    let sec = sec_uid.trim();
+    if fiber_is_group || (!conv.is_empty() && !conv.starts_with("0:1:") && sec.is_empty()) {
+        return true;
+    }
+    is_group_or_system_row(name, preview)
 }
 
 /// Strictly filter out Douyin group chats, group invites, and system notification rows.
@@ -228,30 +321,129 @@ fn wait_im_mounted(sid: &str, max_wait: Duration) -> Result<()> {
     bail!("抖音私信页面加载超时（请确认抖音助手创作者登录态正常）")
 }
 
-fn scrape_dm_rows(sid: &str) -> Result<Vec<(String, String, String, u32)>> {
-    let js = r#"(function(){
+#[derive(Debug, Clone)]
+struct ScrapedDmRow {
+    name: String,
+    preview: String,
+    time_label: String,
+    unread: u32,
+    conv_id: String,
+    sec_uid: String,
+    is_group: bool,
+}
+
+const JS_EXTRACT_FIBER_META: &str = r#"
+function extractFiberMeta(row) {
+  var convId = "";
+  var secUid = "";
+  var isGroup = false;
+  var fk = Object.keys(row).find(function(k){ return k.indexOf("__reactFiber$") === 0; });
+  var cur = fk ? row[fk] : null;
+  for (var d = 0; cur && d < 12; d++, cur = cur.return) {
+    var mp = cur.memoizedProps || {};
+    if (!convId && mp.virtualItem && typeof mp.virtualItem.id === "string" && mp.virtualItem.id) {
+      convId = mp.virtualItem.id;
+    }
+    if (!convId && typeof cur.key === "string" && (/^0:1:\d+:\d+$/.test(cur.key) || /^\d{10,}$/.test(cur.key))) {
+      convId = cur.key;
+    }
+    var c = mp.conversation;
+    if (c && typeof c === "object") {
+      if (!convId && typeof c.id === "string" && c.id) convId = c.id;
+      if (!secUid) {
+        var s = c.toParticipantSecUserId || c._toParticipantSecUserId || "";
+        if (typeof s === "string" && s) secUid = s;
+      }
+      if (c.conversationType === 2 || c.type === 2 || c.isGroup === true) {
+        isGroup = true;
+      }
+    }
+  }
+  if (!isGroup && convId && convId.indexOf("0:1:") !== 0 && !secUid) {
+    isGroup = true;
+  }
+  return { convId: convId, secUid: secUid, isGroup: isGroup };
+}
+"#;
+
+fn build_click_dm_row_js(peer_name: &str, conv_id: &str, sec_uid: &str) -> Result<String> {
+    let target_name = serde_json::to_string(peer_name)?;
+    let target_conv = serde_json::to_string(conv_id)?;
+    let target_sec = serde_json::to_string(sec_uid)?;
+    Ok(format!(
+        r#"(function(){{
+          {JS_EXTRACT_FIBER_META}
+          var wantName = {target_name};
+          var wantConv = {target_conv};
+          var wantSec = {target_sec};
+          var rows = Array.from(document.querySelectorAll("[class*='conversationConversationItemwrapper']"));
+          var hit = null;
+          if (wantConv) {{
+            hit = rows.find(function(r){{ return extractFiberMeta(r).convId === wantConv; }});
+          }}
+          if (!hit && wantSec) {{
+            hit = rows.find(function(r){{ return extractFiberMeta(r).secUid === wantSec; }});
+          }}
+          if (!hit && wantName) {{
+            hit = rows.find(function(r){{
+              var m = extractFiberMeta(r);
+              if (wantConv && m.convId && m.convId !== wantConv) return false;
+              var t = r.querySelector("[class*='conversationConversationItemtitle']");
+              var tn = t ? (t.innerText || "").trim().split(/\n+/)[0].trim() : "";
+              return tn === wantName;
+            }}) || rows.find(function(r){{
+              var m = extractFiberMeta(r);
+              if (wantConv && m.convId && m.convId !== wantConv) return false;
+              return (r.innerText || "").indexOf(wantName) >= 0;
+            }});
+          }}
+          if (!hit) return JSON.stringify({{ ok: false, err: "未找到联系人: " + (wantName || wantConv || wantSec) }});
+          var pk = Object.keys(hit).find(function(k){{ return k.startsWith("__reactProps$"); }});
+          if (pk && hit[pk] && typeof hit[pk].onMouseDown === "function") {{
+            hit[pk].onMouseDown({{ preventDefault: function(){{}}, stopPropagation: function(){{}}, currentTarget: hit, target: hit, button: 0 }});
+          }}
+          hit.click();
+          return JSON.stringify({{ ok: true }});
+        }})()"#
+    ))
+}
+
+fn scrape_dm_rows(sid: &str) -> Result<Vec<ScrapedDmRow>> {
+    let js = format!(
+        r#"(function(){{
+      {JS_EXTRACT_FIBER_META}
       var rows = Array.from(document.querySelectorAll("[class*='conversationConversationItemwrapper']"));
       var out = [];
-      for (var i = 0; i < rows.length && i < 30; i++) {
+      for (var i = 0; i < rows.length && i < 30; i++) {{
         var row = rows[i];
         var titleEl = row.querySelector("[class*='conversationConversationItemtitle']");
         var rawTitle = titleEl ? (titleEl.innerText || "").trim() : "";
         var name = rawTitle ? rawTitle.split(/\n+/)[0].trim() : "";
-        var lines = (row.innerText || "").split(/\n+/).map(function(s){ return s.trim(); }).filter(Boolean);
+        var lines = (row.innerText || "").split(/\n+/).map(function(s){{ return s.trim(); }}).filter(Boolean);
         if (!name && lines.length > 0) name = lines[0];
         var timeLbl = lines.length >= 2 ? lines[1] : "";
         var preview = lines.length >= 3 ? lines.slice(2).join(" ") : (lines.length === 2 ? lines[1] : "");
         var badgeEl = row.querySelector("[class*='badge'], [class*='unread'], [class*='Badge']");
         var unread = 0;
-        if (badgeEl) {
+        if (badgeEl) {{
           var n = parseInt((badgeEl.innerText || "").trim(), 10);
           if (!isNaN(n) && n > 0) unread = n;
-        }
-        if (name) out.push({ name: name, time: timeLbl, preview: preview, unread: unread });
-      }
+        }}
+        var meta = extractFiberMeta(row);
+        if (name) out.push({{
+          name: name,
+          time: timeLbl,
+          preview: preview,
+          unread: unread,
+          conv_id: meta.convId,
+          sec_uid: meta.secUid,
+          is_group: meta.isGroup
+        }});
+      }}
       return JSON.stringify(out);
-    })()"#;
-    let val = diting_eval_json(sid, js, 12_000)?;
+    }})()"#
+    );
+    let val = diting_eval_json(sid, &js, 12_000)?;
     let arr = val.as_array().cloned().unwrap_or_default();
     let mut out = Vec::new();
     for item in arr {
@@ -267,40 +459,52 @@ fn scrape_dm_rows(sid: &str) -> Result<Vec<(String, String, String, u32)>> {
             .unwrap_or("")
             .trim()
             .to_string();
-        let time_lbl = item
+        let time_label = item
             .get("time")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim()
             .to_string();
         let unread = item.get("unread").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let conv_id = item
+            .get("conv_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let sec_uid = item
+            .get("sec_uid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_group = item
+            .get("is_group")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if !name.is_empty() {
-            out.push((name, preview, time_lbl, unread));
+            out.push(ScrapedDmRow {
+                name,
+                preview,
+                time_label,
+                unread,
+                conv_id,
+                sec_uid,
+                is_group,
+            });
         }
     }
     Ok(out)
 }
 
-fn send_dm_in_session(sid: &str, peer_name: &str, text: &str) -> Result<()> {
-    let target_json = serde_json::to_string(peer_name)?;
-    let click_js = format!(
-        r#"(function(){{
-          var want = {target_json};
-          var rows = Array.from(document.querySelectorAll("[class*='conversationConversationItemwrapper']"));
-          var hit = rows.find(function(r){{
-            var t = r.querySelector("[class*='conversationConversationItemtitle']");
-            var tn = t ? (t.innerText || "").trim().split(/\n+/)[0].trim() : "";
-            return tn === want;
-          }}) || rows.find(function(r){{ return (r.innerText || "").indexOf(want) >= 0; }});
-          if (!hit) return JSON.stringify({{ ok: false, err: "未找到联系人: " + want }});
-          var pk = Object.keys(hit).find(function(k){{ return k.startsWith("__reactProps$"); }});
-          if (pk && hit[pk] && typeof hit[pk].onMouseDown === "function") {{
-            hit[pk].onMouseDown({{ preventDefault: function(){{}}, stopPropagation: function(){{}}, currentTarget: hit, target: hit, button: 0 }});
-          }}
-          hit.click();
-          return JSON.stringify({{ ok: true }});
-        }})()"#
-    );
+fn send_dm_in_session(
+    sid: &str,
+    peer_name: &str,
+    conv_id: &str,
+    sec_uid: &str,
+    text: &str,
+) -> Result<()> {
+    let click_js = build_click_dm_row_js(peer_name, conv_id, sec_uid)?;
     let click_res = diting_eval_json(sid, &click_js, 10_000)?;
     if !click_res
         .get("ok")
@@ -567,28 +771,15 @@ struct ThreadBubble {
 /// Click into a peer's DM thread ONCE and return up to the 10 most recent bubbles in strict
 /// chronological order (top-to-bottom by `rect.y`), each annotated with real `is_self`
 /// (`cx > paneMid`) and image URL if it is a sticker/photo bubble.
-fn scrape_thread_bubbles(sid: &str, peer_name: &str) -> Vec<ThreadBubble> {
-    let Ok(target_json) = serde_json::to_string(peer_name) else {
+fn scrape_thread_bubbles(
+    sid: &str,
+    peer_name: &str,
+    conv_id: &str,
+    sec_uid: &str,
+) -> Vec<ThreadBubble> {
+    let Ok(click_js) = build_click_dm_row_js(peer_name, conv_id, sec_uid) else {
         return Vec::new();
     };
-    let click_js = format!(
-        r#"(function(){{
-          var want = {target_json};
-          var rows = Array.from(document.querySelectorAll("[class*='conversationConversationItemwrapper']"));
-          var hit = rows.find(function(r){{
-            var t = r.querySelector("[class*='conversationConversationItemtitle']");
-            var tn = t ? (t.innerText || "").trim().split(/\n+/)[0].trim() : "";
-            return tn === want;
-          }}) || rows.find(function(r){{ return (r.innerText || "").indexOf(want) >= 0; }});
-          if (!hit) return JSON.stringify({{ ok: false }});
-          var pk = Object.keys(hit).find(function(k){{ return k.startsWith("__reactProps$"); }});
-          if (pk && hit[pk] && typeof hit[pk].onMouseDown === "function") {{
-            hit[pk].onMouseDown({{ preventDefault: function(){{}}, stopPropagation: function(){{}}, currentTarget: hit, target: hit, button: 0 }});
-          }}
-          hit.click();
-          return JSON.stringify({{ ok: true }});
-        }})()"#
-    );
     let Ok(clicked) = diting_eval_json(sid, &click_js, 10_000) else {
         return Vec::new();
     };
@@ -684,21 +875,15 @@ pub fn ingest_dm_row(
 ) -> Result<bool> {
     let mut state = DmSeenState {
         last_fingerprint: seen.clone(),
-        seen_keys: BTreeMap::new(),
+        ..Default::default()
     };
     let ok = ingest_dm_row_with_media(home, row, false, None, &mut state)?;
     *seen = state.last_fingerprint;
     Ok(ok)
 }
 
-fn ingest_dm_row_with_media(
-    home: &Path,
-    row: &DouyinDmRow,
-    is_self: bool,
-    media_bytes: Option<&[u8]>,
-    seen: &mut DmSeenState,
-) -> Result<bool> {
-    let tid = format!("douyin:{}", row.uid);
+fn sync_dm_chat_meta(home: &Path, uid: &str, name: &str) {
+    let tid = format!("douyin:{uid}");
     let mut meta = jianmu::read_chat_meta(home, &tid);
     let mut meta_dirty = false;
     if meta.thread_id.is_empty() {
@@ -710,15 +895,16 @@ fn ingest_dm_row_with_media(
         meta_dirty = true;
     }
     if meta.uid.is_empty() {
-        meta.uid = row.uid.clone();
+        meta.uid = uid.to_string();
         meta_dirty = true;
     }
     if meta.peer_uri.is_empty() {
-        meta.peer_uri = format!("douyin://{}", row.uid);
+        meta.peer_uri = format!("douyin://{uid}");
         meta_dirty = true;
     }
-    if meta.alias.trim().is_empty() {
-        meta.alias = row.name.clone();
+    let clean_name = name.trim();
+    if !clean_name.is_empty() && meta.alias.trim() != clean_name {
+        meta.alias = clean_name.to_string();
         meta_dirty = true;
     }
     // Fail-safe default for new Douyin contacts: manual (`direct`), owner can switch to `proxy`
@@ -729,6 +915,17 @@ fn ingest_dm_row_with_media(
     if meta_dirty {
         let _ = jianmu::write_chat_meta(home, &tid, &meta);
     }
+}
+
+fn ingest_dm_row_with_media(
+    home: &Path,
+    row: &DouyinDmRow,
+    is_self: bool,
+    media_bytes: Option<&[u8]>,
+    seen: &mut DmSeenState,
+) -> Result<bool> {
+    let tid = format!("douyin:{}", row.uid);
+    sync_dm_chat_meta(home, &row.uid, &row.name);
 
     let preview = row.preview.trim();
     if is_online_status_preview(preview) {
@@ -842,31 +1039,63 @@ fn ingest_dm_row_with_media(
 
 const DM_SYNC_LOCK_PATH: &str = "/tmp/aginx-dy-dm.lock";
 
-struct DmLockGuard(PathBuf);
+/// OS-native exclusive `flock` guard shared by both `sync_dms` (non-blocking) and `send_dm`
+/// (bounded wait) so background cron sync and foreground manual send never collide on the single
+/// `#66 douyin_creator` `diting` tab or corrupt `dm_seen.json`.
+///
+/// The lock file is intentionally NOT unlinked on drop so concurrent openers always lock the same
+/// inode; the kernel automatically releases the lock on drop or abnormal process exit.
+struct DmLockGuard(fs::File);
 impl Drop for DmLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = self.0.unlock();
     }
 }
 
-fn acquire_dm_lock() -> Result<DmLockGuard> {
-    let p = PathBuf::from(DM_SYNC_LOCK_PATH);
-    if let Ok(raw) = fs::read_to_string(&p)
-        && let Ok(pid) = raw.trim().parse::<u32>()
-    {
-        // Only treat lock as active if PID is alive and lock is < 180s old
-        let fresh = fs::metadata(&p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|d| d < Duration::from_secs(180))
-            .unwrap_or(false);
-        if fresh && Path::new(&format!("/proc/{pid}")).exists() {
-            bail!("已有另一轮抖音私信同步正在运行（PID {pid}），本轮跳过");
+fn acquire_dm_lock_at(path: &Path, wait_timeout: Duration) -> Result<DmLockGuard> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("打开抖音私信互斥锁失败: {}", path.display()))?;
+
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                return Ok(DmLockGuard(file));
+            }
+            Err(TryLockError::WouldBlock) => {
+                if wait_timeout.is_zero() || start.elapsed() >= wait_timeout {
+                    let mut holder = String::new();
+                    let _ = file.seek(SeekFrom::Start(0));
+                    let _ = file.read_to_string(&mut holder);
+                    let pid = holder.trim();
+                    if pid.is_empty() {
+                        bail!("抖音私信通道正忙（另一轮同步或发送进行中），请稍后重试");
+                    } else {
+                        bail!("抖音私信通道正忙（PID {pid} 占用中），本轮跳过");
+                    }
+                }
+                thread::sleep(Duration::from_millis(120));
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("获取抖音私信互斥锁失败: {}", path.display()));
+            }
         }
     }
-    let _ = fs::write(&p, format!("{}\n", std::process::id()));
-    Ok(DmLockGuard(p))
+}
+
+fn acquire_dm_lock(wait_timeout: Duration) -> Result<DmLockGuard> {
+    acquire_dm_lock_at(Path::new(DM_SYNC_LOCK_PATH), wait_timeout)
 }
 
 fn draft_dm_auto_reply(home: &Path, uid: &str, peer_name: &str, inbound_text: &str) -> Option<String> {
@@ -949,7 +1178,7 @@ fn draft_dm_auto_reply_at(
 /// Sync 1-on-1 Douyin DMs into 建木 (`/home/jianmu/chats/chat-douyin_<uid>/`) and auto-reply for
 /// contacts configured in `proxy` mode when `auto_reply == true`.
 pub fn sync_dms(home: &Path, auto_reply: bool) -> Result<DouyinDmSyncReport> {
-    let _lock = acquire_dm_lock()?;
+    let _lock = acquire_dm_lock(Duration::ZERO)?;
     let sid = ensure_diting_session(home, false, CREATOR_CHAT_URL)
         .context("无法连接抖音创作者会话")?;
     let _ = diting_navigate(&sid, CREATOR_CHAT_URL);
@@ -964,18 +1193,37 @@ pub fn sync_dms(home: &Path, auto_reply: bool) -> Result<DouyinDmSyncReport> {
             ..Default::default()
         };
 
-        for (name, preview, time_label, unread) in raw_rows {
-            if is_group_or_system_row(&name, &preview) {
+        for scraped in raw_rows {
+            if is_group_or_system_identity(
+                &scraped.name,
+                &scraped.preview,
+                &scraped.conv_id,
+                &scraped.sec_uid,
+                scraped.is_group,
+            ) {
                 report.skipped_groups += 1;
                 continue;
             }
-            let uid = peer_uid_for_name(&name);
+            let uid = resolve_peer_uid(
+                home,
+                &mut seen,
+                &scraped.name,
+                &scraped.conv_id,
+                &scraped.sec_uid,
+            );
+            let tid = format!("douyin:{uid}");
+            // Keep existing thread's display alias synced when a friend renames on Douyin.
+            if jianmu::chat_meta_path(home, &tid).is_file() {
+                sync_dm_chat_meta(home, &uid, &scraped.name);
+            }
             let row = DouyinDmRow {
                 uid: uid.clone(),
-                name: name.clone(),
-                preview: preview.clone(),
-                time_label,
-                unread,
+                name: scraped.name.clone(),
+                preview: scraped.preview.clone(),
+                time_label: scraped.time_label,
+                unread: scraped.unread,
+                conv_id: scraped.conv_id.clone(),
+                sec_uid: scraped.sec_uid.clone(),
             };
             let fp = row.preview.trim();
             let msg_ts_probe = parse_douyin_time_label(&row.time_label, jianmu::now_unix_secs());
@@ -984,7 +1232,7 @@ pub fn sync_dms(home: &Path, auto_reply: bool) -> Result<DouyinDmSyncReport> {
                 && !has_seen_key(&seen, &uid, fp)
                 && !has_seen_key(&seen, &uid, &media_ts_key);
             if unseen {
-                let bubbles = scrape_thread_bubbles(&sid, &name);
+                let bubbles = scrape_thread_bubbles(&sid, &scraped.name, &scraped.conv_id, &scraped.sec_uid);
                 if bubbles.is_empty() {
                     if ingest_dm_row_with_media(home, &row, false, None, &mut seen)? {
                         report.ingested += 1;
@@ -992,7 +1240,6 @@ pub fn sync_dms(home: &Path, auto_reply: bool) -> Result<DouyinDmSyncReport> {
                 } else {
                     // Only ingest bubbles AFTER the last known message in this thread so we catch
                     // every message sent between syncs without backfilling ancient pre-sync history.
-                    let tid = format!("douyin:{uid}");
                     let existing = jianmu::read_chat_messages(home, &tid, 30);
                     let start_idx = if existing.is_empty() {
                         // First time seeing this thread: ingest only the last 3 bubbles
@@ -1022,10 +1269,12 @@ pub fn sync_dms(home: &Path, auto_reply: bool) -> Result<DouyinDmSyncReport> {
                     for b in bubbles.iter().skip(start_idx) {
                         let b_row = DouyinDmRow {
                             uid: uid.clone(),
-                            name: name.clone(),
+                            name: scraped.name.clone(),
                             preview: b.text.clone(),
                             time_label: row.time_label.clone(),
-                            unread,
+                            unread: row.unread,
+                            conv_id: scraped.conv_id.clone(),
+                            sec_uid: scraped.sec_uid.clone(),
                         };
                         let media = if b.is_image && !b.img_url.is_empty() {
                             download_douyin_media(&b.img_url)
@@ -1048,8 +1297,8 @@ pub fn sync_dms(home: &Path, auto_reply: bool) -> Result<DouyinDmSyncReport> {
                     if auto_reply
                         && mode == WX_MODE_PROXY
                         && let Some(inbound_txt) = last_new_inbound
-                        && let Some(reply_text) = draft_dm_auto_reply(home, &uid, &name, &inbound_txt)
-                        && send_dm_in_session(&sid, &name, &reply_text).is_ok()
+                        && let Some(reply_text) = draft_dm_auto_reply(home, &uid, &scraped.name, &inbound_txt)
+                        && send_dm_in_session(&sid, &scraped.name, &scraped.conv_id, &scraped.sec_uid, &reply_text).is_ok()
                     {
                         let _ = jianmu::append_message(
                             home,
@@ -1090,33 +1339,36 @@ pub fn send_dm(home: &Path, uid_or_name: &str, text: &str) -> Result<Value> {
     if text.is_empty() {
         bail!("私信内容不能为空");
     }
+    // Wait up to 25s if background dm-sync cron currently owns the `#66` tab.
+    let _lock = acquire_dm_lock(Duration::from_secs(25))?;
+
     let tid = if uid_or_name.starts_with("douyin:") {
         uid_or_name.to_string()
     } else {
         format!("douyin:{uid_or_name}")
     };
+    let uid = tid.strip_prefix("douyin:").unwrap_or(uid_or_name).to_string();
     let meta = jianmu::read_chat_meta(home, &tid);
     let display_name = if !meta.alias.trim().is_empty() {
         meta.alias.trim().to_string()
     } else {
-        uid_or_name
-            .strip_prefix("douyin:")
-            .unwrap_or(uid_or_name)
-            .to_string()
+        uid.clone()
     };
+    let seen_snap = load_seen_state(home);
+    let conv_id = seen_snap.uid_to_conv.get(&uid).cloned().unwrap_or_default();
+    let sec_uid = seen_snap.uid_to_sec.get(&uid).cloned().unwrap_or_default();
 
     let sid = ensure_diting_session(home, false, CREATOR_CHAT_URL)
         .context("无法连接抖音创作者会话")?;
     let _ = diting_navigate(&sid, CREATOR_CHAT_URL);
     let res = (|| -> Result<()> {
         wait_im_mounted(&sid, Duration::from_secs(20))?;
-        send_dm_in_session(&sid, &display_name, text)
+        send_dm_in_session(&sid, &display_name, &conv_id, &sec_uid, text)
     })();
     let _ = diting_navigate(&sid, CREATOR_COMMENT_URL);
     res?;
 
     // Record sent text in seen state (append-only, preserving earlier inbound keys)
-    let uid = tid.strip_prefix("douyin:").unwrap_or(uid_or_name).to_string();
     let mut seen = load_seen_state(home);
     record_seen_key(&mut seen, &uid, text);
     let _ = save_seen_state(home, &seen);
@@ -1161,6 +1413,8 @@ mod tests {
             preview: "您好老师这样的手机去哪里买".into(),
             time_label: "17:10".into(),
             unread: 1,
+            conv_id: String::new(),
+            sec_uid: String::new(),
         };
         let mut seen = BTreeMap::new();
         assert!(ingest_dm_row(&dir, &row, &mut seen).unwrap());
@@ -1330,6 +1584,106 @@ mod tests {
         );
         // Trims corner quotes
         assert_eq!(drafted, "可以的，只要原厂线刷包还在就能刷回安卓");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dm_flock_blocks_concurrent_sync_and_unblocks_waiting_send() {
+        let dir = std::env::temp_dir().join(format!("baize-dy-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("dm.lock");
+
+        // Holder acquires exclusive flock
+        let holder = acquire_dm_lock_at(&lock_path, Duration::ZERO).expect("initial lock succeeds");
+
+        // Negative: non-blocking sync_dms attempt MUST fail immediately while lock is held
+        let err = acquire_dm_lock_at(&lock_path, Duration::ZERO)
+            .err()
+            .expect("concurrent non-blocking lock must fail");
+        assert!(
+            err.to_string().contains("占用中") || err.to_string().contains("正忙"),
+            "unexpected lock error: {err}"
+        );
+
+        // Positive: send_dm waiting lock blocks until holder releases, then succeeds cleanly
+        let waiter_path = lock_path.clone();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(260));
+            drop(holder);
+        });
+        let t0 = Instant::now();
+        let acquired = acquire_dm_lock_at(&waiter_path, Duration::from_secs(3))
+            .expect("waiting lock must succeed after holder drops");
+        assert!(
+            t0.elapsed() >= Duration::from_millis(200),
+            "waiting lock returned prematurely before holder released"
+        );
+        drop(acquired);
+        releaser.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stable_peer_uid_migrates_legacy_chat_and_survives_nickname_rename() {
+        let dir = std::env::temp_dir().join(format!("baize-dy-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Deterministic PCIM group detection catches groups even without "群" in title
+        assert!(is_group_or_system_identity(
+            "AginxOS",
+            "大家好",
+            "7681151364663181883",
+            "",
+            false
+        ));
+        assert!(!is_group_or_system_identity(
+            "AginxOS",
+            "你好",
+            "0:1:73492991247:1969928089111683",
+            "MS4wLjABAAAAabc123",
+            false
+        ));
+
+        // 2. Existing legacy nickname-hashed thread on disk migrates in-place without splitting
+        let legacy_uid = peer_uid_for_name("池源");
+        let legacy_tid = format!("douyin:{legacy_uid}");
+        let mut legacy_meta = jianmu::read_chat_meta(&dir, &legacy_tid);
+        legacy_meta.thread_id = legacy_tid.clone();
+        legacy_meta.transport = TRANSPORT_DOUYIN_DM.into();
+        legacy_meta.uid = legacy_uid.clone();
+        legacy_meta.alias = "池源".into();
+        legacy_meta.mode = WX_MODE_PROXY.into();
+        jianmu::write_chat_meta(&dir, &legacy_tid, &legacy_meta).unwrap();
+
+        let mut seen = DmSeenState::default();
+        let conv_a = "0:1:73492991247:1969928089111683";
+        let sec_a = "MS4wLjABAAAA_chiyuan_sec";
+        let uid_first = resolve_peer_uid(&dir, &mut seen, "池源", conv_a, sec_a);
+        assert_eq!(uid_first, legacy_uid, "must reuse legacy chat directory in place");
+
+        // 3. Friend renames themselves on Douyin -> resolves to the EXACT same uid & updates alias
+        let uid_renamed = resolve_peer_uid(&dir, &mut seen, "池源Pro", conv_a, sec_a);
+        assert_eq!(uid_renamed, legacy_uid, "nickname rename must keep same thread uid");
+        sync_dm_chat_meta(&dir, &uid_renamed, "池源Pro");
+        let updated_meta = jianmu::read_chat_meta(&dir, &legacy_tid);
+        assert_eq!(updated_meta.alias, "池源Pro", "alias must refresh after rename");
+        assert_eq!(updated_meta.mode, WX_MODE_PROXY, "proxy mode must be preserved");
+
+        // 4. Another distinct person with the exact same nickname "池源" gets a separate permanent c_ uid
+        let conv_b = "0:1:73492991247:9999999999999999";
+        let sec_b = "MS4wLjABAAAA_other_person";
+        let uid_other = resolve_peer_uid(&dir, &mut seen, "池源", conv_b, sec_b);
+        assert_ne!(uid_other, legacy_uid, "distinct person with same nickname must not collide");
+        assert!(uid_other.starts_with("c_"));
+
+        // 5. Click script prioritizes conv_id/sec_uid before nickname fallback
+        let click_js = build_click_dm_row_js("池源", conv_a, sec_a).unwrap();
+        assert!(click_js.contains(conv_a));
+        assert!(click_js.contains(sec_a));
 
         let _ = fs::remove_dir_all(&dir);
     }
