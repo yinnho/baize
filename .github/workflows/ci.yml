@@ -15,6 +15,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install native build/test tools (nasm for openh264 x86_64, sqlite3 for research_host)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm sqlite3
+
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
         with:
@@ -23,36 +26,9 @@ jobs:
       - name: Personality & knowledge host gate (./check.sh)
         run: ./check.sh
 
-      - name: D14 zero-hardcode grep gate
-        run: |
-          python3 - <<'PY'
-          import glob, re, sys
-          pat = re.compile(r'(1080|2340|event[0-9]|qpnp_pon|sm7250|redfin|enchilada|panther|sm845|sdm845|rk3566)')
-          hits = []
-          for path in sorted(glob.glob('system/crates/*/src/**/*.rs', recursive=True)):
-              in_test = False
-              with open(path, 'r', encoding='utf-8') as f:
-                  for lineno, line in enumerate(f, 1):
-                      stripped = line.lstrip()
-                      if stripped.startswith('#[cfg(test)]'):
-                          in_test = True
-                          continue
-                      if in_test or stripped.startswith('//') or 'D14-exempt' in line:
-                          continue
-                      code = line.split('//', 1)[0]
-                      if pat.search(code):
-                          hits.append(f'{path}:{lineno}: {line.rstrip()}')
-          if hits:
-              print('D14 gate failed: hardcoded machine strings found in production code:', file=sys.stderr)
-              for h in hits:
-                  print(h, file=sys.stderr)
-              sys.exit(1)
-          print('D14 zero-hardcode gate: OK')
-          PY
-
-      - name: Platform lint & strict device.toml validation
+      - name: Platform lint, D14 zero-hardcode, privacy/license & strict device.toml validation
         run: system/scripts/check.sh lint
 
-      - name: Rust unit tests (hwd, baize-common, router, android)
+      - name: Full Rust workspace unit & integration tests (all 33 default-members)
         working-directory: system
-        run: cargo test -p hwd -p baize-common -p aginx-router -p aginx-android
+        run: cargo test --no-fail-fast

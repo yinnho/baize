@@ -1,7 +1,7 @@
 {
   "label": "v0.22.0-mac",
   "diting_version": "diting 0.22.0",
-  "diting_bin": "/Users/sophiehe/.local/bin/diting",
+  "diting_bin": "$HOME/.local/bin/diting",
   "timestamp": "2027-01-01T00:51:49Z",
   "scenes": [
     {

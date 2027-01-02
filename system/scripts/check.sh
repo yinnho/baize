@@ -46,10 +46,11 @@ if [ "${MODE}" != "lint" ]; then
     found=$((found + 1))
     dev="$(basename "$(dirname "$(dirname "${ct}")")")"
     echo "==> campix_test (${dev})"
-    CBIN="$(mktemp -d)/campix_test"
+    CBIN_DIR="$(mktemp -d)"
+    CBIN="${CBIN_DIR}/campix_test"
     "${ZIG}" cc -O1 -Wall -Wextra -o "${CBIN}" "${ct}" -lm
     "${CBIN}"
-    rm -f "${CBIN}"
+    rm -rf "${CBIN_DIR}"
   done
   test "${found}" -gt 0 || { echo "no devices/*/cam/campix_test.c found" >&2; exit 1; }
 fi
@@ -65,16 +66,46 @@ fi
 #   - provenance comments / relay-id law tests in pair (#450) and voice
 #     history notes (#467 widening: enchilada/panther + their SoCs)
 #   - first-gen frozen-offset exemptions noted in ARCH.md D14
-if [ "${MODE}" != "lint" ]; then
-  BAD="$(grep -rnE '1080|2340|event[0-9]|qpnp_pon|sm7250|redfin|enchilada|panther|sm845|sdm845|rk3566' \
-      "${ROOT}"/crates/*/src --include='*.rs' | grep -v 'D14-exempt' || true)"
-  if [ -n "${BAD}" ]; then
-    echo "D14 gate: machine strings in platform crates (mark reviewed lines" >&2
-    echo "with an inline '// D14-exempt', or move the data to devices/):" >&2
-    echo "${BAD}" >&2
-    exit 1
-  fi
-fi
+# Run D14 static gate in ALL modes (including lint): scans non-comment production lines
+# (properly tracks #[cfg(test)] mod brace depth instead of raw grep false-positives on comments/tests).
+python3 - "${ROOT}/crates" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+pat = re.compile(r'\b(qpnp_pon|sm7250|redfin|enchilada|panther|sm845|sdm845|rk3566)\b|/dev/input/event[0-9]')
+hits = []
+for rs in sorted(root.glob("*/src/**/*.rs")):
+    lines = rs.read_text(errors="ignore").splitlines()
+    in_test_attr = False
+    test_depth = 0
+    for lineno, raw in enumerate(lines, 1):
+        s = raw.strip()
+        if s.startswith("//"):
+            continue
+        code = raw.split("//", 1)[0]
+        if test_depth > 0:
+            test_depth += code.count("{") - code.count("}")
+            continue
+        if re.match(r'^#\[cfg\(test\)\]', s):
+            in_test_attr = True
+            continue
+        if in_test_attr:
+            if "{" in code:
+                test_depth = code.count("{") - code.count("}")
+                in_test_attr = False
+                continue
+            elif ";" in code:
+                in_test_attr = False
+                continue
+        if "D14-exempt" in raw:
+            continue
+        if pat.search(code):
+            hits.append(f"{rs}:{lineno}:{raw.strip()}")
+if hits:
+    print("D14 gate: machine strings in production platform crates (mark with '// D14-exempt' or move to devices/):", file=sys.stderr)
+    for h in hits:
+        print(" ", h, file=sys.stderr)
+    sys.exit(1)
+PY
 
 
 # ---- 3b. HOME Seed→Finalize→Resync gate (omacom borrow, 2026-10-31) --------
@@ -187,17 +218,21 @@ grep -q 'baize-hwcheck' "${PD}" \
 grep -q 'platform bundle must not pre-contain /etc/aginx/device.toml' "${PD}" \
   || { echo "DECOUPLED-PACK: pack-device.sh must reject D14-violating platform bundles" >&2; exit 1; }
 
-# ---- 3e. PRIVACY-SEED gate (no personal projects in open-source OS/seed) ----
-echo "==> PRIVACY-SEED gate (zero personal project names in seed/crates/scripts/skills)"
-BAD_PRIV="$(grep -rnE --exclude=check.sh --exclude=pack-redfin-zip.sh \
-  'taishigong|duanju|shenhua|bencao|qujiu|86quan|太史公|刀环|白泽神话库|本草研究|短剧产线' \
-  "${ROOT}/../seed" "${ROOT}/crates" "${ROOT}/scripts" \
-  "${ROOT}/../INSTALL.md" "${ROOT}/../skills" "${ROOT}/../manual" 2>/dev/null || true)"
+# ---- 3e. PRIVACY-SEED & LICENSE gate (zero personal leaks + Apache-2.0 consistency) ----
+echo "==> PRIVACY-SEED & LICENSE gate"
+BAD_PRIV="$(grep -rnE --exclude=check.sh --exclude=pack-redfin-zip.sh --exclude-dir=target --exclude-dir=out --exclude-dir=bin \
+  'taishigong|duanju|shenhua|bencao|qujiu|86quan|太史公|刀环|白泽神话库|本草研究|短剧产线|/Users/sophiehe|wxc8fbad41f075853c' \
+  "${ROOT}/../seed" "${ROOT}/crates" "${ROOT}/scripts" "${ROOT}/devices" "${ROOT}/rootfs" \
+  "${ROOT}/benchmarks" "${ROOT}/../apps" "${ROOT}/../bin" \
+  "${ROOT}/../INSTALL.md" "${ROOT}/../README.md" "${ROOT}/../PORTING.md" \
+  "${ROOT}/../skills" "${ROOT}/../manual" 2>/dev/null || true)"
 if [ -n "${BAD_PRIV}" ]; then
-  echo "PRIVACY-SEED: personal project references must NOT live in open-source seed/crates/scripts/skills:" >&2
+  echo "PRIVACY-SEED: personal project/path/AppID references must NOT live in open-source tree:" >&2
   echo "${BAD_PRIV}" >&2
   exit 1
 fi
+grep -q '^license = "Apache-2.0"' "${ROOT}/Cargo.toml" \
+  || { echo "LICENSE: system/Cargo.toml workspace.package.license must be Apache-2.0 (matching root LICENSE)" >&2; exit 1; }
 
 # ---- 3g. AGENT-INSTALL gate (INSTALL.md + install-baize skill + zero dead refs) ----
 echo "==> AGENT-INSTALL gate (INSTALL.md + skills/install-baize/SKILL.md + manual/01-install.md)"

@@ -58,7 +58,7 @@
 - **离线即用**：优先检测标准 Web Audio `AudioContext`；若运行在无原生 WebAudio 音频输出的环境，自动回退调用白泽宿主低延迟复音合成接口：
   - `window.baize.webAudioPlayTone(freqStart, freqEnd, durMs, wave, gain)`（`wave`: `"sine" | "triangle"`，单声道增益建议 `0.10..0.18` 防手机外放削波）；
   - `window.baize.webAudioSetMuted(muted)` / `window.baize.webAudioSetGain(0..1)`。
-- 详见同目录 [WEB-AUDIO-CONTRACT.md](file:///Users/sophiehe/Documents/baize/system/benchmarks/web-2d/WEB-AUDIO-CONTRACT.md) 与 [WEB-3D-HOST-CONTRACT.md](file:///Users/sophiehe/Documents/baize/system/benchmarks/web-2d/WEB-3D-HOST-CONTRACT.md)。
+- 详见同目录 [WEB-AUDIO-CONTRACT.md](file://<repo>/system/benchmarks/web-2d/WEB-AUDIO-CONTRACT.md) 与 [WEB-3D-HOST-CONTRACT.md](file://<repo>/system/benchmarks/web-2d/WEB-3D-HOST-CONTRACT.md)。
 
 ### 1.5 离线自包含约束
 

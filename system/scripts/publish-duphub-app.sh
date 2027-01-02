@@ -41,25 +41,32 @@ done
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/duphub-app-pub.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 
-META_JSON="$(python3 -c '
-import json, sys
-m = json.load(open(sys.argv[1]))
-print(m.get("id",""))
-print(m.get("name",""))
-print(m.get("version","0.1.0"))
-print(m.get("kind","web"))
-print(m.get("author","baize"))
-print(m.get("description",""))
-print(m.get("icon", m.get("id","")))
-' "${APP_DIR}/app.json")"
+# Validate APP_ID & APP_VER strictly before any path/SSH use (anti command injection & path traversal)
+python3 - "${APP_DIR}/app.json" "${WORK}/meta.json" <<'PY'
+import json, re, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+app_id = str(m.get("id", "")).strip()
+app_ver = str(m.get("version", "0.1.0")).strip()
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", app_id):
+    sys.exit(f"ERROR: invalid app id in app.json: {app_id!r}")
+if not re.fullmatch(r"[0-9A-Za-z._-]{1,32}", app_ver) or ".." in app_ver:
+    sys.exit(f"ERROR: invalid app version in app.json: {app_ver!r}")
+meta = {
+    "id": app_id,
+    "name": str(m.get("name", app_id)).replace("\n", " ").strip(),
+    "version": app_ver,
+    "kind": str(m.get("kind", "web")).strip(),
+    "author": str(m.get("author", "baize")).replace("\n", " ").strip(),
+    "description": str(m.get("description", "")).replace("\n", " ").strip(),
+    "icon": str(m.get("icon", app_id)).strip(),
+}
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump(meta, f, ensure_ascii=False)
+PY
 
-APP_ID="$(printf '%s\n' "${META_JSON}" | sed -n '1p')"
-APP_NAME="$(printf '%s\n' "${META_JSON}" | sed -n '2p')"
-APP_VER="$(printf '%s\n' "${META_JSON}" | sed -n '3p')"
-APP_KIND="$(printf '%s\n' "${META_JSON}" | sed -n '4p')"
-APP_AUTHOR="$(printf '%s\n' "${META_JSON}" | sed -n '5p')"
-APP_DESC="$(printf '%s\n' "${META_JSON}" | sed -n '6p')"
-APP_ICON="$(printf '%s\n' "${META_JSON}" | sed -n '7p')"
+APP_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "${WORK}/meta.json")"
+APP_VER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${WORK}/meta.json")"
+APP_KIND="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["kind"])' "${WORK}/meta.json")"
 
 BUNDLE_NAME="${APP_ID}-${APP_VER}.baizeapp.tar.gz"
 BUNDLE_PATH="${WORK}/${BUNDLE_NAME}"
@@ -70,6 +77,8 @@ mkdir -p "${STAGE_APP}"
 cp "${APP_DIR}/app.json" "${STAGE_APP}/"
 [ -f "${APP_DIR}/index.html" ] && cp "${APP_DIR}/index.html" "${STAGE_APP}/"
 [ -d "${APP_DIR}/assets" ] && cp -R "${APP_DIR}/assets" "${STAGE_APP}/"
+[ -d "${APP_DIR}/vendor" ] && cp -R "${APP_DIR}/vendor" "${STAGE_APP}/"
+[ -d "${APP_DIR}/src" ] && cp -R "${APP_DIR}/src" "${STAGE_APP}/"
 [ -d "${APP_DIR}/bin" ] && cp -R "${APP_DIR}/bin" "${STAGE_APP}/"
 
 echo "==> Packing ${APP_ID} v${APP_VER} (${APP_KIND}) via baize-app pack"
@@ -78,21 +87,22 @@ SHA256="$(awk '{print tolower($1)}' "${BUNDLE_PATH}.sha256")"
 SIZE_BYTES="$(wc -c < "${BUNDLE_PATH}" | tr -d ' ')"
 
 echo "==> Uploading ${BUNDLE_NAME} (${SIZE_BYTES} bytes, sha256=${SHA256:0:12}...) to ${DUPHUB_SSH}"
-ssh "${DUPHUB_SSH}" "mkdir -p '${DUPHUB_REMOTE_DIR}/${APP_ID}'"
+ssh "${DUPHUB_SSH}" -- mkdir -p -- "${DUPHUB_REMOTE_DIR}/${APP_ID}"
 scp -q "${BUNDLE_PATH}" "${BUNDLE_PATH}.sha256" "${DUPHUB_SSH}:${DUPHUB_REMOTE_DIR}/${APP_ID}/"
 
 echo "==> Updating remote index.json atomically"
-ssh "${DUPHUB_SSH}" "cat '${DUPHUB_REMOTE_DIR}/index.json' 2>/dev/null || echo '{\"schema\":\"baize.store.v1\",\"apps\":[]}'" > "${WORK}/index_old.json"
+ssh "${DUPHUB_SSH}" -- sh -c 'cat "$1/index.json" 2>/dev/null || echo "{\"schema\":\"baize.store.v1\",\"apps\":[]}"' _ "${DUPHUB_REMOTE_DIR}" > "${WORK}/index_old.json"
 
-python3 - "${WORK}/index_old.json" "${WORK}/index_new.json" \
-  "${APP_ID}" "${APP_NAME}" "${APP_VER}" "${APP_KIND}" "${APP_AUTHOR}" "${APP_DESC}" "${APP_ICON}" \
+python3 - "${WORK}/index_old.json" "${WORK}/index_new.json" "${WORK}/meta.json" \
   "${DUPHUB_BASE_URL}/${APP_ID}/${BUNDLE_NAME}" "${SHA256}" "${SIZE_BYTES}" "${TAGS_CSV}" "${CATEGORY}" <<'PY'
 import json, sys, time
 
-old_p, new_p = sys.argv[1], sys.argv[2]
-app_id, name, ver, kind, author, desc, icon, url, sha, sz, tags_csv, cat = sys.argv[3:15]
+old_p, new_p, meta_p = sys.argv[1], sys.argv[2], sys.argv[3]
+url, sha, sz, tags_csv, cat = sys.argv[4:9]
+meta = json.load(open(meta_p, encoding="utf-8"))
+app_id = meta["id"]
 try:
-    doc = json.load(open(old_p))
+    doc = json.load(open(old_p, encoding="utf-8"))
 except Exception:
     doc = {"schema": "baize.store.v1", "apps": []}
 if not isinstance(doc, dict):
@@ -102,12 +112,12 @@ apps = [a for a in doc.get("apps", []) if isinstance(a, dict) and a.get("id") !=
 tags = [t.strip() for t in tags_csv.split(",") if t.strip()]
 entry = {
     "id": app_id,
-    "name": name or app_id,
-    "version": ver or "0.1.0",
-    "kind": kind or "web",
-    "author": author or "baize",
-    "description": desc,
-    "icon": icon or app_id,
+    "name": meta["name"] or app_id,
+    "version": meta["version"] or "0.1.0",
+    "kind": meta["kind"] or "web",
+    "author": meta["author"] or "baize",
+    "description": meta["description"],
+    "icon": meta["icon"] or app_id,
     "category": cat or ("生活服务" if app_id == "waimai" else "效率工具"),
     "tags": tags,
     "url": url,
@@ -127,7 +137,7 @@ with open(new_p, "w", encoding="utf-8") as f:
 PY
 
 scp -q "${WORK}/index_new.json" "${DUPHUB_SSH}:${DUPHUB_REMOTE_DIR}/index.json.tmp"
-ssh "${DUPHUB_SSH}" "chmod 644 '${DUPHUB_REMOTE_DIR}/index.json.tmp' '${DUPHUB_REMOTE_DIR}/${APP_ID}/${BUNDLE_NAME}' '${DUPHUB_REMOTE_DIR}/${APP_ID}/${BUNDLE_NAME}.sha256' && mv -f '${DUPHUB_REMOTE_DIR}/index.json.tmp' '${DUPHUB_REMOTE_DIR}/index.json'"
+ssh "${DUPHUB_SSH}" -- sh -c 'chmod 644 "$1/index.json.tmp" "$1/$2/$3" "$1/$2/$3.sha256" && mv -f "$1/index.json.tmp" "$1/index.json"' _ "${DUPHUB_REMOTE_DIR}" "${APP_ID}" "${BUNDLE_NAME}"
 
 echo "==> Verifying live HTTPS download (direct --noproxy)"
 curl --noproxy '*' -fsSL "${DUPHUB_BASE_URL}/index.json" | grep -q "\"${APP_ID}\""

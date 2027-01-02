@@ -5,5 +5,9 @@ home/sessions/
 system/target/
 system/out/
 system/dist/
-apps/*/backend/target/
+system/devices/*/gpu/out/
+apps/**/target/
 apps/*/bin/
+*.baizeapp.tar.gz
+*.key
+*.pem

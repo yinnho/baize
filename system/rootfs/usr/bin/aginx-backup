@@ -46,27 +46,49 @@ die() { echo "aginx-backup: $*" >&2; exit 1; }
 cmd_now() {
   TS=$(date +%Y%m%d-%H%M%S)
   S=$B/.build-$TS
+  trap 'rm -rf "$S"' EXIT
   mkdir -p "$S/var/lib" "$S/etc"
 
   # The world's anchor is the personhood file — a /home without it is not
   # the state world but some other tree.
   [ -f /home/AGENTS.md ] || die "no /home/AGENTS.md — this is not the state world"
-  cp -a /home "$S/"
+  # Stream /home via tar with --exclude BEFORE staging so a 16 GiB sparse
+  # /home/android/userdata.img or large caches/images never materialize on
+  # disk during backup (BusyBox tar matches stored names without leading /).
+  (cd / && tar \
+    --exclude='home/research/dl' \
+    --exclude='home/research/logs' \
+    --exclude='home/.cache' \
+    --exclude='home/android/userdata.img' \
+    --exclude='home/android/images' \
+    --exclude='home/android/staging' \
+    --exclude='home/traces' \
+    --exclude='home/sessions' \
+    --exclude='home/.grok/sessions' \
+    --exclude='home/.codex/sessions' \
+    -cf - home) | (cd "$S" && tar -xf -)
   cp -a /var/lib/aginx "$S/var/lib/" 2>/dev/null || true
   cp -a /etc/aginx "$S/etc/" 2>/dev/null || true
-  # Transients never ride: download staging, logs, generic caches.
-  rm -rf "$S/home/research/dl" "$S/home/research/logs" "$S/home/.cache"
-  # v3.2: engine labor exhaust never rides (soul-boundary ruling).
-  rm -rf "$S/home/.grok/sessions" "$S/home/.codex/sessions"
+  # Belt-and-braces cleanup (in case a non-standard tar ignored --exclude).
+  rm -rf "$S/home/research/dl" "$S/home/research/logs" "$S/home/.cache" \
+         "$S/home/android/userdata.img" "$S/home/android/images" "$S/home/android/staging"
+  # Red Line #1 + v3.2: raw traces and agent/engine session transcripts never ride.
+  rm -rf "$S/home/traces" "$S/home/sessions" \
+         "$S/home/.grok/sessions" "$S/home/.codex/sessions"
   # §9: the sidecar store is the one member class that must not ride.
   rm -rf "$S/var/lib/aginx/secret"
-  # Credential class (#467, fleet.sh-aligned): config/env/engine OAuth.
+  # Credential class (#467, fleet.sh-aligned): config/env/engine OAuth/channel tokens/cookies.
   rm -rf "$S/etc/aginx/env" "$S/etc/aginx/config.toml" \
-         "$S/home/.codex/auth.json" "$S/home/.grok/auth.json"
+         "$S/home/.codex/auth.json" "$S/home/.grok/auth.json" \
+         "$S/home/dy/.cookie" "$S/home/dy/creator.json" \
+         "$S/home/mail/accounts.json" "$S/home/gzh/accounts" \
+         "$S/home/channels"/*/senders/*/session.json \
+         "$S/home/channels"/*/session.json 2>/dev/null || true
 
   OUT=$B/backup-$TS.tar.gz
   tar czf "$OUT" -C "$S" home var etc
   rm -rf "$S"
+  trap - EXIT
 
   # retention: keep the newest KEEP, drop older (ls -t newest first)
   ls -1t "$B"/backup-*.tar.gz 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r f; do
@@ -98,9 +120,13 @@ cmd_verify() {
   # noisy). The secret store keeps prefix semantics: ANY member under it
   # is a violation.
   for banned in '^var/lib/aginx/secret' '^etc/aginx/env$' '^etc/aginx/config.toml$' \
-                '^home/.codex/auth.json$' '^home/.grok/auth.json$'; do
-    if tar -tzf "$1" 2>/dev/null | grep -q "$banned"; then
-      die "SECRET IN BACKUP ($banned) — do not ship or push this file"
+                '^home/.codex/auth.json$' '^home/.grok/auth.json$' \
+                '^home/traces/' '^home/sessions/' '^home/android/userdata\.img$' \
+                '^home/dy/\.cookie$' '^home/dy/creator\.json$' \
+                '^home/mail/accounts\.json$' '^home/gzh/accounts' \
+                '^home/channels/.*/session\.json$'; do
+    if tar -tzf "$1" 2>/dev/null | grep -Eq "$banned"; then
+      die "SECRET OR BANNED DATA IN BACKUP ($banned) — do not ship or push this file"
     fi
   done
   n=$(tar -tzf "$1" 2>/dev/null | wc -l | tr -d ' ')

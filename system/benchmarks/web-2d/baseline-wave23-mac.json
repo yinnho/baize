@@ -1,7 +1,7 @@
 {
   "label": "wave23-mac",
   "diting_version": "diting 0.22.0",
-  "diting_bin": "/Users/sophiehe/Documents/aginx/aginxbrowser/target/release/diting",
+  "diting_bin": "$HOME/Documents/aginx/aginxbrowser/target/release/diting",
   "timestamp": "2027-01-01T00:52:07Z",
   "scenes": [
     {

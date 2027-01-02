@@ -8,7 +8,7 @@
 ## P0-1：WebGL2（或 WebGPU）真实 3D 光栅化与画布合成【核心阻塞】
 
 ### 现状与复现证据（`diting 3b390554`）
-- 运行 `/Users/sophiehe/Documents/baize/apps/moba-3d/index.html`（离线自包含 Three.js + 3D 峡谷/防御塔/骨骼英雄/AI/HUD）：
+- 运行 `<repo>/apps/moba-3d/index.html`（离线自包含 Three.js + 3D 峡谷/防御塔/骨骼英雄/AI/HUD）：
   - JS 逻辑、Three.js 渲染循环与 2D `#hud` 叠层均已正常运行，Three.js 实报 **`DC: 66 · Tris: 42.9k · 1280×620`**，3D 透视投影血条位置准确；
   - 但底层 `<canvas id="gl">`（`getContext("webgl2")`）**无任何 3D 像素输出**（仅显示纯色底 `#070d17`），导致画面只有悬浮血条与按钮，看不到任何 3D 地形、防御塔和英雄模型。
 
