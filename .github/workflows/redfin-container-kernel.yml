@@ -63,32 +63,48 @@ jobs:
         run: |
           cd "${HOME}/kwork"
 
-          # #228 boot-wedge defense in source: neuter cam_notify_vsync_qmi queue_work race (C90-clean)
+          # #228 boot-wedge defense in source: neuter cam_notify_vsync_qmi & cam_vsync_qmi_work cleanly
           VSYNC_C="$(find private/msm-google/techpack/camera -name 'cam_sensor_vsync_dev.c' 2>/dev/null | head -n1 || true)"
           if [ -n "${VSYNC_C}" ] && [ -f "${VSYNC_C}" ]; then
             python3 - "${VSYNC_C}" <<'PY'
           import re, sys
           p = sys.argv[1]
           src = open(p).read()
-          m = re.search(r'(int\s+cam_notify_vsync_qmi\s*\([^)]*\)\s*)\{', src)
-          if m:
+          def neuter_fn(text, pattern, body):
+              m = re.search(pattern, text)
+              if not m:
+                  return text, False
               start_brace = m.end() - 1
               depth = 0
               end_brace = None
-              for i in range(start_brace, len(src)):
-                  if src[i] == '{':
+              for i in range(start_brace, len(text)):
+                  if text[i] == '{':
                       depth += 1
-                  elif src[i] == '}':
+                  elif text[i] == '}':
                       depth -= 1
                       if depth == 0:
                           end_brace = i
                           break
-              assert end_brace is not None, "unmatched brace in cam_notify_vsync_qmi"
-              patched = src[:start_brace] + "{\n\t/* baize #228 boot-wedge defense */\n\treturn 0;\n}" + src[end_brace+1:]
-              open(p, "w").write(patched)
-              print("Patched cam_notify_vsync_qmi cleanly in", p)
-          else:
-              print("cam_notify_vsync_qmi pattern not matched in", p)
+              assert end_brace is not None, f"unmatched brace for {pattern}"
+              return text[:start_brace] + body + text[end_brace+1:], True
+          pragmas = (
+              "#pragma clang diagnostic ignored \"-Wunused-function\"\n"
+              "#pragma clang diagnostic ignored \"-Wunused-variable\"\n"
+              "#pragma clang diagnostic ignored \"-Wunused-const-variable\"\n"
+          )
+          patched = pragmas + src
+          patched, ok1 = neuter_fn(
+              patched,
+              r'int\s+cam_notify_vsync_qmi\s*\([^)]*\)\s*\{',
+              "{\n\t/* baize #228 boot-wedge defense */\n\treturn 0;\n}",
+          )
+          patched, ok2 = neuter_fn(
+              patched,
+              r'static\s+void\s+cam_vsync_qmi_work\s*\([^)]*\)\s*\{',
+              "{\n\t/* baize #228 boot-wedge defense */\n\treturn;\n}",
+          )
+          open(p, "w").write(patched)
+          print(f"Patched {p}: notify={ok1} work={ok2}")
           PY
           fi
 
