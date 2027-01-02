@@ -453,8 +453,8 @@
   }
 
   function avatarGlyph(from, title, hasOtp) {
-    if (hasOtp && title && title !== from) return title.charAt(0);
-    if (title && /[\u4e00-\u9fa5]/.test(title.charAt(0))) return title.charAt(0);
+    if (hasOtp && title && title !== from) return esc(title.charAt(0));
+    if (title && /[\u4e00-\u9fa5]/.test(title.charAt(0))) return esc(title.charAt(0));
     if (hasOtp) return "验";
     return '<svg width="50" height="50" viewBox="0 0 24 24" fill="none">' +
       '<circle cx="12" cy="8.2" r="4.1" fill="#ffffff"/>' +

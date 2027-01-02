@@ -32,6 +32,7 @@ aginx-mail = { path = "../mail" }
 aginx-gzh = { path = "../gzh" }
 aginx-dy = { path = "../dy" }
 aginx-shop = { path = "../shop" }
+aginx-sign = { path = "../sign" }
 baize-common = { path = "../common" }
 baize-acp = { path = "../acp" }
 wificonf = { path = "../wificonf" }

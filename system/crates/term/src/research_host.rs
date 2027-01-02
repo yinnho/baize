@@ -42,13 +42,28 @@ pub fn resolve_project(home_dir: &Path, raw: &str) -> Option<ResearchProjectSpec
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
 
-    let dir_name = meta
+    let requested_dir = meta
         .get("research_dir")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| is_valid_app_id(s))
-        .unwrap_or(key)
-        .to_string();
+        .filter(|s| is_valid_app_id(s));
+
+    let dir_name = match requested_dir {
+        Some(d) if d != key => {
+            // Prevent a third-party app from hijacking another project's `/home/research/<d>`
+            // by declaring `"research_dir": "<victim>"`. A cross-name alias is permitted ONLY
+            // when `<home_dir>/research/<d>/.owner_app` explicitly authorizes `key`.
+            let owner_marker = home_dir.join("research").join(d).join(".owner_app");
+            let authorized = fs::read_to_string(&owner_marker)
+                .map(|s| s.trim() == key)
+                .unwrap_or(false);
+            if !authorized {
+                return None;
+            }
+            d.to_string()
+        }
+        _ => key.to_string(),
+    };
 
     let research_dir = home_dir.join("research").join(&dir_name);
     if !research_dir.is_dir() {
@@ -627,7 +642,12 @@ mod tests {
         )
         .unwrap();
 
-        let sh = resolve_project(&dir, "demo_alias").expect("mapped alias resolves");
+        // Negative: unowned alias MUST be rejected to block cross-app research hijacking
+        assert!(resolve_project(&dir, "demo_alias").is_none());
+
+        // Positive: once `.owner_app` explicitly binds `mapped_dir` -> `demo_alias`, it resolves
+        fs::write(dir.join("research/mapped_dir/.owner_app"), "demo_alias\n").unwrap();
+        let sh = resolve_project(&dir, "demo_alias").expect("authorized mapped alias resolves");
         assert_eq!(sh.dir_name, "mapped_dir");
         assert!(is_session_allowed("app-demo_alias", &sh, true));
         assert!(is_session_allowed("home", &sh, false));

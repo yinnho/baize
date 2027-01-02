@@ -58,6 +58,9 @@ impl MmapAudioRing {
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
             return Err(format!("fstat audio memfd failed: {}", std::io::Error::last_os_error()));
         }
+        if st.st_size <= 0 {
+            return Err(format!("invalid negative/empty audio memfd size: {}", st.st_size));
+        }
         let map_len = st.st_size as usize;
         if map_len < MEMFD_RING_HEADER_BYTES + 64 * std::mem::size_of::<f32>() {
             return Err(format!("audio memfd too small: {map_len} bytes"));
@@ -211,7 +214,7 @@ pub fn decode_pcm_f32_b64(b64: &str, out: &mut Vec<f32>) -> Result<usize, String
 
 /// Lock-free single-producer, single-consumer `f32` ring buffer.
 pub struct SpscRingBuf {
-    buf: UnsafeCell<Box<[f32]>>,
+    buf: Box<[UnsafeCell<f32>]>,
     head: AtomicUsize, // written by consumer (playback thread)
     tail: AtomicUsize, // written by producer (session writer)
 }
@@ -223,8 +226,12 @@ unsafe impl Send for SpscRingBuf {}
 
 impl SpscRingBuf {
     pub fn new() -> Self {
+        let mut v = Vec::with_capacity(RING_CAP_SAMPLES);
+        for _ in 0..RING_CAP_SAMPLES {
+            v.push(UnsafeCell::new(0.0f32));
+        }
         Self {
-            buf: UnsafeCell::new(vec![0.0f32; RING_CAP_SAMPLES].into_boxed_slice()),
+            buf: v.into_boxed_slice(),
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
         }
@@ -258,12 +265,16 @@ impl SpscRingBuf {
         if n == 0 {
             return 0;
         }
-        let slice = unsafe { &mut *self.buf.get() };
+        // `UnsafeCell<f32>` is #[repr(transparent)]; writing disjoint slots via raw pointers
+        // avoids creating overlapping `&mut`/`&` slice references across SPSC threads.
+        let base = self.buf.as_ptr() as *mut f32;
         let start = t & RING_MASK;
         let first = n.min(RING_CAP_SAMPLES - start);
-        slice[start..start + first].copy_from_slice(&samples[..first]);
-        if n > first {
-            slice[..n - first].copy_from_slice(&samples[first..n]);
+        unsafe {
+            std::ptr::copy_nonoverlapping(samples.as_ptr(), base.add(start), first);
+            if n > first {
+                std::ptr::copy_nonoverlapping(samples.as_ptr().add(first), base, n - first);
+            }
         }
         self.tail.store(t.wrapping_add(n), Ordering::Release);
         n
@@ -278,12 +289,14 @@ impl SpscRingBuf {
         if n == 0 {
             return 0;
         }
-        let slice = unsafe { &*self.buf.get() };
+        let base = self.buf.as_ptr() as *const f32;
         let start = h & RING_MASK;
         let first = n.min(RING_CAP_SAMPLES - start);
-        out[..first].copy_from_slice(&slice[start..start + first]);
-        if n > first {
-            out[first..n].copy_from_slice(&slice[..n - first]);
+        unsafe {
+            std::ptr::copy_nonoverlapping(base.add(start), out.as_mut_ptr(), first);
+            if n > first {
+                std::ptr::copy_nonoverlapping(base, out.as_mut_ptr().add(first), n - first);
+            }
         }
         self.head.store(h.wrapping_add(n), Ordering::Release);
         n

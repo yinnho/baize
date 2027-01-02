@@ -3,7 +3,7 @@
 #
 # 依赖 (.local, 不入库):
 #   .local/device/enchilada/boot/{Image, sdm845-oneplus-enchilada.dtb,
-#     mod/*.ko, dropbear, dropbearkey}   ← 86quan 内核构建产物 + redfin 同款 dropbear
+#     mod/*.ko, dropbear, dropbearkey}   ← 远程内核构建产物 + redfin 同款 dropbear
 #   rootfs/busybox                        ← redfin L0 同款静态 aarch64
 #   .local/boot-tools/mkbootimg.py        ← AOSP 官方
 #
@@ -32,7 +32,7 @@ CMDLINE="console=ttyMSM0,115200 console=tty0"
 
 fail() { echo "pack-boot: $*" >&2; exit 1; }
 
-[ -f "${B}/Image" ] || fail "missing ${B}/Image (86quan e2-bundle)"
+[ -f "${B}/Image" ] || fail "missing ${B}/Image (kernel e2-bundle)"
 [ -f "${B}/sdm845-oneplus-enchilada.dtb" ] || fail "missing dtb"
 [ -x "${B}/dropbear" ] || fail "missing dropbear"
 [ -x "${ROOT}/rootfs/busybox" ] || fail "missing rootfs/busybox"

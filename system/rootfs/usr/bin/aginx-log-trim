@@ -8,7 +8,7 @@
 # Pure size gate: files under the limit are untouched, exits 0 always.
 LIMIT=$((20 * 1024 * 1024))
 KEEP=$((5 * 1024 * 1024))
-for f in /var/log/aginx-svc/*.log /var/log/day-review.log; do
+for f in /var/log/aginx-svc/*.log /var/log/day-review.log /var/heartbeat.log /var/log/crond.log /var/log/dropbear.log; do
   [ -f "$f" ] || continue
   s=$(wc -c < "$f" 2>/dev/null) || continue
   [ "$s" -le "$LIMIT" ] && continue

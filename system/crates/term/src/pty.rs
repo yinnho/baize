@@ -22,6 +22,16 @@ pub struct Child {
     pub pid: libc::pid_t,
 }
 
+impl Drop for Child {
+    fn drop(&mut self) {
+        if self.pid > 0 {
+            let pid = self.pid;
+            self.pid = 0;
+            terminate_pid_async(pid);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiToolbarBtn {
     Back,
@@ -107,8 +117,11 @@ pub fn spawn_shell_in(
                 .iter()
                 .any(|(ek, ev)| ek == k && !ev.trim().is_empty())
         });
-    let unset_proxy_c: Vec<std::ffi::CString> = if has_explicit_proxy {
-        Vec::new()
+    // Pre-allocate ALL strings (`prog`, `argv`, `cwd`, `envp`) BEFORE `fork()` so the child
+    // calls strictly async-signal-safe syscalls only (zero post-fork heap allocation or `setenv`
+    // deadlock in a multi-threaded parent).
+    let unset_proxy: std::collections::HashSet<&str> = if has_explicit_proxy {
+        std::collections::HashSet::new()
     } else {
         [
             "BAIZE_PROXY_URL",
@@ -119,15 +132,24 @@ pub fn spawn_shell_in(
             "https_proxy",
             "all_proxy",
         ]
-        .iter()
+        .into_iter()
         .filter(|k| {
             std::env::var(k)
                 .ok()
                 .is_some_and(|v| baize_common::should_bypass_lan_proxy(&v))
         })
-        .filter_map(|k| std::ffi::CString::new(*k).ok())
         .collect()
     };
+    let mut env_map: std::collections::BTreeMap<String, String> = std::env::vars()
+        .filter(|(k, _)| !unset_proxy.contains(k.as_str()))
+        .collect();
+    env_map.insert("TERM".into(), "xterm-256color".into());
+    env_map.insert("COLORTERM".into(), "truecolor".into());
+    env_map.insert("HOME".into(), "/home".into());
+    env_map.insert(
+        "PATH".into(),
+        "/home/apps/bin:/var/bin:/usr/bin:/bin".into(),
+    );
     let mut child_env = if has_explicit_proxy {
         Vec::new()
     } else if let Some(saved_proxy) = crate::settings_host::configured_tui_proxy_env() {
@@ -143,15 +165,29 @@ pub fn spawn_shell_in(
         default_tui_proxy_env(local_socks_proxy_open(DEFAULT_SOCKS_PROXY_ADDR), env_has_proxy)
     };
     child_env.extend(extra_env.iter().cloned());
-    let child_env_c: Vec<(std::ffi::CString, std::ffi::CString)> = child_env
+    for (k, v) in child_env {
+        env_map.insert(k, v);
+    }
+    let env_owned: Vec<std::ffi::CString> = env_map
         .into_iter()
-        .filter_map(|(k, v)| {
-            Some((
-                std::ffi::CString::new(k).ok()?,
-                std::ffi::CString::new(v).ok()?,
-            ))
-        })
+        .filter_map(|(k, v)| std::ffi::CString::new(format!("{k}={v}")).ok())
         .collect();
+    let mut cenvp: Vec<*const libc::c_char> = env_owned.iter().map(|c| c.as_ptr()).collect();
+    cenvp.push(std::ptr::null());
+
+    let cdir = std::ffi::CString::new(cwd.unwrap_or("/home"))
+        .map_err(|_| "invalid cwd containing NUL".to_string())?;
+    let prog = std::ffi::CString::new(argv[0])
+        .map_err(|_| "invalid program name containing NUL".to_string())?;
+    let mut argv_owned: Vec<std::ffi::CString> = Vec::with_capacity(argv.len());
+    for a in argv {
+        argv_owned.push(
+            std::ffi::CString::new(*a)
+                .map_err(|_| "invalid argument containing NUL".to_string())?,
+        );
+    }
+    let mut cargv: Vec<*const libc::c_char> = argv_owned.iter().map(|c| c.as_ptr()).collect();
+    cargv.push(std::ptr::null());
 
     let mut master: libc::c_int = -1;
     let mut slave: libc::c_int = -1;
@@ -175,6 +211,10 @@ pub fn spawn_shell_in(
     }
     let pid = unsafe { libc::fork() };
     if pid < 0 {
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
         return Err("fork failed".into());
     }
     if pid == 0 {
@@ -202,35 +242,10 @@ pub fn spawn_shell_in(
             }
             let empty: libc::sigset_t = std::mem::zeroed();
             libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
-            libc::setenv(c"TERM".as_ptr(), c"xterm-256color".as_ptr(), 1);
-            libc::setenv(c"COLORTERM".as_ptr(), c"truecolor".as_ptr(), 1);
-            libc::setenv(c"HOME".as_ptr(), c"/home".as_ptr(), 1);
-            libc::setenv(
-                c"PATH".as_ptr(),
-                c"/home/apps/bin:/var/bin:/usr/bin:/bin".as_ptr(),
-                1,
-            );
-            for k in &unset_proxy_c {
-                libc::unsetenv(k.as_ptr());
-            }
-            for (k, v) in &child_env_c {
-                libc::setenv(k.as_ptr(), v.as_ptr(), 1);
-            }
-            let target_dir = cwd.unwrap_or("/home");
-            if let Ok(cdir) = std::ffi::CString::new(target_dir)
-                && libc::chdir(cdir.as_ptr()) != 0
-            {
+            if libc::chdir(cdir.as_ptr()) != 0 {
                 let _ = libc::chdir(c"/home".as_ptr());
             }
-            let prog = std::ffi::CString::new(argv[0]).unwrap();
-            let owned: Vec<std::ffi::CString> = argv
-                .iter()
-                .map(|a| std::ffi::CString::new(*a).unwrap())
-                .collect();
-            let mut cargv: Vec<*const libc::c_char> =
-                owned.iter().map(|c| c.as_ptr()).collect();
-            cargv.push(std::ptr::null());
-            libc::execv(prog.as_ptr(), cargv.as_ptr());
+            libc::execve(prog.as_ptr(), cargv.as_ptr(), cenvp.as_ptr());
             let msg = b"aginx-term: exec failed\r\n";
             libc::write(1, msg.as_ptr() as *const _, msg.len());
             libc::_exit(127);
@@ -250,9 +265,16 @@ pub fn spawn_shell_in(
 /// Immediately release the PTY master (sending SIGHUP to the foreground pgrp) and
 /// reap the child asynchronously so `< 返回` returns to Web Desktop with 0ms latency
 /// and zero zombie processes even if a TUI traps SIGHUP.
-pub fn terminate_child_async(child: Child) {
+pub fn terminate_child_async(mut child: Child) {
     let pid = child.pid;
-    drop(child.master);
+    child.pid = 0;
+    drop(child);
+    if pid > 0 {
+        terminate_pid_async(pid);
+    }
+}
+
+fn terminate_pid_async(pid: libc::pid_t) {
     unsafe {
         libc::kill(pid, libc::SIGHUP);
         libc::kill(pid, libc::SIGTERM);

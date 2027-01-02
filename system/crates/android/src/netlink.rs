@@ -92,6 +92,11 @@ const NFTA_META_KEY: u16 = 2;
 const NFT_META_IIFNAME: u32 = 6;
 const NFT_META_OIFNAME: u32 = 7;
 
+const NFTA_CT_DREG: u16 = 1;
+const NFTA_CT_KEY: u16 = 2;
+const NFT_CT_STATE: u32 = 0;
+const NF_CT_STATE_ESTABLISHED_RELATED: u32 = 0x02 | 0x04;
+
 const NFT_REG_VERDICT: u32 = 0;
 const NFT_REG_1: u32 = 1;
 
@@ -273,6 +278,32 @@ pub(crate) fn build_nft_filter_accept_rule(
             push_nla_str(b, NFTA_RULE_CHAIN, chain);
             push_nla_nested(b, NFTA_RULE_EXPRESSIONS, |exprs| {
                 push_nft_meta_ifname_cmp(exprs, meta_key, NFT_CMP_EQ, ifname);
+                // Restrict return traffic (`oifname == baize-an0`) strictly to ESTABLISHED/RELATED
+                // connections so unsolicited LAN/WAN hosts cannot initiate connections into the container.
+                if meta_key == NFT_META_OIFNAME {
+                    push_nft_expr(exprs, "ct", |d| {
+                        push_nla_u32_be(d, NFTA_CT_DREG, NFT_REG_1);
+                        push_nla_u32_be(d, NFTA_CT_KEY, NFT_CT_STATE);
+                    });
+                    push_nft_expr(exprs, "bitwise", |d| {
+                        push_nla_u32_be(d, NFTA_BITWISE_SREG, NFT_REG_1);
+                        push_nla_u32_be(d, NFTA_BITWISE_DREG, NFT_REG_1);
+                        push_nla_u32_be(d, NFTA_BITWISE_LEN, 4);
+                        push_nla_nested(d, NFTA_BITWISE_MASK, |v| {
+                            push_nla(v, NFTA_DATA_VALUE, &NF_CT_STATE_ESTABLISHED_RELATED.to_ne_bytes());
+                        });
+                        push_nla_nested(d, NFTA_BITWISE_XOR, |v| {
+                            push_nla(v, NFTA_DATA_VALUE, &0u32.to_ne_bytes());
+                        });
+                    });
+                    push_nft_expr(exprs, "cmp", |d| {
+                        push_nla_u32_be(d, NFTA_CMP_SREG, NFT_REG_1);
+                        push_nla_u32_be(d, NFTA_CMP_OP, NFT_CMP_NEQ);
+                        push_nla_nested(d, NFTA_CMP_DATA, |v| {
+                            push_nla(v, NFTA_DATA_VALUE, &0u32.to_ne_bytes());
+                        });
+                    });
+                }
                 push_nft_immediate_accept(exprs);
             });
             let ud = encode_nft_comment_userdata(tag);
@@ -487,6 +518,9 @@ mod linux_impl {
                     seen += 1;
                     if err != 0 && first_err == 0 {
                         first_err = err;
+                        // Return immediately on first kernel error instead of blocking 2s for
+                        // subsequent batch ACKs that the kernel will never emit.
+                        return Ok(first_err);
                     }
                 }
                 off += nl_align(mlen);
@@ -560,12 +594,15 @@ mod linux_impl {
         rt_transact(&msg)
     }
 
-    pub fn move_link_to_netns(name: &str, pid: i32) -> Result<()> {
+    /// Atomically move `name` into `pid`'s network namespace AND rename it to `new_name`
+    /// so creating the veth pair in the host namespace never collides with a host `eth0`.
+    pub fn move_link_to_netns_as(name: &str, pid: i32, new_name: &str) -> Result<()> {
         let idx = if_index(name)?;
-        let mut msg = Vec::with_capacity(64);
+        let mut msg = Vec::with_capacity(96);
         push_nlmsg(&mut msg, RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK, 1, |b| {
             push_ifinfomsg(b, idx, 0, 0);
             push_nla_u32_ne(b, IFLA_NET_NS_PID, pid as u32);
+            push_nla_str(b, IFLA_IFNAME, new_name);
         });
         rt_transact(&msg)
     }
@@ -883,8 +920,8 @@ mod linux_impl {
 
 #[cfg(target_os = "linux")]
 pub use linux_impl::{
-    add_default_ipv4_route, create_veth_pair, delete_link, move_link_to_netns, replace_ipv4_addr,
-    set_link_up_and_mtu, setup_nftables_nat, teardown_nftables_nat,
+    add_default_ipv4_route, create_veth_pair, delete_link, move_link_to_netns_as,
+    replace_ipv4_addr, set_link_up_and_mtu, setup_nftables_nat, teardown_nftables_nat,
 };
 
 #[cfg(not(target_os = "linux"))]

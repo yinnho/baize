@@ -77,14 +77,17 @@ pub fn validate_apk_path(raw: &str, home_dir: &Path) -> Result<PathBuf, String> 
     if ext.as_deref() != Some("apk") {
         return Err("仅支持安装 .apk 文件".into());
     }
-    let allowed = p.starts_with(home_dir) || p.starts_with("/tmp");
-    if !allowed {
-        return Err("安全限制：仅允许安装 /home 或 /tmp 下的 APK 文件".into());
-    }
     if !p.is_file() {
         return Err(format!("找不到 APK 文件：{}", p.display()));
     }
-    Ok(p.to_path_buf())
+    let canon = fs::canonicalize(p).map_err(|e| format!("解析 APK 真实路径失败：{e}"))?;
+    let home_canon = fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
+    let tmp_canon = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+    let allowed = canon.starts_with(&home_canon) || canon.starts_with(&tmp_canon);
+    if !allowed {
+        return Err("安全限制：仅允许安装 /home 或 /tmp 下的 APK 文件（禁止软链逃逸）".into());
+    }
+    Ok(canon)
 }
 
 /// Validate an Android package identifier (e.g. `com.tencent.mm`).
@@ -435,10 +438,19 @@ mod tests {
         assert!(validate_apk_path(apk.to_str().unwrap(), &td).is_ok());
         assert_eq!(validate_android_pkg("com.tencent.mm").unwrap(), "com.tencent.mm");
 
-        // Negative: traversal, non-apk, outside home/tmp, capsule protection
+        // Negative: traversal, non-apk, outside home/tmp, symlink escape, capsule protection
         assert!(validate_apk_path("/home/../etc/passwd.apk", &td).is_err());
         assert!(validate_apk_path("/etc/hosts", &td).is_err());
         assert!(validate_apk_path("relative.apk", &td).is_err());
+        #[cfg(unix)]
+        {
+            let link_apk = td.join("Downloads/escape.apk");
+            let _ = std::os::unix::fs::symlink("/etc/hosts", &link_apk);
+            assert!(
+                validate_apk_path(link_apk.to_str().unwrap(), &td).is_err(),
+                "symlink pointing outside home/tmp MUST be rejected"
+            );
+        }
         assert!(validate_android_pkg("com.baize.capsule").is_err());
         assert!(validate_android_pkg("bad;rm -rf /").is_err());
 

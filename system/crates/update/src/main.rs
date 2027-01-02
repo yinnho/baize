@@ -275,7 +275,7 @@ const STATE_MAX: u64 = 2 << 30; // 2 GiB — was 512 MiB; research/engines blew 
 /// memtrace（引擎积累语境）/bundled/vendor。只排铁定瞬态
 /// （sessions/logs/docs），392→38MB。.codex 25MB 整留，长出大宗
 /// 再排（asr/tts/ocr 的 STATE_MAX 先例同律）。
-const STATE_TAR_EXCLUDES: &str = "--exclude=etc/aginx/svc.d --exclude=etc/aginx/secret.policy --exclude=etc/aginx/gateway.toml --exclude=etc/aginx/groups.desc --exclude=etc/aginx/device.toml --exclude=etc/aginx/profiles --exclude=var/lib/aginx/pkgfiles/aginx-asr --exclude=var/lib/aginx/pkgfiles/aginx-tts --exclude=var/lib/aginx/pkgfiles/aginx-ocr --exclude=home/research --exclude=home/ops --exclude=home/sessions/*/archive --exclude=home/.grok/sessions --exclude=home/.grok/logs --exclude=home/.grok/docs";
+const STATE_TAR_EXCLUDES: &str = "--exclude=etc/aginx/svc.d --exclude=etc/aginx/secret.policy --exclude=etc/aginx/gateway.toml --exclude=etc/aginx/groups.desc --exclude=etc/aginx/device.toml --exclude=etc/aginx/profiles --exclude=var/lib/aginx/pkgfiles/aginx-asr --exclude=var/lib/aginx/pkgfiles/aginx-tts --exclude=var/lib/aginx/pkgfiles/aginx-ocr --exclude=home/research --exclude=home/ops --exclude=home/android/userdata.img --exclude=home/android/images --exclude=home/android/staging --exclude=home/sessions/*/archive --exclude=home/.grok/sessions --exclude=home/.grok/logs --exclude=home/.grok/docs";
 
 /// state tar 的成员白名单（testable 单一真源）。/etc/agpkg.manifest(+.sig)
 /// 随行（#472①）：重刷否则把设备的包钉回烤机版——B 线 mirror repair 腿
@@ -351,7 +351,26 @@ fn state_header(len: u64) -> Vec<u8> {
 /// marker 消费），或 /var/tmp 下 umask 077 的短暂 staging 件。绝不当
 /// 备份拷出机（§9 同律：能自举凭据的包=冒充者启动包）；aginx-backup
 /// 的路径面（/home、/var/lib/aginx、/etc/aginx）也不含 /var/tmp。
+fn assert_rootfs_fits_below_swap_area() -> u64 {
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let cst = std::ffi::CString::new("/").unwrap();
+    if unsafe { libc::statfs(cst.as_ptr(), &mut st) } != 0 {
+        die(&format!("statfs /: {}", std::io::Error::last_os_error()));
+    }
+    let old_len = (st.f_blocks as u64).saturating_mul(st.f_bsize as u64);
+    if old_len.saturating_add(4 << 20) >= SWAP_OFF {
+        die(&format!(
+            "rootfs fs is {old_len} bytes — grown into the {SWAP_OFF} swap/state area (e.g. expanded userdata), refusing raw block write"
+        ));
+    }
+    old_len
+}
+
 fn stage_state_tar() {
+    // Hard safety guard BEFORE touching raw userdata at 64 GiB (STATE_OFF):
+    // if userdata ext4 was expanded past SWAP_OFF (8 GiB, e.g. 109 GiB full disk),
+    // writing raw bytes at STATE_OFF would silently corrupt live ext4 data blocks!
+    let _ = assert_rootfs_fits_below_swap_area();
     let _ = std::fs::create_dir_all("/var/tmp");
     let tar_path = "/var/tmp/aginx-update-state.tar";
     let _ = std::fs::remove_file(tar_path);
@@ -441,15 +460,7 @@ fn commit_rootfs_swap(img: &Image) {
     }
     println!("aginx-update: pre-staged rootfs body verified ({len} bytes)");
 
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let cst = std::ffi::CString::new("/").unwrap();
-    if unsafe { libc::statfs(cst.as_ptr(), &mut st) } != 0 {
-        die(&format!("statfs /: {}", std::io::Error::last_os_error()));
-    }
-    let old_len = st.f_blocks as u64 * st.f_bsize as u64;
-    if old_len + (4 << 20) >= SWAP_OFF {
-        die(&format!("rootfs fs is {old_len} bytes — grown into the {SWAP_OFF} swap area, refusing"));
-    }
+    let old_len = assert_rootfs_fits_below_swap_area();
     let hdr = swap_header(len, &got, old_len);
     let mut w = 0usize;
     while w < hdr.len() {
@@ -477,15 +488,7 @@ fn stage_rootfs_swap(staged: &str, sha256_hex: &str) -> u64 {
     }
     // old fs extent (for the trampoline's backup): the mounted rootfs
     // knows its own size.
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let cst = std::ffi::CString::new("/").unwrap();
-    if unsafe { libc::statfs(cst.as_ptr(), &mut st) } != 0 {
-        die(&format!("statfs /: {}", std::io::Error::last_os_error()));
-    }
-    let old_len = st.f_blocks as u64 * st.f_bsize as u64;
-    if old_len + (4 << 20) >= SWAP_OFF {
-        die(&format!("rootfs fs is {old_len} bytes — grown into the {SWAP_OFF} swap area, refusing"));
-    }
+    let old_len = assert_rootfs_fits_below_swap_area();
 
     let fd = dst.as_raw_fd();
     let wrote = pwrite_file_at(fd, staged, SWAP_OFF + SWAP_HDR);
@@ -533,7 +536,7 @@ fn other(slot: &str) -> String {
 }
 
 /// Download `url` to `out` if remote (via aginx-download), or point at
-/// it if local.
+/// it if local. Enforces HTTPS for remote fetches unless BAIZE_ALLOW_INSECURE_HTTP=1.
 fn stage(url: &str, out: &str) -> String {
     if url.starts_with('/') {
         if !std::path::Path::new(url).is_file() {
@@ -541,8 +544,9 @@ fn stage(url: &str, out: &str) -> String {
         }
         return url.to_string();
     }
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        die(&format!("unsupported url {url}"));
+    let allow_http = std::env::var("BAIZE_ALLOW_INSECURE_HTTP").ok().as_deref() == Some("1");
+    if !url.starts_with("https://") && !(allow_http && url.starts_with("http://")) {
+        die(&format!("refusing insecure/unsupported url {url} (https:// required)"));
     }
     let st = Command::new(DOWNLOAD_BIN)
         .arg(url)
@@ -741,6 +745,37 @@ fn update_available(channel_ver: &str, applied: &str) -> bool {
     channel_ver.trim() != applied.trim()
 }
 
+/// Parse a dotted SemVer prefix (`v0.1.15`, `0.1.15-rc1`, `baize redfin v0.1.15 ...`) if present.
+fn extract_semver_tuple(s: &str) -> Option<(u64, u64, u64)> {
+    for tok in s.split_whitespace() {
+        let t = tok.trim_start_matches('v');
+        let mut parts = t.split(['.', '-', '+']);
+        let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(maj), Ok(min), Ok(pat)) = (a.parse::<u64>(), b.parse::<u64>(), c.parse::<u64>()) {
+            return Some((maj, min, pat));
+        }
+    }
+    None
+}
+
+/// Anti-rollback guard: when BOTH current and candidate carry SemVer tuples, refuse downgrades
+/// unless `AGINX_UPDATE_ALLOW_DOWNGRADE=1` is explicitly set.
+fn check_anti_rollback(candidate: &str, applied: &str) -> Result<(), String> {
+    if std::env::var("AGINX_UPDATE_ALLOW_DOWNGRADE").ok().as_deref() == Some("1") {
+        return Ok(());
+    }
+    if let (Some(cand), Some(cur)) = (extract_semver_tuple(candidate), extract_semver_tuple(applied))
+        && cand < cur
+    {
+        return Err(format!(
+            "refusing anti-rollback downgrade from {applied} ({cur:?}) to {candidate} ({cand:?}); set AGINX_UPDATE_ALLOW_DOWNGRADE=1 to override"
+        ));
+    }
+    Ok(())
+}
+
 fn spool_busy_count(spool_dirs: &[&str]) -> usize {
     let mut n = 0usize;
     for d in spool_dirs {
@@ -926,6 +961,15 @@ fn cmd_apply(src: &str, no_reboot: bool) {
     // single reader every crate uses, never a guess.
     let me = &hwd::load_or_exit().device.name;
     device_matches(&m, me).unwrap_or_else(|e| die(&e));
+    let applied = applied_version();
+    check_anti_rollback(&m.version, &applied).unwrap_or_else(|e| die(&e));
+    if m.rootfs.is_some() {
+        if m.vendor_boot.is_none() {
+            die("manifest has rootfs but no vendor_boot — the swap trampoline must ship with it");
+        }
+        // Fail BEFORE writing any A/B boot/vendor_boot partitions if userdata ext4 has grown past SWAP_OFF!
+        let _ = assert_rootfs_fits_below_swap_area();
+    }
     let act = active_slot();
     let tgt = other(&act);
     println!("aginx-update: running {} → applying {} to slot {tgt}", current_version(), m.version);
@@ -1269,7 +1313,13 @@ mod tests {
     fn state_tar_excludes_home_research_and_ops() {
         // 2026-10-31：大宗研究/运维库不进 AGXSTATE——避免 STATE_MAX 把
         // 换根升级逼成 L0；A/B 升版本来就不碰 /home。
-        for bulk in ["home/research", "home/ops"] {
+        for bulk in [
+            "home/research",
+            "home/ops",
+            "home/android/userdata.img",
+            "home/android/images",
+            "home/android/staging",
+        ] {
             assert!(
                 STATE_TAR_EXCLUDES.contains(&format!("--exclude={bulk}")),
                 "missing --exclude for {bulk}"
@@ -1458,6 +1508,14 @@ mod tests {
         assert_eq!(hits.len(), 2, "{hits:?}");
         assert!(hits.iter().any(|h| h.contains("morning-report")));
         assert!(hits.iter().any(|h| h.contains("baize night")));
+    }
+
+    #[test]
+    fn anti_rollback_blocks_semver_downgrade_and_allows_upgrade() {
+        assert!(check_anti_rollback("v0.1.15", "baize redfin v0.1.14 (abc)").is_ok());
+        assert!(check_anti_rollback("v0.1.15", "v0.1.15").is_ok());
+        assert!(check_anti_rollback("v0.1.12", "baize redfin v0.1.15 (abc)").is_err());
+        assert!(check_anti_rollback("0.1.14", "0.2.0").is_err());
     }
 
     fn tempfile_dir() -> std::path::PathBuf {

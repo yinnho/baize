@@ -1036,7 +1036,7 @@
       html += '<div class="vp-web-card">';
       html += '  <div class="vp-web-top">';
       html += '    <div class="vp-web-poster">';
-      if (pg.cover) {
+      if (pg.cover && /^(https?:\/\/|data:image\/)/i.test(String(pg.cover))) {
         html += '      <img src="' + esc(pg.cover) + '" referrerpolicy="no-referrer" />';
       } else {
         html += playIconSvg(56);
@@ -1096,7 +1096,7 @@
           : ("共 " + epCnt + " 集 · 点此选集播放");
         html +=
           '<div class="vp-hist-row" data-hist-open="' + h + '">' +
-          '  <div class="vp-hist-cov">' + (it.cover ? ('<img src="' + esc(it.cover) + '" referrerpolicy="no-referrer" />') : playIconSvg(34)) + '</div>' +
+          '  <div class="vp-hist-cov">' + (it.cover && /^(https?:\/\/|data:image\/)/i.test(String(it.cover)) ? ('<img src="' + esc(it.cover) + '" referrerpolicy="no-referrer" />') : playIconSvg(34)) + '</div>' +
           '  <div class="vp-hist-mid">' +
           '    <div class="vp-hist-t">' + esc(it.title) + '</div>' +
           '    <div class="vp-hist-m">' + esc(urlHost(it.page_url) || it.page_url) + '</div>' +

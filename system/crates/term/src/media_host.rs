@@ -291,7 +291,14 @@ pub fn preview_file(home: &Path, raw_path: &str) -> Result<Value, String> {
             "data_url": img["data_url"],
         }));
     }
-    let bytes = fs::read(&target).map_err(|e| format!("读取文件失败：{e}"))?;
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read;
+        let f = fs::File::open(&target).map_err(|e| format!("读取文件失败：{e}"))?;
+        f.take((MAX_PREVIEW_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("读取文件失败：{e}"))?;
+    }
     let truncated = bytes.len() > MAX_PREVIEW_BYTES;
     let slice = &bytes[..bytes.len().min(MAX_PREVIEW_BYTES)];
     let is_binary = slice.iter().take(512).filter(|&&b| b == 0).count() > 0;

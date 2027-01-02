@@ -27,9 +27,13 @@ mod imp {
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    const MAX_WAYLAND_CLIENTS: usize = 16;
+    const MAX_SHM_POOL_BYTES: usize = 64 * 1024 * 1024;
+    const ANDROID_FIRST_APP_UID: u32 = 10_000;
 
     const WL_SHM_FORMAT_ARGB8888: u32 = 0;
     const WL_SHM_FORMAT_XRGB8888: u32 = 1;
@@ -70,7 +74,19 @@ mod imp {
 
     impl ShmPoolMap {
         fn new(fd: RawFd, size: usize) -> Option<Self> {
-            if fd < 0 || size == 0 {
+            if fd < 0 || size == 0 || size > MAX_SHM_POOL_BYTES {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                return None;
+            }
+            // Verify backing fd size via fstat BEFORE mmap so a truncated memfd never triggers SIGBUS.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0
+                || st.st_size <= 0
+                || (st.st_size as usize) < size
+            {
+                unsafe { libc::close(fd) };
                 return None;
             }
             let ptr = unsafe {
@@ -95,7 +111,14 @@ mod imp {
         }
 
         fn resize(&mut self, new_size: usize) {
-            if new_size == 0 || new_size == self.len {
+            if new_size == 0 || new_size == self.len || new_size > MAX_SHM_POOL_BYTES {
+                return;
+            }
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(self.fd, &mut st) } != 0
+                || st.st_size <= 0
+                || (st.st_size as usize) < new_size
+            {
                 return;
             }
             let new_ptr = unsafe {
@@ -278,8 +301,8 @@ mod imp {
 
             self.seq += 1;
             unsafe {
-                let hdr = self.ptr as *mut u32;
-                *hdr.add(5) = next_slot as u32;
+                let slot_ptr = (self.ptr as *const AtomicU32).add(5);
+                (*slot_ptr).store(next_slot as u32, Ordering::Release);
                 let seq_ptr = self.ptr.add(24) as *const AtomicU64;
                 (*seq_ptr).store(self.seq, Ordering::Release);
             }
@@ -968,7 +991,8 @@ mod imp {
 
         if let Some(parent) = sock_path.parent() {
             fs::create_dir_all(parent)?;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o777));
+            // Sticky bit prevents unprivileged Android app UIDs from unlinking/spoofing sockets.
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o1777));
             let audio_log = fb_path
                 .parent()
                 .unwrap_or_else(|| Path::new("/run/baize-android"))
@@ -978,18 +1002,53 @@ mod imp {
         let _ = fs::remove_file(sock_path);
         let listener = UnixListener::bind(sock_path)
             .with_context(|| format!("bind wayland socket {}", sock_path.display()))?;
-        let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o777));
+        let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o666));
+        let active_clients = Arc::new(AtomicUsize::new(0));
 
         for incoming in listener.incoming() {
             match incoming {
                 Ok(stream) => {
+                    // Reject unprivileged Android third-party APKs (UID >= 10000) via kernel SO_PEERCRED:
+                    // only root/system/graphics HALs (hwcomposer) may talk to wayland-0.
+                    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+                    let mut clen = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                    let cred_ok = unsafe {
+                        libc::getsockopt(
+                            stream.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_PEERCRED,
+                            &mut cred as *mut _ as *mut libc::c_void,
+                            &mut clen,
+                        )
+                    } == 0;
+                    if !cred_ok || cred.uid >= ANDROID_FIRST_APP_UID {
+                        log_line(
+                            &log_path,
+                            &format!("rejected unauthorized wayland peer uid={}", cred.uid),
+                        );
+                        continue;
+                    }
+                    let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_WAYLAND_CLIENTS {
+                        active_clients.fetch_sub(1, Ordering::AcqRel);
+                        log_line(&log_path, "rejected wayland client: max concurrency reached");
+                        continue;
+                    }
                     let w = width as i32;
                     let h = height as i32;
                     let fb_c = fb.clone();
                     let tgt_c = touch_target.clone();
                     let lp = log_path.clone();
+                    let ac = active_clients.clone();
                     std::thread::spawn(move || {
-                        handle_client(stream, w, h, fb_c, tgt_c, lp, enable_touch_seat, start)
+                        struct ClientSlot(Arc<AtomicUsize>);
+                        impl Drop for ClientSlot {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _slot = ClientSlot(ac);
+                        handle_client(stream, w, h, fb_c, tgt_c, lp, enable_touch_seat, start);
                     });
                 }
                 Err(e) => {

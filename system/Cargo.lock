@@ -365,6 +365,7 @@ dependencies = [
  "aginx-mail",
  "aginx-qr",
  "aginx-shop",
+ "aginx-sign",
  "baize-acp",
  "baize-common",
  "flate2",

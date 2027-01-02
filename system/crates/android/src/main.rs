@@ -122,6 +122,7 @@ fn run() -> Result<()> {
                 anyhow::bail!("APK not found: {}", src.display());
             }
             // Write into the live mounted container `/data/local/tmp/` (backed by userdata.img)
+            // using O_NOFOLLOW | O_CREAT | O_EXCL so a container-planted symlink can never hijack a host file.
             let mounted_tmp = cfg.state_dir.join("runtime/rootfs/data/local/tmp");
             let tmp_dir = if mounted_tmp.is_dir() {
                 mounted_tmp
@@ -129,9 +130,23 @@ fn run() -> Result<()> {
                 cfg.data_dir.join("local/tmp")
             };
             std::fs::create_dir_all(&tmp_dir)?;
-            let fname = format!("baize-install-{}.apk", std::process::id());
+            let ts_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let fname = format!("baize-install-{}-{ts_ns}.apk", std::process::id());
             let dst = tmp_dir.join(&fname);
-            std::fs::copy(&src, &dst)?;
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut reader = std::fs::File::open(&src)?;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true).mode(0o644);
+                #[cfg(target_os = "linux")]
+                opts.custom_flags(libc::O_NOFOLLOW);
+                let mut writer = opts.open(&dst)?;
+                std::io::copy(&mut reader, &mut writer)?;
+                let _ = writer.sync_all();
+            }
             let container_apk = format!("/data/local/tmp/{fname}");
             let code = runtime::exec_in_container(
                 &cfg,

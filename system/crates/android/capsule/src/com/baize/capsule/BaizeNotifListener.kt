@@ -27,14 +27,18 @@ class BaizeNotifListener : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null || sbn.packageName != WECHAT_PKG || sbn.isOngoing) return
         val notif = sbn.notification ?: return
+        // Skip Android group summary notifications ("3 new messages from 2 chats") so they don't duplicate real messages.
+        if ((notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         val extras = notif.extras ?: return
 
-        val title = seqStr(extras.getCharSequence(Notification.EXTRA_TITLE))
+        val title = seqStr(extras.getCharSequence(Notification.EXTRA_TITLE)).take(MAX_TITLE_CHARS)
         val text = seqStr(extras.getCharSequence(Notification.EXTRA_TEXT))
             .ifEmpty { seqStr(extras.getCharSequence(Notification.EXTRA_BIG_TEXT)) }
+            .take(MAX_TEXT_CHARS)
         if (title.isEmpty() || text.isEmpty()) return
 
         val convTitle = seqStr(extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE))
+            .take(MAX_TITLE_CHARS)
         val channelId = runCatching { notif.channelId.orEmpty() }.getOrDefault("")
         val category = notif.category.orEmpty()
         val key = sbn.key.orEmpty()
@@ -67,6 +71,8 @@ class BaizeNotifListener : NotificationListenerService() {
     companion object {
         private const val TAG = "BaizeNotif"
         private const val WECHAT_PKG = "com.tencent.mm"
+        private const val MAX_TITLE_CHARS = 256
+        private const val MAX_TEXT_CHARS = 8192
 
         private fun seqStr(cs: CharSequence?): String = cs?.toString()?.trim().orEmpty()
     }

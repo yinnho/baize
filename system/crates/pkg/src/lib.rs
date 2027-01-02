@@ -323,12 +323,39 @@ pub fn install_file(p: &Paths, name: &str, src: &Path, sha256: &str) -> Result<K
 /// Normalize a tar member path ("./bin/x", "bin//x" → "bin/x") and
 /// reject absolute paths / ".." walk-outs before anything is buffered.
 fn member_path(raw: &str) -> Result<String, Fail> {
-    let parts: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = raw.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     if parts.contains(&"..") || raw.starts_with('/') {
         return Err(io_fail("pkg_unsafe_path", format!("bundle member escapes: {raw}"))
             .with_hint("packages must be relative tar trees"));
     }
     Ok(parts.join("/"))
+}
+
+/// Verify that a relative symlink at `files/<rel>` -> `target` never walks outside `files/`.
+fn validate_relative_tree_link(key: &str, target: &str) -> Result<(), Fail> {
+    if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+        return Err(io_fail("pkg_unsafe_link", format!("{key} -> {target}: invalid/absolute link"))
+            .with_hint("links inside a package tree must stay relative"));
+    }
+    let rel = key.strip_prefix("files/").unwrap_or(key);
+    let mut depth: isize = rel.split('/').filter(|s| !s.is_empty()).count().saturating_sub(1) as isize;
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(io_fail(
+                        "pkg_unsafe_link",
+                        format!("{key} -> {target}: relative link escapes package root"),
+                    )
+                    .with_hint("links inside files/ must resolve within files/"));
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    Ok(())
 }
 
 fn read_member<R: Read>(e: &mut tar::Entry<R>) -> Result<Vec<u8>, Fail> {
@@ -445,10 +472,7 @@ fn install_bundle(p: &Paths, name: &str, src: &Path) -> Result<Kind, Fail> {
                     .map_err(|e| io_fail("pkg_read", format!("tar link: {e}")))?
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if target.starts_with('/') {
-                    return Err(io_fail("pkg_unsafe_link", format!("files/{raw} -> {target}: absolute link"))
-                        .with_hint("links inside a package tree must stay relative"));
-                }
+                validate_relative_tree_link(&key, &target)?;
                 tree_streamed = true;
                 tree_symlinks.push((key, target));
                 continue;
@@ -1206,7 +1230,11 @@ pub fn cmd_sync(p: &Paths, manifest: Option<&Path>, pubkey_b64: &str) -> Result<
         println!("aginx-pkg: no manifest {} — nothing to sync", path.display());
         return Ok(0);
     }
-    let entries = load_manifest(path, manifest.is_some() || std::env::var_os("AGPKG_MANIFEST").is_some(), pubkey_b64)?;
+    let entries = load_manifest(
+        path,
+        manifest.is_some() || std::env::var_os("AGINX_PKG_DEV_UNSIGNED").is_some(),
+        pubkey_b64,
+    )?;
     // Deps before dependents; a cycle already aborted above (hard Err).
     let (ordered, broken) = dep_order(&entries)?;
     let mut rc = 0;
@@ -1250,7 +1278,11 @@ pub fn cmd_available(p: &Paths, manifest: Option<&Path>, pubkey_b64: &str) -> Re
     if !path.exists() {
         return Ok(out);
     }
-    let entries = load_manifest(path, manifest.is_some() || std::env::var_os("AGPKG_MANIFEST").is_some(), pubkey_b64)?;
+    let entries = load_manifest(
+        path,
+        manifest.is_some() || std::env::var_os("AGINX_PKG_DEV_UNSIGNED").is_some(),
+        pubkey_b64,
+    )?;
     for e in entries.iter().filter(|e| e.tier == Tier::Opt) {
         if p.bindir.join(&e.name).exists() {
             continue;
@@ -1270,7 +1302,11 @@ pub fn cmd_opt_in(p: &Paths, name: &str, pubkey_b64: &str) -> Result<(), Fail> {
     if !p.manifest.exists() {
         return Err(io_fail("no_manifest", format!("no manifest {}", p.manifest.display())));
     }
-    let entries = load_manifest(&p.manifest, std::env::var_os("AGPKG_MANIFEST").is_some(), pubkey_b64)?;
+    let entries = load_manifest(
+        &p.manifest,
+        std::env::var_os("AGINX_PKG_DEV_UNSIGNED").is_some(),
+        pubkey_b64,
+    )?;
     let e = entries.iter().find(|e| e.name == name).ok_or_else(|| {
         Fail::new(ErrorType::NotFound, "not_in_manifest", format!("{name} not in manifest"))
     })?;
@@ -1463,7 +1499,11 @@ pub fn cmd_repair(p: &Paths, manifest: Option<&Path>, pubkey_b64: &str, net: boo
                 eprintln!("aginx-pkg: no manifest {} — mirror repair unavailable", path.display());
                 entries = Some(Vec::new());
             } else {
-                match load_manifest(path, manifest.is_some() || std::env::var_os("AGPKG_MANIFEST").is_some(), pubkey_b64) {
+                match load_manifest(
+                    path,
+                    manifest.is_some() || std::env::var_os("AGINX_PKG_DEV_UNSIGNED").is_some(),
+                    pubkey_b64,
+                ) {
                     Ok(v) => entries = Some(v),
                     Err(f) => {
                         eprintln!("aginx-pkg: manifest load failed ({}), mirror repair unavailable", f.message);
@@ -2451,5 +2491,15 @@ mod tests {
         unsafe { std::env::remove_var("DLPAY") };
         assert_eq!(out.pending.len(), 1);
         assert!(out.pending[0].contains("not in manifest"));
+    }
+
+    #[test]
+    fn relative_tree_symlink_validator_allows_internal_and_blocks_escape() {
+        assert!(validate_relative_tree_link("files/bin/python", "../lib/python3").is_ok());
+        assert!(validate_relative_tree_link("files/a/b/c", "../../x").is_ok());
+        assert!(validate_relative_tree_link("files/bin/evil", "../../etc/passwd").is_err());
+        assert!(validate_relative_tree_link("files/evil", "../outside").is_err());
+        assert!(validate_relative_tree_link("files/abs", "/etc/shadow").is_err());
+        assert_eq!(member_path("./bin/./tool").unwrap(), "bin/tool");
     }
 }

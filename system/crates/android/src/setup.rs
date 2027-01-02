@@ -305,11 +305,18 @@ pub fn setup_runtime(cfg: &ContainerConfig, opts: &SetupRuntimeOpts) -> Result<V
 
     let (source, version, url, expected_sha, expected_size) = match (&opts.custom_url, &opts.custom_sha256) {
         (Some(u), Some(s)) => {
+            let allow_http = std::env::var("BAIZE_ALLOW_INSECURE_HTTP").ok().as_deref() == Some("1");
+            if !u.trim().starts_with("https://") && !(allow_http && u.trim().starts_with("http://")) {
+                return Err(fail(
+                    &mut prog,
+                    anyhow!("--url must use https:// (plaintext http:// is blocked)"),
+                ));
+            }
             let sha = match parse_sha256_token(s) {
                 Ok(v) => v,
                 Err(e) => return Err(fail(&mut prog, e)),
             };
-            ("custom".to_string(), "custom".to_string(), u.clone(), sha, 0)
+            ("custom".to_string(), "custom".to_string(), u.trim().to_string(), sha, 0)
         }
         (Some(_), None) => {
             return Err(fail(&mut prog, anyhow!("--url requires --sha256 (fail-closed)")));
@@ -537,7 +544,7 @@ pub fn uninstall_runtime(cfg: &ContainerConfig, purge_data: bool) -> Result<Valu
     netlink::teardown_nftables_nat();
 
     let _ = fs::remove_file(KEEP_ALIVE_FLAG_PATH);
-    let _ = fs::remove_file("/home/android/apps.json");
+    let _ = fs::remove_file(crate::apps::apps_registry_path(cfg));
     if cfg.state_dir.exists() {
         let _ = fs::remove_dir_all(&cfg.state_dir);
     }
@@ -545,7 +552,12 @@ pub fn uninstall_runtime(cfg: &ContainerConfig, purge_data: bool) -> Result<Valu
         let _ = fs::remove_dir_all(&cfg.run_dir);
     }
 
-    let removed_shortcuts = remove_synced_android_shortcuts(Path::new("/home/ui/apps"));
+    let home_dir = cfg
+        .data_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or_else(|| Path::new("/home"));
+    let removed_shortcuts = remove_synced_android_shortcuts(&home_dir.join("ui/apps"));
 
     let mut data_purged = false;
     if purge_data {

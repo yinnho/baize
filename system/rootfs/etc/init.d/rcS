@@ -244,7 +244,7 @@ fi
 # -c pins the dir (busybox defaults to /var/spool/cron/crontabs which
 # we don't create). Log at /var/log/crond.log.
 mkdir -p /var/log
-if [ -x /bin/crond ]; then
+if [ -x /bin/crond ] && [ ! -f /var/lib/aginx/units/crond.toml ]; then
   /bin/crond -b -c /etc/crontabs -L /var/log/crond.log
 fi
 
@@ -288,7 +288,11 @@ if grep -q '^name = "redfin"' /etc/aginx/device.toml 2>/dev/null; then
     grep -q '^done ok' /run/boot.state 2>/dev/null && break
     sleep 2; n=$((n+1))
   done
-  /usr/bin/aginx-boot-ok ) &
+  if grep -q '^done ok' /run/boot.state 2>/dev/null; then
+    /usr/bin/aginx-boot-ok
+  else
+    echo "aginxos: boot did not reach 'done ok' within 300s — NOT marking slot successful (allowing A/B rollback)" > /dev/kmsg
+  fi ) &
 fi
 
 # Panel handoff（M11→#246 v2→#427 退役）：aginx-term 拉起曾烤在镜像里

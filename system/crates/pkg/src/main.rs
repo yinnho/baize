@@ -43,7 +43,7 @@ fn main() {
         "--help" | "-h" => {
             println!("{}", usage());
             println!("\nmanifest: {} (detached ed25519 sig at .sig required; explicit", p.manifest.display());
-            println!("path argument or AGPKG_MANIFEST = dev override, unsigned)");
+            println!("path argument or AGINX_PKG_DEV_UNSIGNED=1 = dev override, unsigned)");
             exit(0);
         }
         "install" => {

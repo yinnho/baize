@@ -236,13 +236,23 @@ fetch_platform_bundle() {
   if [ -n "${dup_url}" ]; then
     echo "==> Downloading latest universal baize platform bundle from duphub.com (${dup_url})"
     if curl -fSL --progress-bar --speed-limit 10240 --speed-time 60 -o "${dst}" "${dup_url}"; then
-      curl -fsSL --max-time 30 -o "${dst}.sha256" "${dup_url}.sha256" || true
+      curl -fsSL --max-time 30 -o "${dst}.sha256" "${dup_url}.sha256" \
+        || { echo "FATAL: missing .sha256 for ${dup_url}" >&2; rm -f "${dst}"; return 1; }
+      local want got
+      want="$(awk '{print $1}' "${dst}.sha256" | tr 'A-F' 'a-f')"
+      got="$(${SHA_CMD} "${dst}" | awk '{print $1}' | tr 'A-F' 'a-f')"
+      [ "${want}" = "${got}" ] || { echo "FATAL: sha256 mismatch for ${dup_url} (want ${want}, got ${got})" >&2; rm -f "${dst}"; return 1; }
       return 0
     fi
   fi
   echo "==> Downloading latest universal baize platform bundle from GitHub Releases"
   curl -fSL --progress-bar --speed-limit 10240 --speed-time 60 -o "${dst}" "${RELEASE_PLATFORM_URL}"
-  curl -fsSL --max-time 30 -o "${dst}.sha256" "${RELEASE_PLATFORM_URL}.sha256" || true
+  curl -fsSL --max-time 30 -o "${dst}.sha256" "${RELEASE_PLATFORM_URL}.sha256" \
+    || { echo "FATAL: missing .sha256 for ${RELEASE_PLATFORM_URL}" >&2; rm -f "${dst}"; exit 1; }
+  local want got
+  want="$(awk '{print $1}' "${dst}.sha256" | tr 'A-F' 'a-f')"
+  got="$(${SHA_CMD} "${dst}" | awk '{print $1}' | tr 'A-F' 'a-f')"
+  [ "${want}" = "${got}" ] || { echo "FATAL: sha256 mismatch for ${RELEASE_PLATFORM_URL} (want ${want}, got ${got})" >&2; rm -f "${dst}"; exit 1; }
 }
 
 if [ "${PLATFORM}" = "auto" ]; then
@@ -286,10 +296,9 @@ fetch_diting_binary() {
   else
     echo "==> Downloading diting ARM64 UI engine (${fname})"
     curl -fSL -C - --progress-bar --speed-limit 10240 --speed-time 60 -o "${tgz}" "${url}"
-    if [ -s "${sha}" ]; then
-      echo "    verifying ${fname}.sha256"
-      (cd "${tag_dir}" && ${SHA_CMD} -c "${fname}.sha256")
-    fi
+    [ -s "${sha}" ] || { echo "FATAL: missing ${fname}.sha256 (refusing unverified diting download)" >&2; rm -f "${tgz}"; return 1; }
+    echo "    verifying ${fname}.sha256"
+    (cd "${tag_dir}" && ${SHA_CMD} -c "${fname}.sha256")
   fi
   local ext_dir="${WORK}/diting-extract"
   mkdir -p "${ext_dir}"
@@ -405,6 +414,17 @@ envs = ["AGINX_HOME=/home", "BAIZE_HOME=/home", "TZ=CST-8"]
 requires_weak = ["aginx-secretd"]
 type = "simple"
 EOF
+  cat > "${PMOS_STAGE}/var/lib/aginx/units/aginx-gateway.toml" <<'EOF'
+[unit]
+name = "aginx-gateway"
+[service]
+cmd = "/var/bin/aginx-gateway"
+args = []
+env_file = "/etc/aginx/env"
+envs = ["AGINX_HOME=/home", "BAIZE_HOME=/home", "TZ=CST-8"]
+requires_weak = ["aginx-secretd"]
+type = "simple"
+EOF
   cat > "${PMOS_STAGE}/var/lib/aginx/units/aginx-channels.toml" <<'EOF'
 [unit]
 name = "aginx-channels"
@@ -459,9 +479,11 @@ if [ "${WILL_INJECT}" = "1" ]; then
 fi
 
 # ---- 6. Generate helper scripts (flash-nura.sh + install-baize-over-ssh.sh) --
+INJECTED_NOTE=""
+[ "${INJECTED}" = "1" ] && INJECTED_NOTE=" with pre-injected /baize"
 cat > "${WORK}/stage/flash-nura.sh" <<EOF
 #!/usr/bin/env bash
-# Flash official Nura (${BRANCH} / ${PICKED_UI}) mainline kernel & drivers${INJECTED:+ with pre-injected /baize} onto ${DEVICE}.
+# Flash official Nura (${BRANCH} / ${PICKED_UI}) mainline kernel & drivers${INJECTED_NOTE} onto ${DEVICE}.
 # Dry-run by default; set GO=1 to execute.
 set -euo pipefail
 cd "\$(dirname "\$0")"
@@ -482,6 +504,11 @@ fi
 ATTACHED="\$(fastboot devices 2>/dev/null || true)"
 COUNT="\$(printf '%s\n' "\${ATTACHED}" | grep -c . || true)"
 [ "\${COUNT}" = "1" ] || { echo "refusing: expected 1 fastboot device, found \${COUNT}" >&2; exit 1; }
+PROD="\$(fastboot getvar product 2>&1 | sed -n 's/^product:[[:space:]]*//p' | head -n1 | tr -d '\r')"
+if [ -n "\${PROD}" ] && [ "\${PROD}" != "${SHORT_CODE}" ] && [ "\${PROD}" != "${DEVICE}" ] && [ "\${FORCE_PRODUCT:-}" != "1" ]; then
+  echo "refusing: connected fastboot product='\${PROD}' does not match target '${DEVICE}' ('${SHORT_CODE}'); set FORCE_PRODUCT=1 to override" >&2
+  exit 1
+fi
 
 if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi
 [ -f boot/nura-boot.img ] && fastboot flash boot boot/nura-boot.img

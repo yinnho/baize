@@ -277,12 +277,29 @@ pub fn update_env_file(path: &Path, updates: &[(&str, Option<&str>)]) -> Result<
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
     }
-    let tmp = path.with_extension(format!("env.tmp.{}", std::process::id()));
-    fs::write(&tmp, content.as_bytes()).map_err(|e| format!("写入临时配置失败：{e}"))?;
-    #[cfg(unix)]
+    static ENV_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = ENV_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("env.tmp.{}.{seq}", std::process::id()));
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("创建临时配置失败：{e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("写入临时配置失败：{e}"))?;
+        let _ = f.sync_all();
     }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);

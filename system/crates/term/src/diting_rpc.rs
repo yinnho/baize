@@ -28,6 +28,28 @@ pub(crate) type RpcOutcome = (bool, Option<HostAction>, bool, bool);
 
 const NOOP: RpcOutcome = (false, None, false, false);
 
+/// Derive the isolated per-session `state.json` path directly from `call.session`
+/// rather than relying on mutable `self.active_state_path` (prevents cross-app leakage
+/// when a pending RPC drains right after switching apps).
+fn session_state_path(home_dir: &Path, session: &str) -> Option<PathBuf> {
+    if session == "home" {
+        return Some(home_dir.join("ui/home/state.json"));
+    }
+    let app_id = session.strip_prefix("app-")?;
+    if !baize_common::is_valid_app_id(app_id) {
+        return None;
+    }
+    let ui_dir = home_dir.join("ui/apps").join(app_id);
+    if ui_dir.is_dir() {
+        return Some(ui_dir.join("state.json"));
+    }
+    let wf_ui_dir = home_dir.join("workflows").join(app_id).join("ui");
+    if wf_ui_dir.is_dir() {
+        return Some(wf_ui_dir.join("state.json"));
+    }
+    Some(ui_dir.join("state.json"))
+}
+
 impl DitingHost {
     fn reply_result(&mut self, call: &PendingHostCall, res: Result<Value, String>) {
         match res {
@@ -201,6 +223,18 @@ impl DitingHost {
                 NOOP
             }
             "list_apps" => {
+                if call.session != "home"
+                    && !crate::jianmu_host::is_system_session(&call.session)
+                    && call.session != "app-taixu"
+                {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅系统桌面与应用商店可列出已装应用"),
+                    );
+                    return NOOP;
+                }
                 let apps = discover_apps(home_dir);
                 self.last_pushed_apps = Some(apps.clone());
                 let _ =
@@ -208,6 +242,18 @@ impl DitingHost {
                 NOOP
             }
             "open_app" => {
+                if call.session != "home"
+                    && !crate::jianmu_host::is_system_session(&call.session)
+                    && call.session != "app-taixu"
+                {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：三方微应用无权拉起其他应用"),
+                    );
+                    return NOOP;
+                }
                 let id = call
                     .params
                     .get("id")
@@ -273,6 +319,15 @@ impl DitingHost {
                 }
             }
             "delete_app" => {
+                if call.session != "home" && call.session != "app-store" {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅桌面与应用商店可卸载应用"),
+                    );
+                    return NOOP;
+                }
                 let id = call
                     .params
                     .get("id")
@@ -324,10 +379,17 @@ impl DitingHost {
                         .map(|ps| ps.socket_path.clone())
                         .unwrap_or_else(|| PathBuf::from(baize_common::DEFAULT_AGENT_SOCKET));
                     let conv_key = format!("phone-app:{}", call.session);
+                    // Non-home apps run through the zero-tool `guest_proxy` sandbox so a
+                    // compromised third-party micro-app cannot execute host bash/files via `system`.
+                    let agent_id = if crate::jianmu_host::is_system_session(&call.session) {
+                        "system"
+                    } else {
+                        baize_common::jianmu::GUEST_PROXY_AGENT
+                    };
                     self.spawn_async_reply(&call, move || {
                         send_agent_prompt(
                             &sock,
-                            "system",
+                            agent_id,
                             &conv_key,
                             &prompt,
                             Duration::from_secs(180),
@@ -339,6 +401,10 @@ impl DitingHost {
                 }
             }
             "dismiss_reply" => {
+                if call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
                 if let Some(ps) = phone_shell {
                     ps.dismiss_reply();
                 }
@@ -346,6 +412,15 @@ impl DitingHost {
                 (true, None, false, false)
             }
             "voice_hold" => {
+                if call.session != "home" && !crate::jianmu_host::is_system_session(&call.session) {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：三方微应用无权劫持语音按键"),
+                    );
+                    return NOOP;
+                }
                 let active = call
                     .params
                     .get("active")
@@ -355,6 +430,15 @@ impl DitingHost {
                 (true, Some(HostAction::VoiceHold(active)), false, false)
             }
             "toggle_dictation" => {
+                if call.session != "home" && !crate::jianmu_host::is_system_session(&call.session) {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：三方微应用无权切换语音听写"),
+                    );
+                    return NOOP;
+                }
                 let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
                 (true, Some(HostAction::ToggleDictation), false, false)
             }
@@ -364,6 +448,15 @@ impl DitingHost {
                 (true, None, false, false)
             }
             "scan_install" => {
+                if call.session != "home" && !crate::jianmu_host::is_system_session(&call.session) {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("权限拒绝：仅系统桌面、相机与建木可启动扫码"),
+                    );
+                    return NOOP;
+                }
                 let return_app = if call.session == "app-jianmu" {
                     Some(("jianmu".to_string(), "建木".to_string()))
                 } else if call.session == "app-camera" {
@@ -409,8 +502,8 @@ impl DitingHost {
                     .get("key")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let val = self
-                    .active_state_path
+                let state_path = session_state_path(home_dir, &call.session);
+                let val = state_path
                     .as_deref()
                     .and_then(|p| read_state_map(p).remove(key))
                     .unwrap_or(Value::Null);
@@ -426,16 +519,23 @@ impl DitingHost {
                     .unwrap_or("")
                     .to_string();
                 let value = call.params.get("value").cloned().unwrap_or(Value::Null);
-                if let Some(ref p) = self.active_state_path {
-                    let mut map = read_state_map(p);
+                if let Some(p) = session_state_path(home_dir, &call.session) {
+                    let mut map = read_state_map(&p);
                     if value.is_null() {
                         map.remove(&key);
                     } else {
                         map.insert(key, value);
                     }
-                    let _ = write_state_map(p, &map);
+                    let _ = write_state_map(&p, &map);
+                    let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                } else {
+                    let _ = self.send_host_reply(
+                        &call.session,
+                        &call.id,
+                        false,
+                        json!("非法会话存储路径"),
+                    );
                 }
-                let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
                 NOOP
             }
             other => {
@@ -1227,6 +1327,10 @@ impl DitingHost {
                 }
             }
             "audio_pause" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
                 let paused = call
                     .params
                     .get("paused")
@@ -1305,6 +1409,10 @@ impl DitingHost {
                 NOOP
             }
             "audio_seek" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
                 let pos_ms = call
                     .params
                     .get("pos_ms")
@@ -1315,6 +1423,10 @@ impl DitingHost {
                 NOOP
             }
             "audio_volume" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
                 let vol = call
                     .params
                     .get("volume")
@@ -1326,6 +1438,10 @@ impl DitingHost {
                 NOOP
             }
             "audio_mute" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
                 let muted = call
                     .params
                     .get("muted")
@@ -1336,6 +1452,10 @@ impl DitingHost {
                 NOOP
             }
             "audio_stop" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
                 crate::media_player::bg_audio_stop();
                 let _ = self.send_host_reply(
                     &call.session,
@@ -1346,6 +1466,10 @@ impl DitingHost {
                 NOOP
             }
             "audio_status" => {
+                if !crate::jianmu_host::is_system_session(&call.session) && call.session != "home" {
+                    let _ = self.send_host_reply(&call.session, &call.id, false, json!("权限拒绝"));
+                    return NOOP;
+                }
                 let st = crate::media_player::bg_audio_status();
                 let _ = self.send_host_reply(&call.session, &call.id, true, st);
                 NOOP

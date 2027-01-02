@@ -441,7 +441,12 @@
     }
     window.baize.filePreview(f.path).then(function (r) {
       if (!r) return;
-      if (r.kind === "image" && r.data_url) body.innerHTML = '<img src="' + r.data_url + '" />';
+      if (r.kind === "image" && r.data_url && /^data:image\/[a-z0-9.+-]+;base64,/i.test(String(r.data_url))) {
+        body.textContent = "";
+        var imgEl = document.createElement("img");
+        imgEl.src = r.data_url;
+        body.appendChild(imgEl);
+      }
       else if (r.kind === "binary") body.textContent = "文件：" + r.name + "\n大小：" + fmtSize(r.size) + "\n\n二进制文件暂不支持文本预览，可点下方交给白泽分析处理。";
       else body.textContent = (r.text || "（空文件）") + (r.truncated ? "\n\n…（仅展示前 16 KB）" : "");
     }).catch(function (e) { body.textContent = "预览失败：" + e; });

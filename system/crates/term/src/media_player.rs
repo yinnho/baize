@@ -210,6 +210,13 @@ fn yuv420_row_to_xrgb_neon(
 
     let main_w = (fw / 16) * 16;
     if main_w > 0 {
+        assert!(
+            y_row.len() >= main_w
+                && dst.len() >= main_w
+                && u_row.len() >= (main_w >> 1)
+                && v_row.len() >= (main_w >> 1),
+            "yuv420_row_to_xrgb_neon slice bounds violation"
+        );
         let (rv_c, gu_c, gv_c, bu_c): (i16, i16, i16, i16) = if bt709 {
             (115, -14, -34, 135)
         } else {
@@ -295,6 +302,10 @@ fn nv12_row_to_xrgb_neon(
 
     let main_w = (fw / 16) * 16;
     if main_w > 0 && uv_row.len() >= main_w {
+        assert!(
+            y_row.len() >= main_w && dst.len() >= main_w,
+            "nv12_row_to_xrgb_neon slice bounds violation"
+        );
         let (rv_c, gu_c, gv_c, bu_c): (i16, i16, i16, i16) = if bt709 {
             (115, -14, -34, 135)
         } else {

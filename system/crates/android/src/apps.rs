@@ -36,6 +36,19 @@ pub fn is_valid_android_package(pkg: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
 }
 
+/// Validate an Android `<pkg>/<activity>` component name strictly (no shell metacharacters).
+pub fn is_valid_android_component(comp: &str) -> bool {
+    let c = comp.trim();
+    let Some((pkg, act)) = c.split_once('/') else {
+        return false;
+    };
+    if !is_valid_android_package(pkg) || act.is_empty() || act.len() > 200 || act.contains("..") {
+        return false;
+    }
+    act.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+}
+
 /// Path to the persistent host-readable app registry: `<home>/android/apps.json`.
 pub fn apps_registry_path(cfg: &ContainerConfig) -> PathBuf {
     cfg.data_dir
@@ -132,8 +145,14 @@ pub fn save_registry(path: &Path, entries: &[AndroidAppEntry]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(entries)?)?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let body = serde_json::to_string_pretty(entries)?;
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        let _ = f.sync_all();
+    }
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -258,29 +277,42 @@ pub fn launch_package(
             .and_then(|(_, out)| parse_resolved_activity(&out, pkg))
         });
 
-    // Primary: `am start` as uid=2000 (shell / `com.android.shell`) with full `/init.environ.rc`
+    // Primary: direct `am start` execve as uid=2000 (zero shell interpolation)
     if let Some(ref comp) = component {
+        if !is_valid_android_component(comp) {
+            bail!("invalid Android component name: {comp}");
+        }
         if let Ok((0, _)) = runtime::exec_capture_as_shell(
             cfg,
             &[
-                "/system/bin/sh".into(),
+                "/system/bin/am".into(),
+                "start".into(),
+                "--user".into(),
+                "0".into(),
+                "-a".into(),
+                "android.intent.action.MAIN".into(),
                 "-c".into(),
-                format!(
-                    "am start --user 0 -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n '{comp}'"
-                ),
+                "android.intent.category.LAUNCHER".into(),
+                "-f".into(),
+                "0x10200000".into(),
+                "-n".into(),
+                comp.clone(),
             ],
         ) {
             return Ok(comp.clone());
         }
     }
 
-    // Fallback: `monkey` launcher intent as uid=2000 (handles activity-alias launchers)
+    // Fallback: direct `monkey` execve as uid=2000 (handles activity-alias launchers)
     let (rc, out) = runtime::exec_capture_as_shell(
         cfg,
         &[
-            "/system/bin/sh".into(),
+            "/system/bin/monkey".into(),
+            "-p".into(),
+            pkg.to_string(),
             "-c".into(),
-            format!("monkey -p '{pkg}' -c android.intent.category.LAUNCHER 1"),
+            "android.intent.category.LAUNCHER".into(),
+            "1".into(),
         ],
     )?;
     if rc == 0 {
@@ -328,10 +360,12 @@ mod tests {
 
     #[test]
     fn android_package_validation_and_parsing_positive_and_negative() {
-        // Positive valid package names
+        // Positive valid package & component names
         assert!(is_valid_android_package("com.tencent.mm"));
         assert!(is_valid_android_package("com.eg.android.AlipayGphone"));
         assert!(is_valid_android_package("tv.danmaku.bili"));
+        assert!(is_valid_android_component("com.tencent.mm/.ui.LauncherUI"));
+        assert!(is_valid_android_component("com.tencent.mm/com.tencent.mm.ui.LauncherUI"));
 
         // Negative invalid / injection attempts
         assert!(!is_valid_android_package(""));
@@ -340,6 +374,9 @@ mod tests {
         assert!(!is_valid_android_package("com..bad"));
         assert!(!is_valid_android_package("com.bad;rm -rf /"));
         assert!(!is_valid_android_package("../etc/passwd"));
+        assert!(!is_valid_android_component("com.tencent.mm/.ui;id"));
+        assert!(!is_valid_android_component("com.tencent.mm/'$(id)'"));
+        assert!(!is_valid_android_component("no_slash"));
 
         // Display metadata mapping
         assert_eq!(app_display_meta("com.tencent.mm"), ("微信".into(), "wechat".into()));

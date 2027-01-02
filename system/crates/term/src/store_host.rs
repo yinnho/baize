@@ -136,9 +136,14 @@ pub fn store_sources_save(home_dir: &Path, incoming: &[StoreSource]) -> Result<V
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let raw = serde_json::to_vec_pretty(&custom).map_err(|e| format!("序列化失败: {e}"))?;
-    fs::write(&tmp, raw).map_err(|e| format!("写入市场源配置失败: {e}"))?;
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("写入市场源配置失败: {e}"))?;
+        f.write_all(&raw).map_err(|e| format!("写入市场源配置失败: {e}"))?;
+        let _ = f.sync_all();
+    }
     fs::rename(&tmp, &path).map_err(|e| format!("保存市场源配置失败: {e}"))?;
 
     let all = load_store_sources(home_dir);
@@ -191,9 +196,27 @@ fn format_err_chain(err: &dyn Error) -> String {
     parts.join(" → ")
 }
 
+fn safe_store_redirect_policy() -> reqwest::redirect::Policy {
+    let allow_http = std::env::var("BAIZE_ALLOW_INSECURE_HTTP").ok().as_deref() == Some("1");
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("重定向次数过多（上限 5 次）");
+        }
+        let target = attempt.url().as_str().to_string();
+        if !allow_http
+            && !is_direct_domestic_store_url(&target)
+            && validate_public_https_url(&target).is_err()
+        {
+            return attempt.error(format!("安全拦截：拒绝重定向至非公网 HTTPS 地址 ({target})"));
+        }
+        attempt.follow()
+    })
+}
+
 fn build_direct_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .no_proxy()
+        .redirect(safe_store_redirect_policy())
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(8))
         .build()
@@ -347,6 +370,15 @@ pub fn store_catalog(home_dir: &Path) -> Result<Value, String> {
                         .cloned()
                         .unwrap_or_default();
                     for mut entry in arr {
+                        let entry_id = entry
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        // Only the built-in official DupHub source may publish privileged `taixu`.
+                        if entry_id == "taixu" && !src.builtin {
+                            continue;
+                        }
                         if let Some(obj) = entry.as_object_mut() {
                             obj.insert("source_name".into(), json!(src.name));
                             obj.insert("source_url".into(), json!(src.url));
@@ -484,7 +516,16 @@ pub fn fetch_merchant_app_manifest(manifest_url: &str) -> Result<(String, String
 
 /// Download, SHA-256 verify, sandbox-check, and install a `.baizeapp.tar.gz` from the market.
 pub fn store_install(home_dir: &Path, url: &str, sha256: &str) -> Result<Value, String> {
-    let clean_url = validate_source_url(url)?;
+    let allow_http = std::env::var("BAIZE_ALLOW_INSECURE_HTTP").ok().as_deref() == Some("1");
+    let clean_url = if allow_http || is_direct_domestic_store_url(url) {
+        let u = validate_source_url(url)?;
+        if !allow_http && !u.starts_with("https://") {
+            return Err("安全拦截：市场应用下载必须使用 https://".into());
+        }
+        u
+    } else {
+        validate_public_https_url(url)?
+    };
     let clean_sha = sha256.trim().to_ascii_lowercase();
     if clean_sha.len() != 64 || !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("安全拦截：市场安装必须提供 64 位 SHA-256 校验值".into());

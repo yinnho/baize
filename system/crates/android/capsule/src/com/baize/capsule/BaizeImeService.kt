@@ -41,6 +41,7 @@ class BaizeImeService : InputMethodService() {
 
     @Volatile private var destroyed = false
     @Volatile private var inputShowing = false
+    @Volatile private var pendingHide = false
     @Volatile private var activeSock: LocalSocket? = null
 
     private var rxThread: Thread? = null
@@ -79,6 +80,7 @@ class BaizeImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        pendingHide = false
         inputShowing = true
         synchronized(wakeMonitor) { wakeMonitor.notifyAll() }
         enqueueShowEvent(info, restarting)
@@ -125,6 +127,8 @@ class BaizeImeService : InputMethodService() {
         if (!inputShowing) return
         inputShowing = false
         lastHasText = null
+        pendingHide = true
+        synchronized(wakeMonitor) { wakeMonitor.notifyAll() }
         try {
             enqueueLine(JSONObject().apply { put("event", "hide") }.toString())
         } catch (_: Throwable) {
@@ -202,7 +206,7 @@ class BaizeImeService : InputMethodService() {
             while (!destroyed) {
                 // Zero-CPU idle park when no input field is showing (e.g. Baize Desktop / Mode A)
                 synchronized(wakeMonitor) {
-                    while (!destroyed && !inputShowing) {
+                    while (!destroyed && !inputShowing && !pendingHide) {
                         loggedWait = false
                         backoffMs = 200L
                         try {
@@ -232,7 +236,11 @@ class BaizeImeService : InputMethodService() {
                     // Resync current editor visibility right after connection opens
                     mainHandler.post {
                         if (inputShowing) {
+                            pendingHide = false
                             enqueueShowEvent(currentInputEditorInfo, restarting = false)
+                        } else if (pendingHide) {
+                            pendingHide = false
+                            enqueueLine(JSONObject().apply { put("event", "hide") }.toString())
                         } else {
                             enqueueLine(JSONObject().apply { put("event", "ready") }.toString())
                         }

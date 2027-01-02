@@ -290,10 +290,11 @@ set -eu
 DIR=/run/nmcli-bridge
 ID="req.$$.$(date +%s 2>/dev/null || echo 0)"
 umask 077
-# Write 1 arg per line (escaped newlines stripped); never shell-evaluated on host
+# Write 1 arg per line (strip CR/LF so untrusted SSIDs can never inject extra argv lines)
 : > "$DIR/$ID.tmp"
 for a in "$@"; do
-  printf '%s\n' "$a" >> "$DIR/$ID.tmp"
+  clean="$(printf '%s' "$a" | tr -d '\r\n')"
+  printf '%s\n' "$clean" >> "$DIR/$ID.tmp"
 done
 mv "$DIR/$ID.tmp" "$DIR/$ID.req"
 _w=0

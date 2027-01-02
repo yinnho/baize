@@ -76,12 +76,8 @@ fn resolve_expected_capsule_uid() -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn unix_stream_peer_uid(stream: &UnixStream) -> Option<u32> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
+fn unix_stream_peer_cred(stream: &UnixStream) -> Option<(u32, i32)> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
         libc::getsockopt(
@@ -93,42 +89,65 @@ fn unix_stream_peer_uid(stream: &UnixStream) -> Option<u32> {
         )
     };
     if rc == 0 {
-        Some(cred.uid)
+        Some((cred.uid, cred.pid))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_host_pid_namespace(peer_pid: i32) -> bool {
+    if peer_pid <= 0 {
+        return false;
+    }
+    let self_ns = std::fs::read_link("/proc/self/ns/pid").ok();
+    let peer_ns = std::fs::read_link(format!("/proc/{peer_pid}/ns/pid")).ok();
+    matches!((self_ns, peer_ns), (Some(a), Some(b)) if a == b)
+}
+
+#[cfg(target_os = "macos")]
+fn unix_stream_peer_cred(stream: &UnixStream) -> Option<(u32, i32)> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    if rc == 0 {
+        Some((euid, 0))
     } else {
         None
     }
 }
 
 #[cfg(target_os = "macos")]
-fn unix_stream_peer_uid(stream: &UnixStream) -> Option<u32> {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
-    if rc == 0 {
-        Some(euid)
-    } else {
-        None
-    }
+fn is_host_pid_namespace(_peer_pid: i32) -> bool {
+    true
 }
 
 pub(crate) fn is_authorized_capsule_peer(
     peer_uid: u32,
+    same_pid_ns: bool,
     capsule_uid: Option<u32>,
     host_euid: u32,
 ) -> bool {
-    peer_uid == host_euid || capsule_uid == Some(peer_uid)
+    // Container processes run in a separate PID namespace; never grant host-euid trust
+    // to a containerized uid=0 process (e.g. Android adbd/init).
+    if peer_uid == host_euid {
+        same_pid_ns
+    } else {
+        capsule_uid == Some(peer_uid)
+    }
 }
 
 fn verify_peer_stream(stream: &UnixStream) -> bool {
-    let Some(peer_uid) = unix_stream_peer_uid(stream) else {
+    let Some((peer_uid, peer_pid)) = unix_stream_peer_cred(stream) else {
         return false;
     };
     let host_euid = unsafe { libc::geteuid() as u32 };
     let cap_uid = resolve_expected_capsule_uid();
-    let ok = is_authorized_capsule_peer(peer_uid, cap_uid, host_euid);
+    let same_ns = peer_uid == host_euid && is_host_pid_namespace(peer_pid);
+    let ok = is_authorized_capsule_peer(peer_uid, same_ns, cap_uid, host_euid);
     if !ok {
         eprintln!(
-            "aginx-term: rejected unauthorized Android bridge peer uid={peer_uid} (expected={cap_uid:?})"
+            "aginx-term: rejected unauthorized Android bridge peer uid={peer_uid} pid={peer_pid} (expected={cap_uid:?})"
         );
     }
     ok
@@ -137,7 +156,9 @@ fn verify_peer_stream(stream: &UnixStream) -> bool {
 fn bind_world_uds(path: &Path) -> Option<UnixListener> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o777));
+        // Sticky bit (1777) prevents unprivileged container UIDs from unlinking/spoofing
+        // root-owned sockets while still letting com.baize.capsule (UID 10xxx) connect.
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o1777));
     }
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path).ok()?;
@@ -497,13 +518,24 @@ impl MappedFb {
             let hdr = p as *const u32;
             (*hdr.add(0), *hdr.add(1) as usize, *hdr.add(2) as usize)
         };
-        let slot_bytes = w.saturating_mul(h).saturating_mul(4);
-        if magic != FB_MAGIC || w == 0 || h == 0 || FB_HEADER_BYTES + slot_bytes * 2 > len {
+        let slot_bytes = w
+            .checked_mul(h)
+            .and_then(|px| px.checked_mul(4));
+        let total_needed = slot_bytes
+            .and_then(|sb| sb.checked_mul(2))
+            .and_then(|dbl| FB_HEADER_BYTES.checked_add(dbl));
+        let valid = magic == FB_MAGIC
+            && w > 0
+            && h > 0
+            && w <= 8192
+            && h <= 8192
+            && total_needed.is_some_and(|need| need <= len);
+        let Some(slot_bytes) = slot_bytes.filter(|_| valid) else {
             unsafe {
                 libc::munmap(ptr, len);
             }
             return None;
-        }
+        };
         Some(Self {
             _file: file,
             ptr: p,
@@ -523,8 +555,8 @@ impl MappedFb {
 
     fn active_slot_pixels(&self) -> &[u32] {
         let slot = unsafe {
-            let hdr = self.ptr as *const u32;
-            (*hdr.add(5) as usize) & 1
+            let slot_ptr = (self.ptr as *const std::sync::atomic::AtomicU32).add(5);
+            ((*slot_ptr).load(Ordering::Acquire) as usize) & 1
         };
         let off = FB_HEADER_BYTES + slot * self.slot_bytes;
         unsafe {
@@ -1223,11 +1255,13 @@ mod tests {
         let p3 = bridge.poll(796);
         assert!(p3.ime_just_hidden && !bridge.ime_visible);
 
-        // Positive + Negative: SO_PEERCRED UID auth blocks third-party APKs and allows capsule/host
-        assert!(is_authorized_capsule_peer(10011, Some(10011), 0));
-        assert!(is_authorized_capsule_peer(0, Some(10011), 0));
-        assert!(!is_authorized_capsule_peer(10125, Some(10011), 0));
-        assert!(!is_authorized_capsule_peer(10011, None, 0));
+        // Positive + Negative: SO_PEERCRED UID + PID-ns auth blocks third-party APKs
+        // AND containerized uid=0 while allowing capsule UID and host-ns root.
+        assert!(is_authorized_capsule_peer(10011, false, Some(10011), 0));
+        assert!(is_authorized_capsule_peer(0, true, Some(10011), 0));
+        assert!(!is_authorized_capsule_peer(0, false, Some(10011), 0));
+        assert!(!is_authorized_capsule_peer(10125, false, Some(10011), 0));
+        assert!(!is_authorized_capsule_peer(10011, false, None, 0));
 
         drop(bridge);
         assert!(!shell_sock.exists() && !ime_sock.exists(), "Drop cleans up UDS files");

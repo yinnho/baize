@@ -256,7 +256,7 @@ mod tests {
         let _ = aginx_gzh::authorize_account(
             &dir,
             aginx_gzh::AuthRequest {
-                appid: "wxc8fbad41f075853c".into(),
+                appid: "wx0123456789abcdef".into(),
                 secret: "gzh_secret_never_leak_0123456789".into(),
                 nickname: "AginxOS".into(),
                 account_type: aginx_gzh::store::AccountType::Subscription,

@@ -113,9 +113,10 @@ import shutil, subprocess, re
 objdump = None
 for cand in [
     shutil.which("llvm-objdump"),
-    "/Users/sophiehe/Library/Android/sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-objdump",
+    os.path.join(os.environ.get("ANDROID_NDK_HOME", ""), "toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-objdump") if os.environ.get("ANDROID_NDK_HOME") else None,
+    os.path.join(os.environ.get("ANDROID_NDK_HOME", ""), "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump") if os.environ.get("ANDROID_NDK_HOME") else None,
 ]:
-    if cand and shutil.which(cand) or (cand and __import__('os').path.exists(cand)):
+    if cand and (shutil.which(cand) or os.path.exists(cand)):
         objdump = cand
         break
 if ok_prop and ok_compat and objdump:

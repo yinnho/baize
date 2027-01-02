@@ -2018,7 +2018,8 @@
         esc(String(r.certified_tier || "").toUpperCase()) + '</strong>（声明 ' +
         esc(String(r.declared_tier || "").toUpperCase()) + ' · ' + esc(r.shell_mode || "") + '）</div>';
       var list = checks.map(function (c) {
-        var st = String(c.status || "skip").toLowerCase();
+        var rawSt = String(c.status || "skip").toLowerCase();
+        var st = (rawSt === "pass" || rawSt === "ok" || rawSt === "warn" || rawSt === "fail" || rawSt === "skip") ? rawSt : "skip";
         return '<div class="chk-row">' +
           '<span class="chk-badge ' + st + '">' + esc(st.toUpperCase()) + '</span>' +
           '<div class="chk-body"><div class="chk-id">' + esc(c.tier + " · " + c.id) + '</div>' +

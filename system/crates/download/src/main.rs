@@ -49,11 +49,16 @@ fn main() -> ExitCode {
     }
     let url = &pos[0];
     let out: &str = if pos.len() == 2 { &pos[1] } else { "-" };
-    match fetch(&method, url, &headers, data.as_deref(), out) {
+    let allow_error = std::env::var("AGINX_DOWNLOAD_ALLOW_ERROR").ok().as_deref() == Some("1");
+    match fetch(&method, url, &headers, data.as_deref(), out, allow_error) {
         Ok((status, n)) => {
             eprintln!("aginx-download: {} {} -> {} ({} bytes)", method, url, out, n);
             eprintln!("aginx-download: HTTP {}", status);
-            ExitCode::SUCCESS
+            if status >= 400 && !allow_error && out != "-" {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             eprintln!("aginx-download: {} {}: {}", method, url, e);
@@ -85,6 +90,7 @@ fn fetch(
     headers: &[(String, String)],
     data: Option<&str>,
     out: &str,
+    allow_error: bool,
 ) -> Result<(u16, u64), Box<dyn std::error::Error>> {
     // Non-2xx must not error: probes want the response body either way.
     // Timeouts (2026-08-31 grok stall): a GitHub direct GET can hang with
@@ -122,8 +128,11 @@ fn fetch(
         }
     };
     let status = resp.status().as_u16();
-    let tmp = format!("{out}.part");
     let stdout = out == "-";
+    if status >= 400 && !stdout && !allow_error {
+        return Err(format!("HTTP {status} (refusing to save error body to {out})").into());
+    }
+    let tmp = format!("{out}.part");
     let mut file = if stdout { None } else { Some(fs::File::create(&tmp)?) };
     let mut reader = resp.into_body().into_reader();
     let mut buf = [0u8; 65536];

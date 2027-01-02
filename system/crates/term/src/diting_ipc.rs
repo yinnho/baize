@@ -1146,7 +1146,8 @@ fn recv_chunk_with_fds(sock_fd: RawFd, buf: &mut [u8]) -> std::io::Result<(usize
     const MAX_FDS: usize = 8;
     let fds_bytes = MAX_FDS * std::mem::size_of::<RawFd>();
     let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as libc::c_uint) as usize };
-    let mut ctrl = vec![0u8; cmsg_space.max(1)];
+    let ctrl_words = cmsg_space.div_ceil(std::mem::size_of::<usize>()).max(1);
+    let mut ctrl = vec![0usize; ctrl_words];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut libc::c_void,
         iov_len: buf.len(),
@@ -1265,10 +1266,12 @@ pub(crate) fn reader_loop(
                 let fmt = v.get("format").and_then(|f| f.as_str()).unwrap_or("xrgb8888");
                 let rw = v.get("width").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
                 let rh = v.get("height").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+                let dims_ok = rw > 0 && rh > 0 && rw <= 8192 && rh <= 8192;
+                let min_stride = rw.saturating_mul(4);
                 let stride = v
                     .get("stride")
                     .and_then(|n| n.as_u64())
-                    .unwrap_or((rw * 4) as u64) as usize;
+                    .unwrap_or(min_stride as u64) as usize;
 
                 if let Some(db) = v.get("dmabuf").and_then(|d| d.as_object()) {
                     let fourcc = db.get("fourcc").and_then(|s| s.as_str()).unwrap_or("");
@@ -1278,9 +1281,9 @@ pub(crate) fn reader_loop(
                         .and_then(|n| n.as_u64())
                         .unwrap_or(stride as u64) as usize;
                     if fourcc == "XR24"
-                        && rw > 0
-                        && rh > 0
-                        && d_stride >= rw * 4
+                        && dims_ok
+                        && d_stride >= min_stride
+                        && rh.checked_mul(d_stride).is_some()
                         && !rx_fds.is_empty()
                     {
                         let mut maps = Vec::with_capacity(rx_fds.len());
@@ -1296,26 +1299,34 @@ pub(crate) fn reader_loop(
                         dmabuf_mode = true;
                         local_shm = None;
                         shm_map = None;
+                        let mut stale = false;
                         if let Ok(mut st) = shared.lock() {
-                            st.shm_path = None;
-                            st.width = rw;
-                            st.height = rh;
-                            st.stride = d_stride;
-                            st.pixels.clear();
-                            st.dmabuf_active = true;
-                            st.active_dmabuf_slot = 0;
-                            st.held_slots_mask = 0;
-                            st.dmabuf_maps = maps;
-                            st.pending_dmabuf = Some(PendingDmaBufSet {
-                                session: session.clone(),
-                                width: rw as u32,
-                                height: rh as u32,
-                                stride: d_stride as u32,
-                                modifier,
-                                fds: rx_fds,
-                            });
-                            st.has_frame = false;
-                            st.dirty = true;
+                            if st.surface_gen != surface_gen {
+                                stale = true;
+                            } else {
+                                st.shm_path = None;
+                                st.width = rw;
+                                st.height = rh;
+                                st.stride = d_stride;
+                                st.pixels.clear();
+                                st.dmabuf_active = true;
+                                st.active_dmabuf_slot = 0;
+                                st.held_slots_mask = 0;
+                                st.dmabuf_maps = maps;
+                                st.pending_dmabuf = Some(PendingDmaBufSet {
+                                    session: session.clone(),
+                                    width: rw as u32,
+                                    height: rh as u32,
+                                    stride: d_stride as u32,
+                                    modifier,
+                                    fds: rx_fds,
+                                });
+                                st.has_frame = false;
+                                st.dirty = true;
+                            }
+                        }
+                        if stale {
+                            break;
                         }
                         notify_wake(&wake);
                         continue;
@@ -1332,8 +1343,15 @@ pub(crate) fn reader_loop(
                     .and_then(|n| n.as_u64())
                     .unwrap_or(1)
                     .clamp(1, 2) as usize;
-                let Some(shm_path) = shm.filter(|_| fmt == "xrgb8888" && rw > 0 && rh > 0) else {
-                    if let Ok(mut st) = shared.lock() {
+                let Some(shm_path) = shm.filter(|_| {
+                    fmt == "xrgb8888"
+                        && dims_ok
+                        && stride >= min_stride
+                        && rw.checked_mul(rh).is_some()
+                }) else {
+                    if let Ok(mut st) = shared.lock()
+                        && st.surface_gen == surface_gen
+                    {
                         st.active = false;
                         st.fullscreen = false;
                         st.dmabuf_active = false;
@@ -1354,6 +1372,9 @@ pub(crate) fn reader_loop(
                     .and_then(|fb| fb.checked_mul(slots))
                     .and_then(|min_bytes| ShmMapping::open(&shm_path, min_bytes).ok());
                 if let Ok(mut st) = shared.lock() {
+                    if st.surface_gen != surface_gen {
+                        break;
+                    }
                     st.shm_path = Some(shm_path);
                     st.width = rw;
                     st.height = rh;
@@ -1370,6 +1391,9 @@ pub(crate) fn reader_loop(
                 let slot = v.get("slot").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
                 if dmabuf_mode {
                     if let Ok(mut st) = shared.lock() {
+                        if st.surface_gen != surface_gen {
+                            break;
+                        }
                         st.frames_received = st.frames_received.saturating_add(1);
                         if st.dirty {
                             st.frames_coalesced = st.frames_coalesced.saturating_add(1);
@@ -1397,31 +1421,39 @@ pub(crate) fn reader_loop(
                         shm_map = ShmMapping::open(shm_path, min_bytes).ok();
                     }
                     let mut updated = false;
+                    let mut stale = false;
                     if let Ok(mut st) = shared.lock() {
-                        let ok = if let Some(ref map) = shm_map {
-                            map.copy_rects_into(rw, rh, stride, slot_off, &dirty_rects, &mut st.pixels)
-                                .is_ok()
+                        if st.surface_gen != surface_gen {
+                            stale = true;
                         } else {
-                            read_shm_rects_into(
-                                shm_path,
-                                rw,
-                                rh,
-                                stride,
-                                slot_off,
-                                &dirty_rects,
-                                &mut st.pixels,
-                            )
-                            .is_ok()
-                        };
-                        if ok {
-                            st.frames_received = st.frames_received.saturating_add(1);
-                            if st.dirty {
-                                st.frames_coalesced = st.frames_coalesced.saturating_add(1);
+                            let ok = if let Some(ref map) = shm_map {
+                                map.copy_rects_into(rw, rh, stride, slot_off, &dirty_rects, &mut st.pixels)
+                                    .is_ok()
+                            } else {
+                                read_shm_rects_into(
+                                    shm_path,
+                                    rw,
+                                    rh,
+                                    stride,
+                                    slot_off,
+                                    &dirty_rects,
+                                    &mut st.pixels,
+                                )
+                                .is_ok()
+                            };
+                            if ok {
+                                st.frames_received = st.frames_received.saturating_add(1);
+                                if st.dirty {
+                                    st.frames_coalesced = st.frames_coalesced.saturating_add(1);
+                                }
+                                st.has_frame = true;
+                                st.dirty = true;
+                                updated = true;
                             }
-                            st.has_frame = true;
-                            st.dirty = true;
-                            updated = true;
                         }
+                    }
+                    if stale {
+                        break;
                     }
                     if updated {
                         notify_wake(&wake);
@@ -1438,6 +1470,9 @@ pub(crate) fn reader_loop(
                 let params = v.get("params").cloned().unwrap_or_else(|| json!({}));
                 if !method.is_empty() {
                     if let Ok(mut st) = shared.lock() {
+                        if st.surface_gen != surface_gen {
+                            break;
+                        }
                         st.pending_calls.push(PendingHostCall {
                             session: session.clone(),
                             id,
@@ -1452,6 +1487,9 @@ pub(crate) fn reader_loop(
             "toast" => {
                 if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
                     if let Ok(mut st) = shared.lock() {
+                        if st.surface_gen != surface_gen {
+                            break;
+                        }
                         st.toast = Some((
                             msg.to_string(),
                             Instant::now() + Duration::from_millis(2800),
@@ -1463,6 +1501,9 @@ pub(crate) fn reader_loop(
             }
             "ime_focus" => {
                 if let Ok(mut st) = shared.lock() {
+                    if st.surface_gen != surface_gen {
+                        break;
+                    }
                     st.ime_active = true;
                     st.ime_value = v
                         .get("value")
@@ -1481,6 +1522,9 @@ pub(crate) fn reader_loop(
             }
             "ime_blur" => {
                 if let Ok(mut st) = shared.lock() {
+                    if st.surface_gen != surface_gen {
+                        break;
+                    }
                     st.ime_active = false;
                     st.ime_preedit.clear();
                     st.dirty = true;
@@ -1514,7 +1558,9 @@ pub(crate) fn reader_loop(
             }
             "close_request" => {
                 web_audio.close_session(&session);
-                if let Ok(mut st) = shared.lock() {
+                if let Ok(mut st) = shared.lock()
+                    && st.surface_gen == surface_gen
+                {
                     st.active = false;
                     st.fullscreen = false;
                     st.ime_active = false;
@@ -1534,7 +1580,9 @@ pub(crate) fn reader_loop(
                     .and_then(|m| m.as_str())
                     .unwrap_or("diting error");
                 eprintln!("aginx-term: diting surface '{session}' error ({code}): {msg}");
-                if let Ok(mut st) = shared.lock() {
+                if let Ok(mut st) = shared.lock()
+                    && st.surface_gen == surface_gen
+                {
                     st.active = false;
                     st.fullscreen = false;
                     st.ime_active = false;
@@ -1638,7 +1686,8 @@ pub(crate) fn send_bytes_with_fds(sock_fd: RawFd, payload: &[u8], fds: &[RawFd])
     } else {
         unsafe { libc::CMSG_SPACE(fds_bytes as libc::c_uint) as usize }
     };
-    let mut ctrl = vec![0u8; cmsg_space.max(1)];
+    let ctrl_words = cmsg_space.div_ceil(std::mem::size_of::<usize>()).max(1);
+    let mut ctrl = vec![0usize; ctrl_words];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;

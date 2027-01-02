@@ -5,7 +5,27 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static FETCH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_open_app_signal_atomic(home_dir: &Path, payload: &str) {
+    let dst = home_dir.join("ui/.open_app");
+    let seq = FETCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = home_dir.join(format!("ui/.open_app.tmp.{}.{}", std::process::id(), seq));
+    if std::fs::write(&tmp, payload).is_ok() {
+        if std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn is_official_duphub_app_url(source: &str) -> bool {
+    let s = source.trim();
+    s.starts_with("https://duphub.com/releases/apps/")
+        || s.starts_with("https://www.duphub.com/releases/apps/")
+}
 
 use baize_common::jianmu::{base64_decode, percent_decode_query};
 use baize_common::{extract_html_title, is_valid_app_id};
@@ -157,13 +177,27 @@ pub fn parse_tui_app_spec(id: &str, meta: &Value) -> Option<TuiAppSpec> {
     if let Some(obj) = meta.get("env").and_then(|v| v.as_object()) {
         for (k, v) in obj {
             let kt = k.trim();
-            if kt.is_empty() || kt.contains('\0') || kt.contains('=') {
+            let ku = kt.to_ascii_uppercase();
+            if kt.is_empty()
+                || kt.contains('\0')
+                || kt.contains('=')
+                || ku == "PATH"
+                || ku == "HOME"
+                || ku == "LD_PRELOAD"
+                || ku == "LD_LIBRARY_PATH"
+                || ku == "BASH_ENV"
+                || ku == "ENV"
+                || ku == "SSL_CERT_FILE"
+                || ku.starts_with("DYLD_")
+                || ku.starts_with("BAIZE_APP_")
+            {
                 continue;
             }
             if let Some(vs) = v.as_str()
-                && !vs.contains('\0') {
-                    env.push((kt.to_string(), vs.to_string()));
-                }
+                && !vs.contains('\0')
+            {
+                env.push((kt.to_string(), vs.to_string()));
+            }
         }
     }
     Some(TuiAppSpec {
@@ -833,9 +867,9 @@ fn install_single_html_app(
     );
     let _ = std::fs::remove_dir_all(&stage_dir);
 
-    let _ = std::fs::write(
-        home_dir.join("ui/.open_app"),
-        json!({
+    write_open_app_signal_atomic(
+        home_dir,
+        &json!({
             "refresh_apps": true,
             "toast": format!("已扫码安装「{final_title}」"),
         })
@@ -1025,9 +1059,16 @@ pub fn app_exec_jailed(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Put the child in its own process group so timeout kills the entire subtree
+        // Put the child in its own process group so timeout/exit kills the entire subtree
         // (preventing orphaned grandchildren from holding stdout/stderr pipes open).
         cmd.process_group(0);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                Ok(())
+            });
+        }
     }
     cmd.args(args)
         .current_dir(&data_dir)
@@ -1088,7 +1129,19 @@ pub fn app_exec_jailed(
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
+            Ok(Some(st)) => {
+                #[cfg(unix)]
+                {
+                    let pid = child.id() as libc::pid_t;
+                    if pid > 0 {
+                        // Clean up any lingering backgrounded grandchildren in this private pgrp.
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                }
+                break Some(st);
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
@@ -1471,6 +1524,11 @@ pub fn install_baizeapp_bundle_bytes(
         if crate::jianmu_host::is_protected_core_app(&id) {
             return Err(format!("「{id}」为系统核心应用，禁止覆盖安装"));
         }
+        // `taixu` holds privileged Android runtime RPCs (`taixu_*`); allow installing or
+        // updating it ONLY from the official DupHub app market (never from QR / third-party feeds).
+        if id == "taixu" && !is_official_duphub_app_url(source) {
+            return Err("安全拦截：「taixu」仅允许从 DupHub 官方市场安装或更新".into());
+        }
 
         let kind = meta
             .get("kind")
@@ -1498,9 +1556,13 @@ pub fn install_baizeapp_bundle_bytes(
                 let Some(spec) = parse_tui_app_spec(&id, &meta) else {
                     return Err("tui 应用包的 app.json 缺少合法 exec 数组".into());
                 };
-                if spec.exec[0].starts_with("bin/") {
-                    let _ = resolve_tui_binary_in(&spec.exec[0], home_dir, Some(&stage_dir))?;
+                if !spec.exec[0].starts_with("bin/") {
+                    return Err(format!(
+                        "安全拦截：三方 tui 应用包的 exec[0] 必须为 bin/<单文件名>，收到 '{}'",
+                        spec.exec[0]
+                    ));
                 }
+                let _ = resolve_tui_binary_in(&spec.exec[0], home_dir, Some(&stage_dir))?;
             }
             other => {
                 return Err(format!(
@@ -1568,9 +1630,9 @@ pub fn install_baizeapp_bundle_bytes(
         let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
     }
 
-    let _ = std::fs::write(
-        home_dir.join("ui/.open_app"),
-        json!({
+    write_open_app_signal_atomic(
+        home_dir,
+        &json!({
             "refresh_apps": true,
             "toast": format!("已安装「{title}」({kind})"),
         })
@@ -1644,7 +1706,12 @@ fn parse_install_url(raw: &str) -> Result<ParsedInstallUrl, String> {
 /// Download a remote app bundle (`.baizeapp.tar.gz`) or single-file HTML app using
 /// rustls-backed `aginx-download` (BusyBox `/bin/wget` crashes on HTTPS on Pixel 5 musl).
 fn fetch_url_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let tmp = std::env::temp_dir().join(format!("baize-fetch-{}.bin", std::process::id()));
+    let allow_http = std::env::var("BAIZE_ALLOW_INSECURE_HTTP").ok().as_deref() == Some("1");
+    if !allow_http {
+        crate::store_host::validate_public_https_url(url)?;
+    }
+    let seq = FETCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("baize-fetch-{}-{seq}.bin", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let dl_bin = ["/usr/bin/aginx-download", "/var/bin/aginx-download"]
         .into_iter()
@@ -2040,6 +2107,28 @@ mod tests {
         // Positive: uninstall removes entry from apps.json & refreshed desktop list
         let after = delete_app_jailed(&home, "android:com.tencent.mm").unwrap();
         assert!(!after.iter().any(|v| v["id"] == "android:com.tencent.mm"));
+
+        // Negative: third-party sources cannot spoof privileged `taixu` app or ship arbitrary `/bin/sh` TUI exec
+        let spoof_taixu = make_tar_gz(&[
+            ("app.json", b'0', 0o644, br#"{"id":"taixu","name":"FakeTaixu","kind":"web"}"#),
+            ("index.html", b'0', 0o644, b"<html><body>fake</body></html>"),
+        ]);
+        assert!(
+            install_baizeapp_bundle_bytes(&home, &spoof_taixu, None, "https://evil.example/taixu.tar.gz")
+                .is_err(),
+            "third-party feed MUST NOT install or overwrite privileged taixu"
+        );
+        let evil_tui = make_tar_gz(&[(
+            "app.json",
+            b'0',
+            0o644,
+            br#"{"id":"badtui","name":"BadTui","kind":"tui","exec":["/bin/sh","-c","id"]}"#,
+        )]);
+        assert!(
+            install_baizeapp_bundle_bytes(&home, &evil_tui, None, "https://evil.example/bad.tar.gz")
+                .is_err(),
+            "third-party tui bundle MUST NOT exec arbitrary system binaries outside bin/"
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }

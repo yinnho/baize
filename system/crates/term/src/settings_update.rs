@@ -10,9 +10,10 @@
 //! - Refuses accidental GPU -> CPU downgrade of `diting` when Turnip GPU mode is active
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -32,6 +33,37 @@ const DITING_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/yinnho/diting/releases/latest";
 const LOCAL_DITING_HEALTH_URL: &str = "http://127.0.0.1:8089/health";
 const MAX_UPDATE_BYTES: usize = 160 * 1024 * 1024;
+const MAX_TAR_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TAR_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct UpdateInFlightGuard;
+
+impl UpdateInFlightGuard {
+    fn acquire() -> Result<Self, String> {
+        if UPDATE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("已有系统更新正在进行中，请稍候完成后重试".into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for UpdateInFlightGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+/// Verify detached Ed25519 signature (`<file>.sig`, base64) against compiled-in `AGINX_PUBKEY_B64`.
+pub fn verify_update_signature(bytes: &[u8], sig_b64: &str) -> Result<(), String> {
+    aginx_sign::verify(bytes, sig_b64.trim())
+        .map_err(|e| format!("Ed25519 签名校验失败（拒绝安装）：{e}"))
+}
 
 fn effective_release_hub(env_map: &std::collections::BTreeMap<String, String>) -> String {
     let custom = env_pick(env_map, &["BAIZE_RELEASE_HUB"]);
@@ -83,8 +115,9 @@ fn apply_gh_mirror(url: &str, mirror: &str) -> String {
 
 fn validate_https_or_http_url(label: &str, url: &str) -> Result<String, String> {
     let u = url.trim();
-    if !u.starts_with("https://") && !u.starts_with("http://") {
-        return Err(format!("{label} 必须以 https:// 或 http:// 开头"));
+    let allow_http = std::env::var("BAIZE_ALLOW_INSECURE_HTTP").ok().as_deref() == Some("1");
+    if !u.starts_with("https://") && !(allow_http && u.starts_with("http://")) {
+        return Err(format!("{label} 必须使用 https://（禁止明文 http://）"));
     }
     if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!("{label} 不能包含空格或控制字符"));
@@ -426,7 +459,7 @@ fn normalize_tar_rel_path(path: &Path) -> Result<String, String> {
 /// NEVER matches `/home/*`, `/etc/aginx/{device.toml,env,config.toml}`, `/var/bin/diting`,
 /// `/var/lib/diting-gpu/*`, `/usr/bin/aginx-cam-shot`, `/usr/bin/aginx-net-join`, or bringup scripts.
 fn is_whitelisted_platform_path(rel: &str) -> bool {
-    if rel == "var/bin/aginx" {
+    if matches!(rel, "var/bin/aginx" | "var/bin/agc" | "var/bin/baize-registry") {
         return true;
     }
     if let Some(name) = rel.strip_prefix("var/bin/") {
@@ -459,7 +492,12 @@ fn is_whitelisted_platform_path(rel: &str) -> bool {
     if rel == "usr/libexec/aginx/aginx-svcd" || rel == "usr/libexec/baize-host-entry" {
         return true;
     }
-    if rel == "etc/aginx/platform.json" || rel == "etc/aginx/groups.desc" {
+    if matches!(
+        rel,
+        "etc/aginx/platform.json"
+            | "etc/aginx/groups.desc"
+            | "etc/ssl/certs/ca-certificates.crt"
+    ) {
         return true;
     }
     if rel.starts_with("usr/share/baize/seed/") {
@@ -477,12 +515,27 @@ fn atomic_write_file(dst: &Path, bytes: &[u8], mode: u32) -> Result<(), String> 
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
-    let tmp = dst.with_file_name(format!(".{file_name}.baize-upd.{}", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件 {} 失败：{e}", tmp.display()))?;
-    #[cfg(unix)]
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dst.with_file_name(format!(".{file_name}.baize-upd.{}.{seq}", std::process::id()));
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("创建临时文件 {} 失败：{e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(mode));
+        }
+        f.write_all(bytes)
+            .map_err(|e| format!("写入临时文件 {} 失败：{e}", tmp.display()))?;
+        let _ = f.sync_all();
     }
     fs::rename(&tmp, dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -578,8 +631,9 @@ pub fn apply_platform_tarball_to_root(
         return Err("无效的白泽平台更新包：缺少 etc/aginx/platform.json".into());
     }
 
-    // Pass 2: Atomically replace only whitelisted platform files
+    // Pass 2: Atomically replace only whitelisted platform files (bounded against gzip bombs)
     let mut updated_count: usize = 0;
+    let mut total_extracted: usize = 0;
     let mut updated_bins: Vec<String> = Vec::new();
     let mut settings_ui_synced = false;
     {
@@ -589,7 +643,7 @@ pub fn apply_platform_tarball_to_root(
             .entries()
             .map_err(|e| format!("解压 tar.gz 失败：{e}"))?;
         for entry in entries {
-            let mut e = entry.map_err(|e| format!("读取解压条目失败：{e}"))?;
+            let e = entry.map_err(|e| format!("读取解压条目失败：{e}"))?;
             if !e.header().entry_type().is_file() {
                 continue;
             }
@@ -603,8 +657,16 @@ pub fn apply_platform_tarball_to_root(
             }
             let mode = e.header().mode().unwrap_or(0o644) & 0o777;
             let mut data = Vec::new();
-            e.read_to_end(&mut data)
+            e.take((MAX_TAR_ENTRY_BYTES + 1) as u64)
+                .read_to_end(&mut data)
                 .map_err(|err| format!("读取 {rel} 内容失败：{err}"))?;
+            if data.len() > MAX_TAR_ENTRY_BYTES {
+                return Err(format!("安全拦截：条目 {rel} 超过单文件解压上限（64 MB）"));
+            }
+            total_extracted = total_extracted.saturating_add(data.len());
+            if total_extracted > MAX_TAR_TOTAL_BYTES {
+                return Err("安全拦截：平台更新包总解压体积超过上限（256 MB）".into());
+            }
             let dst = root_dir.join(&rel);
             atomic_write_file(&dst, &data, mode)?;
             updated_count += 1;
@@ -612,6 +674,9 @@ pub fn apply_platform_tarball_to_root(
                 if let Some(name) = rel.strip_prefix("var/bin/") {
                     updated_bins.push(name.to_string());
                 }
+            }
+            if rel == "usr/share/baize/seed/ui/tokens.css" {
+                let _ = atomic_write_file(&home_dir.join("ui/tokens.css"), &data, 0o644);
             }
             // Dynamically refresh EVERY built-in first-party system app UI shipped in the
             // platform tarball (`usr/share/baize/seed/ui/apps/<app_id>/{index.html,app.json,style.css,js/*.js,...}`)
@@ -687,14 +752,20 @@ pub fn settings_update_platform_direct(
     sha256_override: Option<&str>,
     restart_services: bool,
 ) -> Result<Value, String> {
+    let _guard = UpdateInFlightGuard::acquire()?;
     let env_map = parse_env_file(env_path);
-    let (bundle_url, sha_url, tag_label) = match url_override
+    let (bundle_url, sha_url, sig_url, tag_label) = match url_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         Some(u) => {
             let clean = validate_https_or_http_url("平台包地址", u)?;
-            (clean.clone(), format!("{clean}.sha256"), "custom".to_string())
+            (
+                clean.clone(),
+                format!("{clean}.sha256"),
+                Some(format!("{clean}.sig")),
+                "custom".to_string(),
+            )
         }
         None => {
             let (_, rel) = fetch_latest_release(&env_map, "baize", BAIZE_LATEST_RELEASE_API)?;
@@ -709,7 +780,8 @@ pub fn settings_update_platform_direct(
                 .ok_or_else(|| {
                     format!("Release {tag} 缺少 baize-platform-aarch64.tar.gz.sha256（拒绝无校验安装）")
                 })?;
-            (bu, su, tag)
+            let sig = find_asset(&rel, |n| n == "baize-platform-aarch64.tar.gz.sig").map(|x| x.1);
+            (bu, su, sig, tag)
         }
     };
 
@@ -723,13 +795,42 @@ pub fn settings_update_platform_direct(
     };
 
     let tar_gz_bytes = download_bytes(&env_map, &bundle_url, 240, MAX_UPDATE_BYTES)?;
+    // Verify Ed25519 signature whenever `.sig` is published (or always when `BAIZE_REQUIRE_OTA_SIG=1`).
+    let require_sig = std::env::var("BAIZE_REQUIRE_OTA_SIG").ok().as_deref() == Some("1");
+    let mut sig_verified = false;
+    if let Some(ref s_url) = sig_url {
+        match download_bytes(&env_map, s_url, 15, 2048) {
+            Ok(sig_bytes) => {
+                let sig_str = String::from_utf8_lossy(&sig_bytes);
+                verify_update_signature(&tar_gz_bytes, &sig_str)?;
+                sig_verified = true;
+            }
+            Err(e) if require_sig => {
+                return Err(format!("安全拦截：已启用强签名策略，但下载 .sig 失败：{e}"));
+            }
+            Err(_) => {}
+        }
+    } else if require_sig {
+        return Err("安全拦截：已启用强签名策略，但 Release 缺少 .sig 签名文件".into());
+    }
+
     let mut res =
         apply_platform_tarball_to_root(root_dir, home_dir, &tar_gz_bytes, &expected_sha, &tag_label)?;
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("sig_verified".into(), json!(sig_verified));
+    }
 
     if restart_services {
         let mut restarted: Vec<&str> = Vec::new();
         if let Some(svc) = find_bin(&["/usr/bin/aginx-svc", "/var/bin/aginx-svc"]) {
-            for name in ["aginx-agent", "aginx-channels", "aginx-voice", "aginx-fg"] {
+            for name in [
+                "aginx-secretd",
+                "aginx-gateway",
+                "aginx-agent",
+                "aginx-channels",
+                "aginx-voice",
+                "aginx-fg",
+            ] {
                 if Command::new(&svc)
                     .args(["restart", name])
                     .status()
@@ -779,7 +880,7 @@ pub fn apply_diting_package_to_root(
             .map_err(|e| format!("解压 diting tar.gz 失败：{e}"))?;
         let mut found: Option<Vec<u8>> = None;
         for entry in entries {
-            let mut e = entry.map_err(|e| format!("读取 diting tar 条目失败：{e}"))?;
+            let e = entry.map_err(|e| format!("读取 diting tar 条目失败：{e}"))?;
             if !e.header().entry_type().is_file() {
                 continue;
             }
@@ -791,8 +892,12 @@ pub fn apply_diting_package_to_root(
             let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if fname == "diting" || fname == "diting-gpu" {
                 let mut data = Vec::new();
-                e.read_to_end(&mut data)
+                e.take((MAX_UPDATE_BYTES + 1) as u64)
+                    .read_to_end(&mut data)
                     .map_err(|err| format!("提取 diting 二进制失败：{err}"))?;
+                if data.len() > MAX_UPDATE_BYTES {
+                    return Err("安全拦截：diting 二进制解压体积超限".into());
+                }
                 found = Some(data);
                 break;
             }
@@ -832,6 +937,7 @@ pub fn settings_update_diting_direct(
     allow_cpu_fallback: bool,
     restart_services: bool,
 ) -> Result<Value, String> {
+    let _guard = UpdateInFlightGuard::acquire()?;
     let env_map = parse_env_file(env_path);
     let gpu_mode = root_dir.join("var/lib/diting-gpu/diting-gpu").is_file();
 
@@ -1044,6 +1150,10 @@ mod tests {
         assert!(apply_diting_package_to_root(&root, &bad_elf_tgz, true, &bad_sha).is_err());
         // Negative: bad SHA rejected
         assert!(apply_diting_package_to_root(&root, &tgz, true, &"a".repeat(64)).is_err());
+        // Negative: plaintext http:// rejected by default and invalid Ed25519 signature fails closed
+        assert!(validate_https_or_http_url("test", "http://example.com/a.tar.gz").is_err());
+        assert!(validate_https_or_http_url("test", "https://example.com/a.tar.gz").is_ok());
+        assert!(verify_update_signature(b"payload", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

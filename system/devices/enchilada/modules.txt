@@ -3,7 +3,7 @@
 # 2026-09-14）——host 侧 6.11 构建树已不在，设备字节即权威。
 #
 # IPv6（CONFIG_IPV6=m；2026-09-15 镜像未烤此模块 = IMS IPv6 口
-# RTNETLINK Not supported。86quan linux 树 vermagic 与 uname 全同。）
+# RTNETLINK Not supported。内核构建树 vermagic 与 uname 全同。）
 ipv6
 # wifi 链（net-bringup 按此序 insmod，E5 2026-09-14 收据）：
 rfkill

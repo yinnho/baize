@@ -334,11 +334,15 @@ mod linux_impl {
         cfg.run_dir.join("loops.txt")
     }
 
+    fn cgroup_v2_root(cfg: &ContainerConfig) -> PathBuf {
+        cfg.run_dir.join("cgroup2")
+    }
+
     fn cgroup_v2_dir(cfg: &ContainerConfig) -> PathBuf {
         if Path::new("/sys/fs/cgroup/cgroup.procs").exists() {
             PathBuf::from("/sys/fs/cgroup").join(CGROUP_NAME)
         } else {
-            cfg.run_dir.join("cgroup2").join(CGROUP_NAME)
+            cgroup_v2_root(cfg).join(CGROUP_NAME)
         }
     }
 
@@ -361,7 +365,7 @@ mod linux_impl {
         }
         // 2. In chroot (`pmos-ride` /baize), `/sys/fs/cgroup` may be empty even when the kernel
         //    supports cgroup2 — mount cgroup2 privately under `run_dir/cgroup2`.
-        let priv_v2 = cfg.run_dir.join("cgroup2");
+        let priv_v2 = cgroup_v2_root(cfg);
         if !priv_v2.join("cgroup.procs").exists() {
             let _ = fs::create_dir_all(&priv_v2);
             let _ = mount_call(Some("cgroup2"), &priv_v2, Some("cgroup2"), 0, None);
@@ -388,11 +392,14 @@ mod linux_impl {
         if pid <= 1 {
             return None;
         }
-        if Path::new(&format!("/proc/{pid}/stat")).is_file() {
-            Some(pid)
-        } else {
-            None
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Format: "<pid> (<comm>) <state> ..."; parse after the last ')' so spaces in comm are safe.
+        let after_comm = stat.rsplit_once(')')?.1.trim_start();
+        let state = after_comm.chars().next()?;
+        if matches!(state, 'Z' | 'X' | 'x') {
+            return None;
         }
+        Some(pid)
     }
 
     #[repr(C)]
@@ -822,15 +829,80 @@ mod linux_impl {
             let _ = fs::write(rp, "0\n");
         }
         if has_iptables_bin() {
-            let _ = iptables_cmd().args(["-P", "FORWARD", "ACCEPT"]).status();
-            for flag in ["-i", "-o"] {
+            // Allow container outbound traffic (`-i baize-an0`) and ONLY stateful return traffic
+            // (`-o baize-an0 -m conntrack --ctstate ESTABLISHED,RELATED`); never flip global FORWARD policy!
+            let _ = iptables_cmd()
+                .args(["-C", "FORWARD", "-i", HOST_VETH, "-j", "ACCEPT"])
+                .status()
+                .map(|st| {
+                    if !st.success() {
+                        let _ = iptables_cmd()
+                            .args(["-I", "FORWARD", "1", "-i", HOST_VETH, "-j", "ACCEPT"])
+                            .status();
+                    }
+                });
+            let ct_ok = iptables_cmd()
+                .args([
+                    "-C",
+                    "FORWARD",
+                    "-o",
+                    HOST_VETH,
+                    "-m",
+                    "conntrack",
+                    "--ctstate",
+                    "ESTABLISHED,RELATED",
+                    "-j",
+                    "ACCEPT",
+                ])
+                .status()
+                .is_ok_and(|st| st.success())
+                || iptables_cmd()
+                    .args([
+                        "-I",
+                        "FORWARD",
+                        "1",
+                        "-o",
+                        HOST_VETH,
+                        "-m",
+                        "conntrack",
+                        "--ctstate",
+                        "ESTABLISHED,RELATED",
+                        "-j",
+                        "ACCEPT",
+                    ])
+                    .status()
+                    .is_ok_and(|st| st.success());
+            if !ct_ok {
                 let _ = iptables_cmd()
-                    .args(["-C", "FORWARD", flag, HOST_VETH, "-j", "ACCEPT"])
+                    .args([
+                        "-C",
+                        "FORWARD",
+                        "-o",
+                        HOST_VETH,
+                        "-m",
+                        "state",
+                        "--state",
+                        "ESTABLISHED,RELATED",
+                        "-j",
+                        "ACCEPT",
+                    ])
                     .status()
                     .map(|st| {
                         if !st.success() {
                             let _ = iptables_cmd()
-                                .args(["-I", "FORWARD", "1", flag, HOST_VETH, "-j", "ACCEPT"])
+                                .args([
+                                    "-I",
+                                    "FORWARD",
+                                    "1",
+                                    "-o",
+                                    HOST_VETH,
+                                    "-m",
+                                    "state",
+                                    "--state",
+                                    "ESTABLISHED,RELATED",
+                                    "-j",
+                                    "ACCEPT",
+                                ])
                                 .status();
                         }
                     });
@@ -925,21 +997,88 @@ mod linux_impl {
         }
     }
 
+    pub(crate) fn teardown_iptables_nat() {
+        if !has_iptables_bin() {
+            return;
+        }
+        for args in [
+            &["-D", "FORWARD", "-i", HOST_VETH, "-j", "ACCEPT"][..],
+            &[
+                "-D",
+                "FORWARD",
+                "-o",
+                HOST_VETH,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "ESTABLISHED,RELATED",
+                "-j",
+                "ACCEPT",
+            ][..],
+            &[
+                "-D",
+                "FORWARD",
+                "-o",
+                HOST_VETH,
+                "-m",
+                "state",
+                "--state",
+                "ESTABLISHED,RELATED",
+                "-j",
+                "ACCEPT",
+            ][..],
+            &["-D", "FORWARD", "-o", HOST_VETH, "-j", "ACCEPT"][..],
+            &[
+                "-t",
+                "nat",
+                "-D",
+                "POSTROUTING",
+                "-s",
+                "192.168.240.0/24",
+                "!",
+                "-o",
+                HOST_VETH,
+                "-j",
+                "MASQUERADE",
+            ][..],
+            &[
+                "-t",
+                "mangle",
+                "-D",
+                "FORWARD",
+                "-p",
+                "tcp",
+                "--tcp-flags",
+                "SYN,RST",
+                "SYN",
+                "-j",
+                "TCPMSS",
+                "--clamp-mss-to-pmtu",
+            ][..],
+        ] {
+            let _ = iptables_cmd().args(args).status();
+        }
+    }
+
     fn setup_host_veth(cfg: &ContainerConfig, child_pid: i32) -> bool {
+        // Use a dedicated temporary peer name (`baize-an0p`) in the host namespace so we never
+        // collide with a host `eth0`, then atomically move + rename to `eth0` inside container netns.
+        const PEER_TMP: &str = "baize-an0p";
         let _ = crate::netlink::delete_link(HOST_VETH);
-        let created = if crate::netlink::create_veth_pair(HOST_VETH, GUEST_VETH).is_ok() {
-            crate::netlink::move_link_to_netns(GUEST_VETH, child_pid).is_ok()
+        let _ = crate::netlink::delete_link(PEER_TMP);
+        let created = if crate::netlink::create_veth_pair(HOST_VETH, PEER_TMP).is_ok() {
+            crate::netlink::move_link_to_netns_as(PEER_TMP, child_pid, GUEST_VETH).is_ok()
         } else {
             let _ = ip_cmd().args(["link", "del", HOST_VETH]).status();
             let pid_s = child_pid.to_string();
             ip_cmd()
                 .args([
-                    "link", "add", HOST_VETH, "type", "veth", "peer", "name", GUEST_VETH,
+                    "link", "add", HOST_VETH, "type", "veth", "peer", "name", PEER_TMP,
                 ])
                 .status()
                 .is_ok_and(|s| s.success())
                 && ip_cmd()
-                    .args(["link", "set", GUEST_VETH, "netns", &pid_s])
+                    .args(["link", "set", PEER_TMP, "netns", &pid_s, "name", GUEST_VETH])
                     .status()
                     .is_ok_and(|s| s.success())
         };
@@ -1172,6 +1311,15 @@ mod linux_impl {
     }
 
     pub fn start(cfg: &ContainerConfig) -> Result<ContainerStatus> {
+        let res = start_inner(cfg);
+        if res.is_err() {
+            // Roll back any mounted overlays, loop devices, veth, or daemons on partial start failure.
+            let _ = stop(cfg);
+        }
+        res
+    }
+
+    fn start_inner(cfg: &ContainerConfig) -> Result<ContainerStatus> {
         if let Some(pid) = read_alive_pid(cfg) {
             bail!("baize-android container already running (pid={pid})");
         }
@@ -1725,7 +1873,9 @@ mod linux_impl {
         if crate::netlink::delete_link(HOST_VETH).is_err() {
             let _ = ip_cmd().args(["link", "del", HOST_VETH]).status();
         }
-        if !has_iptables_bin() {
+        if has_iptables_bin() {
+            teardown_iptables_nat();
+        } else {
             crate::netlink::teardown_nftables_nat();
         }
 
@@ -1741,6 +1891,8 @@ mod linux_impl {
         umount_lazy(&rootfs);
         umount_lazy(&work.join("vendor_ro"));
         umount_lazy(&work.join("system_ro"));
+        umount_lazy(&cgroup_v2_root(cfg));
+        umount_lazy(&cgroup_v1_freezer_root(cfg));
         detach_loops(cfg);
         Ok(status(cfg))
     }
@@ -1836,16 +1988,25 @@ mod linux_impl {
                 unsafe { libc::_exit(125) };
             }
             if inner == 0 {
-                if root_fd >= 0 {
-                    unsafe {
-                        if libc::fchdir(root_fd) == 0 {
-                            let dot = b".\0";
-                            let _ = libc::chroot(dot.as_ptr() as *const libc::c_char);
-                        }
-                        libc::close(root_fd);
-                    }
+                // Fail-closed: MUST enter container rootfs before executing anything.
+                if root_fd < 0 {
+                    unsafe { libc::_exit(125) };
                 }
-                let _ = std::env::set_current_dir("/");
+                unsafe {
+                    let dot = b".\0";
+                    if libc::fchdir(root_fd) != 0
+                        || libc::chroot(dot.as_ptr() as *const libc::c_char) != 0
+                    {
+                        libc::close(root_fd);
+                        libc::_exit(125);
+                    }
+                    libc::close(root_fd);
+                }
+                if std::env::set_current_dir("/").is_err() {
+                    unsafe { libc::_exit(125) };
+                }
+                // Drop host-dangerous capabilities (CAP_SYS_BOOT/MODULE/RAWIO/TIME) inside exec'd tool.
+                drop_host_dangerous_caps();
                 // Collect container env as root BEFORE dropping to uid=2000 so Android 13's
                 // `/data/system/environ/classpath` (0600 system:system) is readable and
                 // `BOOTCLASSPATH` is populated for `uiautomator`, `app_process`, `monkey`.
@@ -1855,9 +2016,12 @@ mod linux_impl {
                     // (whereas uid=0 has no package and throws NPE in `settings put` / `am start`).
                     unsafe {
                         let groups: [libc::gid_t; 3] = [2000, 1007, 3003]; // shell, log, inet
-                        libc::setgroups(groups.len() as _, groups.as_ptr());
-                        libc::setgid(2000);
-                        libc::setuid(2000);
+                        if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
+                            || libc::setgid(2000) != 0
+                            || libc::setuid(2000) != 0
+                        {
+                            libc::_exit(125);
+                        }
                     }
                 }
                 let mut c_args = Vec::with_capacity(cmd.len());

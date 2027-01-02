@@ -291,7 +291,8 @@
         for (var k = 0; k < list.length; k++) {
           var a = list[k];
           var isBusy = (state.busyId === a.id);
-          var badgeCls = "badge " + (a.kind || "web");
+          var safeKind = (a.kind === "hybrid" || a.kind === "tui" || a.kind === "web") ? a.kind : "web";
+          var badgeCls = "badge " + safeKind;
           var sz = formatSize(a.size_bytes);
           var verLine = "v" + esc(a.version || "0.1.0") + (sz ? " · " + sz : "") + (a.author ? " · " + esc(a.author) : "");
           if (a.status === "update_available" && a.installed_version) {
@@ -334,11 +335,12 @@
         for (var m = 0; m < state.installed.length; m++) {
           var app = state.installed[m];
           var busy2 = (state.busyId === app.id);
+          var safeKind2 = (app.kind === "hybrid" || app.kind === "tui" || app.kind === "web") ? app.kind : "web";
           ih += '<div class="app-card">' +
             '<div class="app-top">' +
               '<div class="app-ico" style="background:' + colorFor(app.id) + '">' + iconGlyph(app.id, app.title) + '</div>' +
               '<div class="app-meta">' +
-                '<div class="app-name-row"><span class="app-name">' + esc(app.title || app.id) + '</span><span class="badge ' + esc(app.kind || "web") + '">' + kindLabel(app.kind) + '</span></div>' +
+                '<div class="app-name-row"><span class="app-name">' + esc(app.title || app.id) + '</span><span class="badge ' + safeKind2 + '">' + kindLabel(safeKind2) + '</span></div>' +
                 '<div class="app-ver">ID: ' + esc(app.id) + (app.version ? ' · v' + esc(app.version) : '') + '</div>' +
               '</div>' +
             '</div>' +

@@ -337,7 +337,15 @@
     }
     var iw = item.w > 0 ? item.w : sw, ih = item.h > 0 ? item.h : Math.round(sw * 4 / 3);
     var scale = Math.min(sw / iw, sh / ih);
-    stage.innerHTML = '<img style="width:' + Math.max(1, Math.round(iw * scale)) + 'px;height:' + Math.max(1, Math.round(ih * scale)) + 'px;display:block" src="' + item.url + '" />';
+    stage.textContent = "";
+    var imgEl = document.createElement("img");
+    imgEl.style.width = Math.max(1, Math.round(iw * scale)) + "px";
+    imgEl.style.height = Math.max(1, Math.round(ih * scale)) + "px";
+    imgEl.style.display = "block";
+    if (item.url && /^data:image\/[a-z0-9.+-]+;base64,/i.test(String(item.url))) {
+      imgEl.src = item.url;
+    }
+    stage.appendChild(imgEl);
   }
 
   function openItem(p) {

@@ -75,16 +75,32 @@ static inline long sys4(long n, long a0, long a1, long a2, long a3) {
 
 static int g_ion_fd = -1;
 static uint32_t g_sys_heap_mask = 0;
+static volatile int g_ion_init_state = 0; /* 0 = uninit, 1 = initializing, 2 = ready */
 
 static int ensure_ion(void) {
-    if (g_ion_fd >= 0 && g_sys_heap_mask != 0) return 0;
+    if (__atomic_load_n(&g_ion_init_state, __ATOMIC_ACQUIRE) == 2) {
+        return 0;
+    }
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(
+            &g_ion_init_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&g_ion_init_state, __ATOMIC_ACQUIRE) == 1) {
+            __asm__ volatile("yield" ::: "memory");
+        }
+        return __atomic_load_n(&g_ion_init_state, __ATOMIC_ACQUIRE) == 2 ? 0 : -1;
+    }
+
     static const char path[] = "/dev/ion";
     long fd = sys4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        __atomic_store_n(&g_ion_init_state, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
 
     struct ion_heap_query q = {0};
     if (sys3(SYS_ioctl, fd, (long)ION_IOC_HEAP_QUERY, (long)&q) < 0 || q.cnt == 0) {
         sys3(SYS_close, fd, 0, 0);
+        __atomic_store_n(&g_ion_init_state, 0, __ATOMIC_RELEASE);
         return -1;
     }
     struct ion_heap_data heaps[32];
@@ -93,21 +109,24 @@ static int ensure_ion(void) {
     q.heaps = (uint64_t)(uintptr_t)heaps;
     if (sys3(SYS_ioctl, fd, (long)ION_IOC_HEAP_QUERY, (long)&q) < 0) {
         sys3(SYS_close, fd, 0, 0);
+        __atomic_store_n(&g_ion_init_state, 0, __ATOMIC_RELEASE);
         return -1;
     }
     uint32_t mask = 0;
     for (uint32_t i = 0; i < q.cnt; i++) {
-        if (heaps[i].type == 0) {
+        if (heaps[i].type == 0 && heaps[i].heap_id < 32U) {
             mask = 1U << heaps[i].heap_id;
             break;
         }
     }
     if (mask == 0) {
         sys3(SYS_close, fd, 0, 0);
+        __atomic_store_n(&g_ion_init_state, 0, __ATOMIC_RELEASE);
         return -1;
     }
     g_ion_fd = (int)fd;
     g_sys_heap_mask = mask;
+    __atomic_store_n(&g_ion_init_state, 2, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -115,6 +134,7 @@ __attribute__((visibility("default")))
 int ashmem_create_region(const char *name, size_t size) {
     (void)name;
     if (size == 0) size = 4096;
+    if (size > ((size_t)-1) - 4095UL) return -1;
     size_t aligned = (size + 4095UL) & ~4095UL;
     if (ensure_ion() < 0) return -1;
     struct ion_allocation_data a = {0};

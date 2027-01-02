@@ -896,8 +896,40 @@ impl Drm {
         }
         if ov.hud.is_some() && ov.hud_fb[0] == 0 {
             for b in 0..2 {
-                let (fb_id, handle, ptr, pitch_px, len) =
-                    create_dumb_fb(fd, w, h, DRM_FORMAT_ARGB8888)?;
+                let (fb_id, handle, ptr, pitch_px, len) = match create_dumb_fb(
+                    fd,
+                    w,
+                    h,
+                    DRM_FORMAT_ARGB8888,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Roll back slot 0 if slot 1 allocation failed so hud_fb/hud_maps stay consistent.
+                        if b == 1 {
+                            if !ov.hud_maps[0].is_null() && ov.hud_map_len > 0 {
+                                unsafe {
+                                    libc::munmap(ov.hud_maps[0] as *mut libc::c_void, ov.hud_map_len);
+                                }
+                            }
+                            if ov.hud_fb[0] != 0 {
+                                let mut id = ov.hud_fb[0];
+                                unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_RMFB as _, &mut id); }
+                            }
+                            if ov.hud_handle[0] != 0 {
+                                let mut gc = drm_gem_close {
+                                    handle: ov.hud_handle[0],
+                                    pad: 0,
+                                };
+                                unsafe { libc::ioctl(fd, DRM_IOCTL_GEM_CLOSE as _, &mut gc); }
+                            }
+                            ov.hud_fb = [0; 2];
+                            ov.hud_handle = [0; 2];
+                            ov.hud_maps = [std::ptr::null_mut(); 2];
+                            ov.hud_map_len = 0;
+                        }
+                        return Err(e);
+                    }
+                };
                 unsafe {
                     std::ptr::write_bytes(ptr as *mut u8, 0, len);
                 }
@@ -918,14 +950,16 @@ impl Drm {
             return None;
         }
         let ov = self.atomic.as_mut()?;
-        if ov.hud.is_none() || ov.hud_maps[0].is_null() {
+        let next = 1 - ov.hud_cur;
+        if ov.hud.is_none() || ov.hud_maps[next].is_null() {
             return None;
         }
-        let next = 1 - ov.hud_cur;
         let pitch_px = ov.hud_pitch_px;
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(ov.hud_maps[next], pitch_px * self.height as usize)
-        };
+        let pixels = pitch_px.checked_mul(self.height as usize)?;
+        if pixels.checked_mul(4)? > ov.hud_map_len {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(ov.hud_maps[next], pixels) };
         Some((slice, pitch_px))
     }
 
@@ -1346,15 +1380,22 @@ impl Drm {
             let n = n as usize;
             let mut off = 0usize;
             while off + 8 <= n {
-                let e = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off) as *const drm_event_vblank) };
-                let len = e.len as usize;
+                // Read the 8-byte common drm_event header (typ, len) first so we never read
+                // past `n` when a shorter DRM event sits at the end of `buf`.
+                let typ = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+                let len = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
                 if len < 8 || off + len > n {
                     return;
                 }
-                if (e.typ == DRM_EVENT_FLIP_COMPLETE || e.typ == DRM_EVENT_VBLANK)
-                    && e.user_data == magic
+                if (typ == DRM_EVENT_FLIP_COMPLETE || typ == DRM_EVENT_VBLANK)
+                    && len >= std::mem::size_of::<drm_event_vblank>()
                 {
-                    return;
+                    let e = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(off) as *const drm_event_vblank)
+                    };
+                    if e.user_data == magic {
+                        return;
+                    }
                 }
                 off += len;
             }

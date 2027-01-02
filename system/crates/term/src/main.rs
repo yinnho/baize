@@ -84,8 +84,32 @@ use pty::{
 use recorder::ScreenRecorder;
 use std::io::Write as _;
 use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use term::Term;
+
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_exit_signal(_sig: libc::c_int) {
+    EXIT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_exit_signal_handlers() {
+    unsafe {
+        libc::signal(libc::SIGTERM, handle_exit_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_exit_signal as *const () as libc::sighandler_t);
+    }
+}
+
+fn write_open_app_atomic(home: &std::path::Path, payload: &str) {
+    let dst = home.join("ui/.open_app");
+    let tmp = home.join(format!("ui/.open_app.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, payload).is_ok() {
+        if std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
 
 pub(crate) const BG: u32 = 0x0000_0000;
 pub(crate) const GREEN: u32 = 0x0034_D399;
@@ -679,8 +703,18 @@ fn main() {
     let (ino_fd, mut ino_wd) = ino_init();
     let mut recorder = ScreenRecorder::new();
     let mut dmabuf_scanout_live = false;
+    install_exit_signal_handlers();
 
     loop {
+        if EXIT_REQUESTED.load(Ordering::Acquire) {
+            eprintln!("aginx-term: signal received, shutting down cleanly");
+            diting.close();
+            if let Mode::VideoPlayer(ref mut vid) = mode {
+                vid.release_drm_resources(&mut d);
+            }
+            drop(mode);
+            break;
+        }
         let mut redraw = false;
 
         // 1. Drain active TUI PTY output
@@ -702,6 +736,7 @@ fn main() {
                 }
             }
             if child_exited(sess.child.pid) {
+                sess.child.pid = 0;
                 let return_home = sess.return_to_home;
                 mode = Mode::Desktop;
                 kb_visible = false;
@@ -1129,7 +1164,12 @@ fn main() {
                         Touch::Move { slot, x, y } => {
                             let mut android_exit = false;
                             match &mut mode {
-                                Mode::Desktop if diting.is_active() && diting.ime_active() => {
+                                Mode::Desktop
+                                    if diting.is_active()
+                                        && diting.ime_active()
+                                        && (kb_state.is_tracking_slot(slot)
+                                            || (slot == 0 && diting_kb_touch)) =>
+                                {
                                     let kb_mode = KeyboardMode::Web {
                                         single_line: diting.ime_input_type() != "textarea",
                                         has_text: diting.ime_has_text(),
@@ -2092,9 +2132,9 @@ fn main() {
                                 apps_host::install_app_from_qr(&home_clone, &qr_payload)
                             {
                                 eprintln!("aginx-term: qr app install failed: {err}");
-                                let _ = std::fs::write(
-                                    home_clone.join("ui/.open_app"),
-                                    serde_json::json!({ "toast": format!("扫码安装失败: {err}") })
+                                write_open_app_atomic(
+                                    &home_clone,
+                                    &serde_json::json!({ "toast": format!("扫码安装失败: {err}") })
                                         .to_string(),
                                 );
                             }
@@ -2103,25 +2143,19 @@ fn main() {
                         diting.show_toast(format!("正在连接 Wi-Fi「{}」…", wifi.ssid));
                         let home_clone = phone_shell.home_dir.clone();
                         std::thread::spawn(move || {
-                            let mut cmd = std::process::Command::new("/usr/bin/aginx-net-join");
-                            cmd.arg(&wifi.ssid);
-                            if !wifi.psk.is_empty() {
-                                cmd.arg(&wifi.psk);
-                            }
-                            let ok = cmd
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .status()
-                                .map(|s| s.success())
-                                .unwrap_or(false);
-                            let toast = if ok {
-                                format!("已连接 Wi-Fi「{}」", wifi.ssid)
-                            } else {
-                                format!("连接 Wi-Fi「{}」失败", wifi.ssid)
+                            let res = settings_wifi::settings_wifi_connect(
+                                std::path::Path::new(settings_wifi::WIFI_CONF_PATH),
+                                &wifi.ssid,
+                                &wifi.psk,
+                                false,
+                            );
+                            let toast = match res {
+                                Ok(_) => format!("已连接并保存 Wi-Fi「{}」", wifi.ssid),
+                                Err(e) => format!("连接 Wi-Fi「{}」失败：{e}", wifi.ssid),
                             };
-                            let _ = std::fs::write(
-                                home_clone.join("ui/.open_app"),
-                                serde_json::json!({ "toast": toast }).to_string(),
+                            write_open_app_atomic(
+                                &home_clone,
+                                &serde_json::json!({ "toast": toast }).to_string(),
                             );
                         });
                     } else {
