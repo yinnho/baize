@@ -76,7 +76,7 @@ impl Default for ContainerConfig {
             height,
             dpi: 420,
             headless: true,
-            hw_gpu: false,
+            hw_gpu: true,
             enable_network: true,
             adb_port: 5555,
         }
@@ -164,13 +164,14 @@ pub fn init_images(
 }
 
 /// Detect host Qualcomm Adreno KGSL Mesa Turnip Vulkan HAL driver (`vulkan.turnip.so`)
-/// when `/dev/kgsl-3d0` is present AND explicitly enabled (`BAIZE_ANDROID_HW_GPU=1` or `--hw-gpu`).
+/// when `/dev/kgsl-3d0` and `/dev/ion` are present.
+/// Auto-enabled by default (M3); pass `--sw-gpu` or set `BAIZE_ANDROID_SW_GPU=1` to force SwiftShader (`pastel`).
 #[allow(dead_code)]
 pub fn detect_host_turnip_kgsl(want_hw_gpu: bool) -> Option<PathBuf> {
-    if !want_hw_gpu && std::env::var("BAIZE_ANDROID_HW_GPU").ok().as_deref() != Some("1") {
+    if !want_hw_gpu || std::env::var("BAIZE_ANDROID_SW_GPU").ok().as_deref() == Some("1") {
         return None;
     }
-    if !Path::new("/dev/kgsl-3d0").exists() {
+    if !Path::new("/dev/kgsl-3d0").exists() || !Path::new("/dev/ion").exists() {
         return None;
     }
     for cand in [
@@ -183,6 +184,80 @@ pub fn detect_host_turnip_kgsl(want_hw_gpu: bool) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Patch Waydroid `gralloc.default.so` alignment from 2×2 pixels to 64×64 pixels so
+/// Adreno 620 `fdl6_layout` 64-byte pitch & macrotile height requirements are always satisfied.
+/// Returns `true` if patched (or already patched), `false` if the binary pattern is unrecognized.
+pub fn patch_gralloc_default_align64(bytes: &mut [u8]) -> bool {
+    let orig: [u8; 16] = [
+        0x29, 0x05, 0x00, 0x91, // add x9, x9, #1
+        0x4a, 0x05, 0x00, 0x91, // add x10, x10, #1
+        0x39, 0xf9, 0x7f, 0x92, // and x25, x9, #~1
+        0x49, 0xf9, 0x7f, 0x92, // and x9, x10, #~1
+    ];
+    let patched: [u8; 16] = [
+        0x29, 0xfd, 0x00, 0x91, // add x9, x9, #63
+        0x4a, 0xfd, 0x00, 0x91, // add x10, x10, #63
+        0x39, 0xe5, 0x7a, 0x92, // and x25, x9, #~63
+        0x49, 0xe5, 0x7a, 0x92, // and x9, x10, #~63
+    ];
+    if bytes.windows(patched.len()).any(|w| w == patched) {
+        return true;
+    }
+    if let Some(pos) = bytes.windows(orig.len()).position(|w| w == orig) {
+        bytes[pos..pos + patched.len()].copy_from_slice(&patched);
+        return true;
+    }
+    false
+}
+
+/// Patch Mesa Turnip `fallback_gralloc_get_buffer_info` to return `DRM_FORMAT_MOD_LINEAR` (0)
+/// instead of `DRM_FORMAT_MOD_INVALID` (`0x00ffffffffffffff`), so `gralloc.default` AHardwareBuffers
+/// use Adreno `TILE6_LINEAR` (compatible with CPU `GraphicBufferMapper::lock` & zero GPU page faults)
+/// while all internal GPU render targets & textures retain full `TILE6_3` + UBWC speed.
+pub fn patch_turnip_fallback_gralloc_linear(bytes: &mut [u8]) -> bool {
+    let orig: [u8; 20] = [
+        0x69, 0x36, 0x00, 0xb9, // str w9, [x19, #0x34]
+        0x6b, 0x16, 0x00, 0xb9, // str w11, [x19, #0x14]
+        0x0b, 0xe0, 0xff, 0x92, // mov x11, #0xffffffffffffff (DRM_FORMAT_MOD_INVALID)
+        0x49, 0x09, 0x40, 0xb9, // ldr w9, [x10, #0x8]
+        0x6b, 0x06, 0x00, 0xf9, // str x11, [x19, #0x8]
+    ];
+    let patched: [u8; 20] = [
+        0x69, 0x36, 0x00, 0xb9,
+        0x6b, 0x16, 0x00, 0xb9,
+        0xeb, 0x03, 0x1f, 0xaa, // mov x11, xzr (DRM_FORMAT_MOD_LINEAR = 0)
+        0x49, 0x09, 0x40, 0xb9,
+        0x6b, 0x06, 0x00, 0xf9,
+    ];
+    if bytes.windows(patched.len()).any(|w| w == patched) {
+        return true;
+    }
+    if let Some(pos) = bytes.windows(orig.len()).position(|w| w == orig) {
+        bytes[pos..pos + patched.len()].copy_from_slice(&patched);
+        return true;
+    }
+    false
+}
+
+/// Inject `setenv LD_PRELOAD /vendor/lib64/libbaize_ion_ashmem.so` into Android's
+/// `vendor.gralloc-2-0` service `.rc` definition so `ashmem_create_region` allocates ION DMA-BUFs.
+pub fn inject_allocator_ion_preload_rc(orig_rc: &str) -> String {
+    if orig_rc.contains("libbaize_ion_ashmem.so") {
+        return orig_rc.to_string();
+    }
+    let mut out = String::with_capacity(orig_rc.len() + 64);
+    let mut inserted = false;
+    for line in orig_rc.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !inserted && line.trim_start().starts_with("service vendor.gralloc-2-0") {
+            out.push_str("    setenv LD_PRELOAD /vendor/lib64/libbaize_ion_ashmem.so\n");
+            inserted = true;
+        }
+    }
+    out
 }
 
 /// Generate Android vendor overlay properties (`/vendor/waydroid.prop`) tuned for
@@ -232,11 +307,11 @@ pub fn generate_baize_props_with_hw_gpu(cfg: &ContainerConfig, use_turnip_kgsl: 
     )
 }
 
-/// Generate container `/system/etc/asound.conf` routing Waydroid's `audio.primary.waydroid.so`
+/// Generate container ALSA override routing Waydroid's `audio.primary.waydroid.so`
 /// (`pcm.pulse`) directly into our zero-daemon host audio FIFO (`/run/xdg/audio.fifo`).
 pub fn generate_baize_asound_conf() -> &'static str {
     "# Generated by aginx-android (M3 zero-daemon ALSA -> host audio.fifo bridge)\n\
-     pcm.pulse {\n\
+     pcm.!pulse {\n\
          type plug\n\
          slave {\n\
              pcm {\n\
@@ -250,7 +325,7 @@ pub fn generate_baize_asound_conf() -> &'static str {
              channels 2\n\
          }\n\
      }\n\
-     ctl.pulse {\n\
+     ctl.!pulse {\n\
          type null\n\
      }\n\
      pcm.!default {\n\
@@ -352,10 +427,37 @@ mod tests {
         assert!(props_hw.contains("ro.hardware.vulkan=turnip"));
         assert!(props_hw.contains("ro.hardware.egl=angle"));
         let asound = generate_baize_asound_conf();
-        assert!(asound.contains("pcm.pulse"));
+        assert!(asound.contains("pcm.!pulse"));
         assert!(asound.contains("/run/xdg/audio.fifo"));
         let rc = generate_baize_init_rc(&cfg);
         assert!(rc.contains("start adbd"));
+
+        // M3 GPU binary patchers: positive (exact pattern -> patched + idempotent) & negative (garbage -> false)
+        let mut g_ok = vec![
+            0x00, 0x00, 0x29, 0x05, 0x00, 0x91, 0x4a, 0x05, 0x00, 0x91,
+            0x39, 0xf9, 0x7f, 0x92, 0x49, 0xf9, 0x7f, 0x92, 0xff,
+        ];
+        assert!(patch_gralloc_default_align64(&mut g_ok));
+        assert!(patch_gralloc_default_align64(&mut g_ok)); // idempotent
+        assert_eq!(&g_ok[2..6], &[0x29, 0xfd, 0x00, 0x91]);
+        let mut g_bad = vec![0u8; 64];
+        assert!(!patch_gralloc_default_align64(&mut g_bad));
+
+        let mut t_ok = vec![
+            0x69, 0x36, 0x00, 0xb9, 0x6b, 0x16, 0x00, 0xb9,
+            0x0b, 0xe0, 0xff, 0x92, 0x49, 0x09, 0x40, 0xb9,
+            0x6b, 0x06, 0x00, 0xf9,
+        ];
+        assert!(patch_turnip_fallback_gralloc_linear(&mut t_ok));
+        assert!(patch_turnip_fallback_gralloc_linear(&mut t_ok)); // idempotent
+        assert_eq!(&t_ok[8..12], &[0xeb, 0x03, 0x1f, 0xaa]);
+        let mut t_bad = vec![0u8; 64];
+        assert!(!patch_turnip_fallback_gralloc_linear(&mut t_bad));
+
+        let alloc_rc = "service vendor.gralloc-2-0 /vendor/bin/hw/android.hardware.graphics.allocator@2.0-service\n    class hal\n";
+        let patched_rc = inject_allocator_ion_preload_rc(alloc_rc);
+        assert!(patched_rc.contains("setenv LD_PRELOAD /vendor/lib64/libbaize_ion_ashmem.so"));
+        assert_eq!(inject_allocator_ion_preload_rc(&patched_rc), patched_rc);
 
         let _ = fs::remove_dir_all(&dir);
     }

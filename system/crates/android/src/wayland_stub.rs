@@ -27,9 +27,9 @@ mod imp {
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const WL_SHM_FORMAT_ARGB8888: u32 = 0;
     const WL_SHM_FORMAT_XRGB8888: u32 = 1;
@@ -493,12 +493,18 @@ mod imp {
 
         let mut surfaces: HashMap<u32, SurfaceState> = HashMap::new();
         let mut xdg_to_surf: HashMap<u32, u32> = HashMap::new();
+        let mut surf_to_xdg: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut surf_configured: HashMap<u32, bool> = HashMap::new();
         let mut toplevel_to_xdg: HashMap<u32, u32> = HashMap::new();
         let mut pools: HashMap<u32, Arc<ShmPoolMap>> = HashMap::new();
         let mut buffers: HashMap<u32, ShmBufferDesc> = HashMap::new();
         let mut pending_fds: VecDeque<RawFd> = VecDeque::new();
         let mut serial: u32 = 1;
         let mut logged_commits: u32 = 0;
+        let mut output_id: Option<u32> = None;
+        let mut wakeup_spawned = false;
+        let first_commit_done = Arc::new(AtomicBool::new(false));
+        let client_alive = Arc::new(AtomicBool::new(true));
 
         let mut rx_buf: Vec<u8> = Vec::with_capacity(8192);
         let mut tmp = [0u8; 4096];
@@ -582,6 +588,7 @@ mod imp {
                                             }
                                         }
                                         ObjKind::Output => {
+                                            output_id = Some(new_id);
                                             let mut p = Vec::with_capacity(64);
                                             for v in [0i32, 0, 68, 147, 0] {
                                                 p.extend_from_slice(&v.to_ne_bytes());
@@ -737,6 +744,7 @@ mod imp {
                             if let Some(bid) = active_bid {
                                 if let Some(desc) = buffers.get(&bid) {
                                     if desc.width >= 64 && desc.height >= 64 {
+                                        first_commit_done.store(true, Ordering::Release);
                                         if let Ok(mut fbg) = fb.lock() {
                                             fbg.publish_shm_buffer(desc.pool.as_slice(), desc);
                                         }
@@ -758,6 +766,20 @@ mod imp {
                                 // Release buffer immediately after copying pixels into SharedFb
                                 if attached_now.is_some() && objs.contains_key(&bid) {
                                     let _ = send_msg(&mut stream, bid, 0, &[]);
+                                }
+                            } else if let Some(&(xid, tid)) = surf_to_xdg.get(&obj_id) {
+                                // XDG-Shell initial empty commit: re-emit configure per spec
+                                if !surf_configured.get(&obj_id).copied().unwrap_or(false) {
+                                    surf_configured.insert(obj_id, true);
+                                    let mut tp = Vec::with_capacity(16);
+                                    tp.extend_from_slice(&width.to_ne_bytes());
+                                    tp.extend_from_slice(&height.to_ne_bytes());
+                                    tp.extend_from_slice(&4u32.to_ne_bytes());
+                                    tp.extend_from_slice(&4u32.to_ne_bytes());
+                                    let _ = send_msg(&mut stream, tid, 0, &tp);
+                                    let s = serial;
+                                    serial = serial.wrapping_add(1);
+                                    let _ = send_msg(&mut stream, xid, 0, &s.to_ne_bytes());
                                 }
                             }
                             if let Some(cb_id) = st.pending_cb.take() {
@@ -792,6 +814,7 @@ mod imp {
                             objs.insert(tid, ObjKind::XdgToplevel);
                             toplevel_to_xdg.insert(tid, obj_id);
                             if let Some(&sid) = xdg_to_surf.get(&obj_id) {
+                                surf_to_xdg.insert(sid, (obj_id, tid));
                                 if let Ok(mut tgt) = touch_target.lock() {
                                     tgt.primary_surface_id = Some(sid);
                                 }
@@ -805,6 +828,29 @@ mod imp {
                             let s = serial;
                             serial = serial.wrapping_add(1);
                             let _ = send_msg(&mut stream, obj_id, 0, &s.to_ne_bytes());
+                            // Defuse libwayland-client two-thread `wl_display_roundtrip` race
+                            // (`hwc_wayland_thread` vs `window::create`) by emitting a harmless
+                            // `wl_output::done` pulse every 150ms until the first full frame lands.
+                            if !wakeup_spawned {
+                                if let (Some(oid), Ok(mut wake_stream)) = (output_id, stream.try_clone()) {
+                                    wakeup_spawned = true;
+                                    let done_flag = first_commit_done.clone();
+                                    let alive_flag = client_alive.clone();
+                                    std::thread::spawn(move || {
+                                        for _ in 0..200 {
+                                            std::thread::sleep(Duration::from_millis(150));
+                                            if done_flag.load(Ordering::Acquire)
+                                                || !alive_flag.load(Ordering::Acquire)
+                                            {
+                                                break;
+                                            }
+                                            if send_msg(&mut wake_stream, oid, 2, &[]).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                         }
                     }
                     // xdg_toplevel::destroy
@@ -831,6 +877,7 @@ mod imp {
                                 if let Ok(mut tgt) = touch_target.lock() {
                                     tgt.stream = Some(dup);
                                     tgt.touch_obj_id = Some(id);
+                                    tgt.primary_surface_id = None;
                                 }
                             }
                             log_line(&log_path, &format!("bound wl_touch id={id}"));
@@ -841,9 +888,9 @@ mod imp {
                         let _ = send_msg(&mut stream, 1, 1, &obj_id.to_ne_bytes());
                     }
                     _ => {
-                        while let Some(rfd) = pending_fds.pop_front() {
-                            unsafe { libc::close(rfd) };
-                        }
+                        // Do NOT drain `pending_fds` here: an ignored request in the same
+                        // `recvmsg` batch may precede `wl_shm::create_pool` whose SCM_RIGHTS fd
+                        // arrived in the same ancillary buffer. Leftover FDs are closed on exit.
                     }
                 }
             }
@@ -852,6 +899,12 @@ mod imp {
             }
         }
 
+        client_alive.store(false, Ordering::Release);
+        if let Ok(mut tgt) = touch_target.lock() {
+            tgt.stream = None;
+            tgt.touch_obj_id = None;
+            tgt.primary_surface_id = None;
+        }
         while let Some(rfd) = pending_fds.pop_front() {
             unsafe { libc::close(rfd) };
         }

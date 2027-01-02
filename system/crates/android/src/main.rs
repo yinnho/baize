@@ -79,6 +79,9 @@ fn run() -> Result<()> {
             if args.iter().any(|a| a == "--hw-gpu") {
                 cfg.hw_gpu = true;
             }
+            if args.iter().any(|a| a == "--sw-gpu") {
+                cfg.hw_gpu = false;
+            }
             if args.iter().any(|a| a == "--no-net") {
                 cfg.enable_network = false;
             }
@@ -114,7 +117,13 @@ fn run() -> Result<()> {
             if !src.is_file() {
                 anyhow::bail!("APK not found: {}", src.display());
             }
-            let tmp_dir = cfg.data_dir.join("local/tmp");
+            // Write into the live mounted container `/data/local/tmp/` (backed by userdata.img)
+            let mounted_tmp = cfg.state_dir.join("runtime/rootfs/data/local/tmp");
+            let tmp_dir = if mounted_tmp.is_dir() {
+                mounted_tmp
+            } else {
+                cfg.data_dir.join("local/tmp")
+            };
             std::fs::create_dir_all(&tmp_dir)?;
             let fname = format!("baize-install-{}.apk", std::process::id());
             let dst = tmp_dir.join(&fname);
@@ -208,7 +217,8 @@ fn run() -> Result<()> {
                 "aginx-android — Baize Lightweight Android Container Runtime\n\
                  usage: aginx-android check\n\
                         aginx-android init --system <system.img> --vendor <vendor.img> [--symlink]\n\
-                        aginx-android start [--wayland] [--no-net]\n\
+                        aginx-android start [--wayland] [--sw-gpu] [--no-net]\n\
+                        aginx-android install <app.apk>\n\
                         aginx-android stop | status | freeze | thaw\n\
                         aginx-android exec <cmd...>"
             );

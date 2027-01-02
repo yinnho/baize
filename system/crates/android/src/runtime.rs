@@ -44,7 +44,8 @@ mod linux_impl {
     use super::*;
     use crate::images::{
         detect_host_turnip_kgsl, generate_baize_asound_conf, generate_baize_init_rc,
-        generate_baize_props_with_hw_gpu, validate_ext4_image,
+        generate_baize_props_with_hw_gpu, inject_allocator_ion_preload_rc,
+        patch_gralloc_default_align64, patch_turnip_fallback_gralloc_linear, validate_ext4_image,
     };
     use crate::preflight::run_preflight;
     use anyhow::{anyhow, bail, Context, Result};
@@ -299,6 +300,64 @@ mod linux_impl {
             run_cmd("losetup", &[&dev, &img_s])?;
         }
         Ok(dev)
+    }
+
+    fn attach_loop_rw(img: &Path) -> Result<String> {
+        let img_s = img.to_string_lossy();
+        let dev = run_cmd("losetup", &["-f"])?;
+        if dev.is_empty() {
+            bail!("losetup -f returned empty device path");
+        }
+        run_cmd("losetup", &[&dev, &img_s])?;
+        Ok(dev)
+    }
+
+    /// Persistent sparse ext4 image (`/home/android/userdata.img`) so Android multi-UID
+    /// (`1000`, `u0_a*`) permissions & xattrs survive host reboots and `rcS` `chown -R 0:0 /home`.
+    pub fn userdata_img_path(cfg: &ContainerConfig) -> PathBuf {
+        cfg.data_dir
+            .parent()
+            .unwrap_or(&cfg.data_dir)
+            .join("userdata.img")
+    }
+
+    fn ensure_userdata_ext4(img: &Path) -> Result<()> {
+        if img.is_file() && validate_ext4_image(img).is_ok() {
+            return Ok(());
+        }
+        if let Some(p) = img.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let tmp = img.with_extension("img.tmp");
+        let _ = fs::remove_file(&tmp);
+        let f = File::create(&tmp)
+            .with_context(|| format!("create sparse userdata image {}", tmp.display()))?;
+        // 16 GiB sparse ext4 volume (allocates only actual written blocks on host filesystem)
+        f.set_len(16u64 * 1024 * 1024 * 1024)?;
+        drop(f);
+        let tmp_s = tmp.to_string_lossy().to_string();
+        // Prefer real e2fsprogs `mke2fs`/`mkfs.ext4` (BusyBox `/bin/mke2fs` is ext2-only without `-t ext4`).
+        let formatted = if Path::new("/system_a/system/bin/mke2fs").exists() {
+            Command::new("/system_a/system/bin/mke2fs")
+                .env(
+                    "LD_LIBRARY_PATH",
+                    "/system_a/system/lib64:/system_a/system/lib64/bootstrap",
+                )
+                .args(["-t", "ext4", "-F", "-q", "-L", "baize-adata", &tmp_s])
+                .status()
+                .map_err(|e| anyhow!("mke2fs: {e}"))
+                .and_then(|s| if s.success() { Ok(String::new()) } else { bail!("mke2fs exit {s}") })
+        } else if Path::new("/sbin/mkfs.ext4").exists() || Path::new("/usr/sbin/mkfs.ext4").exists() {
+            run_cmd("mkfs.ext4", &["-F", "-q", "-L", "baize-adata", &tmp_s])
+        } else {
+            run_cmd("mke2fs", &["-t", "ext4", "-F", "-q", "-L", "baize-adata", &tmp_s])
+        };
+        if let Err(e) = formatted {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.context("format sparse userdata.img as ext4"));
+        }
+        fs::rename(&tmp, img)?;
+        Ok(())
     }
 
     fn detach_loops(cfg: &ContainerConfig) {
@@ -564,6 +623,122 @@ mod linux_impl {
         }
     }
 
+    const BAIZE_ION_ASHMEM_SO: &[u8] = include_bytes!("../shim/libbaize_ion_ashmem.so");
+
+    /// Remove any prior M3 GPU binary overlays from `ven_upper` BEFORE mounting overlayfs
+    /// so switching between Adreno KGSL Turnip and SwiftShader (`pastel`) is 100% deterministic.
+    fn clean_gpu_overlay_upper(ven_up: &Path) {
+        for rel in [
+            "lib64/hw/gralloc.default.so",
+            "lib64/hw/vulkan.turnip.so",
+            "lib64/hw/hwcomposer.waydroid.so",
+            "lib64/libbaize_ion_ashmem.so",
+            "etc/init/android.hardware.graphics.allocator@2.0-service.rc",
+            "etc/init/baize_gpu.rc",
+        ] {
+            let _ = fs::remove_file(ven_up.join(rel));
+        }
+    }
+
+    /// Stage the complete M3 Adreno KGSL Turnip hardware GPU stack into the container `/vendor` overlay:
+    /// 1. Cached `vulkan.turnip.so` patched so `fallback_gralloc_get_buffer_info` returns `DRM_FORMAT_MOD_LINEAR`.
+    /// 2. `gralloc.default.so` patched from 2x2 to 64x64 alignment (Adreno 620 `fdl6_layout` pitch).
+    /// 3. Zero-libc `libbaize_ion_ashmem.so` LD_PRELOAD shim on `vendor.gralloc-2-0` allocating `/dev/ion` DMA-BUFs.
+    /// Returns `true` if ALL pieces staged cleanly, or `false` to fall back gracefully to SwiftShader (`pastel`).
+    fn setup_turnip_kgsl_gpu(cfg: &ContainerConfig, ven_ro: &Path, ven_mnt: &Path) -> bool {
+        let Some(host_turnip) = detect_host_turnip_kgsl(cfg.hw_gpu) else {
+            return false;
+        };
+        if !Path::new("/dev/ion").exists() {
+            return false;
+        }
+        // 1. Prepare cached linear-AHB Turnip HAL
+        let cache_dir = cfg.state_dir.join("cache");
+        if fs::create_dir_all(&cache_dir).is_err() {
+            return false;
+        }
+        let cached_turnip = cache_dir.join("vulkan.turnip.linear.so");
+        let stamp_path = cache_dir.join("vulkan.turnip.linear.stamp");
+        let src_meta = match fs::metadata(&host_turnip) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        let src_mtime = src_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let stamp = format!("{}:{}:{src_mtime}\n", host_turnip.display(), src_meta.len());
+        let cache_valid = cached_turnip.is_file()
+            && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str());
+        if !cache_valid {
+            let Ok(mut t_bytes) = fs::read(&host_turnip) else {
+                return false;
+            };
+            if !patch_turnip_fallback_gralloc_linear(&mut t_bytes) {
+                return false;
+            }
+            let tmp = cache_dir.join("vulkan.turnip.linear.so.tmp");
+            if fs::write(&tmp, &t_bytes).is_err()
+                || fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).is_err()
+                || fs::rename(&tmp, &cached_turnip).is_err()
+            {
+                let _ = fs::remove_file(&tmp);
+                return false;
+            }
+            let _ = fs::write(&stamp_path, &stamp);
+        }
+
+        // 2. Patch `gralloc.default.so` (64x64 alignment)
+        let Ok(mut g_bytes) = fs::read(ven_ro.join("lib64/hw/gralloc.default.so")) else {
+            return false;
+        };
+        if !patch_gralloc_default_align64(&mut g_bytes) {
+            return false;
+        }
+        // 3. Patch `android.hardware.graphics.allocator@2.0-service.rc` (LD_PRELOAD ION shim)
+        let alloc_rc_rel = "etc/init/android.hardware.graphics.allocator@2.0-service.rc";
+        let Ok(orig_alloc_rc) = fs::read_to_string(ven_ro.join(alloc_rc_rel)) else {
+            return false;
+        };
+        let patched_alloc_rc = inject_allocator_ion_preload_rc(&orig_alloc_rc);
+        if !patched_alloc_rc.contains("libbaize_ion_ashmem.so") {
+            return false;
+        }
+
+        // Commit all overlay artifacts + bind-mount cached linear Turnip HAL
+        let hw_dir = ven_mnt.join("lib64/hw");
+        let init_dir = ven_mnt.join("etc/init");
+        if fs::create_dir_all(&hw_dir).is_err() || fs::create_dir_all(&init_dir).is_err() {
+            return false;
+        }
+        let dst_shim = ven_mnt.join("lib64/libbaize_ion_ashmem.so");
+        let dst_gralloc = hw_dir.join("gralloc.default.so");
+        let dst_alloc_rc = ven_mnt.join(alloc_rc_rel);
+        let dst_turnip = hw_dir.join("vulkan.turnip.so");
+        if fs::write(&dst_shim, BAIZE_ION_ASHMEM_SO).is_err()
+            || fs::set_permissions(&dst_shim, fs::Permissions::from_mode(0o644)).is_err()
+            || fs::write(&dst_gralloc, &g_bytes).is_err()
+            || fs::set_permissions(&dst_gralloc, fs::Permissions::from_mode(0o644)).is_err()
+            || fs::write(&dst_alloc_rc, &patched_alloc_rc).is_err()
+            || fs::set_permissions(&dst_alloc_rc, fs::Permissions::from_mode(0o644)).is_err()
+        {
+            return false;
+        }
+        if !dst_turnip.exists() && File::create(&dst_turnip).is_err() {
+            return false;
+        }
+        mount_call(
+            Some(&cached_turnip.to_string_lossy()),
+            &dst_turnip,
+            None,
+            libc::MS_BIND | libc::MS_RDONLY,
+            None,
+        )
+        .is_ok()
+    }
+
     pub fn start(cfg: &ContainerConfig) -> Result<ContainerStatus> {
         if let Some(pid) = read_alive_pid(cfg) {
             bail!("baize-android container already running (pid={pid})");
@@ -608,7 +783,17 @@ mod linux_impl {
                 return Err(e);
             }
         };
-        fs::write(loops_file(cfg), format!("{sys_loop}\n{ven_loop}\n"))?;
+        let ud_img = userdata_img_path(cfg);
+        ensure_userdata_ext4(&ud_img)?;
+        let data_loop = match attach_loop_rw(&ud_img) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = Command::new("losetup").args(["-d", &ven_loop]).status();
+                let _ = Command::new("losetup").args(["-d", &sys_loop]).status();
+                return Err(e);
+            }
+        };
+        fs::write(loops_file(cfg), format!("{sys_loop}\n{ven_loop}\n{data_loop}\n"))?;
 
         mount_call(Some(&sys_loop), &sys_ro, Some("ext4"), libc::MS_RDONLY, None)?;
         mount_call(Some(&ven_loop), &ven_ro, Some("ext4"), libc::MS_RDONLY, None)?;
@@ -623,6 +808,7 @@ mod linux_impl {
 
         let ven_mnt = rootfs.join("vendor");
         fs::create_dir_all(&ven_mnt)?;
+        clean_gpu_overlay_upper(&ven_up);
         let ven_ov_opts = format!(
             "lowerdir={},upperdir={},workdir={}",
             ven_ro.display(),
@@ -631,28 +817,13 @@ mod linux_impl {
         );
         mount_call(Some("overlay"), &ven_mnt, Some("overlay"), 0, Some(&ven_ov_opts))?;
 
-        // Inject M3 Adreno KGSL Turnip Vulkan HAL when available & enabled (`/dev/kgsl-3d0` + `vulkan.turnip.so`)
-        let hw_turnip = detect_host_turnip_kgsl(cfg.hw_gpu);
-        if let Some(ref host_so) = hw_turnip {
-            let dst_dir = ven_mnt.join("lib64/hw");
-            let _ = fs::create_dir_all(&dst_dir);
-            let dst_so = dst_dir.join("vulkan.turnip.so");
-            if !dst_so.exists() {
-                let _ = File::create(&dst_so);
-            }
-            let _ = mount_call(
-                Some(&host_so.to_string_lossy()),
-                &dst_so,
-                None,
-                libc::MS_BIND | libc::MS_RDONLY,
-                None,
-            );
-        }
+        // Inject M3 Adreno KGSL Turnip Vulkan HAL + ION DMA-BUF shim + 64x64 gralloc alignment
+        let hw_turnip_active = setup_turnip_kgsl_gpu(cfg, &ven_ro, &ven_mnt);
 
         // Inject Waydroid/Baize vendor overlay props into `/vendor/waydroid.prop`
         // (read directly by Waydroid's `/system/bin/init`) & sandbox init rc + M3 ALSA audio config
         let prop_path = ven_mnt.join("waydroid.prop");
-        fs::write(&prop_path, generate_baize_props_with_hw_gpu(cfg, hw_turnip.is_some()))?;
+        fs::write(&prop_path, generate_baize_props_with_hw_gpu(cfg, hw_turnip_active))?;
         let _ = fs::set_permissions(&prop_path, fs::Permissions::from_mode(0o644));
         let init_dir = ven_mnt.join("etc/init");
         fs::create_dir_all(&init_dir)?;
@@ -660,7 +831,10 @@ mod linux_impl {
         fs::write(&rc_path, generate_baize_init_rc(cfg))?;
         let _ = fs::set_permissions(&rc_path, fs::Permissions::from_mode(0o644));
 
-        // Inject `/system/etc/asound.conf` & `/vendor/etc/asound.conf` for zero-daemon ALSA -> host audio FIFO
+        // Inject `/system/etc/asound.conf`, `/vendor/etc/asound.conf`, AND append to
+        // `/vendor/usr/share/alsa/alsa.conf` (whose tail otherwise re-declares `pcm.pulse { type pulse }`)
+        // for zero-daemon ALSA -> host audio FIFO playback!
+        let asound_conf = generate_baize_asound_conf();
         for asound_dst in [
             rootfs.join("system/etc/asound.conf"),
             ven_mnt.join("etc/asound.conf"),
@@ -668,20 +842,23 @@ mod linux_impl {
             if let Some(p) = asound_dst.parent() {
                 let _ = fs::create_dir_all(p);
             }
-            let _ = fs::write(&asound_dst, generate_baize_asound_conf());
+            let _ = fs::write(&asound_dst, asound_conf);
             let _ = fs::set_permissions(&asound_dst, fs::Permissions::from_mode(0o644));
         }
+        let vendor_alsa_conf = ven_mnt.join("usr/share/alsa/alsa.conf");
+        if let Ok(mut base) = fs::read_to_string(&vendor_alsa_conf) {
+            if !base.contains("/run/xdg/audio.fifo") {
+                base.push('\n');
+                base.push_str(asound_conf);
+                let _ = fs::write(&vendor_alsa_conf, base);
+            }
+        }
 
-        // Persistent `/home/android/data` bind-mount (strictly isolated from host `/home`)
+        // Persistent sparse ext4 `/home/android/userdata.img` mounted at `/data`
+        // (preserves all Android multi-UID permissions across host reboots & strictly isolated from host `/home`)
         let data_mnt = rootfs.join("data");
         fs::create_dir_all(&data_mnt)?;
-        mount_call(
-            Some(&cfg.data_dir.to_string_lossy()),
-            &data_mnt,
-            None,
-            libc::MS_BIND,
-            None,
-        )?;
+        mount_call(Some(&data_loop), &data_mnt, Some("ext4"), 0, None)?;
 
         // Start embedded pure-Rust headless Wayland compositor so Waydroid's hwcomposer@2.1 connects cleanly
         spawn_wayland_bridge(cfg)?;
