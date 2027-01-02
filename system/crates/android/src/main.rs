@@ -152,6 +152,14 @@ fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&entries)?);
             Ok(())
         }
+        "capsule-setup" => {
+            let rep = runtime::setup_capsule(&cfg)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+            if !rep.ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "launch" => {
             let pkg = args
                 .get(1)
@@ -333,7 +341,7 @@ fn run() -> Result<()> {
                         aginx-android init --system <system.img> --vendor <vendor.img> [--symlink]\n\
                         aginx-android start [--wayland] [--sw-gpu] [--no-net]\n\
                         aginx-android install <app.apk> | uninstall <pkg>\n\
-                        aginx-android sync-apps | launch <pkg> [activity]\n\
+                        aginx-android sync-apps | capsule-setup | launch <pkg> [activity]\n\
                         aginx-android stop | status | freeze | thaw\n\
                         aginx-android exec <cmd...>"
             );

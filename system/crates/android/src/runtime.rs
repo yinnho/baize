@@ -94,15 +94,29 @@ pub struct ContainerStatus {
     pub runtime: Option<BaizeRuntimeMeta>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapsuleSetupReport {
+    pub ok: bool,
+    pub apk_bytes: usize,
+    pub package: String,
+    pub home_activity: String,
+    pub notif_listener: String,
+    pub default_ime: String,
+    pub disabled_count: usize,
+}
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
     use crate::images::{
         clamp_long_build_props, detect_host_turnip_kgsl, generate_baize_asound_conf,
-        generate_baize_init_rc, generate_baize_props_with_hw_gpu, generate_baize_settings_script,
+        generate_baize_capsule_activate_script, generate_baize_init_rc,
+        generate_baize_props_with_hw_gpu, generate_baize_settings_script,
         generate_baize_slim_script, inject_allocator_ion_preload_rc, patch_gralloc_default_align64,
         patch_turnip_fallback_gralloc_linear, read_baize_runtime_meta,
-        strip_missing_omx_from_vintf_manifest, validate_ext4_image,
+        strip_missing_omx_from_vintf_manifest, validate_ext4_image, BLOAT_SYSTEM_PACKAGES,
+        CAPSULE_HOME_ACTIVITY, CAPSULE_IME_ID, CAPSULE_NOTIF_LISTENER, CAPSULE_PKG,
+        CAPSULE_REPLACED_PACKAGES,
     };
     use crate::preflight::run_preflight;
     use anyhow::{anyhow, bail, Context, Result};
@@ -762,6 +776,7 @@ mod linux_impl {
     }
 
     const BAIZE_ION_ASHMEM_SO: &[u8] = include_bytes!("../shim/libbaize_ion_ashmem.so");
+    const BAIZE_CAPSULE_APK: &[u8] = include_bytes!("../assets/baize-capsule.apk");
 
     /// Remove any prior M3 GPU binary overlays from `ven_upper` BEFORE mounting overlayfs
     /// so switching between Adreno KGSL Turnip and SwiftShader (`pastel`) is 100% deterministic.
@@ -1031,9 +1046,17 @@ mod linux_impl {
         let settings_path = ven_bin_dir.join("baize-android-settings.sh");
         fs::write(&settings_path, generate_baize_settings_script())?;
         let _ = fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o755));
-        let slim_path = ven_bin_dir.join("baize-android-slim.sh");
+        let slim_path = ven_mnt.join("bin/baize-android-slim.sh");
         fs::write(&slim_path, generate_baize_slim_script())?;
         let _ = fs::set_permissions(&slim_path, fs::Permissions::from_mode(0o755));
+        let cap_act_path = ven_mnt.join("bin/baize-android-capsule-activate.sh");
+        fs::write(&cap_act_path, generate_baize_capsule_activate_script())?;
+        let _ = fs::set_permissions(&cap_act_path, fs::Permissions::from_mode(0o755));
+        let cap_dir = ven_mnt.join("app/BaizeCapsule");
+        fs::create_dir_all(&cap_dir)?;
+        let cap_apk_path = cap_dir.join("BaizeCapsule.apk");
+        fs::write(&cap_apk_path, BAIZE_CAPSULE_APK)?;
+        let _ = fs::set_permissions(&cap_apk_path, fs::Permissions::from_mode(0o644));
 
         // Inject `/system/etc/asound.conf`, `/vendor/etc/asound.conf`, AND append to
         // `/vendor/usr/share/alsa/alsa.conf` only for legacy images without native audio FIFO bridge.
@@ -1560,12 +1583,144 @@ mod linux_impl {
     pub fn exec_capture_as_shell(cfg: &ContainerConfig, cmd: &[String]) -> Result<(i32, String)> {
         exec_in_container_inner(cfg, cmd, true, true)
     }
+
+    /// Live-install and activate `BaizeCapsule.apk` (`com.baize.capsule`: BaizeHomeActivity +
+    /// BaizeNotifListener + BaizeImeService) inside a running container WITHOUT restarting the
+    /// container or disturbing user apps like WeChat, then disable replaced/idle bloat packages.
+    pub fn setup_capsule(cfg: &ContainerConfig) -> Result<CapsuleSetupReport> {
+        if read_alive_pid(cfg).is_none() {
+            bail!("baize-android container is not running");
+        }
+        if is_frozen(cfg) {
+            let _ = freeze(cfg, false);
+        }
+
+        // 1. Stage embedded BaizeCapsule.apk into live container `/data/local/tmp/` and install
+        let mounted_tmp = cfg.state_dir.join("runtime/rootfs/data/local/tmp");
+        let tmp_dir = if mounted_tmp.is_dir() {
+            mounted_tmp
+        } else {
+            cfg.data_dir.join("local/tmp")
+        };
+        fs::create_dir_all(&tmp_dir)?;
+        let fname = format!("baize-capsule-{}.apk", std::process::id());
+        let host_apk = tmp_dir.join(&fname);
+        fs::write(&host_apk, BAIZE_CAPSULE_APK)?;
+        let _ = fs::set_permissions(&host_apk, fs::Permissions::from_mode(0o644));
+        let container_apk = format!("/data/local/tmp/{fname}");
+
+        let (rc, out) = exec_capture_in_container(
+            cfg,
+            &[
+                "/system/bin/pm".into(),
+                "install".into(),
+                "-r".into(),
+                "-g".into(),
+                container_apk.clone(),
+            ],
+        )?;
+        if rc != 0 {
+            // Re-signing update fallback: uninstall ONLY com.baize.capsule and install cleanly
+            if out.contains("INCOMPATIBLE") || out.contains("SIGNATURES") {
+                let _ = exec_capture_in_container(
+                    cfg,
+                    &[
+                        "/system/bin/pm".into(),
+                        "uninstall".into(),
+                        CAPSULE_PKG.into(),
+                    ],
+                );
+                let (rc2, out2) = exec_capture_in_container(
+                    cfg,
+                    &[
+                        "/system/bin/pm".into(),
+                        "install".into(),
+                        "-r".into(),
+                        "-g".into(),
+                        container_apk.clone(),
+                    ],
+                )?;
+                let _ = fs::remove_file(&host_apk);
+                if rc2 != 0 {
+                    bail!("pm install baize-capsule.apk failed after reinstall (rc={rc2}): {}", out2.trim());
+                }
+            } else {
+                let _ = fs::remove_file(&host_apk);
+                bail!("pm install baize-capsule.apk failed (rc={rc}): {}", out.trim());
+            }
+        } else {
+            let _ = fs::remove_file(&host_apk);
+        }
+
+        // 2. Apply lean SystemUI settings & activate HOME + NotificationListener + IME as uid=2000
+        let settings_script = format!(
+            "{}\n{}",
+            generate_baize_settings_script(),
+            generate_baize_capsule_activate_script()
+        );
+        let _ = exec_capture_as_shell(
+            cfg,
+            &["/system/bin/sh".into(), "-c".into(), settings_script],
+        )?;
+
+        // 3. Disable idle bloat + replaced Launcher3 & LatinIME (strictly AFTER capsule is verified)
+        let (path_rc, path_out) = exec_capture_in_container(
+            cfg,
+            &["/system/bin/pm".into(), "path".into(), CAPSULE_PKG.into()],
+        )?;
+        if path_rc != 0 || !path_out.contains("package:") {
+            bail!("com.baize.capsule missing after install");
+        }
+        let mut disable_cmd = String::from("CNT=0\n");
+        for pkg in BLOAT_SYSTEM_PACKAGES.iter().chain(CAPSULE_REPLACED_PACKAGES.iter()) {
+            disable_cmd.push_str(&format!(
+                "if pm disable-user --user 0 '{pkg}' >/dev/null 2>&1; then am force-stop '{pkg}' >/dev/null 2>&1 || true; CNT=$((CNT+1)); fi\n"
+            ));
+        }
+        disable_cmd.push_str("mkdir -p /data/misc/baize && echo 2 > /data/misc/baize/.slimmed_v2\necho $CNT\n");
+        let (_, cnt_out) = exec_capture_in_container(
+            cfg,
+            &["/system/bin/sh".into(), "-c".into(), disable_cmd],
+        )?;
+        let disabled_count = cnt_out
+            .lines()
+            .last()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+
+        // 4. Verify live default IME & keep apps.json clean (excluding com.baize.capsule)
+        let (_, ime_out) = exec_capture_as_shell(
+            cfg,
+            &[
+                "/system/bin/settings".into(),
+                "get".into(),
+                "secure".into(),
+                "default_input_method".into(),
+            ],
+        )?;
+        let default_ime = ime_out.trim().to_string();
+        let _ = crate::apps::sync_installed_apps(cfg);
+
+        Ok(CapsuleSetupReport {
+            ok: default_ime == CAPSULE_IME_ID,
+            apk_bytes: BAIZE_CAPSULE_APK.len(),
+            package: CAPSULE_PKG.to_string(),
+            home_activity: CAPSULE_HOME_ACTIVITY.to_string(),
+            notif_listener: CAPSULE_NOTIF_LISTENER.to_string(),
+            default_ime,
+            disabled_count,
+        })
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod linux_impl {
     use super::*;
     use anyhow::{bail, Result};
+
+    pub fn setup_capsule(_cfg: &ContainerConfig) -> Result<CapsuleSetupReport> {
+        bail!("aginx-android capsule-setup is Linux-only")
+    }
 
     pub fn status(cfg: &ContainerConfig) -> ContainerStatus {
         ContainerStatus {
@@ -1602,7 +1757,7 @@ mod linux_impl {
 
 pub use linux_impl::{
     exec_capture_as_shell, exec_capture_in_container, exec_in_container,
-    exec_in_container_as_shell, freeze, start, status, stop,
+    exec_in_container_as_shell, freeze, setup_capsule, start, status, stop,
 };
 
 #[cfg(test)]

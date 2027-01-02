@@ -12,7 +12,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -33,6 +33,7 @@ use crate::outbound;
 use crate::SUPPORTED_LEGS;
 
 const MAX_EVENT_RING: usize = 256;
+pub const ANDROID_NOTIF_SOCK: &str = "/run/baize-android/xdg/notif.sock";
 
 static GLOBAL_HUB: OnceLock<Arc<BusHub>> = OnceLock::new();
 
@@ -131,7 +132,10 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
     let _ = GLOBAL_HUB.set(hub.clone());
 
     let sock_path = default_jianmu_socket();
+    let notif_push_live = Arc::new(AtomicBool::new(false));
     let server_hub = hub.clone();
+    let notif_hub = hub.clone();
+    let notif_flag = notif_push_live.clone();
     let _ = std::thread::Builder::new()
         .name("jianmu-bus-uds".into())
         .spawn(move || {
@@ -146,9 +150,22 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
                     return;
                 }
             };
-            if let Err(e) = rt.block_on(serve_uds(server_hub, sock_path)) {
-                error!(error = %e, "jianmu bus server exited with error");
-            }
+            rt.block_on(async move {
+                tokio::spawn(async move {
+                    if let Err(e) = serve_android_notif_socket(
+                        notif_hub,
+                        PathBuf::from(ANDROID_NOTIF_SOCK),
+                        notif_flag,
+                    )
+                    .await
+                    {
+                        warn!(error = %e, "android instant notif socket exited");
+                    }
+                });
+                if let Err(e) = serve_uds(server_hub, sock_path).await {
+                    error!(error = %e, "jianmu bus server exited with error");
+                }
+            });
         });
 
     let poll_hub = hub.clone();
@@ -166,6 +183,7 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
         });
 
     let wx_hub = hub;
+    let wx_push_live = notif_push_live;
     let _ = std::thread::Builder::new()
         .name("jianmu-wechat-poll".into())
         .spawn(move || {
@@ -175,7 +193,14 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
                 if added > 0 {
                     info!(added, "mode-A wechat notification poller ingested inbound messages");
                 }
-                std::thread::sleep(Duration::from_secs(6));
+                // When BaizeNotifListener instant push socket is active (<50ms), relax dumpsys
+                // polling to a 30s safety-net fallback; otherwise keep 6s legacy poll cadence.
+                let interval = if wx_push_live.load(Ordering::Relaxed) {
+                    30
+                } else {
+                    6
+                };
+                std::thread::sleep(Duration::from_secs(interval));
             }
         });
 }
@@ -1423,10 +1448,282 @@ fn resolve_wechat_target_name(home: &Path, thread_id: &str, uid: &str) -> String
     uid.to_string()
 }
 
-/// Mode A lightweight background notification poller (every 6s, <50ms):
-/// Reads new Android WeChat notifications via `/var/bin/aginx-android wechat poll-notifications`
-/// without ever touching the UI or stealing focus, ingests them into 建木, and triggers
-/// sandboxed `guest_proxy` auto-reply ONLY for contacts explicitly toggled to `proxy` mode.
+/// Strip trailing group member count `(36)` / `（36）` to match `aginx-android` WeChat UIDs.
+fn normalize_wechat_contact_name(raw: &str) -> String {
+    let s = raw.trim();
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if let Some(stripped) = s.strip_suffix(close) {
+            if let Some(idx) = stripped.rfind(open) {
+                let inner = &stripped[idx + open.len_utf8()..];
+                if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+                    let head = stripped[..idx].trim();
+                    if !head.is_empty() {
+                        return head.to_string();
+                    }
+                }
+            }
+        }
+    }
+    s.to_string()
+}
+
+/// Exact same deterministic FNV-1a `wx_<12hex>` UID used by `aginx-android::wechat`.
+fn stable_wechat_uid(name: &str) -> String {
+    let trimmed = normalize_wechat_contact_name(name);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in trimmed.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("wx_{:012x}", h & 0x0000_ffff_ffff_ffff)
+}
+
+/// Parse a real-time JSON line emitted by `com.baize.capsule/.BaizeNotifListener` over
+/// `/run/baize-android/xdg/notif.sock` into the normalized WeChat notification item shape
+/// shared with `poll_wechat_notifications_once`.
+pub(crate) fn parse_capsule_wechat_notif(val: &Value) -> Option<Value> {
+    if val.get("event").and_then(|v| v.as_str()) != Some("notif") {
+        return None;
+    }
+    if val.get("pkg").and_then(|v| v.as_str()) != Some("com.tencent.mm") {
+        return None;
+    }
+    if val.get("ongoing").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    let ch = val
+        .get("channel_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let cat = val
+        .get("category")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !ch.contains("message") && cat != "msg" {
+        return None;
+    }
+    let raw_title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let raw_text = val
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let conv = val
+        .get("conv_title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let key = val
+        .get("key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if key.is_empty() || raw_title.is_empty() || raw_text.is_empty() {
+        return None;
+    }
+    if raw_text.contains("微信正在运行")
+        || raw_text.contains("已登录")
+        || raw_text.contains("正在连接")
+        || raw_title == "微信"
+    {
+        return None;
+    }
+
+    // Strip leading `[3条] ` unread prefix WeChat prepends to stacked notification bodies
+    let mut body = raw_text;
+    if let Some(rest) = body.strip_prefix('[') {
+        if let Some(idx) = rest.find("条]") {
+            let num = &rest[..idx];
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                body = rest[idx + "条]".len()..].trim();
+            }
+        }
+    }
+    if body.is_empty() {
+        return None;
+    }
+
+    let chat_title = normalize_wechat_contact_name(if !conv.is_empty() { conv } else { raw_title });
+    let mut sender = chat_title.clone();
+    let mut is_group = false;
+    let mut clean_text = body.to_string();
+    if let Some((pfx, msg)) = body.split_once(": ").or_else(|| body.split_once('：')) {
+        let p = pfx.trim();
+        let m = msg.trim();
+        if !p.is_empty() && p.chars().count() <= 24 && !m.is_empty() && p != chat_title {
+            sender = p.to_string();
+            clean_text = m.to_string();
+            is_group = true;
+        }
+    }
+    let ts = val
+        .get("ts")
+        .and_then(|v| v.as_u64())
+        .map(|t| if t > 10_000_000_000 { t / 1000 } else { t })
+        .filter(|&t| t > 0)
+        .unwrap_or_else(jianmu::now_unix_secs);
+    let uid = stable_wechat_uid(&chat_title);
+    Some(json!({
+        "key": key,
+        "uid": uid,
+        "chat_title": chat_title,
+        "sender": sender,
+        "text": clean_text,
+        "is_group": is_group,
+        "ts": ts,
+    }))
+}
+
+fn ingest_wechat_notif_item(hub: &BusHub, profile: &jianmu::JianmuProfile, it: &Value) -> bool {
+    let home = &hub.home;
+    let uid = it.get("uid").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let chat_title = it
+        .get("chat_title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let sender = it
+        .get("sender")
+        .and_then(|v| v.as_str())
+        .unwrap_or(chat_title)
+        .trim();
+    let text = it.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let key = it.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let is_group = it.get("is_group").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ts = it
+        .get("ts")
+        .and_then(|v| v.as_u64())
+        .filter(|&t| t > 0)
+        .unwrap_or_else(jianmu::now_unix_secs);
+    if uid.is_empty() || text.is_empty() {
+        return false;
+    }
+    let tid = format!("wechat:{uid}");
+    let display_title = if chat_title.is_empty() { uid } else { chat_title };
+    let _ = jianmu::ensure_channel_chat_meta(home, "wechat", "android", uid, display_title);
+    let ext_id = format!("wx:{key}:{ts}:{}", text.len());
+    let inserted = jianmu::append_message_idempotent(
+        home,
+        &JianmuMessage {
+            id: jianmu::new_msg_id(),
+            thread_id: tid.clone(),
+            transport: TRANSPORT_WECHAT_APP.into(),
+            peer_uri: format!("wechat://{display_title}"),
+            direction: "in".into(),
+            sender: if sender.is_empty() {
+                display_title.to_string()
+            } else {
+                sender.to_string()
+            },
+            ts,
+            kind: "text".into(),
+            text: text.to_string(),
+            external_id: Some(ext_id),
+            status: Some(jianmu::MSG_STATUS_SENT.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or(false);
+    if !inserted {
+        return false;
+    }
+    hub.emit("message_appended", &tid);
+
+    // Optional sandboxed `guest_proxy` auto-reply ONLY if contact was explicitly switched to `proxy`
+    let mode = jianmu::effective_channel_mode(home, profile, "wechat", uid, false);
+    if !is_group && mode == jianmu::WX_MODE_PROXY {
+        let prompt = format!(
+            "你是主人的白泽代聊助手（严格零工具沙箱，不泄露任何隐私）。微信好友「{display_title}」发来消息：\n{text}\n请用自然简短的中文直接回复对方一句话："
+        );
+        if let Ok(done) = send_agent_prompt(
+            &hub.agent_sock,
+            jianmu::GUEST_PROXY_AGENT,
+            &format!("wx-proxy-{uid}"),
+            &prompt,
+            Duration::from_secs(45),
+            |_| {},
+        ) {
+            let rep = done.reply.trim();
+            if !rep.is_empty() {
+                let _ = bus_send_blocking(hub, &hub.agent_sock, &tid, rep, None, None);
+            }
+        }
+    }
+    true
+}
+
+/// Instant (<50ms) Unix socket receiver for `com.baize.capsule/.BaizeNotifListener`
+/// (`/run/baize-android/xdg/notif.sock`, bind-mounted into container as `/run/xdg/notif.sock`).
+pub async fn serve_android_notif_socket(
+    hub: Arc<BusHub>,
+    sock_path: PathBuf,
+    push_live: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    if let Some(parent) = sock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o777));
+    }
+    if sock_path.exists() {
+        let _ = fs::remove_file(&sock_path);
+    }
+    let listener = UnixListener::bind(&sock_path)?;
+    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o666));
+    info!(socket = %sock_path.display(), "android instant notif push socket online");
+
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let hub_c = hub.clone();
+        let flag_c = push_live.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                match val.get("event").and_then(|v| v.as_str()) {
+                    Some("listener_ready") => {
+                        flag_c.store(true, Ordering::Relaxed);
+                        info!("BaizeNotifListener connected via instant push socket");
+                    }
+                    Some("notif") => {
+                        flag_c.store(true, Ordering::Relaxed);
+                        if !hub_c.home.join("android/keep_alive").is_file() {
+                            continue;
+                        }
+                        if let Some(item) = parse_capsule_wechat_notif(&val) {
+                            let h = hub_c.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let profile = jianmu::read_profile(&h.home);
+                                if ingest_wechat_notif_item(&h, &profile, &item) {
+                                    info!(
+                                        uid = item.get("uid").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "android instant push ingested wechat message into jianmu"
+                                    );
+                                }
+                            })
+                            .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+}
+
+/// Mode A background notification safety-net poller (30s when instant push socket is live, 6s fallback):
+/// Reads Android WeChat notifications via `/var/bin/aginx-android wechat poll-notifications`
+/// without ever touching the UI or stealing focus, and ingests any missed items idempotently.
 fn poll_wechat_notifications_once(hub: &BusHub) -> usize {
     let home = &hub.home;
     let (_, mode_a, running, _) = jm_svc::read_wechat_app_status(home);
@@ -1450,80 +1747,9 @@ fn poll_wechat_notifications_once(hub: &BusHub) -> usize {
     }
     let profile = jianmu::read_profile(home);
     let mut added = 0usize;
-    for it in items {
-        let uid = it.get("uid").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let chat_title = it
-            .get("chat_title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let sender = it
-            .get("sender")
-            .and_then(|v| v.as_str())
-            .unwrap_or(chat_title)
-            .trim();
-        let text = it.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let key = it.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let is_group = it.get("is_group").and_then(|v| v.as_bool()).unwrap_or(false);
-        let ts = it
-            .get("ts")
-            .and_then(|v| v.as_u64())
-            .filter(|&t| t > 0)
-            .unwrap_or_else(jianmu::now_unix_secs);
-        if uid.is_empty() || text.is_empty() {
-            continue;
-        }
-        let tid = format!("wechat:{uid}");
-        let display_title = if chat_title.is_empty() { uid } else { chat_title };
-        let _ = jianmu::ensure_channel_chat_meta(home, "wechat", "android", uid, display_title);
-        let ext_id = format!("wx:{key}:{ts}:{}", text.len());
-        let inserted = jianmu::append_message_idempotent(
-            home,
-            &JianmuMessage {
-                id: jianmu::new_msg_id(),
-                thread_id: tid.clone(),
-                transport: TRANSPORT_WECHAT_APP.into(),
-                peer_uri: format!("wechat://{display_title}"),
-                direction: "in".into(),
-                sender: if sender.is_empty() {
-                    display_title.to_string()
-                } else {
-                    sender.to_string()
-                },
-                ts,
-                kind: "text".into(),
-                text: text.to_string(),
-                external_id: Some(ext_id),
-                status: Some(jianmu::MSG_STATUS_SENT.into()),
-                ..Default::default()
-            },
-        )
-        .unwrap_or(false);
-        if !inserted {
-            continue;
-        }
-        added += 1;
-        hub.emit("message_appended", &tid);
-
-        // Optional sandboxed `guest_proxy` auto-reply ONLY if contact was explicitly switched to `proxy`
-        let mode = jianmu::effective_channel_mode(home, &profile, "wechat", uid, false);
-        if !is_group && mode == jianmu::WX_MODE_PROXY {
-            let prompt = format!(
-                "你是主人的白泽代聊助手（严格零工具沙箱，不泄露任何隐私）。微信好友「{display_title}」发来消息：\n{text}\n请用自然简短的中文直接回复对方一句话："
-            );
-            if let Ok(done) = send_agent_prompt(
-                &hub.agent_sock,
-                jianmu::GUEST_PROXY_AGENT,
-                &format!("wx-proxy-{uid}"),
-                &prompt,
-                Duration::from_secs(45),
-                |_| {},
-            ) {
-                let rep = done.reply.trim();
-                if !rep.is_empty() {
-                    let _ = bus_send_blocking(hub, &hub.agent_sock, &tid, rep, None, None);
-                }
-            }
+    for it in &items {
+        if ingest_wechat_notif_item(hub, &profile, it) {
+            added += 1;
         }
     }
     added
@@ -1737,6 +1963,108 @@ mod tests {
             Duration::from_secs(2),
         );
         assert!(wx_denied.is_err(), "native wechat assistant mode must be denied");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_notif_push_socket_ingests_instantly_and_filters_noise() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+
+        let dir = std::env::temp_dir().join(format!(
+            "baize-notif-push-{}-{}",
+            std::process::id(),
+            jianmu::now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("android")).unwrap();
+        fs::write(dir.join("android/keep_alive"), "mode=A\n").unwrap();
+        let sock = dir.join("notif.sock");
+
+        let hub = Arc::new(BusHub::new(dir.clone(), dir.join("unused-agent.sock")));
+        let push_live = Arc::new(AtomicBool::new(false));
+        let srv_hub = hub.clone();
+        let srv_sock = sock.clone();
+        let srv_flag = push_live.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = rt.block_on(serve_android_notif_socket(srv_hub, srv_sock, srv_flag));
+        });
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(sock.exists(), "notif.sock must bind");
+
+        let seq0 = hub.current_seq();
+        let mut c = StdUnixStream::connect(&sock).expect("connect notif.sock");
+        // 1. listener_ready marks push_live
+        writeln!(c, r#"{{"event":"listener_ready","ts":1798900000}}"#).unwrap();
+        // 2. Positive: direct WeChat message
+        writeln!(
+            c,
+            r#"{{"event":"notif","pkg":"com.tencent.mm","key":"0|com.tencent.mm|42|null|10099","title":"测试好友A","text":"秒级直推验证","conv_title":"","channel_id":"message_channel_new_id","category":"msg","ongoing":false,"ts":1798900100000}}"#
+        )
+        .unwrap();
+        // 3. Positive: group message with [2条] prefix & trailing member count (18)
+        writeln!(
+            c,
+            r#"{{"event":"notif","pkg":"com.tencent.mm","key":"0|com.tencent.mm|43|null|10099","title":"测试群聊(18)","text":"[2条] 张三: 晚上吃什么","conv_title":"测试群聊(18)","channel_id":"message_channel_new_id","category":"msg","ongoing":false,"ts":1798900101000}}"#
+        )
+        .unwrap();
+        // 4. Duplicate of #2 must be idempotently ignored
+        writeln!(
+            c,
+            r#"{{"event":"notif","pkg":"com.tencent.mm","key":"0|com.tencent.mm|42|null|10099","title":"测试好友A","text":"秒级直推验证","conv_title":"","channel_id":"message_channel_new_id","category":"msg","ongoing":false,"ts":1798900100000}}"#
+        )
+        .unwrap();
+        // 5. Negative cases: service banner, ongoing flag, non-WeChat package, malformed JSON
+        writeln!(
+            c,
+            r#"{{"event":"notif","pkg":"com.tencent.mm","key":"0|com.tencent.mm|1|null|10099","title":"微信","text":"微信正在运行","channel_id":"message_channel_new_id","category":"msg","ongoing":false,"ts":1798900102000}}"#
+        )
+        .unwrap();
+        writeln!(
+            c,
+            r#"{{"event":"notif","pkg":"com.tencent.mm","key":"0|com.tencent.mm|2|null|10099","title":"测试好友B","text":"持续通知","channel_id":"message_channel_new_id","category":"msg","ongoing":true,"ts":1798900103000}}"#
+        )
+        .unwrap();
+        writeln!(
+            c,
+            r#"{{"event":"notif","pkg":"com.example.spam","key":"0|spam|1","title":"广告","text":"优惠券","channel_id":"message","category":"msg","ongoing":false,"ts":1798900104000}}"#
+        )
+        .unwrap();
+        writeln!(c, "not-valid-json").unwrap();
+        c.flush().unwrap();
+        drop(c);
+
+        // Wait up to 500ms for instant ingestion (must land well under 100ms!)
+        for _ in 0..50 {
+            if hub.current_seq() >= seq0 + 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(push_live.load(Ordering::Relaxed), "push_live must flip true");
+        assert_eq!(hub.current_seq(), seq0 + 2, "exactly 2 valid messages ingested (no dupes, no noise)");
+
+        let uid_a = stable_wechat_uid("测试好友A");
+        let msgs_a = jianmu::read_chat_messages(&dir, &format!("wechat:{uid_a}"), 20);
+        assert_eq!(msgs_a.len(), 1);
+        assert_eq!(msgs_a[0].text, "秒级直推验证");
+        assert_eq!(msgs_a[0].sender, "测试好友A");
+
+        let uid_g = stable_wechat_uid("测试群聊");
+        let msgs_g = jianmu::read_chat_messages(&dir, &format!("wechat:{uid_g}"), 20);
+        assert_eq!(msgs_g.len(), 1);
+        assert_eq!(msgs_g[0].sender, "张三");
+        assert_eq!(msgs_g[0].text, "晚上吃什么");
 
         let _ = fs::remove_dir_all(&dir);
     }

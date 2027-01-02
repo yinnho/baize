@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.baize.capsule"
+    android:versionCode="1"
+    android:versionName="1.0.0">
+
+    <uses-sdk
+        android:minSdkVersion="29"
+        android:targetSdkVersion="33" />
+
+    <application
+        android:label="Baize Capsule"
+        android:allowBackup="false"
+        android:directBootAware="true"
+        android:supportsRtl="false">
+
+        <!-- 1. Minimal HOME stub: replaces 172 MB Launcher3 and returns user to Baize Desktop -->
+        <activity
+            android:name=".BaizeHomeActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:clearTaskOnLaunch="true"
+            android:stateNotNeeded="true"
+            android:excludeFromRecents="true"
+            android:screenOrientation="unspecified"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- 2. Real-time (<50ms) notification push bridge to host Jianmu bus (/run/xdg/notif.sock) -->
+        <service
+            android:name=".BaizeNotifListener"
+            android:label="Baize Notification Bridge"
+            android:exported="true"
+            android:directBootAware="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- 3. Native Baize Chinese Pinyin IME bridge (/run/xdg/ime.sock), replaces 155 MB LatinIME -->
+        <service
+            android:name=".BaizeImeService"
+            android:label="白泽输入法"
+            android:exported="true"
+            android:directBootAware="true"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/baize_ime_method" />
+        </service>
+
+    </application>
+</manifest>

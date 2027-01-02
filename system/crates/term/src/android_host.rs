@@ -8,23 +8,276 @@
 //!   - Left-edge swipe right -> Android `KEYCODE_BACK` (4).
 
 use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixDatagram;
-use std::path::Path;
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use serde_json::{json, Value};
+
 use crate::gfx::{blend_rgb, fill_rect, ui_text_centered};
+use crate::ime_ui::KeyboardMode;
+use crate::input::{Dir, InputEvent, KeyEvent};
+use crate::pinyin;
 
 pub const ANDROID_BIN: &str = "/var/bin/aginx-android";
 pub const ANDROID_FB_PATH: &str = "/run/baize-android/fb.bin";
 pub const ANDROID_INPUT_SOCK: &str = "/run/baize-android/input.sock";
+pub const ANDROID_SHELL_SOCK: &str = "/run/baize-android/xdg/shell.sock";
+pub const ANDROID_IME_SOCK: &str = "/run/baize-android/xdg/ime.sock";
 pub const ANDROID_INIT_PID: &str = "/run/baize-android/init.pid";
 pub const ANDROID_FOREGROUND_LOCK: &str = "/run/baize-android/foreground.lock";
 pub const ANDROID_KEEP_ALIVE_FLAG: &str = "/home/android/keep_alive";
 const FB_MAGIC: u32 = 0x425A_4146; // "BZAF"
 const FB_HEADER_BYTES: usize = 64;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CapsuleBridgePoll {
+    pub redraw: bool,
+    pub exit_to_desktop: bool,
+    pub ime_just_shown: bool,
+    pub ime_just_hidden: bool,
+}
+
+fn bind_world_uds(path: &Path) -> Option<UnixListener> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o777));
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).ok()?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+    let _ = listener.set_nonblocking(true);
+    Some(listener)
+}
+
+/// Non-blocking host bridge for `com.baize.capsule` (`/run/baize-android/xdg/{shell,ime}.sock`).
+struct CapsuleBridge {
+    shell_path: PathBuf,
+    ime_path: PathBuf,
+    shell_listener: Option<UnixListener>,
+    ime_listener: Option<UnixListener>,
+    ime_client: Option<UnixStream>,
+    ime_rx_buf: String,
+    last_sent_height_px: usize,
+    ime_visible: bool,
+    ime_single_line: bool,
+    ime_password: bool,
+    ime_number: bool,
+    ime_has_text: bool,
+}
+
+impl CapsuleBridge {
+    fn bind(shell_path: PathBuf, ime_path: PathBuf) -> Self {
+        let shell_listener = bind_world_uds(&shell_path);
+        let ime_listener = bind_world_uds(&ime_path);
+        Self {
+            shell_path,
+            ime_path,
+            shell_listener,
+            ime_listener,
+            ime_client: None,
+            ime_rx_buf: String::new(),
+            last_sent_height_px: 0,
+            ime_visible: false,
+            ime_single_line: true,
+            ime_password: false,
+            ime_number: false,
+            ime_has_text: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self {
+            shell_path: PathBuf::new(),
+            ime_path: PathBuf::new(),
+            shell_listener: None,
+            ime_listener: None,
+            ime_client: None,
+            ime_rx_buf: String::new(),
+            last_sent_height_px: 0,
+            ime_visible: false,
+            ime_single_line: true,
+            ime_password: false,
+            ime_number: false,
+            ime_has_text: false,
+        }
+    }
+
+    fn send_ime_json(&mut self, val: &Value) {
+        let Some(ref mut stream) = self.ime_client else {
+            return;
+        };
+        let mut line = match serde_json::to_string(val) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        line.push('\n');
+        if stream.write_all(line.as_bytes()).is_err() {
+            self.ime_client = None;
+            self.ime_rx_buf.clear();
+            self.last_sent_height_px = 0;
+        }
+    }
+
+    fn sync_height_if_needed(&mut self, kb_height_px: usize) {
+        if kb_height_px >= 240 && self.ime_client.is_some() && self.last_sent_height_px != kb_height_px {
+            self.last_sent_height_px = kb_height_px;
+            self.send_ime_json(&json!({ "cmd": "height", "px": kb_height_px }));
+        }
+    }
+
+    fn poll(&mut self, kb_height_px: usize, allow_implicit_home: bool) -> CapsuleBridgePoll {
+        let mut out = CapsuleBridgePoll::default();
+
+        // 1. Poll one-shot `shell.sock` connections from `BaizeHomeActivity`
+        if let Some(ref listener) = self.shell_listener {
+            for _ in 0..8 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+                        let mut buf = [0u8; 512];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            if n > 0 {
+                                let text = String::from_utf8_lossy(&buf[..n]);
+                                for line in text.lines() {
+                                    if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                                        if v.get("event").and_then(|e| e.as_str()) == Some("home") {
+                                            let explicit = v
+                                                .get("explicit")
+                                                .and_then(|b| b.as_bool())
+                                                .unwrap_or(false);
+                                            if explicit || allow_implicit_home {
+                                                out.exit_to_desktop = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // 2. Accept new persistent `ime.sock` connection from `BaizeImeService`
+        if let Some(ref listener) = self.ime_listener {
+            while let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_nonblocking(true);
+                self.ime_client = Some(stream);
+                self.ime_rx_buf.clear();
+                self.last_sent_height_px = 0;
+            }
+        }
+        self.sync_height_if_needed(kb_height_px);
+
+        // 3. Drain non-blocking newline-delimited JSON events from `BaizeImeService`
+        let mut disconnected = false;
+        if let Some(ref mut stream) = self.ime_client {
+            let mut tmp = [0u8; 2048];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        self.ime_rx_buf
+                            .push_str(&String::from_utf8_lossy(&tmp[..n]));
+                        if self.ime_rx_buf.len() > 16 * 1024 {
+                            self.ime_rx_buf.clear();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        while let Some(nl) = self.ime_rx_buf.find('\n') {
+            let line = self.ime_rx_buf[..nl].trim().to_string();
+            self.ime_rx_buf.drain(..=nl);
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match v.get("event").and_then(|e| e.as_str()) {
+                Some("show") => {
+                    let was = self.ime_visible;
+                    self.ime_visible = true;
+                    self.ime_single_line = v
+                        .get("single_line")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(true);
+                    self.ime_password = v
+                        .get("password")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    self.ime_number = v
+                        .get("number")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    self.ime_has_text = v
+                        .get("has_text")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    self.sync_height_if_needed(kb_height_px);
+                    out.redraw = true;
+                    if !was {
+                        out.ime_just_shown = true;
+                    }
+                }
+                Some("hide") => {
+                    if self.ime_visible {
+                        self.ime_visible = false;
+                        out.redraw = true;
+                        out.ime_just_hidden = true;
+                    }
+                }
+                Some("ready") => {
+                    self.sync_height_if_needed(kb_height_px);
+                }
+                _ => {}
+            }
+        }
+
+        if disconnected {
+            self.ime_client = None;
+            self.ime_rx_buf.clear();
+            self.last_sent_height_px = 0;
+            if self.ime_visible {
+                self.ime_visible = false;
+                out.redraw = true;
+                out.ime_just_hidden = true;
+            }
+        }
+
+        out
+    }
+}
+
+impl Drop for CapsuleBridge {
+    fn drop(&mut self) {
+        if !self.shell_path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.shell_path);
+        }
+        if !self.ime_path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.ime_path);
+        }
+    }
+}
 
 pub(crate) fn should_keep_alive_in_background(flag_path: &Path) -> bool {
     flag_path.is_file()
@@ -137,6 +390,7 @@ pub struct AndroidSession {
     last_probe: Instant,
     opened_at: Instant,
     input_sock: Option<UnixDatagram>,
+    bridge: CapsuleBridge,
     status_line: String,
     target_title: Option<String>,
     // Slot-0 gesture tracking for Baize Home (bottom swipe-up) & Android Back (left-edge swipe-right)
@@ -158,6 +412,10 @@ impl AndroidSession {
         let input_sock = UnixDatagram::unbound().ok().inspect(|s| {
             let _ = s.set_nonblocking(true);
         });
+        let bridge = CapsuleBridge::bind(
+            PathBuf::from(ANDROID_SHELL_SOCK),
+            PathBuf::from(ANDROID_IME_SOCK),
+        );
         let status_line = ensure_container_running(package.as_deref(), title.as_deref());
         let fb = MappedFb::try_open(Path::new(ANDROID_FB_PATH));
         Self {
@@ -166,12 +424,98 @@ impl AndroidSession {
             last_probe: Instant::now() - Duration::from_secs(1),
             opened_at: Instant::now(),
             input_sock,
+            bridge,
             status_line,
             target_title: title,
             slot0_down_x: 0,
             slot0_down_y: 0,
             slot0_gesture_edge: 0,
             slot0_consumed: false,
+        }
+    }
+
+    /// Poll `BaizeHomeActivity` (`shell.sock`) and `BaizeImeService` (`ime.sock`) events.
+    pub fn poll_bridge_events(&mut self, kb_height_px: usize) -> CapsuleBridgePoll {
+        let allow_implicit_home = self.opened_at.elapsed() >= Duration::from_secs(3);
+        self.bridge.poll(kb_height_px, allow_implicit_home)
+    }
+
+    pub fn ime_visible(&self) -> bool {
+        self.bridge.ime_visible
+    }
+
+    pub fn ime_password(&self) -> bool {
+        self.bridge.ime_password
+    }
+
+    pub fn ime_number(&self) -> bool {
+        self.bridge.ime_number
+    }
+
+    pub fn ime_kb_mode(&self) -> KeyboardMode {
+        KeyboardMode::Web {
+            single_line: self.bridge.ime_single_line,
+            has_text: self.bridge.ime_has_text,
+        }
+    }
+
+    pub fn ime_send_commit(&mut self, text: &str, preedit: &str) {
+        if !text.is_empty() || !preedit.is_empty() {
+            self.bridge.ime_has_text = true;
+        }
+        self.bridge.send_ime_json(&json!({
+            "cmd": "commit",
+            "text": text,
+            "preedit": preedit,
+        }));
+    }
+
+    pub fn ime_send_composing(&mut self, preedit: &str) {
+        if !preedit.is_empty() {
+            self.bridge.ime_has_text = true;
+        }
+        self.bridge.send_ime_json(&json!({
+            "cmd": "composing",
+            "text": preedit,
+        }));
+    }
+
+    pub fn ime_send_hide(&mut self) {
+        self.bridge.ime_visible = false;
+        self.bridge.send_ime_json(&json!({ "cmd": "hide" }));
+    }
+
+    pub fn ime_send_key_event(&mut self, ime: &mut pinyin::Ime, ev: &InputEvent) {
+        match ev {
+            InputEvent::Text(s) => {
+                if !s.is_empty() {
+                    self.ime_send_commit(s, "");
+                }
+            }
+            InputEvent::Key(KeyEvent::Backspace) => {
+                self.bridge.send_ime_json(&json!({ "cmd": "backspace" }));
+            }
+            InputEvent::Key(KeyEvent::Enter) => {
+                ime.clear();
+                self.bridge.send_ime_json(&json!({ "cmd": "enter" }));
+            }
+            InputEvent::Key(KeyEvent::Esc) => {
+                ime.clear();
+                self.ime_send_hide();
+            }
+            InputEvent::Key(KeyEvent::Tab) => {
+                self.bridge.send_ime_json(&json!({ "cmd": "key", "code": 61 }));
+            }
+            InputEvent::Key(KeyEvent::Arrow(dir)) => {
+                let code = match dir {
+                    Dir::Up => 19,
+                    Dir::Down => 20,
+                    Dir::Left => 21,
+                    Dir::Right => 22,
+                };
+                self.bridge.send_ime_json(&json!({ "cmd": "key", "code": code }));
+            }
+            InputEvent::Key(KeyEvent::Ctrl(_)) => {}
         }
     }
 
@@ -299,15 +643,17 @@ impl AndroidSession {
             );
         }
 
-        // Subtle translucent Home gesture indicator pill at bottom center
-        let bar_w = 240usize.min(w / 3);
-        let bar_h = 8usize;
-        let bx = (w.saturating_sub(bar_w)) / 2;
-        let by = h.saturating_sub(20);
-        for yy in by..(by + bar_h).min(h) {
-            let row = yy * pitch;
-            for xx in bx..(bx + bar_w).min(w) {
-                dst[row + xx] = blend_rgb(dst[row + xx], 0x00FF_FFFF, 150);
+        // Subtle translucent Home gesture indicator pill at bottom center (hidden when BaizeIME is up)
+        if !self.bridge.ime_visible {
+            let bar_w = 240usize.min(w / 3);
+            let bar_h = 8usize;
+            let bx = (w.saturating_sub(bar_w)) / 2;
+            let by = h.saturating_sub(20);
+            for yy in by..(by + bar_h).min(h) {
+                let row = yy * pitch;
+                for xx in bx..(bx + bar_w).min(w) {
+                    dst[row + xx] = blend_rgb(dst[row + xx], 0x00FF_FFFF, 150);
+                }
             }
         }
     }
@@ -555,6 +901,7 @@ mod tests {
             last_probe: Instant::now(),
             opened_at: Instant::now(),
             input_sock: None,
+            bridge: CapsuleBridge::disabled(),
             status_line: String::new(),
             target_title: None,
             slot0_down_x: 0,
@@ -589,6 +936,76 @@ mod tests {
         std::fs::write(&keep_flag, "mode=A\n").unwrap();
         assert!(should_keep_alive_in_background(&keep_flag));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capsule_bridge_handles_home_exit_and_ime_show_commit_hide_roundtrip() {
+        use std::io::BufRead;
+
+        let dir = std::env::temp_dir().join(format!("baize-capsule-br-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell_sock = dir.join("shell.sock");
+        let ime_sock = dir.join("ime.sock");
+
+        let mut bridge = CapsuleBridge::bind(shell_sock.clone(), ime_sock.clone());
+        assert!(shell_sock.exists() && ime_sock.exists());
+
+        // Negative: implicit boot-time home event ignored when allow_implicit_home=false
+        {
+            let mut c = UnixStream::connect(&shell_sock).unwrap();
+            writeln!(c, r#"{{"event":"home","reason":"resume","explicit":false}}"#).unwrap();
+        }
+        let p0 = bridge.poll(796, false);
+        assert!(!p0.exit_to_desktop, "implicit boot-time home must not exit");
+
+        // Positive: explicit HOME event triggers exit_to_desktop immediately
+        {
+            let mut c = UnixStream::connect(&shell_sock).unwrap();
+            writeln!(c, r#"{{"event":"home","reason":"home_key","explicit":true}}"#).unwrap();
+        }
+        let p1 = bridge.poll(796, false);
+        assert!(p1.exit_to_desktop, "explicit home must exit to Baize Desktop");
+
+        // Positive: BaizeIME connects, receives exact height sync, emits show -> host sends commit/composing/backspace/enter/hide
+        let mut ime_c = UnixStream::connect(&ime_sock).unwrap();
+        ime_c
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        writeln!(
+            ime_c,
+            r#"{{"event":"show","single_line":true,"password":false,"number":false,"has_text":false,"pkg":"com.tencent.mm"}}"#
+        )
+        .unwrap();
+        let p2 = bridge.poll(796, true);
+        assert!(p2.ime_just_shown && bridge.ime_visible && !bridge.ime_password);
+
+        bridge.send_ime_json(&json!({"cmd":"commit","text":"白泽你好","preedit":""}));
+        bridge.send_ime_json(&json!({"cmd":"backspace"}));
+        bridge.send_ime_json(&json!({"cmd":"hide"}));
+
+        let mut reader = std::io::BufReader::new(ime_c.try_clone().unwrap());
+        let mut lines = Vec::new();
+        for _ in 0..4 {
+            let mut s = String::new();
+            reader.read_line(&mut s).unwrap();
+            lines.push(serde_json::from_str::<Value>(s.trim()).unwrap());
+        }
+        assert_eq!(lines[0]["cmd"], "height");
+        assert_eq!(lines[0]["px"], 796);
+        assert_eq!(lines[1]["cmd"], "commit");
+        assert_eq!(lines[1]["text"], "白泽你好");
+        assert_eq!(lines[2]["cmd"], "backspace");
+        assert_eq!(lines[3]["cmd"], "hide");
+
+        // Hide event from Android clears host visibility cleanly
+        writeln!(ime_c, r#"{{"event":"hide"}}"#).unwrap();
+        let p3 = bridge.poll(796, true);
+        assert!(p3.ime_just_hidden && !bridge.ime_visible);
+
+        drop(bridge);
+        assert!(!shell_sock.exists() && !ime_sock.exists(), "Drop cleans up UDS files");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

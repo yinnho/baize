@@ -87,14 +87,21 @@ pub fn app_display_meta(pkg: &str) -> (String, String) {
     }
 }
 
-/// Parse `pm list packages -3` stdout into validated sorted package names.
+/// Internal Baize capsule infrastructure packages excluded from user Desktop app icons.
+const INTERNAL_CAPSULE_PACKAGES: &[&str] = &[crate::images::CAPSULE_PKG];
+
+/// Parse `pm list packages -3` stdout into validated sorted package names
+/// (excluding internal Baize capsule infrastructure packages).
 pub fn parse_pm_list_packages(stdout: &str) -> Vec<String> {
     let mut pkgs = Vec::new();
     for line in stdout.lines() {
         let t = line.trim();
         if let Some(pkg) = t.strip_prefix("package:") {
             let p = pkg.trim();
-            if is_valid_android_package(p) && !pkgs.iter().any(|x| x == p) {
+            if is_valid_android_package(p)
+                && !INTERNAL_CAPSULE_PACKAGES.contains(&p)
+                && !pkgs.iter().any(|x| x == p)
+            {
                 pkgs.push(p.to_string());
             }
         }
@@ -345,8 +352,8 @@ mod tests {
             ("Coolapp".into(), "android-app".into())
         );
 
-        // `pm list packages -3` parsing filters garbage & sorts deterministically
-        let pm_out = "package:com.tencent.mm\npackage:invalid_no_dot\npackage:com.ss.android.ugc.aweme\npackage:com.tencent.mm\n";
+        // `pm list packages -3` parsing filters garbage & internal capsule pkg & sorts deterministically
+        let pm_out = "package:com.tencent.mm\npackage:com.baize.capsule\npackage:invalid_no_dot\npackage:com.ss.android.ugc.aweme\npackage:com.tencent.mm\n";
         assert_eq!(
             parse_pm_list_packages(pm_out),
             vec!["com.ss.android.ugc.aweme", "com.tencent.mm"]

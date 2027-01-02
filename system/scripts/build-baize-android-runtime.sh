@@ -16,6 +16,7 @@ JOBS="$(nproc 2>/dev/null || echo 12)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CLIP_JAR="${REPO_ROOT}/system/crates/android/assets/baize-clip.jar"
+CAPSULE_APK="${REPO_ROOT}/system/crates/android/assets/baize-capsule.apk"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -32,6 +33,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -f "${CLIP_JAR}" ] || { echo "FATAL: missing ${CLIP_JAR}" >&2; exit 1; }
+[ -f "${CAPSULE_APK}" ] || { echo "FATAL: missing ${CAPSULE_APK}" >&2; exit 1; }
 SRC="${WORKDIR}/src"
 mkdir -p "${SRC}" "${WORKDIR}/out-pkg"
 
@@ -66,6 +68,7 @@ set -u
 # 1. Stage Baize native vendor assets
 mkdir -p device/waydroid/waydroid/baize
 cp "${CLIP_JAR}" device/waydroid/waydroid/baize/baize-clip.jar
+cp "${CAPSULE_APK}" device/waydroid/waydroid/baize/baize-capsule.apk
 cat > device/waydroid/waydroid/baize/baize-runtime.json <<EOF
 {
   "runtime": "baize-android-runtime",
@@ -312,6 +315,7 @@ if "baize-runtime.json" not in s:
 PRODUCT_COPY_FILES += \\
     $(LOCAL_PATH)/baize/baize-runtime.json:$(TARGET_COPY_OUT_VENDOR)/etc/baize-runtime.json \\
     $(LOCAL_PATH)/baize/baize-clip.jar:$(TARGET_COPY_OUT_VENDOR)/framework/baize-clip.jar \\
+    $(LOCAL_PATH)/baize/baize-capsule.apk:$(TARGET_COPY_OUT_VENDOR)/app/BaizeCapsule/BaizeCapsule.apk \\
     $(LOCAL_PATH)/baize/asound.conf:$(TARGET_COPY_OUT_VENDOR)/etc/asound.conf \\
     $(LOCAL_PATH)/baize/asound.conf:$(TARGET_COPY_OUT_SYSTEM)/etc/asound.conf
 
