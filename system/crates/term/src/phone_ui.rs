@@ -723,6 +723,7 @@ impl PhoneShellRuntime {
                 saved_path: None,
                 filename: None,
                 size: None,
+                ..Default::default()
             },
         );
         std::thread::spawn(move || {
@@ -797,6 +798,7 @@ impl PhoneShellRuntime {
                         saved_path: None,
                         filename: None,
                         size: None,
+                        ..Default::default()
                     },
                 );
             }

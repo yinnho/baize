@@ -507,6 +507,19 @@ fn archive_inbound_message_in_with_concierge(
     concierge_mode: bool,
 ) -> Option<QueuedReply> {
     let thread_id = format!("{channel_type}:{}", msg.sender_id);
+    let ext_id = (!msg.platform_message_id.trim().is_empty())
+        .then(|| format!("{channel_type}:{}", msg.platform_message_id.trim()));
+    if let Some(ref ext) = ext_id
+        && baize_common::jianmu::has_external_id(home, &thread_id, ext)
+    {
+        info!(
+            channel = %channel_type,
+            sender = %msg.sender_id,
+            platform_msg_id = %msg.platform_message_id,
+            "duplicate platform_message_id skipped before media save"
+        );
+        return None;
+    }
     let transport = baize_common::jianmu::transport_for_channel(channel_type);
     let peer_uri = if channel_type == "weixin" {
         format!("weixin://{}", msg.sender_id)
@@ -715,7 +728,8 @@ fn archive_inbound_message_in_with_concierge(
         "file" if saved_path.is_some() => String::new(),
         _ => text.clone(),
     };
-    let _ = baize_common::jianmu::append_message(
+    let saved_path_for_cleanup = saved_path.clone();
+    let inserted = baize_common::jianmu::append_message_idempotent(
         home,
         &baize_common::jianmu::JianmuMessage {
             id: baize_common::jianmu::new_msg_id(),
@@ -730,8 +744,23 @@ fn archive_inbound_message_in_with_concierge(
             saved_path,
             filename,
             size,
+            external_id: ext_id,
+            status: Some(baize_common::jianmu::MSG_STATUS_SENT.into()),
         },
-    );
+    )
+    .unwrap_or(true);
+    if !inserted {
+        if let Some(ref p) = saved_path_for_cleanup {
+            let _ = std::fs::remove_file(p);
+        }
+        info!(
+            channel = %channel_type,
+            sender = %msg.sender_id,
+            platform_msg_id = %msg.platform_message_id,
+            "duplicate platform_message_id ignored idempotently by jianmu ledger"
+        );
+        return None;
+    }
 
     if contact_mode == baize_common::jianmu::WX_MODE_DIRECT {
         info!(
@@ -966,6 +995,8 @@ fn run_agent_reply(
                 saved_path: None,
                 filename: None,
                 size: None,
+                status: Some(baize_common::jianmu::MSG_STATUS_SENT.into()),
+                ..Default::default()
             },
         );
     }
@@ -1005,6 +1036,8 @@ fn run_agent_reply(
                     saved_path: Some(m.path.clone()),
                     filename: fname,
                     size: sz,
+                    status: Some(baize_common::jianmu::MSG_STATUS_SENT.into()),
+                    ..Default::default()
                 },
             );
         }
@@ -1615,8 +1648,10 @@ mod tests {
         assert!(saved.contains("/Video/") && saved.ends_with(".mp4"));
         assert_eq!(std::fs::read(saved).unwrap(), mp4);
 
-        // Negative: CDN download failure (data: None) records honest error notice & still suppresses reply
+        // Negative: CDN download failure (data: None) with a distinct platform_message_id
+        // records honest error notice & still suppresses reply
         let msg_fail = PluginMessage {
+            platform_message_id: "101".into(),
             content: PluginContent::Video {
                 url: String::new(),
                 duration_seconds: Some(9),
@@ -1648,6 +1683,80 @@ mod tests {
         let queued_p = archive_inbound_message_in(&home, "weixin", &root, &msg_proxy)
             .expect("proxy mode should queue reply");
         assert!(queued_p.prompt.contains("视频") && queued_p.prompt.contains(".mp4"));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn inbound_duplicate_platform_message_id_is_deduplicated_and_skips_auto_reply() {
+        let home = std::env::temp_dir().join(format!(
+            "baize-ch-dedup-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = home.join("channels/weixin");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(root.join("senders/u_dup")).unwrap();
+        std::fs::write(root.join("senders/u_dup/session.json"), "{}").unwrap();
+        baize_common::jianmu::set_weixin_contact(
+            &home,
+            "u_dup",
+            "重连测试",
+            baize_common::jianmu::WX_MODE_PROXY,
+            "",
+        )
+        .unwrap();
+
+        let png = b"\x89PNG\r\n\x1a\nfakeimgbytes".to_vec();
+        let msg = PluginMessage {
+            channel_type: "weixin".into(),
+            platform_message_id: "dup-42".into(),
+            sender_id: "u_dup".into(),
+            sender_name: "重连测试".into(),
+            bot_id: String::new(),
+            content: PluginContent::Image {
+                url: String::new(),
+                caption: Some("看这个".into()),
+                data: Some(png),
+            },
+            timestamp_ms: 1798369000000,
+            is_group: false,
+            thread_id: None,
+            metadata: Default::default(),
+        };
+
+        // Positive: first delivery archives image & queues auto-reply
+        let first = archive_inbound_message_in(&home, "weixin", &root, &msg);
+        assert!(first.is_some(), "first delivery should queue reply");
+        let msgs1 = baize_common::jianmu::read_chat_messages(&home, "weixin:u_dup", 10);
+        assert_eq!(msgs1.len(), 1);
+        assert_eq!(msgs1[0].external_id.as_deref(), Some("weixin:dup-42"));
+        let saved = msgs1[0].saved_path.as_deref().expect("saved_path");
+        let media_dir = Path::new(saved).parent().expect("media parent dir");
+        let media_count_1 = std::fs::read_dir(media_dir).unwrap().count();
+        assert_eq!(media_count_1, 1);
+
+        // Negative: duplicate reconnect delivery with same platform_message_id MUST NOT
+        // duplicate ledger entry, MUST NOT leave orphan media file, and MUST suppress reply
+        let second = archive_inbound_message_in(&home, "weixin", &root, &msg);
+        assert!(second.is_none(), "duplicate platform_message_id must suppress reply");
+        let msgs2 = baize_common::jianmu::read_chat_messages(&home, "weixin:u_dup", 10);
+        assert_eq!(msgs2.len(), 1);
+        let media_count_2 = std::fs::read_dir(media_dir).unwrap().count();
+        assert_eq!(media_count_2, 1, "duplicate delivery must not write orphan image file");
+
+        // Positive: distinct platform_message_id proceeds normally
+        let next = PluginMessage {
+            platform_message_id: "dup-43".into(),
+            content: PluginContent::Text("第二条消息".into()),
+            ..msg
+        };
+        let third = archive_inbound_message_in(&home, "weixin", &root, &next);
+        assert!(third.is_some(), "distinct platform_message_id should queue reply");
+        let msgs3 = baize_common::jianmu::read_chat_messages(&home, "weixin:u_dup", 10);
+        assert_eq!(msgs3.len(), 2);
 
         let _ = std::fs::remove_dir_all(&home);
     }

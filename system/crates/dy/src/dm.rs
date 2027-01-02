@@ -884,37 +884,28 @@ pub fn ingest_dm_row(
 
 fn sync_dm_chat_meta(home: &Path, uid: &str, name: &str) {
     let tid = format!("douyin:{uid}");
-    let mut meta = jianmu::read_chat_meta(home, &tid);
-    let mut meta_dirty = false;
-    if meta.thread_id.is_empty() {
-        meta.thread_id = tid.clone();
-        meta_dirty = true;
-    }
-    if meta.transport.is_empty() {
-        meta.transport = TRANSPORT_DOUYIN_DM.into();
-        meta_dirty = true;
-    }
-    if meta.uid.is_empty() {
-        meta.uid = uid.to_string();
-        meta_dirty = true;
-    }
-    if meta.peer_uri.is_empty() {
-        meta.peer_uri = format!("douyin://{uid}");
-        meta_dirty = true;
-    }
-    let clean_name = name.trim();
-    if !clean_name.is_empty() && meta.alias.trim() != clean_name {
-        meta.alias = clean_name.to_string();
-        meta_dirty = true;
-    }
-    // Fail-safe default for new Douyin contacts: manual (`direct`), owner can switch to `proxy`
-    if meta.mode.trim().is_empty() {
-        meta.mode = WX_MODE_DIRECT.into();
-        meta_dirty = true;
-    }
-    if meta_dirty {
-        let _ = jianmu::write_chat_meta(home, &tid, &meta);
-    }
+    let clean_name = name.trim().to_string();
+    let _ = jianmu::update_chat_meta(home, &tid, |meta| {
+        if meta.thread_id.is_empty() {
+            meta.thread_id = tid.clone();
+        }
+        if meta.transport.is_empty() {
+            meta.transport = TRANSPORT_DOUYIN_DM.into();
+        }
+        if meta.uid.is_empty() {
+            meta.uid = uid.to_string();
+        }
+        if meta.peer_uri.is_empty() {
+            meta.peer_uri = format!("douyin://{uid}");
+        }
+        if !clean_name.is_empty() && meta.alias.trim() != clean_name {
+            meta.alias = clean_name.clone();
+        }
+        // Fail-safe default for new Douyin contacts: manual (`direct`), owner can switch to `proxy`
+        if meta.mode.trim().is_empty() {
+            meta.mode = WX_MODE_DIRECT.into();
+        }
+    });
 }
 
 fn ingest_dm_row_with_media(
@@ -994,10 +985,22 @@ fn ingest_dm_row_with_media(
         row.name.clone()
     };
 
+    let ext_id = format!(
+        "dy:{}:{}:{}",
+        row.uid,
+        direction,
+        fnv1a_64_hex(&format!(
+            "{}|{}|{}",
+            msg_ts,
+            preview,
+            media_bytes.map(|b| b.len()).unwrap_or(0)
+        ))
+    );
+
     if let Some(bytes) = media_bytes
         && let Ok((saved_path, fname)) = jianmu::save_chat_image(home, &tid, "recv", bytes)
     {
-        let _ = jianmu::append_message(
+        let inserted = jianmu::append_message_idempotent(
             home,
             &JianmuMessage {
                 id: jianmu::new_msg_id(),
@@ -1012,12 +1015,15 @@ fn ingest_dm_row_with_media(
                 saved_path: Some(saved_path.to_string_lossy().to_string()),
                 filename: Some(fname),
                 size: Some(bytes.len() as u64),
+                external_id: Some(ext_id),
+                status: Some(jianmu::MSG_STATUS_SENT.into()),
             },
-        );
-        return Ok(true);
+        )
+        .unwrap_or(true);
+        return Ok(inserted);
     }
 
-    let _ = jianmu::append_message(
+    let inserted = jianmu::append_message_idempotent(
         home,
         &JianmuMessage {
             id: jianmu::new_msg_id(),
@@ -1032,9 +1038,12 @@ fn ingest_dm_row_with_media(
             saved_path: None,
             filename: None,
             size: None,
+            external_id: Some(ext_id),
+            status: Some(jianmu::MSG_STATUS_SENT.into()),
         },
-    );
-    Ok(true)
+    )
+    .unwrap_or(true);
+    Ok(inserted)
 }
 
 const DM_SYNC_LOCK_PATH: &str = "/tmp/aginx-dy-dm.lock";
@@ -1315,6 +1324,8 @@ pub fn sync_dms(home: &Path, auto_reply: bool) -> Result<DouyinDmSyncReport> {
                                 saved_path: None,
                                 filename: None,
                                 size: None,
+                                status: Some(jianmu::MSG_STATUS_SENT.into()),
+                                ..Default::default()
                             },
                         );
                         record_seen_key(&mut seen, &uid, &reply_text);
@@ -1472,6 +1483,7 @@ mod tests {
                 saved_path: None,
                 filename: None,
                 size: None,
+                ..Default::default()
             },
         );
         record_seen_key(&mut seen_state, &uid, "搞定了");
@@ -1541,6 +1553,7 @@ mod tests {
                 saved_path: None,
                 filename: None,
                 size: None,
+                ..Default::default()
             },
         );
 

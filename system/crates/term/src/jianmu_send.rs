@@ -101,6 +101,7 @@ pub fn jianmu_send_blocking(
             saved_path: saved_str.clone(),
             filename: fname.clone(),
             size: fsize,
+            ..Default::default()
         };
         let _ = jianmu::append_message(home, &out_msg);
 
@@ -142,6 +143,7 @@ pub fn jianmu_send_blocking(
                     saved_path: None,
                     filename: None,
                     size: None,
+                    ..Default::default()
                 };
                 let _ = jianmu::append_message(home, &rep_msg);
                 Ok(json!({ "ok": true, "reply": done.reply, "ui_reloaded": done.ui_reloaded }))
@@ -160,6 +162,7 @@ pub fn jianmu_send_blocking(
                     saved_path: None,
                     filename: None,
                     size: None,
+                    ..Default::default()
                 };
                 let _ = jianmu::append_message(home, &err_msg);
                 Err(e)
@@ -202,6 +205,8 @@ pub fn jianmu_send_blocking(
                     saved_path: saved_str,
                     filename: fname,
                     size: fsize,
+                    status: Some(jianmu::MSG_STATUS_SENT.into()),
+                    ..Default::default()
                 },
             );
         }
@@ -233,6 +238,8 @@ pub fn jianmu_send_blocking(
                     saved_path: None,
                     filename: None,
                     size: None,
+                    status: Some(jianmu::MSG_STATUS_SENT.into()),
+                    ..Default::default()
                 },
             );
         }
@@ -290,6 +297,8 @@ pub fn jianmu_send_blocking(
                 saved_path: None,
                 filename: None,
                 size: None,
+                status: Some(jianmu::MSG_STATUS_SENT.into()),
+                ..Default::default()
             },
         );
         Ok(json!({ "ok": true }))
@@ -313,6 +322,7 @@ pub fn jianmu_send_blocking(
                 saved_path: saved_str,
                 filename: fname,
                 size: fsize,
+                ..Default::default()
             },
         );
         // 1. Native `baize-acp` transport (mandatory TLS — Direct TLS or Relay TLS, zero fork,
@@ -345,6 +355,7 @@ pub fn jianmu_send_blocking(
                                     saved_path: None,
                                     filename: None,
                                     size: None,
+                                    ..Default::default()
                                 },
                             );
                         }
@@ -365,6 +376,7 @@ pub fn jianmu_send_blocking(
                                         saved_path: None,
                                         filename: None,
                                         size: None,
+                                        ..Default::default()
                                     },
                                 );
                             }
@@ -399,6 +411,7 @@ pub fn jianmu_send_blocking(
                                                 saved_path: None,
                                                 filename: None,
                                                 size: None,
+                                                ..Default::default()
                                             },
                                         );
                                     }
@@ -421,6 +434,7 @@ pub fn jianmu_send_blocking(
                                 saved_path: None,
                                 filename: None,
                                 size: None,
+                                ..Default::default()
                             },
                         );
                         return Ok(json!({ "ok": true, "delivered": false }));
@@ -443,6 +457,7 @@ pub fn jianmu_send_blocking(
                 saved_path: None,
                 filename: None,
                 size: None,
+                ..Default::default()
             },
         );
         Ok(json!({ "ok": true, "delivered": false }))
@@ -515,6 +530,7 @@ pub fn jianmu_card_action_blocking(
             saved_path: None,
             filename: None,
             size: None,
+            ..Default::default()
         },
     );
     let receipt = baize_acp::CardActionReceipt {
@@ -549,6 +565,7 @@ pub fn jianmu_card_action_blocking(
                 saved_path: None,
                 filename: None,
                 size: None,
+                ..Default::default()
             },
         );
     }
@@ -569,6 +586,7 @@ pub fn jianmu_card_action_blocking(
                     saved_path: None,
                     filename: None,
                     size: None,
+                    ..Default::default()
                 },
             );
         }
@@ -663,6 +681,8 @@ fn send_douyin_dm_with_bin(
             saved_path: None,
             filename: None,
             size: None,
+            status: Some(jianmu::MSG_STATUS_SENT.into()),
+            ..Default::default()
         },
     );
     Ok(json!({ "ok": true }))

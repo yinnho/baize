@@ -761,6 +761,7 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                     saved_path: None,
                     filename: None,
                     size: None,
+                    ..Default::default()
                 },
             );
             let out = baize_acp::prompt_agent(
@@ -788,6 +789,7 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                         saved_path: None,
                         filename: None,
                         size: None,
+                        ..Default::default()
                     },
                 );
             }
@@ -812,6 +814,7 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                             saved_path: None,
                             filename: None,
                             size: None,
+                            ..Default::default()
                         },
                     );
                 }
@@ -1739,6 +1742,7 @@ fn execute_merchant_clerk_tool(ws: &Workspace, name: &str, args: &Value) -> Resu
                     saved_path: None,
                     filename: None,
                     size: None,
+                    ..Default::default()
                 },
             );
             Ok(ToolOutput {

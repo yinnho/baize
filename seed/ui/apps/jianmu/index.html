@@ -1663,7 +1663,8 @@
   function flushMediaQueue() { if (!mediaQueueActive && mediaQueue.length > 0) drainMediaQueue(mediaQueueGen); }
 
   function renderMessages(scrollBottom, force) {
-    var lastId = (messages && messages.length > 0) ? (messages[messages.length - 1].id || "") : "";
+    var lastM = (messages && messages.length > 0) ? messages[messages.length - 1] : null;
+    var lastId = lastM ? ((lastM.id || "") + ":" + (lastM.status || "")) : "";
     var actedCount = actedCards ? Object.keys(actedCards).length : 0;
     var key = (activeThreadId || "") + "|" + (messages ? messages.length : 0) + "|" + lastId + "|" + actedCount + "|" + (sending ? "1" : "0");
     if (!force && key === lastMsgRenderKey) return;
@@ -1780,6 +1781,12 @@
           }
         } else {
           colHtml += '<div class="bubble">' + formatBubbleHtml(m.text || "") + '</div>';
+        }
+
+        if (isOut && m.status === "failed") {
+          colHtml += '<div style="font-size:24px;color:var(--jm-red);font-weight:600;margin-top:4px">! 发送失败</div>';
+        } else if (isOut && m.status === "sending") {
+          colHtml += '<div style="font-size:24px;color:var(--jm-dim);margin-top:4px">发送中…</div>';
         }
 
         parts.push(isOut

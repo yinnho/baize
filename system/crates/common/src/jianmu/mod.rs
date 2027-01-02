@@ -77,9 +77,16 @@ pub const MERCHANT_CLERK_AGENT: &str = "merchant_clerk";
 /// isolated with zero owner/host/shell access.
 pub const DIRECTORY_CONCIERGE_AGENT: &str = "directory_concierge";
 
+pub const MSG_STATUS_SENDING: &str = "sending";
+pub const MSG_STATUS_SENT: &str = "sent";
+pub const MSG_STATUS_FAILED: &str = "failed";
+
+const CHAT_SUMMARY_VERSION: u8 = 1;
+const MAX_RECENT_EXTERNAL_IDS: usize = 128;
+
 pub(super) static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct JianmuMessage {
     pub id: String,
     pub thread_id: String,
@@ -89,7 +96,7 @@ pub struct JianmuMessage {
     pub direction: String,
     pub sender: String,
     pub ts: u64,
-    /// `"text"` | `"image"` | `"video"` | `"file"` | `"voice"`
+    /// `"text"` | `"image"` | `"video"` | `"file"` | `"voice"` | `"card"`
     pub kind: String,
     #[serde(default)]
     pub text: String,
@@ -99,6 +106,38 @@ pub struct JianmuMessage {
     pub filename: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// Optional channel-scoped idempotency key for ledger-level deduplication (`append_message_idempotent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    /// Optional delivery status (`"sending"` | `"sent"` | `"failed"`); `None` implies delivered (`"sent"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Format a concise single-line preview for any [`JianmuMessage`] (used both in cached `chat.json`
+/// summaries and UI thread rows).
+pub fn message_preview(m: &JianmuMessage) -> String {
+    let raw = match m.kind.as_str() {
+        "image" => format!("[图片] {}", m.filename.as_deref().unwrap_or("照片")),
+        "video" => format!("[视频] {}", m.filename.as_deref().unwrap_or("视频")),
+        "file" => format!("[文件] {}", m.filename.as_deref().unwrap_or("附件")),
+        "voice" => {
+            if m.text.trim().is_empty() {
+                "[语音消息]".into()
+            } else {
+                format!("[语音] {}", m.text.trim())
+            }
+        }
+        "card" => {
+            let title = serde_json::from_str::<serde_json::Value>(&m.text)
+                .ok()
+                .and_then(|v| v.get("title").and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "服务卡片".to_string());
+            format!("[卡片] {title}")
+        }
+        _ => m.text.trim().to_string(),
+    };
+    raw.chars().take(160).collect()
 }
 
 /// Global Jianmu app preferences stored at `/home/jianmu/profile.json`.
@@ -160,6 +199,41 @@ pub struct ChatMeta {
     pub last_read_ts: u64,
     #[serde(default)]
     pub created_at: u64,
+    /// Cached summary schema version (`0` = legacy uncached; `1` = maintained atomically under `.lock`).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub summary_v: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_msg_id: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_msg_ts: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_msg_direction: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_msg_sender: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_msg_kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_msg_preview: String,
+    /// Newest inbound message marker for O(N chat.json) OLED wake / chime detection without scanning JSONL.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_in_msg_id: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_in_msg_ts: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unread_count: usize,
+    /// Rolling bounded set (cap 128) of recent `external_id`s for O(1) ledger-level idempotent dedup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_external_ids: Vec<String>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Canonical descriptor of a communication channel supported by the OS.
@@ -450,6 +524,156 @@ pub fn normalize_wx_mode(mode: &str) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Atomic File Writes & Per-Thread OS `flock` Guard
+// ---------------------------------------------------------------------------
+
+/// Exclusive POSIX `flock` guard scoped to one chat directory (`<chat_dir>/.lock`).
+/// Intentionally never unlinked so concurrent writers across all 5 processes always lock the
+/// same inode; kernel releases the lock automatically on drop or abnormal process exit.
+struct ChatLockGuard(File);
+
+impl Drop for ChatLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_chat_dir(dir: &Path) -> Result<ChatLockGuard, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create chat dir: {e}"))?;
+    let lock_path = dir.join(".lock");
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("open chat lock {}: {e}", lock_path.display()))?;
+    f.lock()
+        .map_err(|e| format!("acquire chat lock {}: {e}", lock_path.display()))?;
+    Ok(ChatLockGuard(f))
+}
+
+/// Write `bytes` atomically onto `target` via a PID+seq unique sibling temporary file so
+/// concurrent processes never collide on a shared `*.tmp` filename.
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("missing parent for {}", target.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {e}", tmp.display(), target.display()));
+    }
+    Ok(())
+}
+
+fn read_chat_meta_from_dir(dir: &Path, thread_id: &str) -> ChatMeta {
+    fs::read_to_string(dir.join("chat.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<ChatMeta>(&s).ok())
+        .unwrap_or_else(|| ChatMeta {
+            thread_id: thread_id.to_string(),
+            ..ChatMeta::default()
+        })
+}
+
+fn write_chat_meta_unlocked(dir: &Path, meta: &ChatMeta) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    atomic_write_file(&dir.join("chat.json"), body.as_bytes())
+}
+
+fn apply_message_to_summary(meta: &mut ChatMeta, msg: &JianmuMessage) {
+    if meta.thread_id.is_empty() {
+        meta.thread_id = msg.thread_id.clone();
+    }
+    if meta.transport.is_empty() && !msg.transport.is_empty() {
+        meta.transport = msg.transport.clone();
+    }
+    if meta.peer_uri.is_empty() && !msg.peer_uri.is_empty() {
+        meta.peer_uri = msg.peer_uri.clone();
+    }
+    if msg.ts >= meta.last_msg_ts || meta.last_msg_id.is_empty() {
+        meta.last_msg_id = msg.id.clone();
+        meta.last_msg_ts = msg.ts;
+        meta.last_msg_direction = msg.direction.clone();
+        meta.last_msg_sender = msg.sender.clone();
+        meta.last_msg_kind = msg.kind.clone();
+        meta.last_msg_preview = message_preview(msg);
+    }
+    if msg.direction == "in" {
+        if msg.ts > meta.last_in_msg_ts
+            || (msg.ts == meta.last_in_msg_ts && msg.id > meta.last_in_msg_id)
+            || meta.last_in_msg_id.is_empty()
+        {
+            meta.last_in_msg_ts = msg.ts;
+            meta.last_in_msg_id = msg.id.clone();
+        }
+        if msg.ts > meta.last_read_ts {
+            meta.unread_count = meta.unread_count.saturating_add(1);
+        }
+    }
+    meta.summary_v = CHAT_SUMMARY_VERSION;
+}
+
+fn rebuild_summary_from_ledger_unlocked(dir: &Path, meta: &mut ChatMeta) {
+    let msgs = read_jsonl_tail_messages(&dir.join("messages.jsonl"), 200);
+    meta.last_msg_id.clear();
+    meta.last_msg_ts = 0;
+    meta.last_msg_direction.clear();
+    meta.last_msg_sender.clear();
+    meta.last_msg_kind.clear();
+    meta.last_msg_preview.clear();
+    meta.last_in_msg_id.clear();
+    meta.last_in_msg_ts = 0;
+    meta.unread_count = 0;
+    for m in &msgs {
+        if meta.thread_id.is_empty() {
+            meta.thread_id = m.thread_id.clone();
+        }
+        if m.direction == "in" {
+            if m.ts > meta.last_read_ts {
+                meta.unread_count = meta.unread_count.saturating_add(1);
+            }
+            if m.ts > meta.last_in_msg_ts
+                || (m.ts == meta.last_in_msg_ts && m.id > meta.last_in_msg_id)
+                || meta.last_in_msg_id.is_empty()
+            {
+                meta.last_in_msg_ts = m.ts;
+                meta.last_in_msg_id = m.id.clone();
+            }
+        }
+        if let Some(ref ext) = m.external_id {
+            let e = ext.trim();
+            if !e.is_empty() && !meta.recent_external_ids.iter().any(|x| x == e) {
+                meta.recent_external_ids.push(e.to_string());
+            }
+        }
+    }
+    if meta.recent_external_ids.len() > MAX_RECENT_EXTERNAL_IDS {
+        let drop_n = meta.recent_external_ids.len() - MAX_RECENT_EXTERNAL_IDS;
+        meta.recent_external_ids.drain(0..drop_n);
+    }
+    if let Some(last) = msgs.last() {
+        meta.last_msg_id = last.id.clone();
+        meta.last_msg_ts = last.ts;
+        meta.last_msg_direction = last.direction.clone();
+        meta.last_msg_sender = last.sender.clone();
+        meta.last_msg_kind = last.kind.clone();
+        meta.last_msg_preview = message_preview(last);
+    }
+    meta.summary_v = CHAT_SUMMARY_VERSION;
+}
+
+// ---------------------------------------------------------------------------
 // Profile & Per-Chat Metadata
 // ---------------------------------------------------------------------------
 
@@ -461,35 +685,86 @@ pub fn read_profile(home: &Path) -> JianmuProfile {
 }
 
 pub fn write_profile(home: &Path, profile: &JianmuProfile) -> Result<(), String> {
-    let dir = jianmu_root(home);
-    fs::create_dir_all(&dir).map_err(|e| format!("create jianmu root: {e}"))?;
-    let p = profile_path(home);
-    let tmp = dir.join("profile.json.tmp");
     let body = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
-    fs::write(&tmp, body).map_err(|e| format!("write profile tmp: {e}"))?;
-    fs::rename(&tmp, &p).map_err(|e| format!("rename profile: {e}"))?;
-    Ok(())
+    atomic_write_file(&profile_path(home), body.as_bytes())
 }
 
 pub fn read_chat_meta(home: &Path, thread_id: &str) -> ChatMeta {
-    fs::read_to_string(chat_meta_path(home, thread_id))
-        .ok()
-        .and_then(|s| serde_json::from_str::<ChatMeta>(&s).ok())
-        .unwrap_or_else(|| ChatMeta {
-            thread_id: thread_id.to_string(),
-            ..ChatMeta::default()
-        })
+    read_chat_meta_from_dir(&chat_dir(home, thread_id), thread_id)
+}
+
+/// Atomically read-modify-write `chat.json` under the thread's exclusive POSIX `flock` so
+/// concurrent writers (channel daemon, UI, agent, cron) never clobber each other's fields.
+pub fn update_chat_meta<F>(home: &Path, thread_id: &str, f: F) -> Result<ChatMeta, String>
+where
+    F: FnOnce(&mut ChatMeta),
+{
+    let dir = chat_dir(home, thread_id);
+    let _guard = lock_chat_dir(&dir)?;
+    let mut meta = read_chat_meta_from_dir(&dir, thread_id);
+    f(&mut meta);
+    write_chat_meta_unlocked(&dir, &meta)?;
+    Ok(meta)
 }
 
 pub fn write_chat_meta(home: &Path, thread_id: &str, meta: &ChatMeta) -> Result<(), String> {
     let dir = chat_dir(home, thread_id);
-    fs::create_dir_all(&dir).map_err(|e| format!("create chat dir: {e}"))?;
-    let p = chat_meta_path(home, thread_id);
-    let tmp = dir.join("chat.json.tmp");
-    let body = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
-    fs::write(&tmp, body).map_err(|e| format!("write chat.json tmp: {e}"))?;
-    fs::rename(&tmp, &p).map_err(|e| format!("rename chat.json: {e}"))?;
-    Ok(())
+    let _guard = lock_chat_dir(&dir)?;
+    let mut merged = meta.clone();
+    // Preserve on-disk cached summary fields when a legacy caller constructs a bare `ChatMeta`
+    // without summary fields (`summary_v == 0`).
+    if merged.summary_v < CHAT_SUMMARY_VERSION {
+        let on_disk = read_chat_meta_from_dir(&dir, thread_id);
+        if on_disk.summary_v >= CHAT_SUMMARY_VERSION {
+            merged.summary_v = on_disk.summary_v;
+            merged.last_msg_id = on_disk.last_msg_id;
+            merged.last_msg_ts = on_disk.last_msg_ts;
+            merged.last_msg_direction = on_disk.last_msg_direction;
+            merged.last_msg_sender = on_disk.last_msg_sender;
+            merged.last_msg_kind = on_disk.last_msg_kind;
+            merged.last_msg_preview = on_disk.last_msg_preview;
+            merged.last_in_msg_id = on_disk.last_in_msg_id;
+            merged.last_in_msg_ts = on_disk.last_in_msg_ts;
+            merged.unread_count = on_disk.unread_count;
+            merged.recent_external_ids = on_disk.recent_external_ids;
+        }
+    }
+    write_chat_meta_unlocked(&dir, &merged)
+}
+
+/// Return a chat's cached summary (`last_msg_*`, `unread_count`) in O(1) from `chat.json`.
+/// Lazily hydrates and persists `summary_v = 1` once for legacy pre-Stage-1 directories that
+/// already have a `messages.jsonl`.
+pub fn thread_summary(home: &Path, thread_id: &str) -> ChatMeta {
+    let dir = chat_dir(home, thread_id);
+    let meta = read_chat_meta_from_dir(&dir, thread_id);
+    if meta.summary_v >= CHAT_SUMMARY_VERSION {
+        return meta;
+    }
+    let msg_path = dir.join("messages.jsonl");
+    if !msg_path.is_file() {
+        return meta;
+    }
+    if let Ok(_guard) = lock_chat_dir(&dir) {
+        let mut fresh = read_chat_meta_from_dir(&dir, thread_id);
+        if fresh.summary_v < CHAT_SUMMARY_VERSION {
+            rebuild_summary_from_ledger_unlocked(&dir, &mut fresh);
+            let _ = write_chat_meta_unlocked(&dir, &fresh);
+        }
+        return fresh;
+    }
+    meta
+}
+
+/// Fast O(1) check against `chat.json`'s `recent_external_ids` window to skip duplicate media
+/// writes before calling `append_message_idempotent` (which remains the authoritative locked gate).
+pub fn has_external_id(home: &Path, thread_id: &str, ext_id: &str) -> bool {
+    let ext = ext_id.trim();
+    if ext.is_empty() {
+        return false;
+    }
+    let meta = thread_summary(home, thread_id);
+    meta.recent_external_ids.iter().any(|k| k == ext)
 }
 
 /// List all WeChat sender UIDs that currently hold a `session.json` under
@@ -544,11 +819,11 @@ pub fn set_owner_weixin_uid(home: &Path, uid: &str) -> Result<JianmuProfile, Str
 
     if !prev_owner.is_empty() && prev_owner != clean {
         let prev_tid = format!("weixin:{prev_owner}");
-        let mut prev_meta = read_chat_meta(home, &prev_tid);
-        if prev_meta.mode.eq_ignore_ascii_case(WX_MODE_ASSISTANT) {
-            prev_meta.mode = WX_MODE_DIRECT.to_string();
-            let _ = write_chat_meta(home, &prev_tid, &prev_meta);
-        }
+        let _ = update_chat_meta(home, &prev_tid, |prev_meta| {
+            if prev_meta.mode.eq_ignore_ascii_case(WX_MODE_ASSISTANT) {
+                prev_meta.mode = WX_MODE_DIRECT.to_string();
+            }
+        });
     }
     Ok(profile)
 }
@@ -636,42 +911,33 @@ pub fn ensure_channel_chat_meta(
         return Err("无效渠道联系人".into());
     }
     let tid = format!("{cid}:{uid}");
-    let mut meta = read_chat_meta(home, &tid);
-    let mut dirty = false;
-    if meta.thread_id != tid {
-        meta.thread_id = tid.clone();
-        dirty = true;
-    }
     let tr = transport_for_channel(&cid);
-    if meta.transport != tr {
-        meta.transport = tr;
-        dirty = true;
-    }
     let uri = if bot_id.trim().is_empty() {
         format!("{cid}://{uid}")
     } else {
         format!("{cid}://{}/{uid}", bot_id.trim())
     };
-    if meta.peer_uri != uri {
-        meta.peer_uri = uri;
-        dirty = true;
-    }
-    if meta.uid != uid {
-        meta.uid = uid.to_string();
-        dirty = true;
-    }
-    if meta.alias.trim().is_empty() && !sender_name.trim().is_empty() {
-        meta.alias = sender_name.trim().chars().take(32).collect();
-        dirty = true;
-    }
-    if meta.created_at == 0 {
-        meta.created_at = now_unix_secs();
-        dirty = true;
-    }
-    if dirty {
-        write_chat_meta(home, &tid, &meta)?;
-    }
-    Ok(meta)
+    let clean_name: String = sender_name.trim().chars().take(32).collect();
+    update_chat_meta(home, &tid, |meta| {
+        if meta.thread_id != tid {
+            meta.thread_id = tid.clone();
+        }
+        if meta.transport != tr {
+            meta.transport = tr.clone();
+        }
+        if meta.peer_uri != uri {
+            meta.peer_uri = uri.clone();
+        }
+        if meta.uid != uid {
+            meta.uid = uid.to_string();
+        }
+        if meta.alias.trim().is_empty() && !clean_name.is_empty() {
+            meta.alias = clean_name.clone();
+        }
+        if meta.created_at == 0 {
+            meta.created_at = now_unix_secs();
+        }
+    })
 }
 
 /// Resolve display remark for a WeChat `uid`.
@@ -724,21 +990,22 @@ pub fn set_channel_contact(
         }
     }
     let tid = format!("{cid}:{uid}");
-    let mut meta = read_chat_meta(home, &tid);
-    meta.thread_id = tid.clone();
-    meta.transport = transport_for_channel(&cid);
-    if meta.peer_uri.trim().is_empty() {
-        meta.peer_uri = format!("{cid}://{uid}");
-    }
-    meta.uid = uid.to_string();
-    meta.alias = alias.trim().chars().take(32).collect();
-    meta.mode = normalized_mode.to_string();
-    meta.note = note.trim().chars().take(120).collect();
-    if meta.created_at == 0 {
-        meta.created_at = now_unix_secs();
-    }
-    write_chat_meta(home, &tid, &meta)?;
-    Ok(meta)
+    let alias_clean: String = alias.trim().chars().take(32).collect();
+    let note_clean: String = note.trim().chars().take(120).collect();
+    update_chat_meta(home, &tid, |meta| {
+        meta.thread_id = tid.clone();
+        meta.transport = transport_for_channel(&cid);
+        if meta.peer_uri.trim().is_empty() {
+            meta.peer_uri = format!("{cid}://{uid}");
+        }
+        meta.uid = uid.to_string();
+        meta.alias = alias_clean.clone();
+        meta.mode = normalized_mode.to_string();
+        meta.note = note_clean.clone();
+        if meta.created_at == 0 {
+            meta.created_at = now_unix_secs();
+        }
+    })
 }
 
 pub fn set_weixin_contact(
@@ -756,11 +1023,28 @@ pub fn mark_thread_read(home: &Path, thread_id: &str, ts: u64) -> Result<u64, St
     if tid.is_empty() {
         return Err("无效会话 ID".into());
     }
-    let mut meta = read_chat_meta(home, tid);
+    let dir = chat_dir(home, tid);
+    let _guard = lock_chat_dir(&dir)?;
+    let mut meta = read_chat_meta_from_dir(&dir, tid);
     meta.thread_id = tid.to_string();
-    if ts > meta.last_read_ts {
+    let was_uncached = meta.summary_v < CHAT_SUMMARY_VERSION;
+    let advanced = ts > meta.last_read_ts;
+    if advanced {
         meta.last_read_ts = ts;
-        write_chat_meta(home, tid, &meta)?;
+    }
+    if advanced || was_uncached {
+        if was_uncached && dir.join("messages.jsonl").is_file() {
+            rebuild_summary_from_ledger_unlocked(&dir, &mut meta);
+        } else if meta.last_read_ts >= meta.last_in_msg_ts {
+            meta.unread_count = 0;
+            meta.summary_v = CHAT_SUMMARY_VERSION;
+        } else if dir.join("messages.jsonl").is_file() {
+            rebuild_summary_from_ledger_unlocked(&dir, &mut meta);
+        } else {
+            meta.unread_count = 0;
+            meta.summary_v = CHAT_SUMMARY_VERSION;
+        }
+        write_chat_meta_unlocked(&dir, &meta)?;
     }
     Ok(meta.last_read_ts)
 }
@@ -774,22 +1058,44 @@ fn write_seq_bump(home: &Path, msg: &JianmuMessage) {
 }
 
 pub(super) fn bump_seq_event(home: &Path, thread_id: &str, id: &str, tag: &str) {
-    let dir = jianmu_root(home);
-    let _ = fs::create_dir_all(&dir);
-    let p = seq_path(home);
-    let tmp = dir.join(".seq.tmp");
     let line = format!("{}\t{}\t{}\t{}\n", now_unix_secs(), id, thread_id, tag);
-    if fs::write(&tmp, line).is_ok() {
-        let _ = fs::rename(&tmp, &p);
-    }
+    let _ = atomic_write_file(&seq_path(home), line.as_bytes());
 }
 
-/// Append one `JianmuMessage` atomically to `/home/jianmu/chats/<slug>/messages.jsonl`
-/// and bump `/home/jianmu/.seq` so UI watchers wake in O(1).
-pub fn append_message(home: &Path, msg: &JianmuMessage) -> Result<(), String> {
+/// Append one `JianmuMessage` atomically under per-thread POSIX `flock` with ledger-level
+/// `external_id` idempotency and incremental `chat.json` summary updates.
+///
+/// Returns `Ok(true)` if the message was persisted, or `Ok(false)` if a message with the same
+/// non-empty `external_id` was already ingested into this thread.
+pub fn append_message_idempotent(home: &Path, msg: &JianmuMessage) -> Result<bool, String> {
     let dir = chat_dir(home, &msg.thread_id);
-    fs::create_dir_all(&dir).map_err(|e| format!("create chat dir: {e}"))?;
-    let path = chat_messages_path(home, &msg.thread_id);
+    let _guard = lock_chat_dir(&dir)?;
+    let path = dir.join("messages.jsonl");
+
+    let mut meta = read_chat_meta_from_dir(&dir, &msg.thread_id);
+    if meta.summary_v < CHAT_SUMMARY_VERSION && path.is_file() {
+        rebuild_summary_from_ledger_unlocked(&dir, &mut meta);
+    }
+
+    if let Some(ext_raw) = msg.external_id.as_deref() {
+        let ext = ext_raw.trim();
+        if !ext.is_empty() {
+            let dup = meta.recent_external_ids.iter().any(|x| x == ext)
+                || (path.is_file()
+                    && read_jsonl_tail_messages(&path, 120)
+                        .iter()
+                        .any(|m| m.external_id.as_deref().map(str::trim) == Some(ext)));
+            if dup {
+                return Ok(false);
+            }
+            meta.recent_external_ids.push(ext.to_string());
+            if meta.recent_external_ids.len() > MAX_RECENT_EXTERNAL_IDS {
+                let drop_n = meta.recent_external_ids.len() - MAX_RECENT_EXTERNAL_IDS;
+                meta.recent_external_ids.drain(0..drop_n);
+            }
+        }
+    }
+
     let mut line = serde_json::to_string(msg).map_err(|e| format!("serialize msg: {e}"))?;
     line.push('\n');
     let mut f = OpenOptions::new()
@@ -799,8 +1105,70 @@ pub fn append_message(home: &Path, msg: &JianmuMessage) -> Result<(), String> {
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     f.write_all(line.as_bytes())
         .map_err(|e| format!("write {}: {e}", path.display()))?;
+
+    apply_message_to_summary(&mut meta, msg);
+    let _ = write_chat_meta_unlocked(&dir, &meta);
     write_seq_bump(home, msg);
-    Ok(())
+    Ok(true)
+}
+
+/// Append one `JianmuMessage` atomically to `/home/jianmu/chats/<slug>/messages.jsonl`
+/// and bump `/home/jianmu/.seq` so UI watchers wake in O(1).
+pub fn append_message(home: &Path, msg: &JianmuMessage) -> Result<(), String> {
+    append_message_idempotent(home, msg).map(|_| ())
+}
+
+/// Update delivery `status` (`"sending"` | `"sent"` | `"failed"`) of an existing message by `msg_id`
+/// atomically under the thread's POSIX `flock`. Returns `Ok(true)` if updated.
+pub fn update_message_status(
+    home: &Path,
+    thread_id: &str,
+    msg_id: &str,
+    new_status: &str,
+) -> Result<bool, String> {
+    let status = match new_status.trim() {
+        MSG_STATUS_SENDING => MSG_STATUS_SENDING,
+        MSG_STATUS_SENT => MSG_STATUS_SENT,
+        MSG_STATUS_FAILED => MSG_STATUS_FAILED,
+        other => return Err(format!("无效消息状态: {other}")),
+    };
+    let target_id = msg_id.trim();
+    if target_id.is_empty() {
+        return Err("msg_id 不能为空".into());
+    }
+    let dir = chat_dir(home, thread_id);
+    let _guard = lock_chat_dir(&dir)?;
+    let path = dir.join("messages.jsonl");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut updated = false;
+    let mut out = String::with_capacity(text.len() + 32);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(mut msg) = serde_json::from_str::<JianmuMessage>(trimmed)
+            && msg.id == target_id
+        {
+            msg.status = Some(status.to_string());
+            let ser = serde_json::to_string(&msg).map_err(|e| format!("serialize msg: {e}"))?;
+            out.push_str(&ser);
+            out.push('\n');
+            updated = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if updated {
+        atomic_write_file(&path, out.as_bytes())?;
+        bump_seq_event(home, thread_id, target_id, status);
+    }
+    Ok(updated)
 }
 
 /// Read the last `max_lines` lines from a JSONL ledger in O(tail) I/O without loading
@@ -885,16 +1253,15 @@ pub fn read_chat_messages(home: &Path, thread_id: &str, limit: usize) -> Vec<Jia
     read_jsonl_tail_messages(&chat_messages_path(home, thread_id), limit)
 }
 
-/// Count unread inbound messages in a single chat (`direction == "in" && ts > meta.last_read_ts`).
+/// Count unread inbound messages in a single chat in O(1) via cached `chat.json` summary
+/// (lazily self-healing legacy pre-Stage-1 directories on first read).
 pub fn chat_unread_count(home: &Path, thread_id: &str) -> usize {
-    let meta = read_chat_meta(home, thread_id);
-    read_chat_messages(home, thread_id, 200)
-        .into_iter()
-        .filter(|m| m.direction == "in" && m.ts > meta.last_read_ts)
-        .count()
+    thread_summary(home, thread_id).unread_count
 }
 
 /// Summarize total unread across all chat dirs + newest external inbound message (for OLED wake/chime).
+/// Fast path reads ONLY `chat.json` across N threads and reads `messages.jsonl` at most once for
+/// the single newest external thread (or legacy uncached `summary_v == 0` directories).
 pub fn scan_all_chats_unread_and_latest_external(home: &Path) -> (usize, Option<JianmuMessage>) {
     let root = chats_root(home);
     let Ok(rd) = fs::read_dir(&root) else {
@@ -902,6 +1269,8 @@ pub fn scan_all_chats_unread_and_latest_external(home: &Path) -> (usize, Option<
     };
     let mut total = 0usize;
     let mut newest_ext: Option<JianmuMessage> = None;
+    let mut best_cached: Option<(u64, String, PathBuf)> = None;
+
     for entry in rd.flatten() {
         let dir = entry.path();
         if !dir.is_dir() {
@@ -911,6 +1280,25 @@ pub fn scan_all_chats_unread_and_latest_external(home: &Path) -> (usize, Option<
             .ok()
             .and_then(|s| serde_json::from_str::<ChatMeta>(&s).ok())
             .unwrap_or_default();
+
+        if meta.summary_v >= CHAT_SUMMARY_VERSION {
+            total += meta.unread_count;
+            if !meta.last_in_msg_id.is_empty() && meta.thread_id != THREAD_SELF_BAIZE {
+                let replace = match &best_cached {
+                    None => true,
+                    Some((pts, pid, _)) => {
+                        meta.last_in_msg_ts > *pts
+                            || (meta.last_in_msg_ts == *pts && meta.last_in_msg_id > *pid)
+                    }
+                };
+                if replace {
+                    best_cached = Some((meta.last_in_msg_ts, meta.last_in_msg_id.clone(), dir));
+                }
+            }
+            continue;
+        }
+
+        // Legacy uncached directory (`summary_v == 0`): scan tail once (and self-heal if chat.json exists)
         let msgs = read_jsonl_tail_messages(&dir.join("messages.jsonl"), 200);
         for m in &msgs {
             if m.direction == "in" && m.ts > meta.last_read_ts {
@@ -927,6 +1315,22 @@ pub fn scan_all_chats_unread_and_latest_external(home: &Path) -> (usize, Option<
             }
         }
     }
+
+    if let Some((cts, cid, dir)) = best_cached {
+        let dominated = newest_ext
+            .as_ref()
+            .is_some_and(|m| m.ts > cts || (m.ts == cts && m.id >= cid));
+        if !dominated {
+            let msgs = read_jsonl_tail_messages(&dir.join("messages.jsonl"), 24);
+            if let Some(m) = msgs
+                .into_iter()
+                .rev()
+                .find(|m| m.direction == "in" && m.thread_id != THREAD_SELF_BAIZE)
+            {
+                newest_ext = Some(m);
+            }
+        }
+    }
     (total, newest_ext)
 }
 
@@ -937,6 +1341,7 @@ pub fn clear_chat_history(home: &Path, thread_id: &str) -> Result<(), String> {
     if !dir.is_dir() {
         return Ok(());
     }
+    let _guard = lock_chat_dir(&dir)?;
     let _ = fs::remove_file(dir.join("messages.jsonl"));
     for sub in ["Image", "Video", "File", "Voice"] {
         let p = dir.join(sub);
@@ -944,6 +1349,19 @@ pub fn clear_chat_history(home: &Path, thread_id: &str) -> Result<(), String> {
             let _ = fs::remove_dir_all(&p);
         }
     }
+    let mut meta = read_chat_meta_from_dir(&dir, thread_id);
+    meta.last_msg_id.clear();
+    meta.last_msg_ts = 0;
+    meta.last_msg_direction.clear();
+    meta.last_msg_sender.clear();
+    meta.last_msg_kind.clear();
+    meta.last_msg_preview.clear();
+    meta.last_in_msg_id.clear();
+    meta.last_in_msg_ts = 0;
+    meta.unread_count = 0;
+    meta.recent_external_ids.clear();
+    meta.summary_v = CHAT_SUMMARY_VERSION;
+    let _ = write_chat_meta_unlocked(&dir, &meta);
     bump_seq_event(home, thread_id, &new_msg_id(), "clear");
     Ok(())
 }
@@ -1003,10 +1421,8 @@ pub fn mark_card_acted(
     };
     map.insert(cid.to_string(), rec.clone());
     let p = acted_cards_path(home, thread_id);
-    let tmp = p.with_extension("json.tmp");
     let raw = serde_json::to_string_pretty(&map).map_err(|e| format!("serialize acted cards: {e}"))?;
-    fs::write(&tmp, raw).map_err(|e| format!("write acted cards: {e}"))?;
-    fs::rename(&tmp, &p).map_err(|e| format!("rename acted cards: {e}"))?;
+    atomic_write_file(&p, raw.as_bytes())?;
     Ok(rec)
 }
 
@@ -1145,6 +1561,7 @@ mod tests {
             saved_path: Some(leg_pdf.to_string_lossy().to_string()),
             filename: Some("old.pdf".into()),
             size: Some(8),
+            ..Default::default()
         };
         fs::write(
             leg.join("messages.jsonl"),
@@ -1231,6 +1648,7 @@ mod tests {
                 saved_path: None,
                 filename: None,
                 size: None,
+                ..Default::default()
             };
             raw.extend_from_slice(serde_json::to_string(&m).unwrap().as_bytes());
             raw.push(b'\n');
@@ -1329,6 +1747,212 @@ mod tests {
             read_chat_meta(&h, "weixin:z_owner@im.wechat").mode,
             WX_MODE_DIRECT
         );
+
+        let _ = fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn stage1_idempotent_external_id_dedup_and_status_transitions() {
+        let h = tmp_home("stage1-idemp");
+        let tid = "douyin:c_peer1";
+
+        let msg = JianmuMessage {
+            id: "jm_100".into(),
+            thread_id: tid.into(),
+            transport: TRANSPORT_DOUYIN_DM.into(),
+            peer_uri: "douyin://c_peer1".into(),
+            direction: "in".into(),
+            sender: "测试好友".into(),
+            ts: 1_798_900_001,
+            kind: "text".into(),
+            text: "你好白泽".into(),
+            external_id: Some("dy:c_peer1:in:hash001".into()),
+            status: Some(MSG_STATUS_SENT.into()),
+            ..Default::default()
+        };
+        // Positive: first ingest succeeds
+        assert!(append_message_idempotent(&h, &msg).unwrap());
+        // Negative: duplicate external_id is idempotently rejected without duplicating JSONL or unread
+        let dup_msg = JianmuMessage {
+            id: "jm_101".into(),
+            ..msg.clone()
+        };
+        assert!(!append_message_idempotent(&h, &dup_msg).unwrap());
+        assert_eq!(read_chat_messages(&h, tid, 10).len(), 1);
+        assert_eq!(chat_unread_count(&h, tid), 1);
+
+        // Positive: outbound message tracks sending -> failed -> sent cleanly
+        let out = JianmuMessage {
+            id: "jm_out_1".into(),
+            thread_id: tid.into(),
+            transport: TRANSPORT_DOUYIN_DM.into(),
+            peer_uri: "douyin://c_peer1".into(),
+            direction: "out".into(),
+            sender: "我".into(),
+            ts: 1_798_900_002,
+            kind: "text".into(),
+            text: "收到".into(),
+            status: Some(MSG_STATUS_SENDING.into()),
+            ..Default::default()
+        };
+        assert!(append_message_idempotent(&h, &out).unwrap());
+        assert!(update_message_status(&h, tid, "jm_out_1", MSG_STATUS_FAILED).unwrap());
+        assert_eq!(
+            read_chat_messages(&h, tid, 5).last().unwrap().status.as_deref(),
+            Some(MSG_STATUS_FAILED)
+        );
+        assert!(update_message_status(&h, tid, "jm_out_1", MSG_STATUS_SENT).unwrap());
+        assert_eq!(
+            read_chat_messages(&h, tid, 5).last().unwrap().status.as_deref(),
+            Some(MSG_STATUS_SENT)
+        );
+
+        // Negative: invalid status & missing message ID
+        assert!(update_message_status(&h, tid, "jm_out_1", "bogus").is_err());
+        assert!(!update_message_status(&h, tid, "jm_nonexistent", MSG_STATUS_SENT).unwrap());
+
+        let _ = fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn stage1_cached_chat_summary_avoids_ledger_scan_and_tracks_unread_accurately() {
+        let h = tmp_home("stage1-summary");
+        let tid = "weixin:u_fast";
+
+        // Append 2 inbound messages + 1 outbound reply
+        for i in 1..=2u64 {
+            append_message(
+                &h,
+                &JianmuMessage {
+                    id: format!("in_{i}"),
+                    thread_id: tid.into(),
+                    transport: TRANSPORT_WEIXIN_ILINK.into(),
+                    peer_uri: "weixin://u_fast".into(),
+                    direction: "in".into(),
+                    sender: "老王".into(),
+                    ts: 1_798_900_000 + i,
+                    kind: "text".into(),
+                    text: format!("入站消息 {i}"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        append_message(
+            &h,
+            &JianmuMessage {
+                id: "out_3".into(),
+                thread_id: tid.into(),
+                transport: TRANSPORT_WEIXIN_ILINK.into(),
+                peer_uri: "weixin://u_fast".into(),
+                direction: "out".into(),
+                sender: "我".into(),
+                ts: 1_798_900_003,
+                kind: "text".into(),
+                text: "最新回复".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let sum = thread_summary(&h, tid);
+        assert_eq!(sum.summary_v, CHAT_SUMMARY_VERSION);
+        assert_eq!(sum.unread_count, 2);
+        assert_eq!(sum.last_msg_ts, 1_798_900_003);
+        assert_eq!(sum.last_msg_preview, "最新回复");
+        assert_eq!(sum.last_in_msg_id, "in_2");
+        assert_eq!(sum.last_in_msg_ts, 1_798_900_002);
+
+        // Legacy write_chat_meta without summary fields must NOT wipe cached summary!
+        write_chat_meta(
+            &h,
+            tid,
+            &ChatMeta {
+                thread_id: tid.into(),
+                alias: "老王备注".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after_meta = thread_summary(&h, tid);
+        assert_eq!(after_meta.alias, "老王备注");
+        assert_eq!(after_meta.unread_count, 2);
+        assert_eq!(after_meta.last_msg_preview, "最新回复");
+
+        // O(N chat.json) scanner returns exact unread=2 and newest external inbound = in_2!
+        let (total_unread, newest_ext) = scan_all_chats_unread_and_latest_external(&h);
+        assert_eq!(total_unread, 2);
+        assert_eq!(newest_ext.unwrap().id, "in_2");
+
+        // Proof of fast path: removing messages.jsonl still returns cached unread/preview cleanly
+        // until cleared via clear_chat_history
+        fs::remove_file(chat_messages_path(&h, tid)).unwrap();
+        assert_eq!(chat_unread_count(&h, tid), 2);
+        assert_eq!(thread_summary(&h, tid).last_msg_preview, "最新回复");
+
+        // mark_thread_read zeroes unread cleanly
+        mark_thread_read(&h, tid, 1_798_900_005).unwrap();
+        assert_eq!(chat_unread_count(&h, tid), 0);
+
+        // clear_chat_history resets cached summary fields cleanly
+        clear_chat_history(&h, tid).unwrap();
+        let cleared = thread_summary(&h, tid);
+        assert_eq!(cleared.last_msg_ts, 0);
+        assert!(cleared.last_msg_preview.is_empty());
+        assert_eq!(cleared.unread_count, 0);
+
+        let _ = fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn stage1_concurrent_multithreaded_writes_never_corrupt_or_lose_records() {
+        let h = tmp_home("stage1-conc");
+        let tid = "weixin:u_race";
+        let mut handles = Vec::new();
+        for t in 0..6u64 {
+            let home = h.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10u64 {
+                    let ext = format!("race:{t}:{i}");
+                    let m = JianmuMessage {
+                        id: format!("m_{t}_{i}"),
+                        thread_id: tid.into(),
+                        transport: TRANSPORT_WEIXIN_ILINK.into(),
+                        peer_uri: "weixin://u_race".into(),
+                        direction: "in".into(),
+                        sender: "并发测试".into(),
+                        ts: 1_798_910_000 + t * 100 + i,
+                        kind: "text".into(),
+                        text: format!("t={t} i={i}"),
+                        external_id: Some(ext),
+                        ..Default::default()
+                    };
+                    assert!(append_message_idempotent(&home, &m).unwrap());
+                    // Immediate duplicate retry from same worker must be rejected
+                    assert!(!append_message_idempotent(&home, &m).unwrap());
+                    if i % 3 == 0 {
+                        let _ = update_chat_meta(&home, tid, |meta| {
+                            meta.note = format!("worker-{t}");
+                        });
+                    }
+                }
+            }));
+        }
+        for jh in handles {
+            jh.join().unwrap();
+        }
+        let msgs = read_chat_messages(&h, tid, 0);
+        assert_eq!(msgs.len(), 60, "all 60 unique concurrent messages must survive");
+        let sum = thread_summary(&h, tid);
+        assert_eq!(sum.unread_count, 60);
+        assert_eq!(sum.summary_v, CHAT_SUMMARY_VERSION);
+        // Zero leftover temp files in jianmu root or chat dir
+        let leftovers: Vec<_> = fs::read_dir(jianmu_root(&h))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
 
         let _ = fs::remove_dir_all(&h);
     }

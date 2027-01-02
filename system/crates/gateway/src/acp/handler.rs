@@ -1251,6 +1251,7 @@ impl Handler {
                         saved_path: None,
                         filename: None,
                         size: None,
+                        ..Default::default()
                     },
                 );
             }
@@ -1327,6 +1328,7 @@ impl Handler {
                                     saved_path: None,
                                     filename: None,
                                     size: None,
+                                    ..Default::default()
                                 },
                             );
                         }

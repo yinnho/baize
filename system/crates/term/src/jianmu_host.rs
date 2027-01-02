@@ -87,32 +87,19 @@ pub fn jianmu_watch_stamp(
 }
 
 
+/// Read a thread's `(preview, last_ts, unread)` in O(1) via cached `chat.json` summary
+/// (`summary_v == 1`), avoiding per-thread `messages.jsonl` scans during `jianmu_overview`.
 fn thread_preview(home: &Path, tid: &str, fallback: &str) -> (String, u64, usize) {
-    let unread = jianmu::chat_unread_count(home, tid);
-    if let Some(m) = jianmu::read_chat_messages(home, tid, 1).pop() {
-        let p = match m.kind.as_str() {
-            "image" => format!("[图片] {}", m.filename.as_deref().unwrap_or("照片")),
-            "video" => format!("[视频] {}", m.filename.as_deref().unwrap_or("视频")),
-            "file" => format!("[文件] {}", m.filename.as_deref().unwrap_or("附件")),
-            "voice" => {
-                if m.text.trim().is_empty() {
-                    "[语音消息]".into()
-                } else {
-                    format!("[语音] {}", m.text.trim())
-                }
-            }
-            "card" => {
-                let title = serde_json::from_str::<Value>(&m.text)
-                    .ok()
-                    .and_then(|v| v.get("title").and_then(|x| x.as_str()).map(str::to_string))
-                    .unwrap_or_else(|| "服务卡片".to_string());
-                format!("[卡片] {title}")
-            }
-            _ => m.text.trim().to_string(),
+    let sum = jianmu::thread_summary(home, tid);
+    if !sum.last_msg_id.is_empty() || sum.last_msg_ts > 0 {
+        let p = if sum.last_msg_preview.trim().is_empty() {
+            fallback.to_string()
+        } else {
+            sum.last_msg_preview
         };
-        (p, m.ts, unread)
+        (p, sum.last_msg_ts, sum.unread_count)
     } else {
-        (fallback.to_string(), 0, unread)
+        (fallback.to_string(), 0, sum.unread_count)
     }
 }
 
@@ -738,6 +725,9 @@ pub fn poll_merchant_events_once(home: &Path) -> usize {
                             saved_path: None,
                             filename: None,
                             size: None,
+                            external_id: (!ev.event_id.trim().is_empty())
+                                .then(|| format!("acp:{}:text", ev.event_id.trim())),
+                            status: Some(jianmu::MSG_STATUS_SENT.into()),
                         },
                     );
                 }
@@ -759,6 +749,9 @@ pub fn poll_merchant_events_once(home: &Path) -> usize {
                             saved_path: None,
                             filename: None,
                             size: None,
+                            external_id: (!ev.event_id.trim().is_empty())
+                                .then(|| format!("acp:{}:card", ev.event_id.trim())),
+                            status: Some(jianmu::MSG_STATUS_SENT.into()),
                         },
                     );
                 }
@@ -1141,6 +1134,7 @@ mod tests {
                 saved_path: Some(chat_vid.to_string_lossy().to_string()),
                 filename: Some(chat_vid_name.clone()),
                 size: Some(24),
+                ..Default::default()
             },
         )
         .unwrap();
