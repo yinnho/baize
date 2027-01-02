@@ -71,6 +71,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aginx-android"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aginx-api"
 version = "0.1.0"
 dependencies = [

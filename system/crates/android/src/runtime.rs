@@ -1,0 +1,872 @@
+//! Linux container lifecycle for `aginx-android` (M1):
+//! - Loop-mounts `system.img` & `vendor.img` (ro) + `overlayfs` rootfs + persistent `/home/android/data`
+//! - Allocates isolated `veth` pair (`192.168.240.1/24` <-> `192.168.240.2/24`) + NAT
+//! - Clones Android `/system/bin/init` into fresh `PID|MNT|UTS|IPC|NET` namespaces (PID 1!)
+//! - Pivots root, mounts private `/proc`, `/sys`, `/dev/pts`, and private `/dev/binderfs`
+//!   (allocating `binder`, `hwbinder`, `vndbinder` via `BINDER_CTL_ADD` ioctl)
+//! - Supports `cgroup v2` zero-power `freeze` / `thaw`, `stop`, `status`, and `exec` via `setns`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::images::ContainerConfig;
+
+#[allow(dead_code)]
+pub const HOST_VETH: &str = "baize-an0";
+#[allow(dead_code)]
+pub const GUEST_VETH: &str = "eth0";
+#[allow(dead_code)]
+pub const HOST_IP_CIDR: &str = "192.168.240.1/24";
+#[allow(dead_code)]
+pub const GUEST_IP_CIDR: &str = "192.168.240.2/24";
+#[allow(dead_code)]
+pub const HOST_IP: &str = "192.168.240.1";
+pub const GUEST_IP: &str = "192.168.240.2";
+#[allow(dead_code)]
+pub const CGROUP_NAME: &str = "baize-android";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerStatus {
+    pub state: String, // "running" | "frozen" | "stopped"
+    pub init_pid: Option<i32>,
+    pub adb_endpoint: String,
+    pub memory_bytes: Option<u64>,
+    pub data_dir: String,
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+    use crate::images::{generate_baize_init_rc, generate_baize_props, validate_ext4_image};
+    use crate::preflight::run_preflight;
+    use anyhow::{anyhow, bail, Context, Result};
+    use std::ffi::CString;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::Duration;
+
+    // Linux `BINDER_CTL_ADD` ioctl: `_IOWR('b', 1, struct binderfs_device)`
+    // `struct binderfs_device { char name[256]; __u32 major; __u32 minor; }` = 264 bytes
+    // `_IOWR('b', 1, 264)` = (3 << 30) | (264 << 16) | (0x62 << 8) | 1 = 0xC108_6201
+    const BINDER_CTL_ADD: libc::c_ulong = 0xC108_6201;
+
+    #[repr(C)]
+    struct BinderfsDevice {
+        name: [u8; 256],
+        major: u32,
+        minor: u32,
+    }
+
+    fn cstr(s: &str) -> Result<CString> {
+        CString::new(s).map_err(|e| anyhow!("invalid C string {s:?}: {e}"))
+    }
+
+    fn cpath(p: &Path) -> Result<CString> {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|e| anyhow!("invalid C path {}: {e}", p.display()))
+    }
+
+    fn mount_call(
+        src: Option<&str>,
+        target: &Path,
+        fstype: Option<&str>,
+        flags: libc::c_ulong,
+        data: Option<&str>,
+    ) -> Result<()> {
+        let c_src = src.map(cstr).transpose()?;
+        let c_tgt = cpath(target)?;
+        let c_fs = fstype.map(cstr).transpose()?;
+        let c_data = data.map(cstr).transpose()?;
+        let rc = unsafe {
+            libc::mount(
+                c_src.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_tgt.as_ptr(),
+                c_fs.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                flags,
+                c_data
+                    .as_ref()
+                    .map_or(std::ptr::null(), |s| s.as_ptr() as *const libc::c_void),
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!(
+                "mount({src:?} -> {}, fs={fstype:?}, flags={flags:#x}) failed: {err}",
+                target.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn run_cmd(prog: &str, args: &[&str]) -> Result<String> {
+        let out = Command::new(prog)
+            .args(args)
+            .output()
+            .with_context(|| format!("spawn {prog} {args:?}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            bail!(
+                "{prog} {} failed ({}): {} {}",
+                args.join(" "),
+                out.status,
+                stderr,
+                stdout
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn pid_file(cfg: &ContainerConfig) -> PathBuf {
+        cfg.run_dir.join("init.pid")
+    }
+
+    fn wayland_pid_file(cfg: &ContainerConfig) -> PathBuf {
+        cfg.run_dir.join("wayland.pid")
+    }
+
+    fn spawn_wayland_bridge(cfg: &ContainerConfig) -> Result<()> {
+        let xdg_dir = cfg.run_dir.join("xdg");
+        fs::create_dir_all(&xdg_dir)?;
+        let _ = fs::set_permissions(&xdg_dir, fs::Permissions::from_mode(0o777));
+        let sock = xdg_dir.join("wayland-0");
+        let _ = fs::remove_file(&sock);
+
+        let exe = std::env::current_exe().context("resolve current_exe for wayland-bridge")?;
+        let child = Command::new(exe)
+            .args([
+                "wayland-bridge",
+                "--socket",
+                &sock.to_string_lossy(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("spawn aginx-android wayland-bridge")?;
+        fs::write(wayland_pid_file(cfg), format!("{}\n", child.id()))?;
+
+        for _ in 0..40 {
+            if sock.exists() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        bail!("wayland-bridge did not create {}", sock.display());
+    }
+
+    fn stop_wayland_bridge(cfg: &ContainerConfig) {
+        if let Ok(raw) = fs::read_to_string(wayland_pid_file(cfg)) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                if pid > 1 {
+                    unsafe {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                }
+            }
+            let _ = fs::remove_file(wayland_pid_file(cfg));
+        }
+    }
+
+    fn loops_file(cfg: &ContainerConfig) -> PathBuf {
+        cfg.run_dir.join("loops.txt")
+    }
+
+    fn cgroup_v2_dir() -> PathBuf {
+        PathBuf::from("/sys/fs/cgroup").join(CGROUP_NAME)
+    }
+
+    fn cgroup_v1_freezer_root(cfg: &ContainerConfig) -> PathBuf {
+        cfg.run_dir.join("cgroup-freezer")
+    }
+
+    fn cgroup_v1_freezer_dir(cfg: &ContainerConfig) -> PathBuf {
+        cgroup_v1_freezer_root(cfg).join(CGROUP_NAME)
+    }
+
+    fn ensure_freezer_cgroup_mounted(cfg: &ContainerConfig) {
+        // Prefer cgroup v2 if already mounted with `cgroup.freeze` support (Linux 5.2+).
+        if Path::new("/sys/fs/cgroup/cgroup.procs").exists() {
+            let _ = fs::create_dir_all(cgroup_v2_dir());
+            if cgroup_v2_dir().join("cgroup.freeze").exists() {
+                return;
+            }
+        }
+        // Linux 4.19 (Pixel 5) ships cgroup v1 `freezer`: mount privately under run_dir so we
+        // never depend on `/sys/fs/cgroup` having a tmpfs mounted on host.
+        let v1_root = cgroup_v1_freezer_root(cfg);
+        if !v1_root.join("tasks").exists() {
+            let _ = fs::create_dir_all(&v1_root);
+            let _ = mount_call(Some("freezer"), &v1_root, Some("cgroup"), 0, Some("freezer"));
+        }
+        let _ = fs::create_dir_all(cgroup_v1_freezer_dir(cfg));
+    }
+
+    fn read_alive_pid(cfg: &ContainerConfig) -> Option<i32> {
+        let raw = fs::read_to_string(pid_file(cfg)).ok()?;
+        let pid: i32 = raw.trim().parse().ok()?;
+        if pid <= 1 {
+            return None;
+        }
+        if Path::new(&format!("/proc/{pid}/stat")).is_file() {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    fn attach_loop_ro(img: &Path) -> Result<String> {
+        let img_s = img.to_string_lossy();
+        // BusyBox losetup supports `losetup -f` + `losetup -r /dev/loopN file`
+        let dev = run_cmd("losetup", &["-f"])?;
+        if dev.is_empty() {
+            bail!("losetup -f returned empty device path");
+        }
+        if run_cmd("losetup", &["-r", &dev, &img_s]).is_err() {
+            run_cmd("losetup", &[&dev, &img_s])?;
+        }
+        Ok(dev)
+    }
+
+    fn detach_loops(cfg: &ContainerConfig) {
+        if let Ok(raw) = fs::read_to_string(loops_file(cfg)) {
+            for line in raw.lines() {
+                let dev = line.trim();
+                if !dev.is_empty() {
+                    let _ = Command::new("losetup").args(["-d", dev]).status();
+                }
+            }
+            let _ = fs::remove_file(loops_file(cfg));
+        }
+    }
+
+    fn umount_lazy(p: &Path) {
+        if let Ok(cp) = cpath(p) {
+            unsafe {
+                libc::umount2(cp.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+    }
+
+    fn bind_device_node(host_dev: &str, rootfs: &Path, rel_dev: &str) {
+        let src = Path::new(host_dev);
+        if !src.exists() {
+            return;
+        }
+        let dst = rootfs.join("dev").join(rel_dev);
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if !dst.exists() {
+            let _ = File::create(&dst);
+        }
+        let _ = mount_call(Some(host_dev), &dst, None, libc::MS_BIND, None);
+    }
+
+    fn setup_binderfs_in_container() -> Result<()> {
+        let bdir = Path::new("/dev/binderfs");
+        fs::create_dir_all(bdir)?;
+        mount_call(Some("binder"), bdir, Some("binder"), 0, None)?;
+        let ctrl = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/binderfs/binder-control")
+            .context("open /dev/binderfs/binder-control")?;
+        for name in ["binder", "hwbinder", "vndbinder"] {
+            let mut dev = BinderfsDevice {
+                name: [0u8; 256],
+                major: 0,
+                minor: 0,
+            };
+            let bytes = name.as_bytes();
+            dev.name[..bytes.len()].copy_from_slice(bytes);
+            let rc = unsafe { libc::ioctl(ctrl.as_raw_fd(), BINDER_CTL_ADD as libc::Ioctl, &mut dev) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    bail!("BINDER_CTL_ADD({name}) failed: {err}");
+                }
+            }
+            let node = bdir.join(name);
+            let _ = fs::set_permissions(&node, fs::Permissions::from_mode(0o666));
+            let link = Path::new("/dev").join(name);
+            let _ = fs::remove_file(&link);
+            let _ = std::os::unix::fs::symlink(&node, &link);
+        }
+        Ok(())
+    }
+
+    fn setup_host_veth(child_pid: i32) {
+        let _ = Command::new("ip")
+            .args(["link", "del", HOST_VETH])
+            .status();
+        let pid_s = child_pid.to_string();
+        if Command::new("ip")
+            .args([
+                "link", "add", HOST_VETH, "type", "veth", "peer", "name", GUEST_VETH,
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let _ = Command::new("ip")
+                .args(["link", "set", GUEST_VETH, "netns", &pid_s])
+                .status();
+            let _ = Command::new("ip")
+                .args(["addr", "add", HOST_IP_CIDR, "dev", HOST_VETH])
+                .status();
+            let _ = Command::new("ip")
+                .args(["link", "set", HOST_VETH, "up"])
+                .status();
+            let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
+            let _ = Command::new("iptables")
+                .args([
+                    "-t",
+                    "nat",
+                    "-C",
+                    "POSTROUTING",
+                    "-s",
+                    "192.168.240.0/24",
+                    "-j",
+                    "MASQUERADE",
+                ])
+                .status()
+                .map(|st| {
+                    if !st.success() {
+                        let _ = Command::new("iptables")
+                            .args([
+                                "-t",
+                                "nat",
+                                "-A",
+                                "POSTROUTING",
+                                "-s",
+                                "192.168.240.0/24",
+                                "-j",
+                                "MASQUERADE",
+                            ])
+                            .status();
+                    }
+                });
+        }
+    }
+
+    fn add_to_cgroup(cfg: &ContainerConfig, pid: i32) {
+        ensure_freezer_cgroup_mounted(cfg);
+        let v2 = cgroup_v2_dir();
+        if v2.join("cgroup.procs").exists() {
+            let _ = fs::write(v2.join("cgroup.procs"), format!("{pid}\n"));
+        }
+        let v1 = cgroup_v1_freezer_dir(cfg);
+        if v1.join("cgroup.procs").exists() {
+            let _ = fs::write(v1.join("cgroup.procs"), format!("{pid}\n"));
+        }
+    }
+
+    fn is_frozen(cfg: &ContainerConfig) -> bool {
+        if let Ok(s) = fs::read_to_string(cgroup_v2_dir().join("cgroup.freeze")) {
+            if s.trim() == "1" {
+                return true;
+            }
+        }
+        if let Ok(s) = fs::read_to_string(cgroup_v1_freezer_dir(cfg).join("freezer.state")) {
+            if s.trim().eq_ignore_ascii_case("FROZEN") || s.trim().eq_ignore_ascii_case("FREEZING") {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn status(cfg: &ContainerConfig) -> ContainerStatus {
+        let pid = read_alive_pid(cfg);
+        let frozen = is_frozen(cfg);
+        let memory_bytes = fs::read_to_string(cgroup_v2_dir().join("memory.current"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let state = match (pid, frozen) {
+            (Some(_), true) => "frozen",
+            (Some(_), false) => "running",
+            (None, _) => "stopped",
+        };
+        ContainerStatus {
+            state: state.to_string(),
+            init_pid: pid,
+            adb_endpoint: format!("{GUEST_IP}:{}", cfg.adb_port),
+            memory_bytes,
+            data_dir: cfg.data_dir.to_string_lossy().to_string(),
+        }
+    }
+
+    pub fn start(cfg: &ContainerConfig) -> Result<ContainerStatus> {
+        if let Some(pid) = read_alive_pid(cfg) {
+            bail!("baize-android container already running (pid={pid})");
+        }
+        let pre = run_preflight(&cfg.state_dir, &cfg.data_dir);
+        if !pre.ready {
+            bail!(
+                "kernel preflight failed — missing: {}",
+                pre.missing.join("; ")
+            );
+        }
+
+        let sys_img = cfg.state_dir.join("images/system.img");
+        let ven_img = cfg.state_dir.join("images/vendor.img");
+        validate_ext4_image(&sys_img)?;
+        validate_ext4_image(&ven_img)?;
+
+        fs::create_dir_all(&cfg.run_dir)?;
+        fs::create_dir_all(&cfg.data_dir)?;
+
+        let work = cfg.state_dir.join("runtime");
+        let sys_ro = work.join("system_ro");
+        let ven_ro = work.join("vendor_ro");
+        let sys_up = work.join("overlay/sys_upper");
+        let sys_wk = work.join("overlay/sys_work");
+        let ven_up = work.join("overlay/ven_upper");
+        let ven_wk = work.join("overlay/ven_work");
+        let rootfs = work.join("rootfs");
+
+        // Ensure clean slate from any prior crash
+        let _ = stop(cfg);
+
+        for d in [&sys_ro, &ven_ro, &sys_up, &sys_wk, &ven_up, &ven_wk, &rootfs] {
+            fs::create_dir_all(d)?;
+        }
+
+        let sys_loop = attach_loop_ro(&sys_img)?;
+        let ven_loop = match attach_loop_ro(&ven_img) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = Command::new("losetup").args(["-d", &sys_loop]).status();
+                return Err(e);
+            }
+        };
+        fs::write(loops_file(cfg), format!("{sys_loop}\n{ven_loop}\n"))?;
+
+        mount_call(Some(&sys_loop), &sys_ro, Some("ext4"), libc::MS_RDONLY, None)?;
+        mount_call(Some(&ven_loop), &ven_ro, Some("ext4"), libc::MS_RDONLY, None)?;
+
+        let sys_ov_opts = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            sys_ro.display(),
+            sys_up.display(),
+            sys_wk.display()
+        );
+        mount_call(Some("overlay"), &rootfs, Some("overlay"), 0, Some(&sys_ov_opts))?;
+
+        let ven_mnt = rootfs.join("vendor");
+        fs::create_dir_all(&ven_mnt)?;
+        let ven_ov_opts = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            ven_ro.display(),
+            ven_up.display(),
+            ven_wk.display()
+        );
+        mount_call(Some("overlay"), &ven_mnt, Some("overlay"), 0, Some(&ven_ov_opts))?;
+
+        // Inject Waydroid/Baize vendor overlay props into `/vendor/waydroid.prop`
+        // (read directly by Waydroid's `/system/bin/init`) & headless adbd init rc
+        let prop_path = ven_mnt.join("waydroid.prop");
+        fs::write(&prop_path, generate_baize_props(cfg))?;
+        let _ = fs::set_permissions(&prop_path, fs::Permissions::from_mode(0o644));
+        let init_dir = ven_mnt.join("etc/init");
+        fs::create_dir_all(&init_dir)?;
+        let rc_path = init_dir.join("baize_sandbox.rc");
+        fs::write(&rc_path, generate_baize_init_rc(cfg))?;
+        let _ = fs::set_permissions(&rc_path, fs::Permissions::from_mode(0o644));
+
+        // Persistent `/home/android/data` bind-mount (strictly isolated from host `/home`)
+        let data_mnt = rootfs.join("data");
+        fs::create_dir_all(&data_mnt)?;
+        mount_call(
+            Some(&cfg.data_dir.to_string_lossy()),
+            &data_mnt,
+            None,
+            libc::MS_BIND,
+            None,
+        )?;
+
+        // Start embedded pure-Rust headless Wayland compositor so Waydroid's hwcomposer@2.1 connects cleanly
+        spawn_wayland_bridge(cfg)?;
+
+        // Prepare standard mountpoints & minimal safe device bind-mounts inside a clean tmpfs `/dev`
+        for sub in ["proc", "sys", "dev", "mnt", "storage", "cache", "tmp", "run", "run/xdg", "run/user/1000", ".old_root"] {
+            let _ = fs::create_dir_all(rootfs.join(sub));
+        }
+        let host_xdg = cfg.run_dir.join("xdg");
+        for mnt_rel in ["run/xdg", "run/user/1000"] {
+            mount_call(
+                Some(&host_xdg.to_string_lossy()),
+                &rootfs.join(mnt_rel),
+                None,
+                libc::MS_BIND,
+                None,
+            )?;
+        }
+        mount_call(
+            Some("tmpfs"),
+            &rootfs.join("dev"),
+            Some("tmpfs"),
+            libc::MS_NOSUID,
+            Some("mode=0755,size=16m"),
+        )?;
+        for sub in ["dev/pts", "dev/shm", "dev/dri", "dev/binderfs"] {
+            let _ = fs::create_dir_all(rootfs.join(sub));
+        }
+        // Create container-owned 0666 char nodes for null/zero/full (never inherit host 0660
+        // mdev permissions, which would make non-root Android services abort opening /dev/null!).
+        // Note: do NOT pre-create `/dev/socket`, `/dev/kmsg`, `/dev/random`, or `/dev/urandom` —
+        // Android's `FirstStageMain` explicitly calls mkdir/mknod on those 4 and aborts on EEXIST.
+        for (name, major, minor) in [("null", 1u32, 3u32), ("zero", 1, 5), ("full", 1, 7)] {
+            let p = rootfs.join("dev").join(name);
+            let _ = fs::remove_file(&p);
+            if let Ok(cp) = cpath(&p) {
+                unsafe {
+                    let dev = libc::makedev(major, minor);
+                    libc::mknod(cp.as_ptr(), libc::S_IFCHR | 0o666, dev);
+                }
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o666));
+            }
+        }
+        for (hdev, rdev, mode) in [
+            ("/dev/ashmem", "ashmem", Some(0o666u32)),
+            ("/dev/ion", "ion", Some(0o666u32)),
+            ("/dev/dri/renderD128", "dri/renderD128", Some(0o666u32)),
+            ("/dev/kgsl-3d0", "kgsl-3d0", Some(0o666u32)),
+        ] {
+            bind_device_node(hdev, &rootfs, rdev);
+            if let Some(m) = mode {
+                let p = rootfs.join("dev").join(rdev);
+                if p.exists() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m));
+                }
+            }
+        }
+
+        // Sync pipe so parent configures netns & cgroup before child execs Android `/system/bin/init`
+        let mut pipe_fds = [0i32; 2];
+        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            bail!("pipe() failed: {}", std::io::Error::last_os_error());
+        }
+
+        let mut clone_flags: libc::c_long = (libc::CLONE_NEWPID
+            | libc::CLONE_NEWNS
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::SIGCHLD) as libc::c_long;
+        if cfg.enable_network {
+            clone_flags |= libc::CLONE_NEWNET as libc::c_long;
+        }
+        let flags = clone_flags;
+
+        let pid = unsafe { libc::syscall(libc::SYS_clone, flags, 0usize, 0usize, 0usize, 0usize) } as i32;
+        if pid < 0 {
+            unsafe {
+                libc::close(pipe_fds[0]);
+                libc::close(pipe_fds[1]);
+            }
+            bail!("clone(NEWPID|NEWNS|NEWUTS|NEWIPC|NEWNET) failed: {}", std::io::Error::last_os_error());
+        }
+
+        if pid == 0 {
+            // === CONTAINER PID 1 CHILD ===
+            unsafe { libc::close(pipe_fds[1]) };
+            let mut go = [0u8; 1];
+            let mut r = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(pipe_fds[0]) };
+            let _ = r.read_exact(&mut go);
+            drop(r);
+
+            let log_path = cfg.run_dir.join("init.log");
+            let log_fd = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+                .ok();
+
+            // Detach from caller's tty/pipes and close ALL inherited host FDs >= 3
+            // (e.g. host init/adbd may leak /dev/sda19 on FD 3, which causes Android zygote64
+            // to abort with "Unsupported st_mode for FD 3: BLOCK").
+            unsafe {
+                libc::setsid();
+                if let Ok(dn) = OpenOptions::new().read(true).write(true).open("/dev/null") {
+                    libc::dup2(dn.as_raw_fd(), 0);
+                }
+                if let Some(ref lf) = log_fd {
+                    libc::dup2(lf.as_raw_fd(), 1);
+                    libc::dup2(lf.as_raw_fd(), 2);
+                }
+                drop(log_fd);
+                for fd in 3..1024 {
+                    libc::close(fd);
+                }
+            }
+
+            if let Err(err) = child_enter_and_exec(&rootfs, cfg.enable_network) {
+                eprintln!("aginx-android child PID 1 fatal: {err:#}");
+            }
+            unsafe { libc::_exit(127) };
+        }
+
+        // === HOST PARENT ===
+        unsafe { libc::close(pipe_fds[0]) };
+        add_to_cgroup(cfg, pid);
+        if cfg.enable_network {
+            setup_host_veth(pid);
+        }
+        fs::write(pid_file(cfg), format!("{pid}\n"))?;
+        let mut w = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(pipe_fds[1]) };
+        let _ = w.write_all(&[1u8]);
+        drop(w);
+
+        std::thread::sleep(Duration::from_millis(400));
+        let st = status(cfg);
+        if st.state == "stopped" {
+            let log = fs::read_to_string(cfg.run_dir.join("init.log")).unwrap_or_default();
+            bail!("Android container init exited immediately: {}", log.trim());
+        }
+        Ok(st)
+    }
+
+    fn child_enter_and_exec(rootfs: &Path, enable_network: bool) -> Result<()> {
+        // Bring up container netns interfaces while host `ip` binary is still accessible
+        if enable_network {
+            let _ = Command::new("ip").args(["link", "set", "lo", "up"]).status();
+            let _ = Command::new("ip")
+                .args(["addr", "add", GUEST_IP_CIDR, "dev", GUEST_VETH])
+                .status();
+            let _ = Command::new("ip")
+                .args(["link", "set", GUEST_VETH, "up"])
+                .status();
+            let _ = Command::new("ip")
+                .args(["route", "add", "default", "via", HOST_IP])
+                .status();
+        }
+
+        // Isolate mount propagation before pivot_root
+        mount_call(
+            None,
+            Path::new("/"),
+            None,
+            libc::MS_REC | libc::MS_PRIVATE,
+            None,
+        )?;
+        std::env::set_current_dir(rootfs)?;
+        let dot = cstr(".")?;
+        let old = cstr(".old_root")?;
+        let rc = unsafe { libc::syscall(libc::SYS_pivot_root, dot.as_ptr(), old.as_ptr()) };
+        if rc != 0 {
+            bail!("pivot_root failed: {}", std::io::Error::last_os_error());
+        }
+        std::env::set_current_dir("/")?;
+        umount_lazy(Path::new("/.old_root"));
+        let _ = fs::remove_dir("/.old_root");
+
+        // Fresh container virtual filesystems
+        mount_call(Some("proc"), Path::new("/proc"), Some("proc"), 0, None)?;
+        mount_call(Some("sysfs"), Path::new("/sys"), Some("sysfs"), 0, None)?;
+        mount_call(Some("devpts"), Path::new("/dev/pts"), Some("devpts"), 0, Some("newinstance,ptmxmode=0666"))?;
+        let _ = fs::remove_file("/dev/ptmx");
+        let _ = std::os::unix::fs::symlink("pts/ptmx", "/dev/ptmx");
+        mount_call(Some("tmpfs"), Path::new("/dev/shm"), Some("tmpfs"), 0, Some("mode=1777"))?;
+        mount_call(Some("tmpfs"), Path::new("/tmp"), Some("tmpfs"), 0, Some("mode=1777"))?;
+        setup_binderfs_in_container()?;
+
+        let hostname = b"baize-android";
+        unsafe {
+            libc::sethostname(hostname.as_ptr() as *const libc::c_char, hostname.len());
+        }
+
+        // Locate Android init binary (`/init` or `/system/bin/init`)
+        let init_bin = if Path::new("/init").exists() {
+            "/init"
+        } else {
+            "/system/bin/init"
+        };
+        let c_init = cstr(init_bin)?;
+        let argv = [c_init.as_ptr(), std::ptr::null()];
+        let env_strs = [
+            cstr("PATH=/product/bin:/apex/com.android.runtime/bin:/system/bin:/system/xbin:/vendor/bin")?,
+            cstr("ANDROID_ROOT=/system")?,
+            cstr("ANDROID_DATA=/data")?,
+            cstr("ANDROID_STORAGE=/storage")?,
+            cstr("XDG_RUNTIME_DIR=/run/xdg")?,
+            cstr("WAYLAND_DISPLAY=wayland-0")?,
+        ];
+        let mut envp: Vec<*const libc::c_char> = env_strs.iter().map(|s| s.as_ptr()).collect();
+        envp.push(std::ptr::null());
+
+        // Redirect stdout/stderr to container `/dev/null` and close all FDs >= 3 before execve
+        // so Android init/zygote never inherits any host/old-root file descriptors.
+        if let Ok(dn) = OpenOptions::new().read(true).write(true).open("/dev/null") {
+            let dfd = dn.as_raw_fd();
+            unsafe {
+                libc::dup2(dfd, 0);
+                libc::dup2(dfd, 1);
+                libc::dup2(dfd, 2);
+            }
+            drop(dn);
+        }
+        for fd in 3..1024 {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+
+        unsafe {
+            libc::execve(c_init.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        }
+        Err(anyhow!(
+            "execve({init_bin}) failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+
+    pub fn freeze(cfg: &ContainerConfig, do_freeze: bool) -> Result<ContainerStatus> {
+        if read_alive_pid(cfg).is_none() {
+            bail!("baize-android container is not running");
+        }
+        ensure_freezer_cgroup_mounted(cfg);
+        let v2_path = cgroup_v2_dir().join("cgroup.freeze");
+        if v2_path.exists() {
+            fs::write(&v2_path, if do_freeze { "1\n" } else { "0\n" })
+                .with_context(|| format!("write {}", v2_path.display()))?;
+            return Ok(status(cfg));
+        }
+        let v1_path = cgroup_v1_freezer_dir(cfg).join("freezer.state");
+        if v1_path.exists() {
+            fs::write(&v1_path, if do_freeze { "FROZEN\n" } else { "THAWED\n" })
+                .with_context(|| format!("write {}", v1_path.display()))?;
+            return Ok(status(cfg));
+        }
+        bail!("neither cgroup v2 freezer nor cgroup v1 freezer is available");
+    }
+
+    pub fn stop(cfg: &ContainerConfig) -> Result<ContainerStatus> {
+        // Thaw first so SIGTERM/SIGKILL is delivered immediately
+        let _ = fs::write(cgroup_v2_dir().join("cgroup.freeze"), "0\n");
+        let _ = fs::write(cgroup_v1_freezer_dir(cfg).join("freezer.state"), "THAWED\n");
+        if let Some(pid) = read_alive_pid(cfg) {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            for _ in 0..20 {
+                if read_alive_pid(cfg).is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            if read_alive_pid(cfg).is_some() {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        let _ = fs::remove_file(pid_file(cfg));
+        stop_wayland_bridge(cfg);
+        let _ = Command::new("ip").args(["link", "del", HOST_VETH]).status();
+
+        let work = cfg.state_dir.join("runtime");
+        let rootfs = work.join("rootfs");
+        umount_lazy(&rootfs.join("run/user/1000"));
+        umount_lazy(&rootfs.join("run/xdg"));
+        umount_lazy(&rootfs.join("dev"));
+        umount_lazy(&rootfs.join("data"));
+        umount_lazy(&rootfs.join("vendor"));
+        umount_lazy(&rootfs);
+        umount_lazy(&work.join("vendor_ro"));
+        umount_lazy(&work.join("system_ro"));
+        detach_loops(cfg);
+        Ok(status(cfg))
+    }
+
+    pub fn exec_in_container(cfg: &ContainerConfig, cmd: &[String]) -> Result<i32> {
+        let pid = read_alive_pid(cfg).ok_or_else(|| anyhow!("baize-android is not running"))?;
+        if cmd.is_empty() {
+            bail!("exec requires a command (e.g. /system/bin/getprop sys.boot_completed)");
+        }
+        let mut ns_files = Vec::new();
+        for ns in ["uts", "ipc", "net", "pid", "mnt"] {
+            let p = format!("/proc/{pid}/ns/{ns}");
+            let f = File::open(&p).with_context(|| format!("open {p}"))?;
+            ns_files.push((ns, f));
+        }
+        for (ns, f) in &ns_files {
+            if unsafe { libc::setns(f.as_raw_fd(), 0) } != 0 {
+                bail!("setns({ns}) failed: {}", std::io::Error::last_os_error());
+            }
+        }
+        drop(ns_files);
+
+        let child = unsafe { libc::fork() };
+        if child < 0 {
+            bail!("fork after setns failed: {}", std::io::Error::last_os_error());
+        }
+        if child == 0 {
+            let _ = std::env::set_current_dir("/");
+            let mut c_args = Vec::with_capacity(cmd.len());
+            for a in cmd {
+                match cstr(a) {
+                    Ok(cs) => c_args.push(cs),
+                    Err(_) => unsafe { libc::_exit(126) },
+                }
+            }
+            let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+            ptrs.push(std::ptr::null());
+            let env_strs = [
+                cstr("PATH=/product/bin:/apex/com.android.runtime/bin:/system/bin:/system/xbin:/vendor/bin").unwrap(),
+                cstr("ANDROID_ROOT=/system").unwrap(),
+                cstr("ANDROID_DATA=/data").unwrap(),
+            ];
+            let mut envp: Vec<*const libc::c_char> = env_strs.iter().map(|s| s.as_ptr()).collect();
+            envp.push(std::ptr::null());
+            unsafe {
+                libc::execve(c_args[0].as_ptr(), ptrs.as_ptr(), envp.as_ptr());
+                libc::_exit(127);
+            }
+        }
+
+        let mut wstatus: libc::c_int = 0;
+        unsafe {
+            libc::waitpid(child, &mut wstatus, 0);
+        }
+        Ok(if libc::WIFEXITED(wstatus) {
+            libc::WEXITSTATUS(wstatus)
+        } else {
+            1
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod linux_impl {
+    use super::*;
+    use anyhow::{bail, Result};
+
+    pub fn status(cfg: &ContainerConfig) -> ContainerStatus {
+        ContainerStatus {
+            state: "stopped".to_string(),
+            init_pid: None,
+            adb_endpoint: format!("{GUEST_IP}:{}", cfg.adb_port),
+            memory_bytes: None,
+            data_dir: cfg.data_dir.to_string_lossy().to_string(),
+        }
+    }
+    pub fn start(_cfg: &ContainerConfig) -> Result<ContainerStatus> {
+        bail!("aginx-android start is Linux-only")
+    }
+    pub fn freeze(_cfg: &ContainerConfig, _do_freeze: bool) -> Result<ContainerStatus> {
+        bail!("aginx-android freeze/thaw is Linux-only")
+    }
+    pub fn stop(cfg: &ContainerConfig) -> Result<ContainerStatus> {
+        Ok(status(cfg))
+    }
+    pub fn exec_in_container(_cfg: &ContainerConfig, _cmd: &[String]) -> Result<i32> {
+        bail!("aginx-android exec is Linux-only")
+    }
+}
+
+pub use linux_impl::{exec_in_container, freeze, start, status, stop};

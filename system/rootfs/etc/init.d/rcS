@@ -106,6 +106,18 @@ chown 0:0 /default.prop /prop.default /*_contexts 2>/dev/null
 hostname aginxos
 ifconfig lo 127.0.0.1 netmask 255.0.0.0 up 2>/dev/null
 
+# Kernel-versioned module overlay (baize M0): ONLY activates when running a
+# kernel whose exact `uname -r` has a staged module directory under
+# /var/lib/baize-kernel/<uname -r>/modules. Stock kernel is 100% untouched.
+_BKMOD="/var/lib/baize-kernel/$(uname -r)/modules"
+if [ -d "$_BKMOD" ]; then
+  [ -d /vendor_a/lib/modules ] || /aginxos/aginxos-init mount-super 2>/dev/null || true
+  [ -d /vendor_a/lib/modules ] && mount --bind "$_BKMOD" /vendor_a/lib/modules 2>/dev/null || true
+  [ -d /lib/modules ] && mount --bind "$_BKMOD" /lib/modules 2>/dev/null || true
+  [ -d /lib/modules.aginx ] && mount --bind "$_BKMOD" /lib/modules.aginx 2>/dev/null || true
+  echo "baize-kernel modules bound: $_BKMOD" >>/run/boot.state
+fi
+
 # cpufreq (M42e) — qcom-cpufreq-hw 不加载时两组核心都停在 RPMh 遗留的低频
 # （A76 钉核 TTS 22.9s；驱动加载升频后同句 8.7s，收据 HARDWARE.md M42e）。
 # 越早加载越好：下面所有 bring-up 脚本都吃满频。governor 用 schedutil——

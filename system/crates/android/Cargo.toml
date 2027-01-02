@@ -1,0 +1,22 @@
+[package]
+name = "aginx-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Lightweight pure-Rust Android container runtime for baize (PID/MNT/NET/IPC/UTS namespaces + private binderfs + cgroup v2 freezer)"
+
+[[bin]]
+name = "aginx-android"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }

@@ -1,0 +1,256 @@
+//! Android container image validation (`system.img` / `vendor.img`), staging, and
+//! Waydroid-compatible `baize.prop` + headless M1 `init.rc` overlay generation.
+
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Ext4 superblock lives at byte offset 1024 (`0x400`); `s_magic` (`0xEF53` LE) is at `+0x38`.
+const EXT4_MAGIC_OFFSET: u64 = 0x438;
+const EXT4_SUPER_MAGIC: [u8; 2] = [0x53, 0xEF];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerConfig {
+    pub state_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub headless: bool,
+    pub enable_network: bool,
+    pub adb_port: u16,
+}
+
+impl Default for ContainerConfig {
+    fn default() -> Self {
+        let state_dir = std::env::var("BAIZE_ANDROID_STATE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/lib/baize-android"));
+        let home = std::env::var("BAIZE_HOME")
+            .or_else(|_| std::env::var("AGINX_HOME"))
+            .unwrap_or_else(|_| "/home".to_string());
+        let data_dir = PathBuf::from(home).join("android/data");
+        let run_dir = PathBuf::from("/run/baize-android");
+        Self {
+            state_dir,
+            data_dir,
+            run_dir,
+            width: 1080,
+            height: 2340,
+            dpi: 420,
+            headless: true,
+            enable_network: true,
+            adb_port: 5555,
+        }
+    }
+}
+
+/// Verify that `path` is a real raw ext4 filesystem image (not a zip, sparse Android image,
+/// truncated download, or HTML error page). Returns its byte size on success.
+pub fn validate_ext4_image(path: &Path) -> Result<u64> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("cannot stat image {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    let len = meta.len();
+    if len < 4096 {
+        bail!(
+            "{} is too small ({len} bytes) to be an ext4 filesystem image",
+            path.display()
+        );
+    }
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut head = [0u8; 4];
+    f.read_exact(&mut head)?;
+    if head == [0x3A, 0xFF, 0x26, 0xED] {
+        bail!(
+            "{} is an Android sparse image (magic 0xed26ff3a); convert with simg2img first",
+            path.display()
+        );
+    }
+    if &head[..2] == b"PK" {
+        bail!(
+            "{} is a ZIP archive, not an unpacked raw ext4 .img",
+            path.display()
+        );
+    }
+    f.seek(SeekFrom::Start(EXT4_MAGIC_OFFSET))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)?;
+    if magic != EXT4_SUPER_MAGIC {
+        bail!(
+            "{} is not a valid ext4 image (offset 0x438 magic={:02x}{:02x}, expected 53ef)",
+            path.display(),
+            magic[0],
+            magic[1]
+        );
+    }
+    Ok(len)
+}
+
+/// Stage validated `system.img` and `vendor.img` into `<state_dir>/images/` and create `<data_dir>`.
+pub fn init_images(
+    cfg: &ContainerConfig,
+    system_src: &Path,
+    vendor_src: &Path,
+    symlink_only: bool,
+) -> Result<(u64, u64)> {
+    let sys_len = validate_ext4_image(system_src)?;
+    let ven_len = validate_ext4_image(vendor_src)?;
+
+    let img_dir = cfg.state_dir.join("images");
+    fs::create_dir_all(&img_dir)?;
+    fs::create_dir_all(&cfg.data_dir)?;
+
+    for (src, name) in [(system_src, "system.img"), (vendor_src, "vendor.img")] {
+        let dst = img_dir.join(name);
+        let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        if dst.exists() || dst.symlink_metadata().is_ok() {
+            if fs::canonicalize(&dst).ok().as_ref() == Some(&src_canon) {
+                continue;
+            }
+            let _ = fs::remove_file(&dst);
+        }
+        if symlink_only {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&src_canon, &dst)
+                .map_err(|e| anyhow!("symlink {} -> {}: {e}", dst.display(), src_canon.display()))?;
+        } else {
+            let tmp = img_dir.join(format!(".{name}.tmp"));
+            fs::copy(&src_canon, &tmp)?;
+            fs::rename(&tmp, &dst)?;
+        }
+    }
+    Ok((sys_len, ven_len))
+}
+
+/// Generate Android vendor overlay properties (`/vendor/waydroid.prop`) tuned for
+/// headless M1 boot verification (ANGLE over SwiftShader pastel + private veth ADB) or M2 Wayland.
+pub fn generate_baize_props(cfg: &ContainerConfig) -> String {
+    let (gralloc, egl, vulkan) = if cfg.headless {
+        ("default", "angle", "pastel")
+    } else {
+        ("gbm", "mesa", "freedreno")
+    };
+    format!(
+        "# Generated by aginx-android (Baize Android Container Runtime)\n\
+         ro.product.baize.sandbox=1\n\
+         ro.hardware.gralloc={gralloc}\n\
+         ro.hardware.egl={egl}\n\
+         ro.hardware.vulkan={vulkan}\n\
+         ro.hardware.hwcomposer=waydroid\n\
+         ro.hardware.camera=default\n\
+         ro.hardware.lights=default\n\
+         ro.opengles.version=196608\n\
+         ro.sf.lcd_density={dpi}\n\
+         waydroid.xdg_runtime_dir=/run/xdg\n\
+         waydroid.wayland_display=wayland-0\n\
+         waydroid.display_width={w}\n\
+         waydroid.display_height={h}\n\
+         persist.waydroid.width={w}\n\
+         persist.waydroid.height={h}\n\
+         waydroid.host.uid=0\n\
+         waydroid.host.gid=0\n\
+         waydroid.active_apps=Waydroid\n\
+         persist.waydroid.uevent=false\n\
+         sys.use_memfd=true\n\
+         debug.sf.nobootanimation=1\n\
+         ro.adb.secure=0\n\
+         persist.sys.usb.config=adb\n\
+         service.adb.tcp.port={adb_port}\n\
+         persist.sys.timezone=Asia/Shanghai\n",
+        dpi = cfg.dpi,
+        w = cfg.width,
+        h = cfg.height,
+        adb_port = cfg.adb_port,
+    )
+}
+
+/// Minimal Android init `.rc` overlay injected under `/vendor/etc/init/baize_sandbox.rc`
+/// so TCP `adbd` comes up reliably on the private container veth (`192.168.240.2:5555`).
+pub fn generate_baize_init_rc(cfg: &ContainerConfig) -> String {
+    format!(
+        "# Generated by aginx-android\n\
+         on post-fs-data\n\
+             setprop service.adb.tcp.port {port}\n\
+             setprop ro.adb.secure 0\n\
+         \n\
+         on property:sys.boot_completed=1\n\
+             setprop service.adb.tcp.port {port}\n\
+             start adbd\n",
+        port = cfg.adb_port
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_fake_ext4(path: &Path) {
+        let mut buf = vec![0u8; 8192];
+        buf[EXT4_MAGIC_OFFSET as usize] = EXT4_SUPER_MAGIC[0];
+        buf[EXT4_MAGIC_OFFSET as usize + 1] = EXT4_SUPER_MAGIC[1];
+        fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn ext4_validation_accepts_valid_and_rejects_sparse_zip_or_html() {
+        let dir = std::env::temp_dir().join(format!("baize-android-img-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("system.img");
+        write_fake_ext4(&good);
+        assert_eq!(validate_ext4_image(&good).unwrap(), 8192);
+
+        // Negative 1: HTML 404 page
+        let html = dir.join("bad.img");
+        fs::write(&html, vec![b'<'; 8192]).unwrap();
+        assert!(validate_ext4_image(&html).is_err());
+
+        // Negative 2: ZIP archive
+        let zip = dir.join("zip.img");
+        let mut z = vec![0u8; 8192];
+        z[0] = b'P';
+        z[1] = b'K';
+        fs::write(&zip, z).unwrap();
+        assert!(validate_ext4_image(&zip).unwrap_err().to_string().contains("ZIP"));
+
+        // Negative 3: Android sparse image
+        let sparse = dir.join("sparse.img");
+        let mut s = vec![0u8; 8192];
+        s[..4].copy_from_slice(&[0x3A, 0xFF, 0x26, 0xED]);
+        fs::write(&sparse, s).unwrap();
+        assert!(validate_ext4_image(&sparse).unwrap_err().to_string().contains("sparse"));
+
+        // Positive: init_images stages valid pair & props reflect headless vs wayland modes
+        let ven = dir.join("vendor.img");
+        write_fake_ext4(&ven);
+        let cfg = ContainerConfig {
+            state_dir: dir.join("state"),
+            data_dir: dir.join("data"),
+            run_dir: dir.join("run"),
+            ..Default::default()
+        };
+        let (sl, vl) = init_images(&cfg, &good, &ven, false).unwrap();
+        assert_eq!(sl, 8192);
+        assert_eq!(vl, 8192);
+        assert!(cfg.state_dir.join("images/system.img").is_file());
+        assert!(cfg.data_dir.is_dir());
+
+        let props = generate_baize_props(&cfg);
+        assert!(props.contains("ro.hardware.gralloc=default"));
+        assert!(props.contains("service.adb.tcp.port=5555"));
+        let rc = generate_baize_init_rc(&cfg);
+        assert!(rc.contains("start adbd"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
