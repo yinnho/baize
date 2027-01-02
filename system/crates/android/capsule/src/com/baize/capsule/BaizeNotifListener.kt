@@ -38,10 +38,10 @@ class BaizeNotifListener : NotificationListenerService() {
         val channelId = runCatching { notif.channelId.orEmpty() }.getOrDefault("")
         val category = notif.category.orEmpty()
         val key = sbn.key.orEmpty()
-        val postMs = sbn.postTime
+        val rawMs = if (notif.`when` > 1_000_000_000L) notif.`when` else sbn.postTime
         val ts = when {
-            postMs > 10_000_000_000L -> postMs / 1000L
-            postMs > 0L -> postMs
+            rawMs > 10_000_000_000L -> rawMs / 1000L
+            rawMs > 0L -> rawMs
             else -> System.currentTimeMillis() / 1000L
         }
 

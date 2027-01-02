@@ -199,18 +199,18 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
             maybe_autostart_android_mode_a(&wx_hub.home);
             std::thread::sleep(Duration::from_secs(4));
             loop {
-                let added = poll_wechat_notifications_once(&wx_hub);
-                if added > 0 {
-                    info!(added, "mode-A wechat notification poller ingested inbound messages");
-                }
-                // When BaizeNotifListener instant push socket is active (<50ms), relax dumpsys
-                // polling to a 30s safety-net fallback; otherwise keep 6s legacy poll cadence.
-                let interval = if wx_push_live.load(Ordering::Relaxed) {
-                    30
+                // Only run legacy dumpsys polling when BaizeNotifListener instant push is NOT live.
+                // Once BaizeNotifListener connects over /run/baize-android/xdg/notif.sock, all WeChat
+                // messages arrive in <300ms with zero subprocess fork overhead and zero duplicate risk.
+                if !wx_push_live.load(Ordering::Relaxed) {
+                    let added = poll_wechat_notifications_once(&wx_hub);
+                    if added > 0 {
+                        info!(added, "mode-A wechat notification poller ingested inbound messages");
+                    }
+                    std::thread::sleep(Duration::from_secs(6));
                 } else {
-                    6
-                };
-                std::thread::sleep(Duration::from_secs(interval));
+                    std::thread::sleep(Duration::from_secs(30));
+                }
             }
         });
 }

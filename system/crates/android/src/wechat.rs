@@ -382,11 +382,16 @@ pub fn parse_wechat_notifications(dumpsys_out: &str) -> Vec<WechatNotif> {
             let end = rest.find(|c: char| c.is_whitespace() || c == ')').unwrap_or(rest.len());
             cur_category = rest[..end].to_string();
         }
-        if let Some(pi) = t.find("postTime=") {
-            let rest = &t[pi + 9..];
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(ms) = digits.parse::<u64>() {
-                cur_post_ts = if ms > 10_000_000_000 { ms / 1000 } else { ms };
+        for ts_tag in ["when=", "postTime="] {
+            if let Some(pi) = t.find(ts_tag) {
+                let rest = &t[pi + ts_tag.len()..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(ms) = digits.parse::<u64>() {
+                    if ms > 1_000_000_000 {
+                        cur_post_ts = if ms > 10_000_000_000 { ms / 1000 } else { ms };
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1555,10 +1560,16 @@ mod tests {
       android.text=String ([2条] 在吗，晚上有空吗)
     }
   NotificationRecord(0x222: pkg=com.tencent.mm user=UserHandle{0} id=102 tag=null score=20 key=0|com.tencent.mm|102|null|10125: Notification(channel=message_channel_new_id category=msg))
-    postTime=1798875600123
+    when=1798875600123
     extras={
       android.title=String (测试群聊(36))
       android.text=String (小王: 收到测试消息了)
+    }
+  NotificationRecord(0x223: pkg=com.tencent.mm user=UserHandle{0} id=103 tag=null score=20 key=0|com.tencent.mm|103|null|10125: Notification(channel=message_channel_new_id category=msg))
+    when=1798875611999
+    extras={
+      android.title=String (李四)
+      android.text=String (注意：明天开会)
     }
   NotificationRecord(0x333: pkg=com.tencent.mm user=UserHandle{0} id=1 tag=null score=0 key=0|com.tencent.mm|1|null|10125: Notification(channel=silent_service category=service))
     postTime=1798875601000
@@ -1568,7 +1579,7 @@ mod tests {
     }
 "#;
         let list = parse_wechat_notifications(sample);
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 3);
         assert_eq!(list[0].chat_title, "张三");
         assert_eq!(list[0].sender, "张三");
         assert_eq!(list[0].text, "在吗，晚上有空吗");
@@ -1579,6 +1590,14 @@ mod tests {
         assert_eq!(list[1].sender, "小王");
         assert_eq!(list[1].text, "收到测试消息了");
         assert!(list[1].is_group);
+        assert_eq!(list[1].ts, 1798875600);
+
+        // Android 13 `when=` timestamp + 1-on-1 Chinese colon must stay direct (not group)
+        assert_eq!(list[2].chat_title, "李四");
+        assert_eq!(list[2].sender, "李四");
+        assert_eq!(list[2].text, "注意：明天开会");
+        assert!(!list[2].is_group);
+        assert_eq!(list[2].ts, 1798875611);
     }
 
     #[test]
