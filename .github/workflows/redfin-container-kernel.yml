@@ -111,13 +111,15 @@ jobs:
           cat > private/msm-google/build.config.redbull.baize <<'EOF'
           KERNEL_DIR=private/msm-google
           . ${ROOT_DIR}/${KERNEL_DIR}/build.config.redbull.common.clang
-          # Override FILES to omit huge debug vmlinux while keeping all bootable outputs + .config
+          # Override FILES to omit huge debug vmlinux while keeping System.map (needed by depmod),
+          # all bootable outputs, and .config
           FILES="
           arch/arm64/boot/dtbo.img
           arch/arm64/boot/dtbo_redfin.img
           arch/arm64/boot/Image.lz4-dtb
           arch/arm64/boot/Image.lz4
           arch/arm64/boot/dts/google/qcom-base/lito.dtb
+          System.map
           .config
           "
           COMPRESS_UNSTRIPPED_MODULES=0
