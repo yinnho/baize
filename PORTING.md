@@ -2,7 +2,7 @@
 
 > **没写过 Linux 驱动也完全可以！** 请直接看 [**《用 AI 一步步给旧手机装白泽》 (`PORT-WITH-AI.md`)**](PORT-WITH-AI.md)——里面准备好了可直接复制粘贴给 Claude Code / Codex / Cursor / Antigravity 的对话提示词，从「我的手机能不能刷」一直带你跑到亮屏出收据。
 
-`baize` 遵循 **D14 宪法（「机型是数据，不是代码」）**：整个上层系统——原生 Agent 内核（`aginx-agent`）、纯 Rust DRM 手机壳（`aginx-term`）、`diting` 微应用引擎、建木 5 渠道中枢、离线中文拼音输入法与 `/home/ui/` 自造应用——**对任何具体机型零硬编码**。
+`baize` 遵循 **D14 宪法（「机型是数据，不是代码」）**：整个上层系统——原生 Agent 内核（`aginx-agent`）、纯 Rust DRM 手机壳（`aginx-term`）、`diting` 微应用引擎、建木 7 渠道中枢、离线中文拼音输入法与 `/home/ui/` 自造应用——**对任何具体机型零硬编码**。
 
 给新手机或 ARM64 开发板适配白泽，**不需要改一行 `system/crates/` 代码，也不需要编译整套 Rust**：只需下载预编译好的通用平台包 `baize-platform-aarch64.tar.gz`，新增一个独立的 `system/devices/<codename>/` 目录并跑出 `baize-hwcheck` 真机收据即可。
 
@@ -14,7 +14,9 @@
 
 | 机型 | 仓内代号 | SoC | 路线 (`boot_style`) | 当前认证档位 | 状态 |
 |---|---|---|---|---|---|
-| **Google Pixel 5** | [`redfin`](system/devices/redfin/) | 骁龙 765G (SM7250) | `vendor-boot` | **Tier 3 满配** | 真机长期在役（DRM + 触控 + 语音 + Turnip GPU + 裸机相机 + 蜂窝） |
+| **Google Pixel 5** | [`redfin`](system/devices/redfin/) | 骁龙 765G (SM7250) | `vendor-boot` | **Tier 3 满配** | 真机长期在役（DRM + 触控 + 语音 + Turnip GPU + 裸机相机 + 蜂窝 + 太虚可选兼容舱） |
+| **OnePlus 6** | [`enchilada`](system/devices/enchilada/) | 骁龙 845 (SDM845) | `pmos-ride` | **Tier 2** | 主线 `baize.service` 一步合包实机在役（DRM + 触控 + 音频 + Wi-Fi + 蜂窝） |
+| **Xiaomi Mi 8** | [`dipper`](system/devices/dipper/) | 骁龙 845 (SDM845) | `pmos-ride` | **Tier 2** | 主线 `baize.service` 一步合包 + V4L2 4K 硬解实机在役 |
 | **Panther X2 盒子** | [`panther-x2`](system/devices/panther-x2/) | RK3566 | `armbian-ride` | **Box Tier 1** | 无屏服务器盒长期在役（`panel=0×0` 自动切 Terminal Shell） |
 
 ### B. Nura（原 postmarketOS）`Community` ARM64 智能手机实查清单（首选 `pmos-ride`，1–2 天跑通）
@@ -98,7 +100,7 @@ cat /proc/asound/cards 2>/dev/null || true   # Tier 2 可选
 ```sh
 cp -R system/devices/_template system/devices/<codename>
 # 编辑 system/devices/<codename>/device.toml
-# Tier 1 最小可用机只需填完 [device] / [panel] / [input.touch] / [input.power] / [paths]
+# Tier 1 最小可用机只需填完 [device] / [panel] / [input.term] / [paths]
 # [audio] / [camera] / [input.ptt] / [quirks] 等未启用段可全部留空不写
 
 # 宿主机静态门禁自检：
@@ -167,12 +169,12 @@ sudo reboot
 
 ## 3. 分级交付标准（Tier 0 – Tier 3）
 
-不需要一口气调通相机和蜂窝基带。**达到 Tier 1 即可提交 PR 合入主线，并跑起 90% 的白泽完整手机体验**（自研 DRM 桌面、建木 5 渠道、原生 Agent、语音文字交互、自造微应用、购物/抖音助手等）。
+不需要一口气调通相机和蜂窝基带。**达到 Tier 1 即可提交 PR 合入主线，并跑起 90% 的白泽完整手机体验**（自研 DRM 桌面、建木 7 渠道、原生 Agent、语音文字交互、自造微应用、购物/抖音助手等）。
 
 | 档位 | 名称 | 必需通过项（均由 `baize-hwcheck` 真机实测） | 可解锁体验 |
 |---|---|---|---|
 | **Tier 0** | 可启动 Linux | `device.toml` 校验通过 + Linux 内核启动 + 内存可读 + `adbd` / `dropbear` / `sshd` 控制面可达 | 远程终端调试与文件传输 |
-| **Tier 1** | **白泽最小可用机（核心合并线）** | **手机**：DRM `/dev/dri/card0` 亮屏 + `evdev` 触控 & 电源键 + Wi-Fi 联网 + 电池电量可读<br>**无屏盒子**：`panel = 0×0` 自动切 Terminal Shell + 联网（Wi-Fi/以太网） | **手机形态完整可用**（桌面、输入法、建木 5 渠道、Agent、微应用）；无屏盒终端满血 |
+| **Tier 1** | **白泽最小可用机（核心合并线）** | **手机**：DRM `/dev/dri/card0` 亮屏 + `evdev` 触控 & 电源键 + Wi-Fi 联网 + 电池电量可读<br>**无屏盒子**：`panel = 0×0` 自动切 Terminal Shell + 联网（Wi-Fi/以太网） | **手机形态完整可用**（桌面、输入法、建木 7 渠道、Agent、微应用）；无屏盒终端满血 |
 | **Tier 2** | 多媒体与 GPU 加速 | Tier 1 全部 + **ALSA 录放音**（`/dev/snd/pcmC*`）+ **GPU/Vulkan 节点**（`/dev/dri/renderD128` 或 `/dev/kgsl-3d0` + Turnip/Vulkan ICD） | 语音对话、音频播放、`diting-gpu` 硬件光栅化与 DMA-BUF 零拷贝、流畅视频 |
 | **Tier 3** | 满配手机 | Tier 2 全部 + **相机后端**（实现 `aginx-cam-shot` CLI 契约）+（可选）蜂窝基带（`rmnet*`/`wwan*`） | 拍照/扫码/视觉感知 + 移动数据联网 |
 

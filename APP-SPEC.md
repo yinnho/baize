@@ -37,8 +37,8 @@ my-app-1.0.0.baizeapp.tar.gz
 ### 严格安全约束（安装器强制拦截）
 1. **体积与条目上限**：压缩包 ≤ 64 MiB，解压总大小 ≤ 160 MiB，条目数 ≤ 512。
 2. **禁止危险 tar 类型**：严禁软链接（symlink）、硬链接（hardlink）、设备节点与 FIFO；严禁绝对路径（`/etc/...`）与目录穿越（`..`）。
-3. **系统核心应用保护**：禁止使用系统保留 ID（`jianmu`、`camera`、`photos`、`files`、`mail`、`gzh`、`douyin`、`settings`）。
-4. **可选强校验**：支持通过 `--sha256` 或二维码 `?sha256=<64位十六进制>` 校验包完整性。
+3. **系统核心应用保护**：禁止覆盖系统保留 ID（`phone`、`sms`、`jianmu`、`mail`、`store`、`camera`、`photos`、`video`、`music`、`files`、`gzh`、`douyin`、`shop`、`settings`、`android`）；特权兼容舱管理应用 `taixu` 仅允许从内置官方 DupHub 市场安装或升级。
+4. **强制完整性与传输安全**：远程安装仅允许 `https://` 且必须提供 `--sha256`（或市场清单 64 位 SHA-256 校验值）；严禁明文 `http://`。
 5. **可执行权限**：安装器自动为 `bin/` 下的文件赋予 `0755` 权限，其余文件 `0644`。
 
 ---
@@ -108,7 +108,7 @@ my-app-1.0.0.baizeapp.tar.gz
   "cwd": "/home"
 }
 ```
-> `exec[0]` 既可以是包内自带的 `"bin/<单文件名>"`，也可以是系统已装命令名或绝对路径。
+> 安全约束：第三方分发的 `.baizeapp.tar.gz` `tui` 应用包，`exec[0]` **必须**为包内 `"bin/<单文件名>"`（严禁指向任意系统绝对路径，并禁止在 `env` 中覆盖 `PATH`/`HOME`/`LD_PRELOAD`/`LD_LIBRARY_PATH` 等敏感变量）。
 
 ---
 

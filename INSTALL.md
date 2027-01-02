@@ -151,11 +151,11 @@ command -v adb      >/dev/null 2>&1 && echo "--- adb ---"      && adb devices -l
 2. 下载最新通用 ARM64 平台包与硬件体检工具并校验 SHA-256（国内直连 `duphub.com/releases/baize/latest.json` 或 GitHub Releases）：
    ```sh
    mkdir -p /tmp/baize-dl && cd /tmp/baize-dl
-   # 国内直连镜像（同 SHA-256）：
-   curl -fL -O https://duphub.com/releases/baize/v0.1.12/baize-platform-aarch64.tar.gz
-   curl -fL -O https://duphub.com/releases/baize/v0.1.12/baize-platform-aarch64.tar.gz.sha256
-   curl -fL -O https://duphub.com/releases/baize/v0.1.12/baize-hwcheck-aarch64
-   curl -fL -O https://duphub.com/releases/baize/v0.1.12/baize-hwcheck-aarch64.sha256
+   # 国内直连镜像（同 SHA-256；最新版本号亦可查 https://duphub.com/releases/baize/latest.json）：
+   curl -fL -O https://duphub.com/releases/baize/v0.1.15/baize-platform-aarch64.tar.gz
+   curl -fL -O https://duphub.com/releases/baize/v0.1.15/baize-platform-aarch64.tar.gz.sha256
+   curl -fL -O https://duphub.com/releases/baize/v0.1.15/baize-hwcheck-aarch64
+   curl -fL -O https://duphub.com/releases/baize/v0.1.15/baize-hwcheck-aarch64.sha256
    # 海外 / GitHub 源：https://github.com/yinnho/baize/releases/latest/download/baize-platform-aarch64.tar.gz
    sha256sum -c baize-platform-aarch64.tar.gz.sha256 baize-hwcheck-aarch64.sha256
    chmod +x baize-hwcheck-aarch64
