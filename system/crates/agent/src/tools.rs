@@ -746,7 +746,7 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
             let parsed = baize_acp::AgentUrl::parse(&peer.uri)?;
             let tok = (!peer.token.trim().is_empty()).then_some(peer.token.as_str());
             let tid = format!("agent:{}", peer.id);
-            let _ = baize_common::jianmu::append_message(
+            let _ = baize_common::jianmu::bus::try_ingest_message(
                 &ws.home_dir,
                 &baize_common::jianmu::JianmuMessage {
                     id: baize_common::jianmu::new_msg_id(),
@@ -761,6 +761,7 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                     saved_path: None,
                     filename: None,
                     size: None,
+                    status: Some(baize_common::jianmu::MSG_STATUS_SENT.into()),
                     ..Default::default()
                 },
             );
@@ -774,7 +775,7 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
             )
             .await?;
             if !out.text.trim().is_empty() {
-                let _ = baize_common::jianmu::append_message(
+                let _ = baize_common::jianmu::bus::try_ingest_message(
                     &ws.home_dir,
                     &baize_common::jianmu::JianmuMessage {
                         id: baize_common::jianmu::new_msg_id(),
@@ -789,6 +790,7 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                         saved_path: None,
                         filename: None,
                         size: None,
+                        status: Some(baize_common::jianmu::MSG_STATUS_SENT.into()),
                         ..Default::default()
                     },
                 );
@@ -799,7 +801,7 @@ pub async fn execute_tool(ws: &Workspace, name: &str, args: &Value) -> Result<To
                     has_confirm_card = true;
                 }
                 if let Ok(card_json) = serde_json::to_string(card) {
-                    let _ = baize_common::jianmu::append_message(
+                    let _ = baize_common::jianmu::bus::try_ingest_message(
                         &ws.home_dir,
                         &baize_common::jianmu::JianmuMessage {
                             id: baize_common::jianmu::new_msg_id(),
@@ -1727,7 +1729,7 @@ fn execute_merchant_clerk_tool(ws: &Workspace, name: &str, args: &Value) -> Resu
                 "{}",
                 serde_json::to_string(&json!({"ts": now, "title": title, "summary": summary}))?
             )?;
-            let _ = baize_common::jianmu::append_message(
+            let _ = baize_common::jianmu::bus::try_ingest_message(
                 &ws.home_dir,
                 &baize_common::jianmu::JianmuMessage {
                     id: baize_common::jianmu::new_msg_id(),
@@ -1742,6 +1744,7 @@ fn execute_merchant_clerk_tool(ws: &Workspace, name: &str, args: &Value) -> Resu
                     saved_path: None,
                     filename: None,
                     size: None,
+                    status: Some(baize_common::jianmu::MSG_STATUS_SENT.into()),
                     ..Default::default()
                 },
             );

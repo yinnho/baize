@@ -103,7 +103,7 @@ pub struct DitingHost {
     pub(crate) last_pushed_apps: Option<Vec<Value>>,
     last_apps_scan: Instant,
     last_jianmu_watch: Instant,
-    last_jianmu_stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>),
+    last_jianmu_stamp: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>, u64),
     last_vault_watch: Instant,
     last_vault_stamp: Option<SystemTime>,
     last_unread_check: Instant,
@@ -164,7 +164,7 @@ impl DitingHost {
             last_pushed_apps: None,
             last_apps_scan: Instant::now() - Duration::from_secs(10),
             last_jianmu_watch: Instant::now() - Duration::from_secs(10),
-            last_jianmu_stamp: (None, None, None),
+            last_jianmu_stamp: (None, None, None, 0),
             last_vault_watch: Instant::now() - Duration::from_secs(10),
             last_vault_stamp: None,
             last_unread_check: Instant::now() - Duration::from_secs(10),
@@ -890,7 +890,7 @@ impl DitingHost {
                 self.send_host_event(
                     "app-jianmu",
                     "jianmu_updated",
-                    &json!({ "ts": baize_common::jianmu::now_unix_secs() }),
+                    &json!({ "ts": baize_common::jianmu::now_unix_secs(), "seq": stamp.3 }),
                 );
                 changed = true;
             }

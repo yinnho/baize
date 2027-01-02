@@ -32,7 +32,6 @@ mod tui_render;
 mod ime_icons;
 mod ime_ui;
 mod input;
-mod jianmu_channels;
 mod jianmu_host;
 mod jianmu_send;
 mod kb;
@@ -505,7 +504,6 @@ fn main() {
     settings_cellular::spawn_boot_autoconnect();
     cellular_sms::spawn_ims_sms_daemon();
     cellular_voice::spawn_voice_watcher(std::path::PathBuf::from("/home"));
-    jianmu_host::spawn_merchant_event_poller(std::path::PathBuf::from("/home"));
     sync_seed_ui_on_boot(
         std::path::Path::new("/home"),
         std::path::Path::new("/usr/share/baize/seed/ui"),
@@ -2739,6 +2737,33 @@ fn main() {
 /// that extracted newly added system apps like `video`/`music` into `seed/` before restarting into
 /// this newer binary), and refresh the stock Home desktop template when untouched by the user.
 /// Never overwrites user-customized files or touches user data.
+fn sync_seed_app_tree(src_dir: &std::path::Path, dst_dir: &std::path::Path, depth: u8) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(src_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if s.is_empty() || s.starts_with('.') {
+            continue;
+        }
+        let sp = ent.path();
+        let dp = dst_dir.join(&name);
+        if sp.is_dir() {
+            let _ = std::fs::create_dir_all(&dp);
+            sync_seed_app_tree(&sp, &dp, depth + 1);
+        } else if sp.is_file() && !dp.exists() {
+            if let Some(parent) = dp.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&sp, &dp);
+        }
+    }
+}
+
 fn sync_seed_ui_on_boot(home_dir: &std::path::Path, seed_ui_dir: &std::path::Path) {
     let seed_apps = seed_ui_dir.join("apps");
     if let Ok(rd) = std::fs::read_dir(&seed_apps) {
@@ -2754,24 +2779,10 @@ fn sync_seed_ui_on_boot(home_dir: &std::path::Path, seed_ui_dir: &std::path::Pat
                 continue;
             }
             let dst_dir = home_dir.join("ui/apps").join(&app_id);
-            let need_index = !dst_dir.join("index.html").is_file();
-            let need_meta = src_dir.join("app.json").is_file() && !dst_dir.join("app.json").is_file();
-            if !need_index && !need_meta {
-                continue;
-            }
             if std::fs::create_dir_all(&dst_dir).is_err() {
                 continue;
             }
-            for (fname, needed) in [("app.json", need_meta), ("index.html", need_index)] {
-                if !needed {
-                    continue;
-                }
-                let src = src_dir.join(fname);
-                let dst = dst_dir.join(fname);
-                if src.is_file() && !dst.exists() {
-                    let _ = std::fs::copy(&src, &dst);
-                }
-            }
+            sync_seed_app_tree(&src_dir, &dst_dir, 0);
         }
     }
 

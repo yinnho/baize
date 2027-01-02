@@ -18,6 +18,8 @@ mod config;
 mod daemon;
 mod dingtalk;
 mod feishu;
+pub(crate) mod jianmu_bus;
+mod outbound;
 #[allow(dead_code)] // 词表=频道体系契约面：给后续腿（telegram/email…）留的变体与方法
 mod vocab;
 mod wecom;
@@ -62,7 +64,7 @@ fn main() {
 }
 
 /// 词表检查：本版已编译的协议腿。以后接 telegram / email 等只需在此表注册一条。
-const SUPPORTED_LEGS: &[&str] = &["weixin", "wecom", "feishu", "dingtalk"];
+pub(crate) const SUPPORTED_LEGS: &[&str] = &["weixin", "wecom", "feishu", "dingtalk"];
 
 /// `capabilities`：向建木（Jianmu）和运维面动态声明本机 `aginx-channels` 支持的全部渠道列表。
 fn cmd_capabilities() -> Result<()> {
@@ -451,14 +453,9 @@ fn cmd_send(args: &[String]) -> Result<()> {
     )?;
     let uid = args[1].clone();
     let bot_id = flag_value(args, "--bot").unwrap_or_default();
-    let root = channel_root(&name);
+    let home = vocab::home_dir();
 
     if name == "weixin" {
-        weixin::token::set_sessions_root(&root);
-        let state = &weixin::token::WEIXIN_STATE;
-        state.load_from_dir();
-        let watcher = weixin::SessionWatcher::new();
-
         // Media flags: --image PATH / --video PATH / --file PATH
         let media_flag = ["--image", "--video", "--file"]
             .iter()
@@ -469,37 +466,14 @@ fn cmd_send(args: &[String]) -> Result<()> {
                 .ok_or_else(|| anyhow!("用法：send <名> <uid> {flag} <path>"))?;
             let kind = flag.trim_start_matches("--");
             let p = std::path::PathBuf::from(&path);
-            if !p.is_file() {
-                return Err(anyhow!("媒体文件不存在：{path}"));
-            }
-            watcher
-                .send_media(&bot_id, &uid, &p, Some(kind))
-                .map_err(|e| anyhow!("send media: {e}"))?;
+            outbound::send_channel_media(&home, "weixin", &bot_id, &uid, &p, Some(kind))?;
             println!("sent {kind} {} → {uid}", p.display());
             return Ok(());
         }
-
-        let text = collect_send_text(&args[2..]);
-        use crate::vocab::Channel;
-        return watcher
-            .send(&bot_id, &uid, &text)
-            .map_err(|e| anyhow!("send: {e}"));
     }
 
     let text = collect_send_text(&args[2..]);
-    if text.trim().is_empty() {
-        return Err(anyhow!("发送文本不能为空"));
-    }
-    match name.as_str() {
-        "wecom" => wecom::send_reply(&root, &bot_id, &uid, &text).map_err(|e| anyhow!("send: {e}")),
-        "feishu" => {
-            feishu::send_reply(&root, &bot_id, &uid, &text).map_err(|e| anyhow!("send: {e}"))
-        }
-        "dingtalk" => {
-            dingtalk::send_reply(&root, &bot_id, &uid, &text).map_err(|e| anyhow!("send: {e}"))
-        }
-        other => Err(anyhow!("暂不支持该渠道发送：{other}")),
-    }
+    outbound::send_channel_text(&home, &name, &bot_id, &uid, &text)
 }
 
 fn collect_send_text(rest: &[String]) -> String {

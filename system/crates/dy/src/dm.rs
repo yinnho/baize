@@ -1000,7 +1000,7 @@ fn ingest_dm_row_with_media(
     if let Some(bytes) = media_bytes
         && let Ok((saved_path, fname)) = jianmu::save_chat_image(home, &tid, "recv", bytes)
     {
-        let inserted = jianmu::append_message_idempotent(
+        let inserted = jianmu::bus::try_ingest_message(
             home,
             &JianmuMessage {
                 id: jianmu::new_msg_id(),
@@ -1023,7 +1023,7 @@ fn ingest_dm_row_with_media(
         return Ok(inserted);
     }
 
-    let inserted = jianmu::append_message_idempotent(
+    let inserted = jianmu::bus::try_ingest_message(
         home,
         &JianmuMessage {
             id: jianmu::new_msg_id(),
@@ -1160,10 +1160,17 @@ fn draft_dm_auto_reply_at(
          最近聊天记录：\n{history}\n\
          抖音好友「{peer_name}」最新发来私信：\n{inbound_text}"
     );
+    let exec_policy = jianmu::policy::resolve_reply_execution_policy(
+        "douyin",
+        false,
+        WX_MODE_PROXY,
+        None,
+        "system",
+    );
     let sess = format!("douyin-dm-{uid}");
     let reply = send_agent_prompt(
         sock,
-        jianmu::GUEST_PROXY_AGENT,
+        &exec_policy.agent,
         &sess,
         &prompt,
         Duration::from_secs(45),
@@ -1309,7 +1316,7 @@ pub fn sync_dms(home: &Path, auto_reply: bool) -> Result<DouyinDmSyncReport> {
                         && let Some(reply_text) = draft_dm_auto_reply(home, &uid, &scraped.name, &inbound_txt)
                         && send_dm_in_session(&sid, &scraped.name, &scraped.conv_id, &scraped.sec_uid, &reply_text).is_ok()
                     {
-                        let _ = jianmu::append_message(
+                        let _ = jianmu::bus::try_ingest_message(
                             home,
                             &JianmuMessage {
                                 id: jianmu::new_msg_id(),

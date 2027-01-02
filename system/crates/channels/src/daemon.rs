@@ -56,10 +56,14 @@ pub fn run() -> Result<()> {
         .with_target(true)
         .init();
 
-    let migrated_jm = baize_common::jianmu::migrate_legacy_channels_jianmu(&home_dir());
+    let home = home_dir();
+    let migrated_jm = baize_common::jianmu::migrate_legacy_channels_jianmu(&home);
     if migrated_jm > 0 {
         info!(count = migrated_jm, "migrated legacy /home/channels/jianmu into /home/jianmu");
     }
+
+    // Stage 2: boot the single-writer Jianmu UDS bus (`/run/aginx-jianmu.sock`) and 30s merchant poller.
+    crate::jianmu_bus::spawn_bus_and_merchant_poller(home);
 
     let root = channels_root();
     std::fs::create_dir_all(&root)?;
@@ -221,87 +225,9 @@ struct QueuedReply {
     is_owner: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ReplyExecPolicy {
-    agent: String,
-    sandboxed: bool,
-    allow_acp_fallback: bool,
-    allow_media_markers: bool,
-}
-
-/// Kernel-level execution boundary for inbound channel auto-replies.
-///
-/// Hard security invariant (fail-closed):
-/// - ONLY the explicitly bound owner WeChat account (`channel_type == "weixin" && is_owner`)
-///   in `assistant` mode may invoke `system` (or an account-bound workflow), fall back to ACP,
-///   or emit `[IMAGE:...]` / `[FILE:...]` local media markers.
-/// - When a Directory Provider explicitly enables `policy.concierge_mode = true` on their
-///   self-hosted WeChat iLink node, non-owner WeChat users route into `DIRECTORY_CONCIERGE_AGENT`
-///   (`"directory_concierge"`), strictly sandboxed with zero host access and ACP/media disabled.
-/// - EVERY other contact (personal Baize phones, `proxy` mode, WeCom/Feishu/DingTalk) is
-///   unconditionally forced onto `GUEST_PROXY_AGENT` (`"guest_proxy"`), with ACP fallback and
-///   local media-marker exfiltration hard-disabled.
-#[cfg_attr(not(test), allow(dead_code))]
-fn resolve_reply_execution_policy(
-    channel_type: &str,
-    is_owner: bool,
-    contact_mode: &str,
-    account_bind: Option<&str>,
-    default_agent: &str,
-) -> ReplyExecPolicy {
-    resolve_reply_execution_policy_with_concierge(
-        channel_type,
-        is_owner,
-        contact_mode,
-        account_bind,
-        default_agent,
-        false,
-    )
-}
-
-fn resolve_reply_execution_policy_with_concierge(
-    channel_type: &str,
-    is_owner: bool,
-    contact_mode: &str,
-    account_bind: Option<&str>,
-    default_agent: &str,
-    concierge_mode: bool,
-) -> ReplyExecPolicy {
-    let owner_assistant = channel_type.eq_ignore_ascii_case("weixin")
-        && is_owner
-        && contact_mode == baize_common::jianmu::WX_MODE_ASSISTANT;
-    if owner_assistant {
-        let agent = account_bind
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_agent)
-            .to_string();
-        ReplyExecPolicy {
-            agent,
-            sandboxed: false,
-            allow_acp_fallback: true,
-            allow_media_markers: true,
-        }
-    } else if concierge_mode
-        && channel_type.eq_ignore_ascii_case("weixin")
-        && !is_owner
-        && contact_mode == baize_common::jianmu::WX_MODE_CONCIERGE
-    {
-        ReplyExecPolicy {
-            agent: baize_common::jianmu::DIRECTORY_CONCIERGE_AGENT.to_string(),
-            sandboxed: true,
-            allow_acp_fallback: false,
-            allow_media_markers: false,
-        }
-    } else {
-        ReplyExecPolicy {
-            agent: baize_common::jianmu::GUEST_PROXY_AGENT.to_string(),
-            sandboxed: true,
-            allow_acp_fallback: false,
-            allow_media_markers: false,
-        }
-    }
-}
+#[cfg(test)]
+use baize_common::jianmu::policy::resolve_reply_execution_policy;
+use baize_common::jianmu::policy::resolve_reply_execution_policy_with_concierge;
 
 #[derive(Default)]
 struct SenderReplyQueue {
@@ -761,6 +687,7 @@ fn archive_inbound_message_in_with_concierge(
         );
         return None;
     }
+    crate::jianmu_bus::notify_event("message_appended", &thread_id);
 
     if contact_mode == baize_common::jianmu::WX_MODE_DIRECT {
         info!(
@@ -999,6 +926,7 @@ fn run_agent_reply(
                 ..Default::default()
             },
         );
+        crate::jianmu_bus::notify_event("message_appended", thread_id);
     }
     if channel_type == "weixin" {
         let watcher = crate::weixin::SessionWatcher::new();
@@ -1040,6 +968,7 @@ fn run_agent_reply(
                     ..Default::default()
                 },
             );
+            crate::jianmu_bus::notify_event("message_appended", thread_id);
         }
     }
     Ok(())

@@ -31,6 +31,22 @@ pub fn jianmu_send_blocking(
     media_path: Option<&str>,
     kind_hint: Option<&str>,
 ) -> Result<Value, String> {
+    // Stage 2: route through the single-writer `aginx-jianmu` bus daemon first (in-process
+    // channel dispatch with zero subprocess fork + live bus_seq broadcast).
+    if let Some(res) = baize_common::jianmu::bus::call_if_available(
+        home,
+        "jianmu_send",
+        json!({
+            "thread_id": thread_id,
+            "text": text,
+            "media_path": media_path,
+            "kind": kind_hint,
+            "agent_sock": agent_sock.to_string_lossy(),
+        }),
+        Duration::from_secs(160),
+    ) {
+        return res;
+    }
     let text = text.trim();
     let media_checked = match media_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(mp) => Some(resolve_jailed_file(home, mp, true, true, true)?),
@@ -475,6 +491,19 @@ pub fn jianmu_card_action_blocking(
     action_id: &str,
     label: &str,
 ) -> Result<Value, String> {
+    if let Some(res) = baize_common::jianmu::bus::call_if_available(
+        home,
+        "jianmu_card_action",
+        json!({
+            "thread_id": thread_id,
+            "card_id": card_id,
+            "action_id": action_id,
+            "label": label,
+        }),
+        Duration::from_secs(60),
+    ) {
+        return res;
+    }
     let peer_id = thread_id
         .strip_prefix("agent:")
         .ok_or_else(|| "仅支持对 agent:// 商号卡片提交确认回执".to_string())?;
@@ -601,6 +630,17 @@ pub fn draft_reply_blocking(
     agent_sock: &Path,
     thread_id: &str,
 ) -> Result<Value, String> {
+    if let Some(res) = baize_common::jianmu::bus::call_if_available(
+        home,
+        "jianmu_draft_reply",
+        json!({
+            "thread_id": thread_id,
+            "agent_sock": agent_sock.to_string_lossy(),
+        }),
+        Duration::from_secs(70),
+    ) {
+        return res;
+    }
     let recent = jianmu::read_chat_messages(home, thread_id, 8);
     if recent.is_empty() {
         return Err("当前会话暂无聊天记录，无法拟稿".into());

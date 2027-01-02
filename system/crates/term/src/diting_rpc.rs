@@ -446,17 +446,65 @@ impl DitingHost {
             call.params.get(k).and_then(|v| v.as_str()).unwrap_or(def)
         };
         match call.method.as_str() {
+            "jianmu_bus_status" => {
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_bus_status",
+                    json!({}),
+                    Duration::from_secs(2),
+                    || {
+                        let (unread, _) = crate::jianmu_host::unread_and_latest_external(home_dir);
+                        Ok(json!({ "seq": 0, "unread_total": unread }))
+                    },
+                );
+                self.reply_result(&call, res);
+            }
+            "jianmu_events" => {
+                let since = call
+                    .params
+                    .get("since_seq")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_events",
+                    json!({ "since_seq": since }),
+                    Duration::from_secs(2),
+                    || Ok(json!({ "ok": true, "seq": 0, "events": [] })),
+                );
+                self.reply_result(&call, res);
+            }
             "jianmu_overview" => {
-                let ov = crate::jianmu_host::jianmu_overview(home_dir, def_nick());
-                let _ = self.send_host_reply(&call.session, &call.id, true, ov);
+                let nick = def_nick();
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_overview",
+                    json!({ "default_nickname": nick }),
+                    Duration::from_secs(5),
+                    || Ok(crate::jianmu_host::jianmu_overview(home_dir, nick)),
+                );
+                self.reply_result(&call, res);
             }
             "jianmu_my_card" => {
-                let card = crate::jianmu_host::jianmu_my_card(home_dir, def_nick());
-                let _ = self.send_host_reply(&call.session, &call.id, true, card);
+                let nick = def_nick();
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_my_card",
+                    json!({ "default_nickname": nick }),
+                    Duration::from_secs(5),
+                    || Ok(crate::jianmu_host::jianmu_my_card(home_dir, nick)),
+                );
+                self.reply_result(&call, res);
             }
             "jianmu_qr_state" => {
-                let qs = crate::jianmu_host::jianmu_qr_state();
-                let _ = self.send_host_reply(&call.session, &call.id, true, qs);
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_qr_state",
+                    json!({}),
+                    Duration::from_secs(3),
+                    || Ok(crate::jianmu_host::jianmu_qr_state()),
+                );
+                self.reply_result(&call, res);
             }
             "jianmu_channel_code" => {
                 let cid = pstr("channel_id", "weixin");
@@ -465,15 +513,29 @@ impl DitingHost {
                     .get("start_login")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let res =
-                    crate::jianmu_host::jianmu_channel_code(home_dir, def_nick(), cid, start);
+                let nick = def_nick();
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_channel_code",
+                    json!({
+                        "default_nickname": nick,
+                        "channel_id": cid,
+                        "start_login": start,
+                    }),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::jianmu_channel_code(home_dir, nick, cid, start),
+                );
                 self.reply_result(&call, res);
             }
             "jianmu_set_peer_mode" => {
-                let res = crate::jianmu_host::set_peer_mode_rpc(
+                let id = pstr("id", "");
+                let mode = pstr("mode", "agent_proxy");
+                let res = crate::jianmu_host::proxy_bus_or_local(
                     home_dir,
-                    pstr("id", ""),
-                    pstr("mode", "agent_proxy"),
+                    "jianmu_set_peer_mode",
+                    json!({ "id": id, "mode": mode }),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::set_peer_mode_rpc(home_dir, id, mode),
                 );
                 self.reply_result(&call, res);
             }
@@ -484,8 +546,14 @@ impl DitingHost {
                     .get("limit")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(80) as usize;
-                let out = crate::jianmu_host::jianmu_messages_json(home_dir, tid, lim);
-                let _ = self.send_host_reply(&call.session, &call.id, true, out);
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_messages",
+                    json!({ "thread_id": tid, "limit": lim }),
+                    Duration::from_secs(5),
+                    || Ok(crate::jianmu_host::jianmu_messages_json(home_dir, tid, lim)),
+                );
+                self.reply_result(&call, res);
             }
             "jianmu_send" => {
                 let tid = pstr("thread_id", "").to_string();
@@ -518,7 +586,13 @@ impl DitingHost {
                 });
             }
             "jianmu_weixin_login" => {
-                let res = crate::jianmu_host::start_channel_qr_login("weixin");
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_weixin_login",
+                    json!({}),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::start_channel_qr_login("weixin"),
+                );
                 self.reply_result(&call, res);
             }
             "jianmu_set_auto_reply" => {
@@ -527,34 +601,68 @@ impl DitingHost {
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                let res = crate::jianmu_host::set_auto_reply(home_dir, enabled);
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_set_auto_reply",
+                    json!({ "enabled": enabled }),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::set_auto_reply(home_dir, enabled),
+                );
                 self.reply_result(&call, res);
             }
             "jianmu_set_contact" => {
-                let res = crate::jianmu_host::set_channel_contact_rpc(
+                let cid = pstr("channel_id", "weixin");
+                let uid = pstr("uid", "");
+                let alias = pstr("alias", "");
+                let mode = pstr("mode", "direct");
+                let note = pstr("note", "");
+                let res = crate::jianmu_host::proxy_bus_or_local(
                     home_dir,
-                    pstr("channel_id", "weixin"),
-                    pstr("uid", ""),
-                    pstr("alias", ""),
-                    pstr("mode", "direct"),
-                    pstr("note", ""),
+                    "jianmu_set_contact",
+                    json!({
+                        "channel_id": cid,
+                        "uid": uid,
+                        "alias": alias,
+                        "mode": mode,
+                        "note": note,
+                    }),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::set_channel_contact_rpc(home_dir, cid, uid, alias, mode, note),
                 );
                 self.reply_result(&call, res);
             }
             "jianmu_set_owner_weixin" => {
-                let res = crate::jianmu_host::set_owner_weixin_rpc(home_dir, pstr("uid", ""));
+                let uid = pstr("uid", "");
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_set_owner_weixin",
+                    json!({ "uid": uid }),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::set_owner_weixin_rpc(home_dir, uid),
+                );
                 self.reply_result(&call, res);
             }
             "jianmu_remove_contact" => {
-                let res = crate::jianmu_host::remove_channel_contact_rpc(
+                let cid = pstr("channel_id", "weixin");
+                let uid = pstr("uid", "");
+                let res = crate::jianmu_host::proxy_bus_or_local(
                     home_dir,
-                    pstr("channel_id", "weixin"),
-                    pstr("uid", ""),
+                    "jianmu_remove_contact",
+                    json!({ "channel_id": cid, "uid": uid }),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::remove_channel_contact_rpc(home_dir, cid, uid),
                 );
                 self.reply_result(&call, res);
             }
             "jianmu_mark_read" => {
-                let res = crate::jianmu_host::mark_read_rpc(home_dir, pstr("thread_id", ""));
+                let tid = pstr("thread_id", "");
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_mark_read",
+                    json!({ "thread_id": tid }),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::mark_read_rpc(home_dir, tid),
+                );
                 if res.is_ok() {
                     self.last_unread_stamp = (None, None);
                 }
@@ -563,7 +671,13 @@ impl DitingHost {
             "jianmu_set_profile" => {
                 let nick = call.params.get("nickname").and_then(|v| v.as_str());
                 let snd = call.params.get("notify_sound").and_then(|v| v.as_bool());
-                let res = crate::jianmu_host::set_profile_rpc(home_dir, nick, snd);
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_set_profile",
+                    json!({ "nickname": nick, "notify_sound": snd }),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::set_profile_rpc(home_dir, nick, snd),
+                );
                 self.reply_result(&call, res);
             }
             "jianmu_draft_reply" => {
@@ -577,19 +691,28 @@ impl DitingHost {
                 });
             }
             "jianmu_add_peer" => {
-                let res = baize_common::jianmu::add_peer(
+                let name = pstr("name", "");
+                let uri = pstr("uri", "");
+                let mode = pstr("mode", "direct");
+                let note = pstr("note", "");
+                let res = crate::jianmu_host::proxy_bus_or_local(
                     home_dir,
-                    pstr("name", ""),
-                    pstr("uri", ""),
-                    pstr("mode", "direct"),
-                    pstr("note", ""),
-                )
-                .map(|peer| json!({ "ok": true, "peer": peer }));
+                    "jianmu_add_peer",
+                    json!({ "name": name, "uri": uri, "mode": mode, "note": note }),
+                    Duration::from_secs(5),
+                    || {
+                        baize_common::jianmu::add_peer(home_dir, name, uri, mode, note)
+                            .map(|peer| json!({ "ok": true, "peer": peer }))
+                    },
+                );
                 self.reply_result(&call, res);
             }
             "jianmu_probe_agent" => {
                 let uri = pstr("uri", "").to_string();
-                self.spawn_async_reply(&call, move || crate::jianmu_host::probe_agent_rpc(&uri));
+                let home_owned = home_dir.to_path_buf();
+                self.spawn_async_reply(&call, move || {
+                    crate::jianmu_host::probe_agent_rpc(&home_owned, &uri)
+                });
             }
             "jianmu_add_merchant" => {
                 let uri = pstr("uri", "").to_string();
@@ -619,13 +742,18 @@ impl DitingHost {
             "jianmu_poll_merchants" => {
                 let home_owned = home_dir.to_path_buf();
                 self.spawn_async_reply(&call, move || {
-                    let added = crate::jianmu_host::poll_merchant_events_once(&home_owned);
-                    Ok(json!({ "ok": true, "added": added }))
+                    crate::jianmu_host::poll_merchant_events_rpc(&home_owned)
                 });
             }
             "jianmu_delete_peer" => {
-                let res = baize_common::jianmu::delete_peer(home_dir, pstr("id", ""))
-                    .map(|()| json!({ "ok": true }));
+                let id = pstr("id", "");
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_delete_peer",
+                    json!({ "id": id }),
+                    Duration::from_secs(5),
+                    || baize_common::jianmu::delete_peer(home_dir, id).map(|()| json!({ "ok": true })),
+                );
                 self.reply_result(&call, res);
             }
             "jianmu_save_to_photos" => {
@@ -637,11 +765,25 @@ impl DitingHost {
                 self.reply_result(&call, res);
             }
             "jianmu_chat_media" => {
-                let v = crate::jianmu_host::chat_media_rpc(home_dir, pstr("thread_id", ""));
-                let _ = self.send_host_reply(&call.session, &call.id, true, v);
+                let tid = pstr("thread_id", "");
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_chat_media",
+                    json!({ "thread_id": tid }),
+                    Duration::from_secs(5),
+                    || Ok(crate::jianmu_host::chat_media_rpc(home_dir, tid)),
+                );
+                self.reply_result(&call, res);
             }
             "jianmu_clear_chat" => {
-                let res = crate::jianmu_host::clear_chat_rpc(home_dir, pstr("thread_id", ""));
+                let tid = pstr("thread_id", "");
+                let res = crate::jianmu_host::proxy_bus_or_local(
+                    home_dir,
+                    "jianmu_clear_chat",
+                    json!({ "thread_id": tid }),
+                    Duration::from_secs(5),
+                    || crate::jianmu_host::clear_chat_rpc(home_dir, tid),
+                );
                 if res.is_ok() {
                     self.last_unread_stamp = (None, None);
                 }

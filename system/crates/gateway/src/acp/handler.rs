@@ -1236,7 +1236,7 @@ impl Handler {
             if archive_jm {
                 let home = baize_home_dir();
                 let tid = format!("agent:{peer_slug}");
-                let _ = baize_common::jianmu::append_message(
+                let _ = baize_common::jianmu::bus::try_ingest_message(
                     &home,
                     &baize_common::jianmu::JianmuMessage {
                         id: baize_common::jianmu::new_msg_id(),
@@ -1251,6 +1251,7 @@ impl Handler {
                         saved_path: None,
                         filename: None,
                         size: None,
+                        status: Some(baize_common::jianmu::MSG_STATUS_SENT.into()),
                         ..Default::default()
                     },
                 );
@@ -1313,7 +1314,7 @@ impl Handler {
                         if archive_jm && !done.reply.trim().is_empty() {
                             let home = baize_home_dir();
                             let tid = format!("agent:{peer_slug}");
-                            let _ = baize_common::jianmu::append_message(
+                            let _ = baize_common::jianmu::bus::try_ingest_message(
                                 &home,
                                 &baize_common::jianmu::JianmuMessage {
                                     id: baize_common::jianmu::new_msg_id(),
@@ -1328,6 +1329,7 @@ impl Handler {
                                     saved_path: None,
                                     filename: None,
                                     size: None,
+                                    status: Some(baize_common::jianmu::MSG_STATUS_SENT.into()),
                                     ..Default::default()
                                 },
                             );

@@ -28,9 +28,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub mod bus;
 mod media;
 mod migrate;
 mod peers;
+pub mod policy;
+pub mod service;
 
 pub use media::*;
 pub use migrate::*;
@@ -236,6 +239,59 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+/// Structured capability matrix advertised by each channel leg (and `self:baize`),
+/// driving both outbound validation in `aginx-jianmu` bus and capability-driven UI in Jianmu.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelCapabilities {
+    #[serde(default = "default_true")]
+    pub can_send_text: bool,
+    #[serde(default)]
+    pub can_send_image: bool,
+    #[serde(default)]
+    pub can_send_video: bool,
+    #[serde(default)]
+    pub can_send_file: bool,
+    #[serde(default = "default_true")]
+    pub supports_auto_reply: bool,
+    #[serde(default)]
+    pub supports_owner_assistant: bool,
+    #[serde(default)]
+    pub supports_qr_login: bool,
+    /// `"ilink"` | `"direct_ws"` | `"browser_dm"` | `"acp"` | `"local"` | `"static_qr"`
+    #[serde(default)]
+    pub delivery_mode: String,
+}
+
+impl Default for ChannelCapabilities {
+    fn default() -> Self {
+        Self {
+            can_send_text: true,
+            can_send_image: false,
+            can_send_video: false,
+            can_send_file: false,
+            supports_auto_reply: true,
+            supports_owner_assistant: false,
+            supports_qr_login: true,
+            delivery_mode: "direct_ws".into(),
+        }
+    }
+}
+
+impl ChannelCapabilities {
+    pub fn local_agent() -> Self {
+        Self {
+            can_send_text: true,
+            can_send_image: true,
+            can_send_video: true,
+            can_send_file: true,
+            supports_auto_reply: false,
+            supports_owner_assistant: true,
+            supports_qr_login: false,
+            delivery_mode: "local".into(),
+        }
+    }
+}
+
 /// Canonical descriptor of a communication channel supported by the OS.
 /// Every supported channel automatically produces its own entry in Jianmu's
 /// "Me -> Channels" list AND its own scannable join QR code tab (N channels => N codes).
@@ -246,11 +302,14 @@ pub struct ChannelDescriptor {
     pub short_name: String,
     pub badge: String,
     pub color: String,
-    /// `"qr_login"` (dynamic login QR via `aginx-channels login <id>`) or
-    /// `"static_qr"` (permanent identity/invite URI QR like `agent://` or Telegram bot link).
+    /// `"qr_login"` (dynamic login QR via `aginx-channels login <id>`),
+    /// `"static_qr"` (permanent identity/invite URI QR like `agent://` or Telegram bot link), or
+    /// `"creator_reuse"` (reuses Douyin Creator session).
     pub join_kind: String,
     pub multi_peer: bool,
     pub hint: String,
+    #[serde(default)]
+    pub capabilities: ChannelCapabilities,
 }
 
 /// Built-in metadata for known channel protocols (plus graceful defaults for any custom leg).
@@ -266,6 +325,16 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "qr_login".into(),
             multi_peer: true,
             hint: "对方用微信扫一扫即可接入你的建木；支持多人分别扫码加入，默认由白泽代聊，可随时切本人直聊".into(),
+            capabilities: ChannelCapabilities {
+                can_send_text: true,
+                can_send_image: true,
+                can_send_video: true,
+                can_send_file: true,
+                supports_auto_reply: true,
+                supports_owner_assistant: true,
+                supports_qr_login: true,
+                delivery_mode: "ilink".into(),
+            },
         },
         "wecom" => ChannelDescriptor {
             id: "wecom".into(),
@@ -276,6 +345,16 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "qr_login".into(),
             multi_peer: true,
             hint: "用企业微信扫一扫一键创建智能机器人并接入你的建木，默认白泽代聊，随时可切本人直聊".into(),
+            capabilities: ChannelCapabilities {
+                can_send_text: true,
+                can_send_image: false,
+                can_send_video: false,
+                can_send_file: false,
+                supports_auto_reply: true,
+                supports_owner_assistant: false,
+                supports_qr_login: true,
+                delivery_mode: "direct_ws".into(),
+            },
         },
         "agent" => ChannelDescriptor {
             id: "agent".into(),
@@ -286,6 +365,16 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "static_qr".into(),
             multi_peer: true,
             hint: "用另一台白泽手机扫一扫即可互加好友；支持多节点互联，默认白泽代聊，可随时切端到端直聊".into(),
+            capabilities: ChannelCapabilities {
+                can_send_text: true,
+                can_send_image: true,
+                can_send_video: true,
+                can_send_file: true,
+                supports_auto_reply: true,
+                supports_owner_assistant: false,
+                supports_qr_login: false,
+                delivery_mode: "acp".into(),
+            },
         },
         "dingtalk" => ChannelDescriptor {
             id: "dingtalk".into(),
@@ -296,6 +385,16 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "qr_login".into(),
             multi_peer: true,
             hint: "用钉钉扫码即可将同事或客户接入你的建木，默认白泽代聊，随时可切本人直聊".into(),
+            capabilities: ChannelCapabilities {
+                can_send_text: true,
+                can_send_image: false,
+                can_send_video: false,
+                can_send_file: false,
+                supports_auto_reply: true,
+                supports_owner_assistant: false,
+                supports_qr_login: true,
+                delivery_mode: "direct_ws".into(),
+            },
         },
         "telegram" => ChannelDescriptor {
             id: "telegram".into(),
@@ -306,6 +405,16 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "static_qr".into(),
             multi_peer: true,
             hint: "用 Telegram 扫码直连你的建木，支持多位好友接入，默认白泽代聊，随时可切本人直聊".into(),
+            capabilities: ChannelCapabilities {
+                can_send_text: true,
+                can_send_image: false,
+                can_send_video: false,
+                can_send_file: false,
+                supports_auto_reply: true,
+                supports_owner_assistant: false,
+                supports_qr_login: false,
+                delivery_mode: "static_qr".into(),
+            },
         },
         "feishu" => ChannelDescriptor {
             id: "feishu".into(),
@@ -316,6 +425,16 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "qr_login".into(),
             multi_peer: true,
             hint: "用飞书扫码接入你的建木，默认白泽代聊，随时可切本人直聊".into(),
+            capabilities: ChannelCapabilities {
+                can_send_text: true,
+                can_send_image: false,
+                can_send_video: false,
+                can_send_file: false,
+                supports_auto_reply: true,
+                supports_owner_assistant: false,
+                supports_qr_login: true,
+                delivery_mode: "direct_ws".into(),
+            },
         },
         "douyin" => ChannelDescriptor {
             id: "douyin".into(),
@@ -326,6 +445,16 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "creator_reuse".into(),
             multi_peer: true,
             hint: "复用抖音助手创作者登录态统一收发 1 对 1 好友私信（自动过滤群聊）；默认本人直聊，可按好友随时切白泽代聊".into(),
+            capabilities: ChannelCapabilities {
+                can_send_text: true,
+                can_send_image: false,
+                can_send_video: false,
+                can_send_file: false,
+                supports_auto_reply: true,
+                supports_owner_assistant: false,
+                supports_qr_login: false,
+                delivery_mode: "browser_dm".into(),
+            },
         },
         other => ChannelDescriptor {
             id: other.to_string(),
@@ -336,6 +465,7 @@ pub fn channel_descriptor_for(id: &str) -> ChannelDescriptor {
             join_kind: "qr_login".into(),
             multi_peer: true,
             hint: "扫码通过该渠道接入你的建木，默认白泽代聊，随时可切换为本人直聊".into(),
+            capabilities: ChannelCapabilities::default(),
         },
     }
 }

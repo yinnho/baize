@@ -248,8 +248,13 @@ grep -q 'pub fn dispatch_sms_forward_rules_with' "${ROOT}/crates/term/src/cellul
 grep -q 'pub const GUEST_PROXY_AGENT' "${ROOT}/crates/common/src/jianmu/mod.rs" \
   && grep -q 'pub fn is_owner_weixin_uid' "${ROOT}/crates/common/src/jianmu/mod.rs" \
   && grep -q 'pub fn is_guest_sandbox' "${ROOT}/crates/agent/src/workspace.rs" \
-  && grep -q 'fn resolve_reply_execution_policy' "${ROOT}/crates/channels/src/daemon.rs" \
+  && grep -q 'pub fn resolve_reply_execution_policy' "${ROOT}/crates/common/src/jianmu/policy.rs" \
+  && grep -q 'resolve_reply_execution_policy' "${ROOT}/crates/channels/src/daemon.rs" \
+  && grep -q 'resolve_reply_execution_policy' "${ROOT}/crates/dy/src/dm.rs" \
   || { echo "ISOLATION-SPEC: missing kernel-level guest_proxy / owner-binding isolation anchors" >&2; exit 1; }
+grep -q 'DEFAULT_JIANMU_SOCKET' "${ROOT}/crates/common/src/jianmu/bus.rs" \
+  && grep -q 'spawn_bus_and_merchant_poller' "${ROOT}/crates/channels/src/daemon.rs" \
+  || { echo "JIANMU-BUS: missing Stage 2 single-writer bus anchors" >&2; exit 1; }
 test -f "${ROOT}/../ACP.md" \
   && grep -q 'pub fn load_tls_acceptor' "${ROOT}/crates/gateway/src/server/tcp.rs" \
   && grep -q 'handle_describe_agent' "${ROOT}/crates/gateway/src/acp/handler.rs" \

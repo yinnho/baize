@@ -491,6 +491,33 @@ fn atomic_write_file(dst: &Path, bytes: &[u8], mode: u32) -> Result<(), String> 
     Ok(())
 }
 
+fn is_safe_ui_asset_rel(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return false;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return false;
+    }
+    for seg in &parts {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.starts_with('.')
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return false;
+        }
+    }
+    let fname = parts[parts.len() - 1].to_ascii_lowercase();
+    matches!(
+        Path::new(&fname).extension().and_then(|e| e.to_str()),
+        Some("html" | "css" | "js" | "json" | "svg" | "png" | "jpg" | "jpeg" | "webp" | "woff2")
+    )
+}
+
 /// Verify SHA-256 + D14 invariants and atomically apply whitelisted files from a
 /// `baize-platform-aarch64.tar.gz` bundle into `root_dir` (never clobbering user `/home` or BSP).
 pub fn apply_platform_tarball_to_root(
@@ -587,13 +614,13 @@ pub fn apply_platform_tarball_to_root(
                 }
             }
             // Dynamically refresh EVERY built-in first-party system app UI shipped in the
-            // platform tarball (`usr/share/baize/seed/ui/apps/<app_id>/{index.html,app.json}`)
-            // so future newly introduced system apps are always installed on OTA while never
+            // platform tarball (`usr/share/baize/seed/ui/apps/<app_id>/{index.html,app.json,style.css,js/*.js,...}`)
+            // so modular & newly introduced system apps stay in sync on OTA while never
             // touching user memory, knowledge, chats, photos, files, SMS inbox, or custom apps.
             if let Some(rest) = rel.strip_prefix("usr/share/baize/seed/ui/apps/")
                 && let Some((app_id, fname)) = rest.split_once('/')
                 && baize_common::is_valid_app_id(app_id)
-                && (fname == "index.html" || fname == "app.json")
+                && is_safe_ui_asset_rel(fname)
             {
                 let ui_dst = home_dir.join("ui/apps").join(app_id).join(fname);
                 if atomic_write_file(&ui_dst, &data, 0o644).is_ok() && app_id == "settings" {
@@ -934,6 +961,10 @@ mod tests {
             ("usr/share/baize/seed/ui/apps/sms/index.html", b"<h1>NEW SMS</h1>", 0o644),
             ("usr/share/baize/seed/ui/apps/sms/app.json", r#"{"name":"短信"}"#.as_bytes(), 0o644),
             ("usr/share/baize/seed/ui/apps/douyin/index.html", b"<h1>NEW DY</h1>", 0o644),
+            ("usr/share/baize/seed/ui/apps/jianmu/index.html", b"<h1>JIANMU</h1>", 0o644),
+            ("usr/share/baize/seed/ui/apps/jianmu/style.css", b"body{}", 0o644),
+            ("usr/share/baize/seed/ui/apps/jianmu/js/main.js", b"console.log(1);", 0o644),
+            ("usr/share/baize/seed/ui/apps/jianmu/js/evil.sh", b"#!/bin/sh", 0o755),
             ("usr/share/baize/seed/ui/home/index.html", "<title>baize · 白泽桌面</title>NEW".as_bytes(), 0o644),
             ("home/AGENTS.md", b"SHOULD_NOT_OVERWRITE_HOME", 0o644),
             ("etc/aginx/env", b"SHOULD_NOT_OVERWRITE_ENV", 0o600),
@@ -957,6 +988,12 @@ mod tests {
         assert_eq!(fs::read(home.join("ui/apps/sms/index.html")).unwrap(), b"<h1>NEW SMS</h1>");
         assert_eq!(fs::read(home.join("ui/apps/sms/app.json")).unwrap(), r#"{"name":"短信"}"#.as_bytes());
         assert_eq!(fs::read(home.join("ui/apps/douyin/index.html")).unwrap(), b"<h1>NEW DY</h1>");
+        assert_eq!(fs::read(home.join("ui/apps/jianmu/style.css")).unwrap(), b"body{}");
+        assert_eq!(fs::read(home.join("ui/apps/jianmu/js/main.js")).unwrap(), b"console.log(1);");
+        assert!(!home.join("ui/apps/jianmu/js/evil.sh").exists(), "executable .sh must never sync into /home/ui/apps");
+        assert!(!is_safe_ui_asset_rel("../escape.js"));
+        assert!(!is_safe_ui_asset_rel("js/.hidden.js"));
+        assert!(!is_safe_ui_asset_rel("a/b/c/too_deep.js"));
         assert_eq!(fs::read_to_string(home.join("ui/home/index.html")).unwrap(), "<title>baize · 白泽桌面</title>NEW");
         // Negative: custom user home page without stock marker MUST NOT be overwritten
         fs::write(home.join("ui/home/index.html"), "<title>My Custom Desktop</title>").unwrap();

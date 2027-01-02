@@ -591,7 +591,8 @@ fn validate_host_or_domain(label: &str, raw: &str) -> Result<String, String> {
 }
 
 pub fn read_relay_overview(home: &Path, config_path: &Path) -> Value {
-    let agent_uri = crate::jianmu_channels::resolve_my_agent_base_uri_with_sys(home, config_path);
+    let agent_uri =
+        baize_common::jianmu::service::resolve_my_agent_base_uri_with_sys(home, config_path);
     let raw = fs::read_to_string(config_path).unwrap_or_default();
     let parsed: Option<toml::Value> = toml::from_str(&raw).ok();
     let tbl = parsed
