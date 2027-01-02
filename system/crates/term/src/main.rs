@@ -14,6 +14,7 @@
 //! - `aginx-term --ppm <out>` (renders terminal + IME without DRM)
 //! - `aginx-term --bench-video <mp4> [frames]` (benchmarks H.264 decode + NEON YUV scaler)
 
+mod android_host;
 mod apps_host;
 mod camera_host;
 mod cellular_sms;
@@ -181,6 +182,7 @@ enum Mode {
     TuiApp(TuiSession),
     Eye,
     VideoPlayer(Box<media_player::VideoSession>),
+    Android(Box<android_host::AndroidSession>),
 }
 
 fn power_off(d: &mut Drm, font: &[[u8; 8]; 128], canvas: &mut [u32], blanked: bool) {
@@ -635,7 +637,7 @@ fn main() {
                 fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x000A_2138);
             }
             Mode::Eye => r.eye(buf, &eye_view),
-            Mode::VideoPlayer(_) => {
+            Mode::VideoPlayer(_) | Mode::Android(_) => {
                 fill_rect(buf, pitch, w, h, 0, 0, w as i32, h as i32, 0x0000_0000);
             }
             Mode::TuiApp(sess) => {
@@ -756,7 +758,7 @@ fn main() {
             None
         };
         let ino_idx =
-            if ino_wd >= 0 && matches!(mode, Mode::Eye | Mode::Desktop | Mode::VideoPlayer(_)) {
+            if ino_wd >= 0 && matches!(mode, Mode::Eye | Mode::Desktop | Mode::VideoPlayer(_) | Mode::Android(_)) {
             let idx = nfds;
             fds[nfds].fd = ino_fd;
             nfds += 1;
@@ -795,6 +797,9 @@ fn main() {
         } else if matches!(mode, Mode::VideoPlayer(_)) {
             // `baize-video` wakes poll() instantly via `vid_wake_idx`; 100ms lets HUD auto-hide tick cleanly.
             100
+        } else if matches!(mode, Mode::Android(_)) {
+            // Poll shared `fb.bin` `AtomicU64` sequence at ~60Hz for low-latency live Android rendering.
+            16
         } else if held.is_some() || power_down.is_some() {
             30
         } else if dictation.is_active() {
@@ -1065,9 +1070,13 @@ fn main() {
                                         vid.handle_touch_down(x, y);
                                     }
                                 }
+                                Mode::Android(andr) => {
+                                    andr.handle_touch_down(slot, x, y, w, h);
+                                }
                             }
                         }
                         Touch::Move { slot, x, y } => {
+                            let mut android_exit = false;
                             match &mut mode {
                                 Mode::Desktop if diting.is_active() && diting.ime_active() => {
                                     let kb_mode = KeyboardMode::Web {
@@ -1100,7 +1109,20 @@ fn main() {
                                         redraw = true;
                                     }
                                 }
+                                Mode::Android(andr) => {
+                                    if andr.handle_touch_move(slot, x, y, w, h)
+                                        == android_host::AndroidTouchAction::ExitToDesktop
+                                    {
+                                        andr.freeze_in_background();
+                                        android_exit = true;
+                                    }
+                                }
                                 _ => {}
+                            }
+                            if android_exit {
+                                mode = Mode::Desktop;
+                                diting.resume_home();
+                                redraw = true;
                             }
                         }
                         Touch::Tap { slot, x, y } => {
@@ -1295,10 +1317,20 @@ fn main() {
                                             }
                                         }
                                     }
+                                    Mode::Android(andr) => {
+                                        if andr.handle_touch_up(slot, x, y, w, h)
+                                            == android_host::AndroidTouchAction::ExitToDesktop
+                                        {
+                                            andr.freeze_in_background();
+                                            mode = Mode::Desktop;
+                                            diting.resume_home();
+                                            redraw = true;
+                                        }
+                                    }
                                 }
                             }
                         }
-                        Touch::Up { slot, .. } => {
+                        Touch::Up { slot, x, y } => {
                             let tracked_kb = kb_state.is_tracking_slot(slot);
                             if !kb_state.is_repeating() || tracked_kb {
                                 held = None;
@@ -1406,6 +1438,16 @@ fn main() {
                                             vid.handle_touch_up();
                                         }
                                     }
+                                    Mode::Android(andr) => {
+                                        if andr.handle_touch_up(slot, x, y, w, h)
+                                            == android_host::AndroidTouchAction::ExitToDesktop
+                                        {
+                                            andr.freeze_in_background();
+                                            mode = Mode::Desktop;
+                                            diting.resume_home();
+                                            redraw = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1473,6 +1515,7 @@ fn main() {
                                         redraw = true;
                                     }
                                 }
+                                Mode::Android(_) => {}
                             }
                         }
                     }
@@ -1578,6 +1621,7 @@ fn main() {
         let keep_screen_awake = match &mode {
             Mode::VideoPlayer(vid) => vid.is_actively_playing(),
             Mode::Eye => true,
+            Mode::Android(_) => recorder.is_active() || cellular_voice::is_call_in_progress(),
             Mode::Desktop => {
                 diting.is_fullscreen_app()
                     || diting.active_session() == "app-camera"
@@ -2036,6 +2080,10 @@ fn main() {
                     vid.release_drm_resources(&mut d);
                     mode = Mode::Desktop;
                 }
+                Mode::Android(ref andr) => {
+                    andr.freeze_in_background();
+                    mode = Mode::Desktop;
+                }
                 Mode::TuiApp(_) => {
                     mode = Mode::Desktop;
                 }
@@ -2268,6 +2316,11 @@ fn main() {
                             }
                         }
                     }
+                    diting_host::HostAction::OpenAndroid => {
+                        diting.close();
+                        mode = Mode::Android(Box::new(android_host::AndroidSession::open()));
+                        redraw = true;
+                    }
                 }
             }
             if let Some(alert) = diting.take_inbound_alert() {
@@ -2289,6 +2342,10 @@ fn main() {
             let dirty = vid.take_dirty();
             let hid = vid.check_hud_autohide();
             if dirty || hid {
+                redraw = true;
+            }
+        } else if let Mode::Android(ref mut andr) = mode {
+            if andr.poll_new_frame() {
                 redraw = true;
             }
         }
@@ -2335,8 +2392,18 @@ fn main() {
                     if let Mode::VideoPlayer(ref mut vid) = mode {
                         vid.release_drm_resources(&mut d);
                         mode = Mode::Desktop;
+                    } else if let Mode::Android(ref andr) = mode {
+                        if arg != "android" {
+                            andr.freeze_in_background();
+                            mode = Mode::Desktop;
+                        }
                     }
-                    if arg == "home" {
+                    if arg == "android" {
+                        if !matches!(mode, Mode::Android(_)) {
+                            diting.close();
+                            mode = Mode::Android(Box::new(android_host::AndroidSession::open()));
+                        }
+                    } else if arg == "home" {
                         diting.resume_home();
                     } else {
                         let title = match arg {
@@ -2477,7 +2544,12 @@ fn main() {
                     redraw = true;
                 }
                 "close" => {
-                    if let Mode::VideoPlayer(ref mut vid) = mode {
+                    if let Mode::Android(ref andr) = mode {
+                        andr.freeze_in_background();
+                        mode = Mode::Desktop;
+                        diting.resume_home();
+                        redraw = true;
+                    } else if let Mode::VideoPlayer(ref mut vid) = mode {
                         vid.release_drm_resources(&mut d);
                         if let Some((pu, eu, et)) = vid.web_track.take() {
                             let (pos, dur) = vid.watch_progress();
@@ -2596,6 +2668,15 @@ fn main() {
                         direct = true;
                     }
                 }
+                Mode::Android(andr) => {
+                    let target_buf: &mut [u32] = if !recorder.is_active() {
+                        direct = true;
+                        d.back_buf()
+                    } else {
+                        buf
+                    };
+                    andr.blit_to_drm(target_buf, pitch, w, h, &font);
+                }
                 Mode::Eye => {
                     direct = eye_view.blit_eye_raw(d.back_buf(), pitch, w, h);
                     if !direct {
@@ -2713,7 +2794,7 @@ fn main() {
             }
             let dump_src: &[u32] = if dumped_canvas {
                 &canvas
-            } else if matches!(mode, Mode::VideoPlayer(_) | Mode::Eye)
+            } else if matches!(mode, Mode::VideoPlayer(_) | Mode::Eye | Mode::Android(_))
                 || (matches!(mode, Mode::Desktop) && diting.is_active() && !recorder.is_active())
             {
                 d.front_buf()

@@ -64,6 +64,7 @@ pub enum HostAction {
         ep_title: String,
         resume_ms: u64,
     },
+    OpenAndroid,
 }
 
 /// Incoming external message alert surfaced to `main.rs` for OLED wake + gentle chime + toast.
@@ -723,7 +724,15 @@ impl DitingHost {
                             .and_then(|s| s.as_str())
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or(app_id);
-                        if let Some(tui_res) = try_prepare_tui_app(app_id, title, home_dir) {
+                        if app_id == "android" {
+                            self.home_html_dismissed = true;
+                            self.return_to_home_pending = false;
+                            self.close();
+                            active_now = false;
+                            cur_session.clear();
+                            actions.push(HostAction::OpenAndroid);
+                            changed = true;
+                        } else if let Some(tui_res) = try_prepare_tui_app(app_id, title, home_dir) {
                             match tui_res {
                                 Ok(act) => {
                                     self.home_html_dismissed = true;

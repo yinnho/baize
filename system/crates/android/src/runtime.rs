@@ -129,11 +129,18 @@ mod linux_impl {
         cfg.run_dir.join("wayland.pid")
     }
 
+    fn touch_fifo_host_path(cfg: &ContainerConfig) -> PathBuf {
+        cfg.run_dir.join("input-fifos/wl_touch_events")
+    }
+
     fn spawn_wayland_bridge(cfg: &ContainerConfig) -> Result<()> {
         let xdg_dir = cfg.run_dir.join("xdg");
         fs::create_dir_all(&xdg_dir)?;
         let _ = fs::set_permissions(&xdg_dir, fs::Permissions::from_mode(0o777));
         let sock = xdg_dir.join("wayland-0");
+        let fb = cfg.run_dir.join("fb.bin");
+        let input_sock = cfg.run_dir.join("input.sock");
+        let touch_fifo = touch_fifo_host_path(cfg);
         let _ = fs::remove_file(&sock);
 
         let exe = std::env::current_exe().context("resolve current_exe for wayland-bridge")?;
@@ -142,6 +149,12 @@ mod linux_impl {
                 "wayland-bridge",
                 "--socket",
                 &sock.to_string_lossy(),
+                "--fb",
+                &fb.to_string_lossy(),
+                "--input-sock",
+                &input_sock.to_string_lossy(),
+                "--touch-fifo",
+                &touch_fifo.to_string_lossy(),
             ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -150,8 +163,8 @@ mod linux_impl {
             .context("spawn aginx-android wayland-bridge")?;
         fs::write(wayland_pid_file(cfg), format!("{}\n", child.id()))?;
 
-        for _ in 0..40 {
-            if sock.exists() {
+        for _ in 0..50 {
+            if sock.exists() && fb.exists() {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -170,6 +183,8 @@ mod linux_impl {
             }
             let _ = fs::remove_file(wayland_pid_file(cfg));
         }
+        let _ = fs::remove_file(cfg.run_dir.join("input.sock"));
+        let _ = fs::remove_file(cfg.run_dir.join("fb.bin"));
     }
 
     fn loops_file(cfg: &ContainerConfig) -> PathBuf {
@@ -300,29 +315,124 @@ mod linux_impl {
         Ok(())
     }
 
-    fn setup_host_veth(child_pid: i32) {
-        let _ = Command::new("ip")
-            .args(["link", "del", HOST_VETH])
-            .status();
+    fn ip_cmd() -> Command {
+        let android_ip = Path::new("/system_a/system/bin/ip");
+        if android_ip.exists() {
+            let mut c = Command::new(android_ip);
+            c.env(
+                "LD_LIBRARY_PATH",
+                "/system_a/system/lib64:/system_a/system/lib64/bootstrap",
+            );
+            c
+        } else {
+            Command::new("ip")
+        }
+    }
+
+    fn iptables_cmd() -> Command {
+        let android_ipt = Path::new("/system_a/system/bin/iptables");
+        if android_ipt.exists() {
+            let mut c = Command::new(android_ipt);
+            c.env(
+                "LD_LIBRARY_PATH",
+                "/system_a/system/lib64:/system_a/system/lib64/bootstrap",
+            );
+            c
+        } else {
+            Command::new("iptables")
+        }
+    }
+
+    fn udhcpd_pid_file(cfg: &ContainerConfig) -> PathBuf {
+        cfg.run_dir.join("udhcpd.pid")
+    }
+
+    fn stop_host_dhcpd(cfg: &ContainerConfig) {
+        if let Ok(raw) = fs::read_to_string(udhcpd_pid_file(cfg)) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                if pid > 1 {
+                    unsafe {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                }
+            }
+            let _ = fs::remove_file(udhcpd_pid_file(cfg));
+        }
+    }
+
+    fn start_host_dhcpd(cfg: &ContainerConfig) {
+        stop_host_dhcpd(cfg);
+        let udhcpd = if Path::new("/bin/udhcpd").exists() {
+            "/bin/udhcpd"
+        } else if Path::new("/usr/sbin/udhcpd").exists() {
+            "/usr/sbin/udhcpd"
+        } else {
+            return;
+        };
+        let conf_path = cfg.run_dir.join("udhcpd.conf");
+        let lease_path = cfg.run_dir.join("udhcpd.leases");
+        let pid_path = udhcpd_pid_file(cfg);
+        let _ = fs::write(&lease_path, b"");
+        let conf = format!(
+            "start {guest}\n\
+             end {guest}\n\
+             interface {iface}\n\
+             pidfile {pid}\n\
+             lease_file {lease}\n\
+             option subnet 255.255.255.0\n\
+             option router {host}\n\
+             option dns 223.5.5.5 8.8.8.8\n\
+             option lease 86400\n",
+            guest = GUEST_IP,
+            iface = HOST_VETH,
+            pid = pid_path.display(),
+            lease = lease_path.display(),
+            host = HOST_IP,
+        );
+        if fs::write(&conf_path, conf).is_ok() {
+            let _ = Command::new(udhcpd)
+                .arg(&conf_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    fn setup_host_veth(cfg: &ContainerConfig, child_pid: i32) {
+        let _ = ip_cmd().args(["link", "del", HOST_VETH]).status();
         let pid_s = child_pid.to_string();
-        if Command::new("ip")
+        if ip_cmd()
             .args([
                 "link", "add", HOST_VETH, "type", "veth", "peer", "name", GUEST_VETH,
             ])
             .status()
             .is_ok_and(|s| s.success())
         {
-            let _ = Command::new("ip")
+            let _ = ip_cmd()
                 .args(["link", "set", GUEST_VETH, "netns", &pid_s])
                 .status();
-            let _ = Command::new("ip")
+            let _ = ip_cmd()
                 .args(["addr", "add", HOST_IP_CIDR, "dev", HOST_VETH])
                 .status();
-            let _ = Command::new("ip")
-                .args(["link", "set", HOST_VETH, "up"])
-                .status();
+            let _ = ip_cmd().args(["link", "set", HOST_VETH, "up"]).status();
             let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
-            let _ = Command::new("iptables")
+            let _ = iptables_cmd()
+                .args(["-P", "FORWARD", "ACCEPT"])
+                .status();
+            for flag in ["-i", "-o"] {
+                let _ = iptables_cmd()
+                    .args(["-C", "FORWARD", flag, HOST_VETH, "-j", "ACCEPT"])
+                    .status()
+                    .map(|st| {
+                        if !st.success() {
+                            let _ = iptables_cmd()
+                                .args(["-I", "FORWARD", "1", flag, HOST_VETH, "-j", "ACCEPT"])
+                                .status();
+                        }
+                    });
+            }
+            let _ = iptables_cmd()
                 .args([
                     "-t",
                     "nat",
@@ -336,7 +446,7 @@ mod linux_impl {
                 .status()
                 .map(|st| {
                     if !st.success() {
-                        let _ = Command::new("iptables")
+                        let _ = iptables_cmd()
                             .args([
                                 "-t",
                                 "nat",
@@ -350,6 +460,7 @@ mod linux_impl {
                             .status();
                     }
                 });
+            start_host_dhcpd(cfg);
         }
     }
 
@@ -512,8 +623,25 @@ mod linux_impl {
             libc::MS_NOSUID,
             Some("mode=0755,size=16m"),
         )?;
-        for sub in ["dev/pts", "dev/shm", "dev/dri", "dev/binderfs"] {
+        for sub in ["dev/pts", "dev/shm", "dev/dri", "dev/binderfs", "dev/input"] {
             let _ = fs::create_dir_all(rootfs.join(sub));
+        }
+        // Bind-mount our pre-opened O_RDWR `wl_touch_events` FIFO into container `/dev/input/`
+        // so hwcomposer.waydroid.so writes touch events to InputFlinger while Android `init`'s
+        // keychord scanner NEVER blocks in `fifo_open`!
+        let host_fifo = touch_fifo_host_path(cfg);
+        if host_fifo.exists() {
+            let dst_fifo = rootfs.join("dev/input/wl_touch_events");
+            if !dst_fifo.exists() {
+                let _ = File::create(&dst_fifo);
+            }
+            let _ = mount_call(
+                Some(&host_fifo.to_string_lossy()),
+                &dst_fifo,
+                None,
+                libc::MS_BIND,
+                None,
+            );
         }
         // Create container-owned 0666 char nodes for null/zero/full (never inherit host 0660
         // mdev permissions, which would make non-root Android services abort opening /dev/null!).
@@ -614,7 +742,7 @@ mod linux_impl {
         unsafe { libc::close(pipe_fds[0]) };
         add_to_cgroup(cfg, pid);
         if cfg.enable_network {
-            setup_host_veth(pid);
+            setup_host_veth(cfg, pid);
         }
         fs::write(pid_file(cfg), format!("{pid}\n"))?;
         let mut w = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(pipe_fds[1]) };
@@ -633,14 +761,12 @@ mod linux_impl {
     fn child_enter_and_exec(rootfs: &Path, enable_network: bool) -> Result<()> {
         // Bring up container netns interfaces while host `ip` binary is still accessible
         if enable_network {
-            let _ = Command::new("ip").args(["link", "set", "lo", "up"]).status();
-            let _ = Command::new("ip")
+            let _ = ip_cmd().args(["link", "set", "lo", "up"]).status();
+            let _ = ip_cmd()
                 .args(["addr", "add", GUEST_IP_CIDR, "dev", GUEST_VETH])
                 .status();
-            let _ = Command::new("ip")
-                .args(["link", "set", GUEST_VETH, "up"])
-                .status();
-            let _ = Command::new("ip")
+            let _ = ip_cmd().args(["link", "set", GUEST_VETH, "up"]).status();
+            let _ = ip_cmd()
                 .args(["route", "add", "default", "via", HOST_IP])
                 .status();
         }
@@ -766,11 +892,13 @@ mod linux_impl {
             }
         }
         let _ = fs::remove_file(pid_file(cfg));
+        stop_host_dhcpd(cfg);
         stop_wayland_bridge(cfg);
-        let _ = Command::new("ip").args(["link", "del", HOST_VETH]).status();
+        let _ = ip_cmd().args(["link", "del", HOST_VETH]).status();
 
         let work = cfg.state_dir.join("runtime");
         let rootfs = work.join("rootfs");
+        umount_lazy(&rootfs.join("dev/input/wl_touch_events"));
         umount_lazy(&rootfs.join("run/user/1000"));
         umount_lazy(&rootfs.join("run/xdg"));
         umount_lazy(&rootfs.join("dev"));

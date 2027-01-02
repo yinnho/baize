@@ -111,7 +111,65 @@ fn run() -> Result<()> {
             let sock = flag_val(&args, "--socket")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| cfg.run_dir.join("xdg/wayland-0"));
-            wayland_stub::serve(&sock, cfg.width, cfg.height)?;
+            let fb = flag_val(&args, "--fb")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| cfg.run_dir.join("fb.bin"));
+            let input_sock = flag_val(&args, "--input-sock")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| cfg.run_dir.join("input.sock"));
+            let touch_fifo = flag_val(&args, "--touch-fifo").map(PathBuf::from);
+            wayland_stub::serve(
+                &sock,
+                &fb,
+                &input_sock,
+                touch_fifo.as_deref(),
+                cfg.width,
+                cfg.height,
+            )?;
+            Ok(())
+        }
+        "screenshot" => {
+            let out = args
+                .get(1)
+                .ok_or_else(|| anyhow!("usage: aginx-android screenshot <out.ppm>"))?;
+            let fb = cfg.run_dir.join("fb.bin");
+            let (w, h, seq) = wayland_stub::dump_fb_ppm(&fb, &PathBuf::from(out))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "path": out,
+                    "width": w,
+                    "height": h,
+                    "frame_seq": seq,
+                }))?
+            );
+            Ok(())
+        }
+        "touch" => {
+            // Helper for testing/scripting: `aginx-android touch down 0 540 1170` | `move 0 x y` | `up 0`
+            let action = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let slot: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let msg = match action {
+                "down" | "D" => {
+                    let x: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(540);
+                    let y: i32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1170);
+                    format!("D {slot} {x} {y}")
+                }
+                "move" | "M" => {
+                    let x: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(540);
+                    let y: i32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1170);
+                    format!("M {slot} {x} {y}")
+                }
+                "up" | "U" => format!("U {slot}"),
+                _ => anyhow::bail!("usage: aginx-android touch <down|move|up> <slot> [x y]"),
+            };
+            #[cfg(unix)]
+            {
+                let sock = std::os::unix::net::UnixDatagram::unbound()?;
+                sock.send_to(msg.as_bytes(), cfg.run_dir.join("input.sock"))?;
+            }
+            println!("{{\"ok\":true,\"sent\":\"{msg}\"}}");
             Ok(())
         }
         _ => {

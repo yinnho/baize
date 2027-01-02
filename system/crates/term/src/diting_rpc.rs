@@ -219,6 +219,12 @@ impl DitingHost {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(id);
                 let _ = self.send_host_reply(&call.session, &call.id, true, json!({ "ok": true }));
+                if id == "android" {
+                    self.home_html_dismissed = true;
+                    self.return_to_home_pending = false;
+                    self.close();
+                    return (true, Some(HostAction::OpenAndroid), true, false);
+                }
                 if let Some(tui_res) = try_prepare_tui_app(id, title, home_dir) {
                     return match tui_res {
                         Ok(act) => {
