@@ -106,42 +106,73 @@ pub fn validate_android_pkg(raw: &str) -> Result<String, String> {
 }
 
 fn scan_synced_android_apps(home_dir: &Path) -> Vec<Value> {
-    let apps_dir = home_dir.join("ui/apps");
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(&apps_dir) else {
-        return out;
-    };
-    for ent in rd.flatten() {
-        let dir = ent.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(dir.join("app.json")) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if let Some(pkg) = v.get("android_package").and_then(|x| x.as_str())
-            && !pkg.is_empty()
-        {
-            let id = v
-                .get("id")
+    let mut seen_pkgs = std::collections::HashSet::new();
+
+    // 1. Primary registry populated by `aginx-android sync-apps`: `<home>/android/apps.json`
+    let reg_path = home_dir.join("android/apps.json");
+    if let Ok(raw) = fs::read_to_string(&reg_path)
+        && let Ok(entries) = serde_json::from_str::<Vec<Value>>(&raw)
+    {
+        for ent in entries {
+            let Some(pkg) = ent.get("package").and_then(|x| x.as_str()).map(str::trim) else {
+                continue;
+            };
+            if pkg.is_empty() || !seen_pkgs.insert(pkg.to_string()) {
+                continue;
+            }
+            let name = ent
+                .get("title")
                 .and_then(|x| x.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let name = v
-                .get("name")
-                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(pkg)
                 .to_string();
             out.push(json!({
-                "id": id,
+                "id": format!("android:{pkg}"),
                 "name": name,
                 "package": pkg,
             }));
         }
     }
+
+    // 2. Fallback scan of `<home>/ui/apps/*/app.json` entries declaring `android_package`
+    let apps_dir = home_dir.join("ui/apps");
+    if let Ok(rd) = fs::read_dir(&apps_dir) {
+        for ent in rd.flatten() {
+            let dir = ent.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(dir.join("app.json")) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if let Some(pkg) = v.get("android_package").and_then(|x| x.as_str())
+                && !pkg.is_empty()
+                && seen_pkgs.insert(pkg.to_string())
+            {
+                let id = v
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let name = v
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(pkg)
+                    .to_string();
+                out.push(json!({
+                    "id": id,
+                    "name": name,
+                    "package": pkg,
+                }));
+            }
+        }
+    }
+
     out.sort_by(|a, b| {
         a.get("name")
             .and_then(|v| v.as_str())
@@ -410,6 +441,18 @@ mod tests {
         assert!(validate_apk_path("relative.apk", &td).is_err());
         assert!(validate_android_pkg("com.baize.capsule").is_err());
         assert!(validate_android_pkg("bad;rm -rf /").is_err());
+
+        // Positive: reads `<home>/android/apps.json` into `android:<pkg>` tile entries
+        fs::create_dir_all(td.join("android")).unwrap();
+        fs::write(
+            td.join("android/apps.json"),
+            r#"[{"package":"com.tencent.mm","title":"微信","icon":"wechat","installed_at":1}]"#,
+        )
+        .unwrap();
+        let synced = scan_synced_android_apps(&td);
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0]["id"], "android:com.tencent.mm");
+        assert_eq!(synced[0]["name"], "微信");
 
         let _ = fs::remove_dir_all(&td);
     }

@@ -537,6 +537,7 @@ pub fn uninstall_runtime(cfg: &ContainerConfig, purge_data: bool) -> Result<Valu
     netlink::teardown_nftables_nat();
 
     let _ = fs::remove_file(KEEP_ALIVE_FLAG_PATH);
+    let _ = fs::remove_file("/home/android/apps.json");
     if cfg.state_dir.exists() {
         let _ = fs::remove_dir_all(&cfg.state_dir);
     }

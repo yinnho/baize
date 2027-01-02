@@ -975,12 +975,62 @@ mod linux_impl {
         false
     }
 
+    /// Sum proportional set size (`Pss:` from `/proc/<pid>/smaps_rollup`) across all processes
+    /// in the container's PID namespace so Android zygote-shared pages are never double-counted.
+    fn sum_container_pidns_rss_bytes(init_pid: i32) -> Option<u64> {
+        let target_ns = fs::read_link(format!("/proc/{init_pid}/ns/pid")).ok()?;
+        let mut total_kib = 0u64;
+        for ent in fs::read_dir("/proc").ok()?.flatten() {
+            let name = ent.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let p = ent.path();
+            if fs::read_link(p.join("ns/pid")).ok().as_ref() != Some(&target_ns) {
+                continue;
+            }
+            let mut added = false;
+            if let Ok(rollup) = fs::read_to_string(p.join("smaps_rollup")) {
+                for line in rollup.lines() {
+                    if let Some(rest) = line.strip_prefix("Pss:") {
+                        if let Some(kb) = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|v| v.parse::<u64>().ok())
+                        {
+                            total_kib = total_kib.saturating_add(kb);
+                            added = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !added && let Ok(status_txt) = fs::read_to_string(p.join("status")) {
+                for line in status_txt.lines() {
+                    if let Some(rest) = line.strip_prefix("RssAnon:") {
+                        if let Some(kb) = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|v| v.parse::<u64>().ok())
+                        {
+                            total_kib = total_kib.saturating_add(kb);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        (total_kib > 0).then_some(total_kib * 1024)
+    }
+
     pub fn status(cfg: &ContainerConfig) -> ContainerStatus {
         let pid = read_alive_pid(cfg);
         let frozen = is_frozen(cfg);
         let memory_bytes = fs::read_to_string(cgroup_v2_dir(cfg).join("memory.current"))
             .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| pid.and_then(sum_container_pidns_rss_bytes));
         let state = match (pid, frozen) {
             (Some(_), true) => "frozen",
             (Some(_), false) => "running",

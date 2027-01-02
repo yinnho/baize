@@ -2,7 +2,7 @@
   "schema": "baize.app.v1",
   "id": "taixu",
   "name": "太虚",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "kind": "web",
   "icon": "taixu",
   "author": "baize",

@@ -465,8 +465,9 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
         }
     }
 
-    // Auto-surface native Android container icon whenever images are staged on device
-    if !seen_ids.contains("android") {
+    // Auto-surface legacy raw Android container icon ONLY when images are staged AND the
+    // dedicated App Store manager 「太虚」 (`taixu`) is not installed (avoid duplicate tiles).
+    if !seen_ids.contains("android") && !seen_ids.contains("taixu") {
         let state_dir = std::env::var("BAIZE_ANDROID_STATE")
             .ok()
             .filter(|s| !s.trim().is_empty())
