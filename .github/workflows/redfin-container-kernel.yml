@@ -63,22 +63,30 @@ jobs:
         run: |
           cd "${HOME}/kwork"
 
-          # #228 boot-wedge defense in source: neuter cam_notify_vsync_qmi queue_work race
+          # #228 boot-wedge defense in source: neuter cam_notify_vsync_qmi queue_work race (C90-clean)
           VSYNC_C="$(find private/msm-google/techpack/camera -name 'cam_sensor_vsync_dev.c' 2>/dev/null | head -n1 || true)"
           if [ -n "${VSYNC_C}" ] && [ -f "${VSYNC_C}" ]; then
             python3 - "${VSYNC_C}" <<'PY'
           import re, sys
           p = sys.argv[1]
           src = open(p).read()
-          patched = re.sub(
-              r'(int\s+cam_notify_vsync_qmi\s*\([^)]*\)\s*\{)',
-              r'\1\n\treturn 0; /* baize #228 boot-wedge defense */',
-              src,
-              count=1,
-          )
-          if patched != src:
+          m = re.search(r'(int\s+cam_notify_vsync_qmi\s*\([^)]*\)\s*)\{', src)
+          if m:
+              start_brace = m.end() - 1
+              depth = 0
+              end_brace = None
+              for i in range(start_brace, len(src)):
+                  if src[i] == '{':
+                      depth += 1
+                  elif src[i] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          end_brace = i
+                          break
+              assert end_brace is not None, "unmatched brace in cam_notify_vsync_qmi"
+              patched = src[:start_brace] + "{\n\t/* baize #228 boot-wedge defense */\n\treturn 0;\n}" + src[end_brace+1:]
               open(p, "w").write(patched)
-              print("Patched cam_notify_vsync_qmi in", p)
+              print("Patched cam_notify_vsync_qmi cleanly in", p)
           else:
               print("cam_notify_vsync_qmi pattern not matched in", p)
           PY
@@ -154,9 +162,11 @@ jobs:
       - name: Package kernel image and matching modules
         run: |
           cd "${HOME}/kwork"
-          DIST="out/android-msm-pixel-4.19/dist"
+          DIST="$(find out -maxdepth 3 -type d -name dist | head -n1)"
+          test -n "${DIST}" && test -d "${DIST}" || { echo "FATAL: dist dir not found under out/"; find out -maxdepth 3; exit 1; }
           OUT="${GITHUB_WORKSPACE}/redfin-kernel-out"
           mkdir -p "${OUT}/modules"
+          echo "Using DIST=${DIST}"
           ls -la "${DIST}" | head -n 40
 
           cp "${DIST}/Image.lz4" "${OUT}/Image.lz4"
@@ -165,7 +175,7 @@ jobs:
           [ -f "${DIST}/.config" ] && cp "${DIST}/.config" "${OUT}/kernel.config" || true
 
           # Collect all stripped .ko modules built for this exact kernel ABI
-          find "${DIST}" -maxdepth 2 -name '*.ko' -exec cp -f {} "${OUT}/modules/" \;
+          find "${DIST}" -name '*.ko' -exec cp -f {} "${OUT}/modules/" \;
           MOD_COUNT="$(find "${OUT}/modules" -name '*.ko' | wc -l | tr -d ' ')"
           echo "Collected ${MOD_COUNT} matching .ko modules"
           test "${MOD_COUNT}" -gt 50 || { echo "FATAL: expected >50 .ko modules, got ${MOD_COUNT}" >&2; exit 1; }
