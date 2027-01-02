@@ -989,6 +989,24 @@ pub struct VideoSession {
     stats_prev_dropped: u64,
 }
 
+/// Determine whether the V4L2 decode loop and DRM presentation should use Tier-1 Zero-Copy
+/// NV12 overlay vs. Tier-2 NEON CPU compositing, and synchronize `zero_copy_flag` immediately
+/// so toggling screen recording (`force_cpu_path`) or software 90° rotation never strands
+/// `present()` discarding `hw_frame`s while `local_frame` stays empty on "正在启动硬件解码…".
+fn sync_zero_copy_mode(
+    zero_copy_flag: &AtomicBool,
+    drm_can_nv12: bool,
+    drm_can_hw_rot90: bool,
+    rotate_90: bool,
+    force_cpu_path: bool,
+) -> bool {
+    let want_zc = !force_cpu_path && drm_can_nv12 && (!rotate_90 || drm_can_hw_rot90);
+    if zero_copy_flag.load(Ordering::Acquire) != want_zc {
+        zero_copy_flag.store(want_zc, Ordering::Release);
+    }
+    want_zc
+}
+
 impl VideoSession {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -1564,10 +1582,13 @@ impl VideoSession {
     ) -> bool {
         let t0 = Instant::now();
         let rotate_90 = self.rotate_90_flag.load(Ordering::Acquire);
-        let want_zc = !force_cpu_path
-            && self.drm_can_nv12
-            && self.zero_copy_flag.load(Ordering::Acquire)
-            && (!rotate_90 || self.drm_can_hw_rot90);
+        let want_zc = sync_zero_copy_mode(
+            &self.zero_copy_flag,
+            self.drm_can_nv12,
+            self.drm_can_hw_rot90,
+            rotate_90,
+            force_cpu_path,
+        );
 
         // Pull latest shared metadata & pending Tier-1 / Tier-2 frames under a <1µs lock
         let mut new_hw: Option<HwFrameSlot> = None;
@@ -3249,6 +3270,7 @@ fn run_v4l2_decode_loop(
                         };
                         let replaced = if let Ok(mut st) = state.lock() {
                             let prev = st.hw_frame.replace(slot);
+                            st.loading_msg = None;
                             st.pos_ms = pts_ms;
                             st.dirty = true;
                             st.stat_dec_ns += dec_ns;
@@ -3334,6 +3356,7 @@ fn run_v4l2_decode_loop(
                             st.ox = ox;
                             st.oy = oy;
                             st.has_new_frame = true;
+                            st.loading_msg = None;
                             st.pos_ms = pts_ms;
                             st.dirty = true;
                             st.stat_dec_ns += dec_ns;
@@ -3535,6 +3558,7 @@ fn run_sw_h264_decode_loop(
                 st.ox = ox;
                 st.oy = oy;
                 st.has_new_frame = true;
+                st.loading_msg = None;
                 st.pos_ms = pts_ms;
                 st.dirty = true;
                 st.stat_dec_ns += dec_elapsed_ns;
@@ -3731,5 +3755,26 @@ mod tests {
         let px = dst[0];
         let (r, g, b) = ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
         assert!(g > 200 && r < 40 && b < 40, "expected green, got ({r},{g},{b})");
+    }
+
+    #[test]
+    fn sync_zero_copy_mode_switches_decoder_for_recorder_and_restores_cleanly() {
+        let zc = AtomicBool::new(true);
+        // Positive: normal playback keeps Tier-1 Zero-Copy enabled
+        assert!(sync_zero_copy_mode(&zc, true, true, false, false));
+        assert!(zc.load(Ordering::Acquire));
+
+        // Negative: screen recorder (`force_cpu_path=true`) MUST flip zero_copy_flag=false so
+        // the V4L2 decode loop switches to Tier-2 NEON CPU frames instead of stalling on loading_msg
+        assert!(!sync_zero_copy_mode(&zc, true, true, false, true));
+        assert!(!zc.load(Ordering::Acquire));
+
+        // Positive: once recording stops, Tier-1 Zero-Copy resumes cleanly
+        assert!(sync_zero_copy_mode(&zc, true, true, false, false));
+        assert!(zc.load(Ordering::Acquire));
+
+        // Negative: software-only 90° rotate also flips zero_copy_flag=false
+        assert!(!sync_zero_copy_mode(&zc, true, false, true, false));
+        assert!(!zc.load(Ordering::Acquire));
     }
 }
