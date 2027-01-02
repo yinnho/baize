@@ -460,6 +460,324 @@ impl DmaBufReadMap {
             let _ = libc::ioctl(self.fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC as _, &sync);
         }
     }
+
+    /// Sequential burst-memcpy snapshot of `(copy_w, copy_h)` XRGB8888 pixels from an mmap'd
+    /// Write-Combined / KGSL `DEVICE_LOCAL` DMA-BUF into cached `dst_rows`.
+    /// Holds `DMA_BUF_IOCTL_SYNC(READ)` only for contiguous row `copy_nonoverlapping` (~1.2 ms for
+    /// `2340×1080` on Adreno 620) instead of strided non-contiguous WC sub-row reads (~56 ms),
+    /// eliminating kernel `dma_resv` fence starvation on `diting-gpu`'s 2-slot swapchain.
+    pub fn snapshot_xrgb_into(
+        &self,
+        dst_rows: &mut Vec<u32>,
+        max_w: usize,
+        max_h: usize,
+    ) -> (usize, usize) {
+        let copy_w = self.width.min(max_w);
+        let copy_h = self.height.min(max_h);
+        if copy_w == 0 || copy_h == 0 {
+            return (0, 0);
+        }
+        let needed = copy_w * copy_h;
+        if dst_rows.len() < needed {
+            dst_rows.resize(needed, 0);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            let sync = DmaBufSync {
+                flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+            };
+            let _ = libc::ioctl(self.fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC as _, &sync);
+        }
+        let row_bytes = copy_w * 4;
+        let mut valid_h = 0usize;
+        for row in 0..copy_h {
+            let src_off = row * self.stride;
+            if src_off + row_bytes > self.len {
+                break;
+            }
+            #[cfg(target_endian = "little")]
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.ptr.add(src_off),
+                    dst_rows.as_mut_ptr().add(row * copy_w) as *mut u8,
+                    row_bytes,
+                );
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let raw = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
+                let (chunks, _) = raw[src_off..src_off + row_bytes].as_chunks::<4>();
+                let dst_slice = &mut dst_rows[row * copy_w..(row + 1) * copy_w];
+                for (d, c) in dst_slice.iter_mut().zip(chunks.iter()) {
+                    *d = u32::from_le_bytes(*c);
+                }
+            }
+            valid_h += 1;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            let sync = DmaBufSync {
+                flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
+            };
+            let _ = libc::ioctl(self.fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC as _, &sync);
+        }
+        (copy_w, valid_h)
+    }
+
+    /// 90° CW landscape-to-portrait blit from mmap'd DMA-BUF (`src_w × src_h`, e.g. `2340×1080`
+    /// or scaled `1006×464`) into portrait XRGB8888 buffer (`dst_w × max_dst_rows`, e.g. `1080×2340`),
+    /// mapping `(lx, ly) -> (px = dst_w - 1 - ly, py = lx)` (with automatic upscaling when scaled).
+    pub fn copy_rot90_cw_into_xrgb(
+        &self,
+        dst: &mut [u32],
+        pitch: usize,
+        dst_w: usize,
+        full_dst_h: usize,
+        max_dst_rows: usize,
+    ) {
+        let mut stage_src = Vec::new();
+        let mut stage_strip = Vec::new();
+        let (snap_w, snap_h) = self.snapshot_xrgb_into(&mut stage_src, self.width, self.height);
+        if snap_w > 0 && snap_h > 0 {
+            transpose_xrgb_rot90_cw_scaled_staged(
+                &stage_src,
+                snap_w,
+                snap_h,
+                &mut stage_strip,
+                dst,
+                pitch,
+                dst_w,
+                full_dst_h,
+                max_dst_rows,
+            );
+        }
+    }
+}
+
+/// L1D-tiled + L2-strip-buffered 90° CW landscape-to-portrait transpose with fast nearest-neighbor
+/// upscaling from cached `&[u32]` (`src_w × src_h`) into Write-Combined DRM dumb-buffer `dst`
+/// (`dst_w × full_dst_h`, clipped to `max_dst_rows`), flushing contiguous `dst_w`-pixel portrait rows.
+/// When `src_w == full_dst_h && src_h == dst_w`, dispatches directly to the 1:1 unscaled fast path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transpose_xrgb_rot90_cw_scaled_staged(
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    strip_buf: &mut Vec<u32>,
+    dst: &mut [u32],
+    pitch: usize,
+    dst_w: usize,
+    full_dst_h: usize,
+    max_dst_rows: usize,
+) {
+    if src_w == full_dst_h && src_h == dst_w {
+        transpose_xrgb_rot90_cw_staged(
+            src,
+            src_w,
+            src_h,
+            strip_buf,
+            dst,
+            pitch,
+            dst_w,
+            max_dst_rows,
+        );
+        return;
+    }
+    let clip_h = max_dst_rows.min(full_dst_h);
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || full_dst_h == 0
+        || clip_h == 0
+        || pitch < dst_w
+        || src.len() < src_w.saturating_mul(src_h)
+    {
+        return;
+    }
+
+    const TILE: usize = 32;
+    let row_buf_off = TILE * src_h;
+    let needed = row_buf_off + dst_w;
+    if strip_buf.len() < needed {
+        strip_buf.resize(needed, 0);
+    }
+
+    // Precompute horizontal lookup in L1D: portrait `px` -> transposed strip index `src_h - 1 - ly`
+    // where `ly = (dst_w - 1 - px) * src_h / dst_w`.
+    let mut col_map_stack = [0usize; 2048];
+    let mut col_map_heap = Vec::new();
+    let col_map: &mut [usize] = if dst_w <= col_map_stack.len() {
+        &mut col_map_stack[..dst_w]
+    } else {
+        col_map_heap.resize(dst_w, 0);
+        &mut col_map_heap[..]
+    };
+    for (px, slot) in col_map.iter_mut().enumerate() {
+        let ly = ((dst_w - 1 - px) * src_h) / dst_w;
+        *slot = src_h - 1 - ly.min(src_h - 1);
+    }
+
+    let exact_2x_x = dst_w == src_h * 2;
+    let mut tile = [[0u32; TILE]; TILE];
+    let mut lx0 = 0;
+    while lx0 < src_w {
+        let first_py = (lx0 * full_dst_h).div_ceil(src_w);
+        if first_py >= clip_h {
+            break;
+        }
+        let tw = (src_w - lx0).min(TILE);
+        let mut ly0 = 0;
+        while ly0 < src_h {
+            let th = (src_h - ly0).min(TILE);
+            for ty in 0..th {
+                let ly = ly0 + ty;
+                let src_row = &src[ly * src_w + lx0..ly * src_w + lx0 + tw];
+                let dst_col = th - 1 - ty;
+                for (tx, &px_val) in src_row.iter().enumerate() {
+                    tile[tx][dst_col] = px_val & 0x00FF_FFFF;
+                }
+            }
+            let strip_x0 = src_h - ly0 - th;
+            for tx in 0..tw {
+                let s_off = tx * src_h + strip_x0;
+                strip_buf[s_off..s_off + th].copy_from_slice(&tile[tx][..th]);
+            }
+            ly0 += TILE;
+        }
+
+        let (strips, row_slice) = strip_buf.split_at_mut(row_buf_off);
+        let out_row = &mut row_slice[..dst_w];
+        for tx in 0..tw {
+            let lx = lx0 + tx;
+            let py0 = (lx * full_dst_h).div_ceil(src_w).min(clip_h);
+            let py1 = ((lx + 1) * full_dst_h).div_ceil(src_w).min(clip_h);
+            if py0 >= py1 {
+                continue;
+            }
+            let s_row = &strips[tx * src_h..(tx + 1) * src_h];
+            if exact_2x_x {
+                for (i, &val) in s_row.iter().enumerate() {
+                    out_row[i * 2] = val;
+                    out_row[i * 2 + 1] = val;
+                }
+            } else {
+                for (dst_px, &src_idx) in out_row.iter_mut().zip(col_map.iter()) {
+                    *dst_px = s_row[src_idx];
+                }
+            }
+            for py in py0..py1 {
+                let dst_off = py * pitch;
+                if dst_off + dst_w <= dst.len() {
+                    dst[dst_off..dst_off + dst_w].copy_from_slice(out_row);
+                }
+            }
+        }
+        lx0 += TILE;
+    }
+}
+
+/// L1D-tiled + L2-strip-buffered 90° CW landscape-to-portrait transpose from cached `&[u32]`
+/// into Write-Combined DRM dumb-buffer `dst`, flushing full contiguous `max_ly`-pixel portrait rows:
+/// maps `(lx, ly)` in `src_w × src_h` -> `(px = dst_w - 1 - ly, py = lx)` in `dst` (`pitch >= dst_w`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transpose_xrgb_rot90_cw_staged(
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    strip_buf: &mut Vec<u32>,
+    dst: &mut [u32],
+    pitch: usize,
+    dst_w: usize,
+    max_dst_rows: usize,
+) {
+    let max_ly = src_h.min(dst_w);
+    let max_lx = src_w.min(max_dst_rows);
+    if max_ly == 0 || max_lx == 0 || pitch < dst_w || src.len() < src_w.saturating_mul(max_ly) {
+        return;
+    }
+    const TILE: usize = 32;
+    let strip_needed = TILE * max_ly;
+    if strip_buf.len() < strip_needed {
+        strip_buf.resize(strip_needed, 0);
+    }
+    let base_x = dst_w - max_ly;
+    let mut tile = [[0u32; TILE]; TILE];
+    let mut lx0 = 0;
+    while lx0 < max_lx {
+        let tw = (max_lx - lx0).min(TILE);
+        let mut ly0 = 0;
+        while ly0 < max_ly {
+            let th = (max_ly - ly0).min(TILE);
+            for ty in 0..th {
+                let ly = ly0 + ty;
+                let src_row = &src[ly * src_w + lx0..ly * src_w + lx0 + tw];
+                let dst_col = th - 1 - ty;
+                for (tx, &px_val) in src_row.iter().enumerate() {
+                    tile[tx][dst_col] = px_val & 0x00FF_FFFF;
+                }
+            }
+            let strip_x0 = max_ly - ly0 - th;
+            for tx in 0..tw {
+                let s_off = tx * max_ly + strip_x0;
+                strip_buf[s_off..s_off + th].copy_from_slice(&tile[tx][..th]);
+            }
+            ly0 += TILE;
+        }
+        for tx in 0..tw {
+            let dst_off = (lx0 + tx) * pitch + base_x;
+            if dst_off + max_ly <= dst.len() {
+                let s_row = &strip_buf[tx * max_ly..(tx + 1) * max_ly];
+                dst[dst_off..dst_off + max_ly].copy_from_slice(s_row);
+            }
+        }
+        lx0 += TILE;
+    }
+}
+
+/// Zero-alloc L1D-tiled 90° CW landscape-to-portrait transpose for in-memory `&[u32]` SHM pixels:
+/// maps `(lx, ly)` in `src_w × src_h` -> `(px = dst_w - 1 - ly, py = lx)` in `dst` (`pitch >= dst_w`).
+#[cfg(test)]
+pub(crate) fn transpose_xrgb_rot90_cw_tiled(
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u32],
+    pitch: usize,
+    dst_w: usize,
+    max_dst_rows: usize,
+) {
+    let max_ly = src_h.min(dst_w);
+    let max_lx = src_w.min(max_dst_rows);
+    if max_ly == 0 || max_lx == 0 || pitch < dst_w || src.len() < src_w.saturating_mul(src_h) {
+        return;
+    }
+    const TILE: usize = 32;
+    let mut tile = [[0u32; TILE]; TILE];
+    let mut lx0 = 0;
+    while lx0 < max_lx {
+        let tw = (max_lx - lx0).min(TILE);
+        let mut ly0 = 0;
+        while ly0 < max_ly {
+            let th = (max_ly - ly0).min(TILE);
+            for ty in 0..th {
+                let ly = ly0 + ty;
+                let src_row = &src[ly * src_w + lx0..ly * src_w + lx0 + tw];
+                let dst_col = th - 1 - ty;
+                for (tx, &px_val) in src_row.iter().enumerate() {
+                    tile[tx][dst_col] = px_val & 0x00FF_FFFF;
+                }
+            }
+            let dst_x0 = dst_w - ly0 - th;
+            for tx in 0..tw {
+                let dst_off = (lx0 + tx) * pitch + dst_x0;
+                if dst_off + th <= dst.len() {
+                    dst[dst_off..dst_off + th].copy_from_slice(&tile[tx][..th]);
+                }
+            }
+            ly0 += TILE;
+        }
+        lx0 += TILE;
+    }
 }
 
 impl Drop for DmaBufReadMap {
@@ -488,6 +806,9 @@ pub(crate) struct SurfaceShared {
     /// True once `opened` attached Linux DRM PRIME DMA-BUF fd(s) via `SCM_RIGHTS`.
     pub dmabuf_active: bool,
     pub active_dmabuf_slot: usize,
+    /// Bitmask of `diting` swapchain slots (`0..8`) delivered via `frame_ready` and not yet
+    /// acknowledged via `{"op":"frame_released"}` back to `diting`.
+    pub held_slots_mask: u8,
     pub pending_dmabuf: Option<PendingDmaBufSet>,
     pub dmabuf_maps: Vec<DmaBufReadMap>,
     /// True once at least one `frame_ready` has populated `pixels` (or signaled a DMA-BUF slot),
@@ -916,6 +1237,7 @@ pub(crate) fn reader_loop(
                     st.fullscreen = false;
                     st.ime_active = false;
                     st.dmabuf_active = false;
+                    st.held_slots_mask = 0;
                     st.pending_dmabuf = None;
                     st.dmabuf_maps.clear();
                     if session == "home" {
@@ -981,6 +1303,7 @@ pub(crate) fn reader_loop(
                             st.pixels.clear();
                             st.dmabuf_active = true;
                             st.active_dmabuf_slot = 0;
+                            st.held_slots_mask = 0;
                             st.dmabuf_maps = maps;
                             st.pending_dmabuf = Some(PendingDmaBufSet {
                                 session: session.clone(),
@@ -1013,6 +1336,7 @@ pub(crate) fn reader_loop(
                         st.active = false;
                         st.fullscreen = false;
                         st.dmabuf_active = false;
+                        st.held_slots_mask = 0;
                         if session == "home" {
                             st.home_crashed = true;
                         }
@@ -1034,6 +1358,7 @@ pub(crate) fn reader_loop(
                     st.height = rh;
                     st.stride = stride;
                     st.dmabuf_active = false;
+                    st.held_slots_mask = 0;
                     st.pending_dmabuf = None;
                     st.dmabuf_maps.clear();
                     st.pixels = vec![0u32; rw * rh];
@@ -1049,6 +1374,9 @@ pub(crate) fn reader_loop(
                             st.frames_coalesced = st.frames_coalesced.saturating_add(1);
                         }
                         st.active_dmabuf_slot = slot;
+                        if slot < 8 {
+                            st.held_slots_mask |= 1u8 << (slot as u8);
+                        }
                         st.has_frame = true;
                         st.dirty = true;
                     }
@@ -1189,6 +1517,7 @@ pub(crate) fn reader_loop(
                     st.active = false;
                     st.fullscreen = false;
                     st.ime_active = false;
+                    st.held_slots_mask = 0;
                     if session.starts_with("app-") {
                         st.app_closed_by_page = true;
                     }
@@ -1208,6 +1537,7 @@ pub(crate) fn reader_loop(
                     st.active = false;
                     st.fullscreen = false;
                     st.ime_active = false;
+                    st.held_slots_mask = 0;
                     if session == "home" {
                         st.home_crashed = true;
                     } else if session.starts_with("app-") {
@@ -1375,5 +1705,110 @@ mod tests {
         let (n3, _) = reader.read_line_with_fds(&mut line).unwrap();
         assert_eq!(n3, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiled_rot90_cw_matches_exact_landscape_to_portrait_mapping() {
+        // Non-multiple-of-32 dimensions + padded destination pitch + partial clip_bottom
+        let (src_w, src_h) = (70usize, 37usize);
+        let (dst_w, dst_h, pitch) = (37usize, 70usize, 44usize);
+        let mut src_u32 = vec![0u32; src_w * src_h];
+        let src_stride = (src_w + 5) * 4; // padded DMA-BUF byte stride
+        let mut raw_bytes = vec![0u8; src_stride * src_h];
+        for ly in 0..src_h {
+            for lx in 0..src_w {
+                let px = (((ly as u32 + 1) << 16) | ((lx as u32 + 1) << 4) | 0x0A) & 0x00FF_FFFF;
+                src_u32[ly * src_w + lx] = px;
+                let off = ly * src_stride + lx * 4;
+                raw_bytes[off..off + 4].copy_from_slice(&(px | 0xFF00_0000).to_le_bytes());
+            }
+        }
+
+        let mut expected = vec![0xDEAD_BEEFu32; pitch * dst_h];
+        let clip_rows = 65usize;
+        for ly in 0..src_h.min(dst_w) {
+            let px = dst_w - 1 - ly;
+            for lx in 0..src_w.min(clip_rows) {
+                expected[lx * pitch + px] = src_u32[ly * src_w + lx];
+            }
+        }
+
+        let mut got_shm = vec![0xDEAD_BEEFu32; pitch * dst_h];
+        transpose_xrgb_rot90_cw_tiled(&src_u32, src_w, src_h, &mut got_shm, pitch, dst_w, clip_rows);
+        assert_eq!(got_shm, expected);
+
+        let p = std::env::temp_dir().join(format!("baize-rot90-dmabuf-{}.raw", std::process::id()));
+        std::fs::write(&p, &raw_bytes).unwrap();
+        let f = File::open(&p).unwrap();
+        let map = DmaBufReadMap::open_dup(f.as_raw_fd(), src_w, src_h, src_stride).unwrap();
+        let mut got_dma = vec![0xDEAD_BEEFu32; pitch * dst_h];
+        map.copy_rot90_cw_into_xrgb(&mut got_dma, pitch, dst_w, dst_h, clip_rows);
+        assert_eq!(got_dma, expected);
+
+        // Also verify src_h < dst_w preserves untouched left columns [0 .. dst_w - src_h)
+        let wider_dst_w = 50usize;
+        let wider_pitch = 56usize;
+        let mut expected_wider = vec![0xCAFE_BABEu32; wider_pitch * dst_h];
+        for ly in 0..src_h {
+            let px = wider_dst_w - 1 - ly;
+            for lx in 0..src_w.min(clip_rows) {
+                expected_wider[lx * wider_pitch + px] = src_u32[ly * src_w + lx];
+            }
+        }
+        let mut stage_src = Vec::new();
+        let mut stage_strip = Vec::new();
+        let (sw, sh) = map.snapshot_xrgb_into(&mut stage_src, clip_rows, wider_dst_w);
+        let mut got_wider = vec![0xCAFE_BABEu32; wider_pitch * dst_h];
+        transpose_xrgb_rot90_cw_staged(
+            &stage_src,
+            sw,
+            sh,
+            &mut stage_strip,
+            &mut got_wider,
+            wider_pitch,
+            wider_dst_w,
+            clip_rows,
+        );
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(got_wider, expected_wider);
+    }
+
+    #[test]
+    fn scaled_rot90_cw_upscales_landscape_to_portrait_exact_mapping() {
+        // Test BOTH exact 2x (540->1080) and non-integer render_scale (e.g. 0.43 -> 43x20 to 46x100)
+        for &(src_w, src_h, dst_w, dst_h, clip_h) in &[
+            (50usize, 24usize, 48usize, 100usize, 100usize), // exact 2x
+            (43usize, 20usize, 46usize, 100usize, 83usize),  // non-integer + clipped
+        ] {
+            let pitch = dst_w + 6;
+            let mut src = vec![0u32; src_w * src_h];
+            for ly in 0..src_h {
+                for lx in 0..src_w {
+                    src[ly * src_w + lx] = (((ly as u32 + 3) << 16) | ((lx as u32 + 7) << 4)) & 0x00FF_FFFF;
+                }
+            }
+            let mut expected = vec![0xDEAD_BEEFu32; pitch * dst_h];
+            for py in 0..clip_h {
+                let lx = (py * src_w) / dst_h;
+                for px in 0..dst_w {
+                    let ly = ((dst_w - 1 - px) * src_h) / dst_w;
+                    expected[py * pitch + px] = src[ly * src_w + lx];
+                }
+            }
+            let mut strip = Vec::new();
+            let mut got = vec![0xDEAD_BEEFu32; pitch * dst_h];
+            transpose_xrgb_rot90_cw_scaled_staged(
+                &src,
+                src_w,
+                src_h,
+                &mut strip,
+                &mut got,
+                pitch,
+                dst_w,
+                dst_h,
+                clip_h,
+            );
+            assert_eq!(got, expected, "mismatch for {src_w}x{src_h} -> {dst_w}x{dst_h} (clip={clip_h})");
+        }
     }
 }

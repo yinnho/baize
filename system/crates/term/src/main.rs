@@ -612,6 +612,7 @@ fn main() {
     let mut power_cfg_mtime = power_host::power_config_mtime(&phone_shell.home_dir);
     let mut last_power_cfg_check = Instant::now();
     let mut low_bat_guard = power_host::LowBatteryGuard::new();
+    let mut game_perf = power_host::GamePerfGuard::new();
     let mut last_bat_check = Instant::now();
     if power_cfg.typec_prefer_sink {
         let _ = power_host::prefer_typec_sink(std::path::Path::new(power_host::SYS_TYPEC_ROOT));
@@ -1580,7 +1581,8 @@ fn main() {
             Mode::VideoPlayer(vid) => vid.is_actively_playing(),
             Mode::Eye => true,
             Mode::Desktop => {
-                diting.active_session() == "app-camera"
+                diting.is_fullscreen_app()
+                    || diting.active_session() == "app-camera"
                     || dictation.is_active()
                     || talk_holding
                     || recorder.is_active()
@@ -2504,6 +2506,10 @@ fn main() {
                 _ => {}
             }
         }
+
+        let want_game_perf =
+            !blanked && matches!(mode, Mode::Desktop) && diting.is_fullscreen_app();
+        game_perf.sync(want_game_perf);
 
         // Sync any newly arrived `SCM_RIGHTS` DMA-BUF fds into DRM (or release stale FBs)
         diting.sync_dmabuf_with_drm(&mut d);

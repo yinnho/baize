@@ -338,6 +338,7 @@ struct AtomicPlane {
     prop_color_encoding: u32,
     rot_0_val: u64,
     rot_90_val: u64,
+    rot_270_val: u64,
     color_bt601_val: Option<u64>,
     color_bt709_val: Option<u64>,
     supports_nv12: bool,
@@ -360,6 +361,7 @@ struct AtomicOverlayState {
     active: bool,
     tested_rot0_ok: bool,
     tested_rot90_ok: bool,
+    ext_rot90_val: Option<u64>,
 }
 
 pub struct Drm {
@@ -1147,6 +1149,8 @@ impl Drm {
 
     /// Zero-copy hardware-rotated (90° CW landscape on portrait panel) presentation of an
     /// imported DMA-BUF framebuffer via Qualcomm SDE inline-rotator plane (`ov.video`).
+    /// Note: `SRC_W/SRC_H` are in unrotated landscape framebuffer coordinates (`2340×1080`),
+    /// whereas `CRTC_W/CRTC_H` are in portrait panel coordinates (`1080×2340`).
     pub fn present_external_fb_rot90(
         &mut self,
         fb_id: u32,
@@ -1162,54 +1166,85 @@ impl Drm {
         let Some(ref mut ov) = self.atomic else {
             return Err("DRM atomic not available for rot90".into());
         };
-        let rot_val = if ov.video.rot_90_val != 0 {
-            ov.video.rot_90_val
-        } else {
-            return Err("rotator plane does not advertise 90-degree hardware rotation".into());
+
+        let build_commit = |ov: &AtomicOverlayState, rot_val: u64| {
+            let mut b = AtomicCommitBuilder::new();
+            b.push_plane_active(
+                &ov.primary,
+                bg_fb,
+                crtc_id,
+                0,
+                0,
+                sw,
+                sh,
+                0,
+                0,
+                sw,
+                sh,
+                Some(0),
+                if ov.primary.rot_0_val != 0 {
+                    Some(ov.primary.rot_0_val)
+                } else {
+                    None
+                },
+                None,
+                ov.primary.blend_opaque_val,
+            );
+            b.push_plane_active(
+                &ov.video,
+                fb_id,
+                crtc_id,
+                0,
+                0,
+                src_w,
+                src_h,
+                0,
+                0,
+                sw,
+                sh,
+                Some(1),
+                Some(rot_val),
+                None,
+                ov.video.blend_opaque_val,
+            );
+            if let Some(ref hud) = ov.hud {
+                b.push_plane_disable(hud);
+            }
+            b
         };
-        let mut builder = AtomicCommitBuilder::new();
-        builder.push_plane_active(
-            &ov.primary,
-            bg_fb,
-            crtc_id,
-            0,
-            0,
-            sw,
-            sh,
-            0,
-            0,
-            sw,
-            sh,
-            Some(0),
-            if ov.primary.rot_0_val != 0 {
-                Some(ov.primary.rot_0_val)
-            } else {
-                None
-            },
-            None,
-            ov.primary.blend_opaque_val,
-        );
-        builder.push_plane_active(
-            &ov.video,
-            fb_id,
-            crtc_id,
-            0,
-            0,
-            sw,
-            sh,
-            0,
-            0,
-            src_w,
-            src_h,
-            Some(1),
-            Some(rot_val),
-            None,
-            ov.video.blend_opaque_val,
-        );
-        if let Some(ref hud) = ov.hud {
-            builder.push_plane_disable(hud);
-        }
-        builder.commit(fd, DRM_MODE_ATOMIC_TEST_ONLY, 0)?;
+
+        let builder = if let Some(cached_rot) = ov.ext_rot90_val {
+            build_commit(ov, cached_rot)
+        } else {
+            // DRM UAPI defines rotate-270 (CCW) as 90° CW; probe rotate-270 then rotate-90 via TEST_ONLY.
+            let candidates = [ov.video.rot_270_val, ov.video.rot_90_val];
+            let mut chosen: Option<(u64, AtomicCommitBuilder)> = None;
+            let mut last_err =
+                String::from("rotator plane does not advertise 90/270-degree hardware rotation");
+            for &cand in &candidates {
+                if cand == 0 {
+                    continue;
+                }
+                let b = build_commit(ov, cand);
+                match b.commit(fd, DRM_MODE_ATOMIC_TEST_ONLY, 0) {
+                    Ok(()) => {
+                        chosen = Some((cand, b));
+                        break;
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            let Some((rot_val, b)) = chosen else {
+                return Err(last_err);
+            };
+            ov.ext_rot90_val = Some(rot_val);
+            eprintln!(
+                "aginx-term: DRM Atomic rot90 zero-copy validated (plane={} rot_mask={rot_val:#x} src={src_w}x{src_h} -> crtc={sw}x{sh})",
+                ov.video.id
+            );
+            b
+        };
+
         if builder
             .commit(
                 fd,
@@ -1648,6 +1683,7 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
                         match cstr_name(&e.name) {
                             "rotate-0" => ap.rot_0_val = 1u64.checked_shl(e.value as u32).unwrap_or(1),
                             "rotate-90" => ap.rot_90_val = 1u64.checked_shl(e.value as u32).unwrap_or(0),
+                            "rotate-270" => ap.rot_270_val = 1u64.checked_shl(e.value as u32).unwrap_or(0),
                             _ => {}
                         }
                     }
@@ -1683,13 +1719,13 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
     let Some(video) = planes
         .iter()
         .copied()
-        .find(|p| p.plane_type == 0 && p.supports_nv12 && p.rot_90_val != 0)
+        .find(|p| p.plane_type == 0 && p.supports_nv12 && (p.rot_90_val != 0 || p.rot_270_val != 0))
         .or_else(|| planes.iter().copied().find(|p| p.plane_type == 0 && p.supports_nv12))
         .or_else(|| {
             planes
                 .iter()
                 .copied()
-                .find(|p| p.id != primary.id && p.plane_type != 2 && p.supports_nv12 && p.rot_90_val != 0)
+                .find(|p| p.id != primary.id && p.plane_type != 2 && p.supports_nv12 && (p.rot_90_val != 0 || p.rot_270_val != 0))
         })
         .or_else(|| {
             planes
@@ -1711,10 +1747,11 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
         .find(|p| p.plane_type == 0 && p.id != video.id && p.id != primary.id && p.supports_ar24);
 
     eprintln!(
-        "aginx-term: DRM Atomic overlay ready: primary={} video_nv12={} (hw_rot90={}, alpha_max={}) hud_ar24={:?}",
+        "aginx-term: DRM Atomic overlay ready: primary={} video_nv12={} (rot90={:#x}, rot270={:#x}, alpha_max={}) hud_ar24={:?}",
         primary.id,
         video.id,
-        video.rot_90_val != 0,
+        video.rot_90_val,
+        video.rot_270_val,
         video.alpha_max,
         hud.map(|h| h.id)
     );
@@ -1733,6 +1770,7 @@ fn probe_atomic_planes(fd: RawFd, crtc_idx: u32) -> Option<AtomicOverlayState> {
         active: false,
         tested_rot0_ok: false,
         tested_rot90_ok: false,
+        ext_rot90_val: None,
     })
 }
 

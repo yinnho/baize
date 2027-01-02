@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 use crate::apps_host::{discover_apps, resolve_app_entry, try_prepare_tui_app};
 use crate::chrome::{paint_mini_menu, paint_toast, paint_top_bar, CapsuleGeom, MiniMenuRects};
 use crate::diting_ipc::{
-    reader_loop, theme_payload, AsyncHostReply, SurfaceShared, WakePipe, BAIZE_PRELOAD_JS,
+    reader_loop, theme_payload, transpose_xrgb_rot90_cw_scaled_staged,
+    AsyncHostReply, SurfaceShared, WakePipe, BAIZE_PRELOAD_JS,
 };
 use crate::drm::{Drm, ImportedDmaBuf};
 use crate::phone_ui::PhoneShellRuntime;
@@ -116,6 +117,10 @@ pub struct DitingHost {
     imported_dmabufs: Vec<ImportedDmaBuf>,
     dmabuf_session: String,
     dmabuf_import_failed: bool,
+    dmabuf_scanout_synced: bool,
+    dmabuf_stage_src: Vec<u32>,
+    dmabuf_stage_strip: Vec<u32>,
+    screen_blanked: bool,
     last_scale: f32,
     pub(crate) web_audio: Arc<crate::web_audio::WebAudioHost>,
 }
@@ -173,6 +178,10 @@ impl DitingHost {
             imported_dmabufs: Vec::new(),
             dmabuf_session: String::new(),
             dmabuf_import_failed: false,
+            dmabuf_scanout_synced: false,
+            dmabuf_stage_src: Vec::new(),
+            dmabuf_stage_strip: Vec::new(),
+            screen_blanked: false,
             last_scale: 1.0,
             web_audio,
         }
@@ -217,6 +226,14 @@ impl DitingHost {
         self.shared
             .lock()
             .map(|s| s.active && s.fullscreen)
+            .unwrap_or(false)
+    }
+
+    /// True when a fullscreen non-Home micro-app (e.g. landscape 3D game) is actively open.
+    pub fn is_fullscreen_app(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|s| s.active && s.fullscreen && !s.session.is_empty() && s.session != "home")
             .unwrap_or(false)
     }
 
@@ -315,6 +332,10 @@ impl DitingHost {
     /// Notify the active web surface when the OLED enters or exits DPMS blanking so CSS
     /// animations and high-frequency UI polling pause while the screen is off.
     pub fn set_screen_blanked(&mut self, blanked: bool) {
+        self.screen_blanked = blanked;
+        if blanked {
+            self.release_held_slots_except(0);
+        }
         let sess = self
             .shared
             .lock()
@@ -569,6 +590,7 @@ impl DitingHost {
         let mut changed = false;
         let mut actions = Vec::new();
         let mut active_now = false;
+        let mut dmabuf_now = false;
         let mut cur_session = String::new();
         let mut calls = Vec::new();
         let mut app_closed_by_page = false;
@@ -586,6 +608,7 @@ impl DitingHost {
                 changed = true;
             }
             active_now = st.active;
+            dmabuf_now = st.dmabuf_active;
             cur_session = st.session.clone();
             if !st.pending_calls.is_empty() {
                 std::mem::swap(&mut calls, &mut st.pending_calls);
@@ -598,6 +621,9 @@ impl DitingHost {
                 st.home_crashed = false;
                 home_crashed = true;
             }
+        }
+        if self.screen_blanked || !dmabuf_now {
+            self.release_held_slots_except(0);
         }
 
         if home_crashed {
@@ -972,6 +998,7 @@ impl DitingHost {
             cfg,
             mode.fullscreen,
             mode.landscape,
+            mode.render_scale,
         )
     }
 
@@ -998,6 +1025,7 @@ impl DitingHost {
             cfg,
             session == "home",
             false,
+            1.0,
         )
     }
 
@@ -1014,6 +1042,7 @@ impl DitingHost {
         cfg: &PhoneUiConfig,
         req_fullscreen: bool,
         req_landscape: bool,
+        req_render_scale: f32,
     ) -> Result<(), String> {
         self.close();
         let stream = UnixStream::connect(&self.socket_path).map_err(|e| {
@@ -1028,11 +1057,13 @@ impl DitingHost {
         let landscape = req_landscape && screen_w < screen_h;
         let fullscreen = session == "home" || req_fullscreen || landscape;
         let bar_h = if fullscreen { 0 } else { top_bar_height(screen_w, screen_h) };
-        let (surf_w, surf_h) = if landscape {
+        let (base_w, base_h) = if landscape {
             (screen_h, screen_w)
         } else {
             (screen_w, screen_h.saturating_sub(bar_h).max(100))
         };
+        let surf_w = crate::apps_host::scale_surface_dim(base_w, req_render_scale);
+        let surf_h = crate::apps_host::scale_surface_dim(base_h, req_render_scale);
         let scale = crate::chrome::ui_scale(surf_w, surf_h);
         let cutout = crate::chrome::display_cutout();
         let safe_left_ref = if cutout.left_ref_px > 0 {
@@ -1056,6 +1087,7 @@ impl DitingHost {
             st.pixels.clear();
             st.dmabuf_active = false;
             st.active_dmabuf_slot = 0;
+            st.held_slots_mask = 0;
             st.pending_dmabuf = None;
             st.dmabuf_maps.clear();
             st.has_frame = false;
@@ -1138,11 +1170,43 @@ impl DitingHost {
         Ok(())
     }
 
-    /// Forward touch event; handles WeChat mini-program top-right capsule (`• ● • | ◉`),
-    /// native mini-menu sheet, hardware-assisted horizontal page swipes on fullscreen Home,
-    /// and forwards normal content touches to `diting`.
-    /// Map physical portrait touch coordinates into surface coordinates (accounting for top bar
-    /// and 90° CW hardware landscape rotation).
+    /// Map physical portrait touch coordinates into surface coordinates (accounting for top bar,
+    /// 90° CW hardware landscape rotation, and optional `render_scale < 1.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn map_touch_coords_scaled(
+        x: usize,
+        y: usize,
+        screen_w: usize,
+        screen_h: usize,
+        bar_h: usize,
+        landscape: bool,
+        surf_w: usize,
+        surf_h: usize,
+    ) -> (usize, usize) {
+        if landscape {
+            let lx = y.min(screen_h.saturating_sub(1));
+            let ly = screen_w.saturating_sub(1).saturating_sub(x);
+            if surf_w > 0 && surf_h > 0 && (surf_w != screen_h || surf_h != screen_w) {
+                let tx = (lx * surf_w / screen_h.max(1)).min(surf_w.saturating_sub(1));
+                let ty = (ly * surf_h / screen_w.max(1)).min(surf_h.saturating_sub(1));
+                (tx, ty)
+            } else {
+                (lx, ly)
+            }
+        } else {
+            let cy = y.saturating_sub(bar_h);
+            let avail_h = screen_h.saturating_sub(bar_h).max(1);
+            if surf_w > 0 && surf_h > 0 && (surf_w != screen_w || surf_h != avail_h) {
+                let tx = (x * surf_w / screen_w.max(1)).min(surf_w.saturating_sub(1));
+                let ty = (cy * surf_h / avail_h).min(surf_h.saturating_sub(1));
+                (tx, ty)
+            } else {
+                (x, cy)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn map_touch_coords(
         x: usize,
         y: usize,
@@ -1151,13 +1215,12 @@ impl DitingHost {
         bar_h: usize,
         landscape: bool,
     ) -> (usize, usize) {
-        if landscape {
-            let lx = y.min(screen_h.saturating_sub(1));
-            let ly = screen_w.saturating_sub(1).saturating_sub(x);
-            (lx, ly)
+        let (sw, sh) = if landscape {
+            (screen_h, screen_w)
         } else {
-            (x, y.saturating_sub(bar_h))
-        }
+            (screen_w, screen_h.saturating_sub(bar_h).max(1))
+        };
+        Self::map_touch_coords_scaled(x, y, screen_w, screen_h, bar_h, landscape, sw, sh)
     }
 
     /// Forward touch event for slot 0 (legacy single-slot wrapper).
@@ -1171,7 +1234,7 @@ impl DitingHost {
     }
 
     /// Forward multi-touch event (`slot: 0..10`) to `diting` with `id: slot`, automatic landscape
-    /// coordinate transpose, isolated per-slot tracking, and fullscreen app edge-swipe exit.
+    /// coordinate transpose + `render_scale` scaling, isolated per-slot tracking, and edge-swipe exit.
     pub fn handle_touch_slot(
         &mut self,
         slot: u8,
@@ -1189,7 +1252,7 @@ impl DitingHost {
             return false;
         }
         let slot_bit = 1u16 << (slot.min(15));
-        let (fullscreen, landscape, session, surface_w) = self
+        let (fullscreen, landscape, session, surf_w, surf_h) = self
             .shared
             .lock()
             .map(|s| {
@@ -1198,11 +1261,12 @@ impl DitingHost {
                     s.active && s.landscape,
                     s.session.clone(),
                     s.width.max(1),
+                    s.height.max(1),
                 )
             })
-            .unwrap_or((false, false, String::new(), 1080));
+            .unwrap_or((false, false, String::new(), 1080, 2340));
         let is_home = session == "home";
-        let bar_h = if fullscreen { 0 } else { top_bar_height(surface_w, screen_h) };
+        let bar_h = if fullscreen { 0 } else { top_bar_height(screen_w.max(1), screen_h) };
 
         if self.mini_menu_open {
             if slot == 0 && phase == "down" {
@@ -1316,7 +1380,9 @@ impl DitingHost {
             }
             _ => {}
         }
-        let (tx, ty) = Self::map_touch_coords(x, y, screen_w, screen_h, bar_h, landscape);
+        let (tx, ty) = Self::map_touch_coords_scaled(
+            x, y, screen_w, screen_h, bar_h, landscape, surf_w, surf_h,
+        );
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -1457,6 +1523,7 @@ impl DitingHost {
                 s.landscape = false;
                 s.ime_active = false;
                 s.dmabuf_active = false;
+                s.held_slots_mask = 0;
                 s.pending_dmabuf = None;
                 s.dmabuf_maps.clear();
                 s.dirty = true;
@@ -1489,9 +1556,49 @@ impl DitingHost {
         w.flush().map_err(|e| e.to_string())
     }
 
+    /// Acknowledge release of all delivered swapchain slots except those in `keep_mask` back to
+    /// `diting` (`{"op":"frame_released"}`) when zero-copy DRM scanout is active.
+    /// When falling back to CPU-mapped blits (`!dmabuf_scanout_synced`), DRM never scans out
+    /// `diting`'s DMA-BUF fds directly, so we clear `held_slots_mask` locally without enabling
+    /// `diting`'s `SlotSyncState` UDS round-trip throttle.
+    pub(crate) fn release_held_slots_except(&mut self, keep_mask: u8) {
+        if !self.dmabuf_scanout_synced {
+            if let Ok(mut st) = self.shared.lock() {
+                st.held_slots_mask &= keep_mask;
+            }
+            return;
+        }
+        let (session, to_release) = if let Ok(mut st) = self.shared.lock() {
+            if !st.active || st.session.is_empty() {
+                st.held_slots_mask = 0;
+                return;
+            }
+            let rel = st.held_slots_mask & !keep_mask;
+            st.held_slots_mask &= keep_mask;
+            (st.session.clone(), rel)
+        } else {
+            return;
+        };
+        if to_release == 0 {
+            return;
+        }
+        for slot in 0..8u8 {
+            if (to_release & (1u8 << slot)) != 0 {
+                let _ = self.send_json(&json!({
+                    "op": "frame_released",
+                    "session": session,
+                    "slot": slot,
+                }));
+            }
+        }
+    }
+
     /// Import any pending `SCM_RIGHTS` DMA-BUF fd set into DRM (`PRIME_FD_TO_HANDLE` + `ADDFB2`),
     /// or release stale DRM FBs when the surface closes or changes session.
     pub fn sync_dmabuf_with_drm(&mut self, drm: &mut Drm) {
+        if self.screen_blanked {
+            self.release_held_slots_except(0);
+        }
         let (active, cur_session, pending) = if let Ok(mut st) = self.shared.lock() {
             (st.active, st.session.clone(), st.pending_dmabuf.take())
         } else {
@@ -1506,6 +1613,20 @@ impl DitingHost {
         self.release_dmabuf_on_drm(drm);
         self.dmabuf_session = p.session.clone();
         self.dmabuf_import_failed = false;
+
+        let native_match = (p.width == drm.width && p.height == drm.height)
+            || (p.width == drm.height && p.height == drm.width);
+        if !native_match {
+            eprintln!(
+                "aginx-term: dmabuf scaled surface (session={} {}x{} -> panel {}x{}) using L2 rotate-upscale path",
+                p.session,
+                p.width,
+                p.height,
+                drm.width,
+                drm.height
+            );
+            return;
+        }
 
         let mut imported = Vec::with_capacity(p.fds.len());
         for fd in &p.fds {
@@ -1543,6 +1664,7 @@ impl DitingHost {
         }
         self.dmabuf_session.clear();
         self.dmabuf_import_failed = false;
+        self.dmabuf_scanout_synced = false;
     }
 
     /// Zero-copy fast path: when rendering fullscreen Home with no native overlays (IME / toast /
@@ -1574,17 +1696,35 @@ impl DitingHost {
             }
             Err(_) => return false,
         };
-        let fb = self.imported_dmabufs[slot % self.imported_dmabufs.len()];
+        let slot_idx = slot % self.imported_dmabufs.len();
+        let fb = self.imported_dmabufs[slot_idx];
+        let expected_match = if landscape {
+            fb_w == drm.height && fb_h == drm.width
+        } else {
+            fb_w == drm.width && fb_h == drm.height
+        };
+        if !expected_match {
+            return false;
+        }
         let res = if landscape {
             drm.present_external_fb_rot90(fb.fb_id, fb_w, fb_h)
         } else {
             drm.present_external_fb(fb.fb_id)
         };
         match res {
-            Ok(()) => true,
+            Ok(()) => {
+                self.dmabuf_scanout_synced = true;
+                let keep = if slot_idx < 8 { 1u8 << (slot_idx as u8) } else { 0 };
+                self.release_held_slots_except(keep);
+                true
+            }
             Err(e) => {
                 eprintln!("aginx-term: dmabuf page flip failed ({e}) — falling back to CPU map");
                 self.dmabuf_import_failed = true;
+                if self.dmabuf_scanout_synced {
+                    self.release_held_slots_except(0);
+                    self.dmabuf_scanout_synced = false;
+                }
                 false
             }
         }
@@ -1599,7 +1739,11 @@ impl DitingHost {
             && !st.dmabuf_maps.is_empty()
         {
             let map = &st.dmabuf_maps[st.active_dmabuf_slot % st.dmabuf_maps.len()];
-            map.copy_into_xrgb(pix, pitch, w, 0, h);
+            if st.landscape && st.width > st.height && w < h {
+                map.copy_rot90_cw_into_xrgb(pix, pitch, w, h, h);
+            } else {
+                map.copy_into_xrgb(pix, pitch, w, 0, h);
+            }
             return true;
         }
         false
@@ -1639,37 +1783,35 @@ impl DitingHost {
     ) {
         let sf = crate::chrome::ui_scale(w, h);
 
+        let blit_limit = clip_bottom.map(|c| c.min(h)).unwrap_or(h);
+        let mut staged_rot90: Option<(usize, usize)> = None;
+
         let (bar_h, session, title, toast) = if let Ok(st) = self.shared.lock() {
             let fullscreen = st.active && st.fullscreen;
             let bar_h = if fullscreen { 0 } else { top_bar_height(w, h) };
-            let blit_limit = clip_bottom.map(|c| c.min(h)).unwrap_or(h);
             if st.has_frame && st.width > 0 && st.height > 0 && blit_limit > bar_h {
                 if st.landscape && st.width > st.height && w < h {
-                    // 90° CW landscape-to-portrait fallback blit: (lx, ly) -> (px = w - 1 - ly, py = lx)
-                    let src_w = st.width;
-                    let src_h = st.height;
-                    let mut tmp_pixels: Vec<u32> = Vec::new();
-                    let src: &[u32] = if st.dmabuf_active && !st.dmabuf_maps.is_empty() {
-                        tmp_pixels.resize(src_w * src_h, 0);
+                    // Sequential burst snapshot (~1.2 ms) under lock + DMA_BUF_IOCTL_SYNC,
+                    // followed by L1D-tiled + L2-strip transpose outside lock after releasing slot.
+                    if st.dmabuf_active && !st.dmabuf_maps.is_empty() {
                         let map = &st.dmabuf_maps[st.active_dmabuf_slot % st.dmabuf_maps.len()];
-                        map.copy_into_xrgb(&mut tmp_pixels, src_w, src_w, 0, src_h);
-                        &tmp_pixels
-                    } else {
-                        &st.pixels
-                    };
-                    if src.len() >= src_w * src_h {
-                        let max_ly = src_h.min(w);
-                        let max_lx = src_w.min(blit_limit);
-                        for ly in 0..max_ly {
-                            let px = w - 1 - ly;
-                            let row_off = ly * src_w;
-                            for lx in 0..max_lx {
-                                let dst_idx = lx * pitch + px;
-                                if dst_idx < pix.len() {
-                                    pix[dst_idx] = src[row_off + lx];
-                                }
-                            }
+                        let (sw, sh) =
+                            map.snapshot_xrgb_into(&mut self.dmabuf_stage_src, st.width, st.height);
+                        if sw > 0 && sh > 0 {
+                            staged_rot90 = Some((sw, sh));
                         }
+                    } else if !st.pixels.is_empty() {
+                        transpose_xrgb_rot90_cw_scaled_staged(
+                            &st.pixels,
+                            st.width,
+                            st.height,
+                            &mut self.dmabuf_stage_strip,
+                            pix,
+                            pitch,
+                            w,
+                            h,
+                            blit_limit,
+                        );
                     }
                 } else {
                     let copy_h = st.height.min(blit_limit - bar_h);
@@ -1709,6 +1851,24 @@ impl DitingHost {
         } else {
             (top_bar_height(w, h), String::new(), String::new(), None)
         };
+
+        // Release swapchain slot back to diting immediately so GPU rendering of frame N+1
+        // overlaps our cached L1D/L2 rotation write into drm.back_buf().
+        self.release_held_slots_except(0);
+
+        if let Some((sw, sh)) = staged_rot90 {
+            transpose_xrgb_rot90_cw_scaled_staged(
+                &self.dmabuf_stage_src,
+                sw,
+                sh,
+                &mut self.dmabuf_stage_strip,
+                pix,
+                pitch,
+                w,
+                h,
+                blit_limit,
+            );
+        }
 
         if bar_h > 0 {
             self.capsule =
@@ -3259,6 +3419,101 @@ mod tests {
         assert_eq!(msgs[4]["phase"], "move");
         assert_eq!(msgs[4]["x"], 360);
         assert_eq!(msgs[4]["y"], 829);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dmabuf_release_held_slots_protocol_and_landscape_composite_rot90() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let mut host = DitingHost::new(PathBuf::from("/tmp/unused-slot-rel.sock"));
+        host.writer = Some(tx);
+        if let Ok(mut st) = host.shared.lock() {
+            st.active = true;
+            st.fullscreen = true;
+            st.landscape = true;
+            st.dmabuf_active = true;
+            st.session = "app-moba-3d".into();
+            st.held_slots_mask = (1 << 0) | (1 << 1);
+        }
+        // Negative: CPU-mapped fallback (!dmabuf_scanout_synced) clears local mask without sending frame_released
+        host.release_held_slots_except(0);
+        assert_eq!(host.shared.lock().unwrap().held_slots_mask, 0);
+
+        // Positive: Zero-copy DRM scanout (dmabuf_scanout_synced) emits exact frame_released ops
+        host.dmabuf_scanout_synced = true;
+        host.shared.lock().unwrap().held_slots_mask = (1 << 0) | (1 << 1);
+        host.release_held_slots_except(1 << 1);
+        assert_eq!(host.shared.lock().unwrap().held_slots_mask, 1 << 1);
+        host.set_screen_blanked(true);
+        assert_eq!(host.shared.lock().unwrap().held_slots_mask, 0);
+        host.writer = None;
+
+        let br = BufReader::new(rx);
+        let rels: Vec<Value> = br
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap())
+            .filter(|v| v.get("op").and_then(|o| o.as_str()) == Some("frame_released"))
+            .collect();
+        assert_eq!(rels.len(), 2);
+        assert_eq!(rels[0]["session"], "app-moba-3d");
+        assert_eq!(rels[0]["slot"], 0);
+        assert_eq!(rels[1]["slot"], 1);
+    }
+
+    #[test]
+    fn diting_host_scaled_landscape_game_scales_surface_and_touch_coords() {
+        let dir = std::env::temp_dir().join(format!("baize-3d-scaled-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app_dir = dir.join("ui/apps/moba3d");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(app_dir.join("index.html"), "<html></html>").unwrap();
+        fs::write(
+            app_dir.join("app.json"),
+            r#"{"schema":"baize.app.v1","id":"moba3d","orientation":"landscape","render_scale":0.43}"#,
+        )
+        .unwrap();
+
+        let sock = dir.join("diting-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut br = BufReader::new(stream);
+            let mut msgs = Vec::new();
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                    let is_close = v.get("op").and_then(|o| o.as_str()) == Some("close");
+                    msgs.push(v);
+                    if is_close {
+                        break;
+                    }
+                }
+                line.clear();
+            }
+            msgs
+        });
+
+        let mut host = DitingHost::new(sock.clone());
+        let cfg = PhoneUiConfig::default();
+        host.open_app("moba3d", "MOBA 3D", &dir, 1080, 2340, &cfg).unwrap();
+
+        // Tap portrait (x=200, y=1170) -> landscape unscaled (lx=1170, ly=879)
+        // Scaled to 1006x464: tx = 1170 * 1006 / 2340 = 503, ty = 879 * 464 / 1080 = 377
+        host.handle_touch_slot(0, "down", 200, 1170, 1080, 2340);
+        host.handle_touch_slot(0, "up", 200, 1170, 1080, 2340);
+        host.close();
+
+        let msgs = srv.join().unwrap();
+        assert_eq!(msgs[0]["op"], "open");
+        assert_eq!(msgs[0]["width"], 1006);
+        assert_eq!(msgs[0]["height"], 464);
+        assert_eq!(msgs[1]["op"], "touch");
+        assert_eq!(msgs[1]["x"], 503);
+        assert_eq!(msgs[1]["y"], 377);
+        assert_eq!(msgs[2]["phase"], "up");
+        assert_eq!(msgs[2]["x"], 503);
+        assert_eq!(msgs[2]["y"], 377);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,0 +1,34 @@
+{
+  "format": "baize.moba3d.rig.v1",
+  "bones": 16,
+  "hierarchy": [
+    "Root -> Pelvis -> Torso -> Head",
+    "Torso -> CapeTop -> CapeBot",
+    "Torso -> ShoulderL -> ForearmL -> HandL",
+    "Torso -> ShoulderR -> ForearmR -> HandR",
+    "Pelvis -> ThighL -> CalfL",
+    "Pelvis -> ThighR -> CalfR"
+  ],
+  "clips": [
+    "Idle",
+    "Run",
+    "Attack1",
+    "Attack2",
+    "Skill1",
+    "Skill2",
+    "Ult",
+    "Death"
+  ],
+  "cross_fade_sec": 0.12,
+  "classes": [
+    "warrior",
+    "assassin",
+    "mage",
+    "marksman",
+    "tank"
+  ],
+  "structures": [
+    "outer_tower",
+    "highground_crystal"
+  ]
+}

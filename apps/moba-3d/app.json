@@ -1,0 +1,13 @@
+{
+  "schema": "baize.app.v1",
+  "id": "moba-3d",
+  "name": "王者峡谷 3D",
+  "version": "1.0.0",
+  "kind": "web",
+  "icon": "gamepad",
+  "fullscreen": true,
+  "orientation": "landscape",
+  "render_scale": 0.43,
+  "author": "baize",
+  "description": "3D 王者风格 5v5 峡谷团战（WebGL2/WebGPU + 多点触控 + 低延迟音效）"
+}

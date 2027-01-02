@@ -26,15 +26,40 @@ const MAX_APP_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_APP_EXEC_TIMEOUT_SECS: u64 = 30;
 const MAX_APP_EXEC_TIMEOUT_SECS: u64 = 120;
 
-/// Parsed display/fullscreen/orientation flags from `/home/ui/apps/<id>/app.json` (`baize.app.v1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Parsed display/fullscreen/orientation/render-scale flags from `/home/ui/apps/<id>/app.json` (`baize.app.v1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppDisplayMode {
     pub fullscreen: bool,
     pub landscape: bool,
+    /// Optional compositor surface scale (`0.35..=1.0`, default `1.0`).
+    /// When `< 1.0`, `diting` renders at `(round_even(w * scale), round_even(h * scale))`
+    /// while `aginx-term` upscales to native panel geometry and scales touch coordinates
+    /// transparently into surface space (device-blind D14).
+    pub render_scale: f32,
 }
 
-/// Read optional `fullscreen` and `orientation` (`"landscape"` | `"portrait"`) from `app.json`.
-/// Landscape apps automatically enable fullscreen DMA-BUF zero-copy scanout.
+impl Default for AppDisplayMode {
+    fn default() -> Self {
+        Self {
+            fullscreen: false,
+            landscape: false,
+            render_scale: 1.0,
+        }
+    }
+}
+
+/// Compute an even GPU-friendly surface dimension for `render_scale` (`1.0` returns `dim` verbatim).
+pub fn scale_surface_dim(dim: usize, scale: f32) -> usize {
+    if !scale.is_finite() || scale >= 0.999 {
+        return dim;
+    }
+    let s = scale.clamp(0.35, 1.0);
+    let raw = ((dim as f32) * s).round() as usize;
+    (raw & !1).max(2).min(dim)
+}
+
+/// Read optional `fullscreen`, `orientation` (`"landscape"` | `"portrait"`), and `render_scale`
+/// (`0.35..=1.0`) from `app.json`. Landscape apps automatically enable fullscreen DMA-BUF scanout.
 pub fn parse_app_display_mode(app_root: &Path) -> AppDisplayMode {
     let raw = match std::fs::read_to_string(app_root.join("app.json")) {
         Ok(s) => s,
@@ -52,9 +77,16 @@ pub fn parse_app_display_mode(app_root: &Path) -> AppDisplayMode {
         || v.get("fullscreen")
             .and_then(|f| f.as_bool())
             .unwrap_or(false);
+    let render_scale = v
+        .get("render_scale")
+        .and_then(|r| r.as_f64())
+        .filter(|r| r.is_finite())
+        .map(|r| (r as f32).clamp(0.35, 1.0))
+        .unwrap_or(1.0);
     AppDisplayMode {
         fullscreen,
         landscape,
+        render_scale,
     }
 }
 
@@ -1806,5 +1838,38 @@ mod tests {
         assert!(install_baizeapp_bundle_bytes(&home, &bad_env_bundle, None, "t").is_err());
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parse_app_display_mode_handles_render_scale_and_clamping() {
+        let dir = temp_home("display-mode");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+
+        // Default when missing
+        let d = parse_app_display_mode(&app);
+        assert!(!d.fullscreen && !d.landscape && (d.render_scale - 1.0).abs() < 1e-6);
+
+        // Positive: valid landscape + render_scale
+        std::fs::write(
+            app.join("app.json"),
+            r#"{"orientation":"landscape","render_scale":0.43}"#,
+        )
+        .unwrap();
+        let ok = parse_app_display_mode(&app);
+        assert!(ok.fullscreen && ok.landscape && (ok.render_scale - 0.43).abs() < 1e-5);
+        assert_eq!(scale_surface_dim(2340, ok.render_scale), 1006);
+        assert_eq!(scale_surface_dim(1080, ok.render_scale), 464);
+
+        // Negative: extreme low / high / non-numeric render_scale clamped safely
+        std::fs::write(app.join("app.json"), r#"{"render_scale":0.05}"#).unwrap();
+        assert!((parse_app_display_mode(&app).render_scale - 0.35).abs() < 1e-6);
+        std::fs::write(app.join("app.json"), r#"{"render_scale":4.0}"#).unwrap();
+        assert!((parse_app_display_mode(&app).render_scale - 1.0).abs() < 1e-6);
+        std::fs::write(app.join("app.json"), r#"{"render_scale":"fast"}"#).unwrap();
+        assert!((parse_app_display_mode(&app).render_scale - 1.0).abs() < 1e-6);
+        assert_eq!(scale_surface_dim(2340, 1.0), 2340);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

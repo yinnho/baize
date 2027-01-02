@@ -1,0 +1,57 @@
+{
+  "sample_rate": 48000,
+  "master_gain": 0.75,
+  "host_tone_gain_cap": 0.16,
+  "cues": {
+    "attack_sword": [{ "f0": 420, "f1": 150, "ms": 70, "wave": "triangle", "gain": 0.15 }],
+    "attack_blade": [{ "f0": 680, "f1": 240, "ms": 55, "wave": "triangle", "gain": 0.14 }],
+    "attack_bow": [{ "f0": 760, "f1": 340, "ms": 50, "wave": "sine", "gain": 0.12 }],
+    "attack_magic": [{ "f0": 520, "f1": 860, "ms": 65, "wave": "sine", "gain": 0.13 }],
+    "attack_tank": [{ "f0": 210, "f1": 95, "ms": 85, "wave": "triangle", "gain": 0.16 }],
+    "hit_crit": [
+      { "f0": 310, "f1": 120, "ms": 75, "wave": "triangle", "gain": 0.16 },
+      { "f0": 980, "f1": 620, "ms": 60, "wave": "sine", "gain": 0.12, "delay_ms": 20 }
+    ],
+    "skill1": [
+      { "f0": 340, "f1": 740, "ms": 95, "wave": "triangle", "gain": 0.15 },
+      { "f0": 680, "f1": 260, "ms": 110, "wave": "sine", "gain": 0.13, "delay_ms": 45 }
+    ],
+    "skill2_dash": [
+      { "f0": 260, "f1": 620, "ms": 85, "wave": "sine", "gain": 0.14 },
+      { "f0": 520, "f1": 180, "ms": 95, "wave": "triangle", "gain": 0.15, "delay_ms": 55 }
+    ],
+    "ult_starfall": [
+      { "f0": 180, "f1": 520, "ms": 140, "wave": "triangle", "gain": 0.16 },
+      { "f0": 760, "f1": 220, "ms": 190, "wave": "triangle", "gain": 0.17, "delay_ms": 130 },
+      { "f0": 135, "f1": 68, "ms": 220, "wave": "sine", "gain": 0.17, "delay_ms": 160 }
+    ],
+    "flash": [{ "f0": 640, "f1": 1320, "ms": 85, "wave": "sine", "gain": 0.14 }],
+    "heal": [
+      { "f0": 523, "f1": 659, "ms": 90, "wave": "sine", "gain": 0.13 },
+      { "f0": 659, "f1": 784, "ms": 120, "wave": "sine", "gain": 0.13, "delay_ms": 75 }
+    ],
+    "tower_warn": [
+      { "f0": 880, "f1": 880, "ms": 70, "wave": "triangle", "gain": 0.16 },
+      { "f0": 988, "f1": 988, "ms": 85, "wave": "triangle", "gain": 0.16, "delay_ms": 95 }
+    ],
+    "tower_shot": [{ "f0": 320, "f1": 130, "ms": 95, "wave": "triangle", "gain": 0.13 }],
+    "level_up": [
+      { "f0": 523, "f1": 523, "ms": 65, "wave": "triangle", "gain": 0.13 },
+      { "f0": 659, "f1": 659, "ms": 65, "wave": "triangle", "gain": 0.13, "delay_ms": 65 },
+      { "f0": 784, "f1": 1046, "ms": 130, "wave": "sine", "gain": 0.14, "delay_ms": 130 }
+    ],
+    "kill_fanfare": [
+      { "f0": 440, "f1": 554, "ms": 90, "wave": "triangle", "gain": 0.15 },
+      { "f0": 659, "f1": 880, "ms": 170, "wave": "triangle", "gain": 0.16, "delay_ms": 85 }
+    ],
+    "victory": [
+      { "f0": 523, "f1": 523, "ms": 110, "wave": "triangle", "gain": 0.15 },
+      { "f0": 659, "f1": 659, "ms": 110, "wave": "triangle", "gain": 0.15, "delay_ms": 110 },
+      { "f0": 784, "f1": 1046, "ms": 260, "wave": "triangle", "gain": 0.16, "delay_ms": 220 }
+    ],
+    "defeat": [
+      { "f0": 392, "f1": 349, "ms": 150, "wave": "triangle", "gain": 0.15 },
+      { "f0": 330, "f1": 220, "ms": 260, "wave": "sine", "gain": 0.15, "delay_ms": 150 }
+    ]
+  }
+}

@@ -547,6 +547,316 @@ pub fn settings_save_power_with_roots(
     Ok(out)
 }
 
+// ---------------- Device-blind fullscreen game performance guard (D14) ----------------
+
+pub const SYS_KGSL_ROOT: &str = "/sys/class/kgsl";
+pub const SYS_DEVFREQ_ROOT: &str = "/sys/class/devfreq";
+pub const SYS_CPU_ROOT: &str = "/sys/devices/system/cpu";
+pub const PROC_ROOT: &str = "/proc";
+
+fn parse_max_u64_token(raw: &str) -> Option<u64> {
+    raw.split_whitespace()
+        .filter_map(|t| t.parse::<u64>().ok())
+        .max()
+}
+
+/// Auto-discover `(all_cores, big_cores)` from `<cpu_root>/cpu*/cpufreq/cpuinfo_max_freq` (or
+/// `scaling_max_freq`). Any CPU whose max frequency is at least 85% of the highest cluster's max
+/// frequency is classified as a big/prime core (e.g. `cpu6..7` on 1+1+6 SDM765G/888, `cpu4..7`
+/// on 4+4 SDM845).
+pub fn discover_big_cores(cpu_root: &Path) -> (Vec<u32>, Vec<u32>) {
+    discover_core_tiers(cpu_root).0
+}
+
+/// Auto-discover `((all_cores, big_cores), prime_cores)` where `prime_cores` are the top-tier
+/// cores (`>= 95%` of max cluster frequency, e.g. `cpu7` on 1+1+6 SDM765G, `cpu4..7` on 4+4
+/// SDM845) so single-threaded V8/WebGL2 render loops pin cleanly to the fastest core without
+/// contending against `aginx-term` on the secondary big core.
+pub fn discover_prime_cores(cpu_root: &Path) -> Vec<u32> {
+    discover_core_tiers(cpu_root).1
+}
+
+fn discover_core_tiers(cpu_root: &Path) -> ((Vec<u32>, Vec<u32>), Vec<u32>) {
+    let Ok(rd) = fs::read_dir(cpu_root) else {
+        return ((Vec::new(), Vec::new()), Vec::new());
+    };
+    let mut cpus: Vec<(u32, u64)> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        let Some(id) = s.strip_prefix("cpu").and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let cf = ent.path().join("cpufreq");
+        let max_f = fs::read_to_string(cf.join("cpuinfo_max_freq"))
+            .or_else(|_| fs::read_to_string(cf.join("scaling_max_freq")))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        cpus.push((id, max_f));
+    }
+    cpus.sort_by_key(|c| c.0);
+    let all_cores: Vec<u32> = cpus.iter().map(|c| c.0).collect();
+    let top_freq = cpus.iter().map(|c| c.1).max().unwrap_or(0);
+    if top_freq == 0 {
+        return ((all_cores.clone(), all_cores.clone()), all_cores);
+    }
+    let big_cores: Vec<u32> = cpus
+        .iter()
+        .filter(|&&(_, f)| f.saturating_mul(100) >= top_freq.saturating_mul(85))
+        .map(|&(id, _)| id)
+        .collect();
+    let prime_cores: Vec<u32> = cpus
+        .iter()
+        .filter(|&&(_, f)| f.saturating_mul(100) >= top_freq.saturating_mul(95))
+        .map(|&(id, _)| id)
+        .collect();
+    let pin_cores = if prime_cores.is_empty() {
+        big_cores.clone()
+    } else {
+        prime_cores
+    };
+    ((all_cores, big_cores), pin_cores)
+}
+
+fn save_and_write_sysfs(
+    saved: &mut Vec<(PathBuf, String)>,
+    path: PathBuf,
+    target: &str,
+) -> bool {
+    let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if saved.iter().any(|(p, _)| p == &canon) {
+        return false;
+    }
+    let Ok(cur_raw) = fs::read_to_string(&canon) else {
+        return false;
+    };
+    let cur = cur_raw.trim().to_string();
+    if cur.is_empty() || cur == target {
+        return false;
+    }
+    if fs::write(&canon, format!("{target}\n")).is_ok() {
+        saved.push((canon, cur));
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_tid_affinity(tid: i32, cores: &[u32]) -> bool {
+    if tid <= 0 || cores.is_empty() {
+        return false;
+    }
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &c in cores {
+            if (c as usize) < 1024 {
+                libc::CPU_SET(c as usize, &mut set);
+            }
+        }
+        libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_tid_affinity(_tid: i32, _cores: &[u32]) -> bool {
+    false
+}
+
+fn pin_surface_app_threads(proc_root: &Path, big_cores: &[u32], pinned: &mut Vec<i32>) {
+    if big_cores.is_empty() {
+        return;
+    }
+    let Ok(pids) = fs::read_dir(proc_root) else {
+        return;
+    };
+    for p_ent in pids.flatten() {
+        let pname = p_ent.file_name();
+        if pname.to_str().and_then(|s| s.parse::<u32>().ok()).is_none() {
+            continue;
+        }
+        let Ok(tasks) = fs::read_dir(p_ent.path().join("task")) else {
+            continue;
+        };
+        for t_ent in tasks.flatten() {
+            let tname = t_ent.file_name();
+            let Some(tid) = tname.to_str().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            if pinned.contains(&tid) {
+                continue;
+            }
+            let Ok(comm) = fs::read_to_string(t_ent.path().join("comm")) else {
+                continue;
+            };
+            // Linux truncates task comm to 15 bytes ("ui-surface-app-")
+            if comm.trim().starts_with("ui-surface-app-") && apply_tid_affinity(tid, big_cores) {
+                pinned.push(tid);
+            }
+        }
+    }
+}
+
+/// RAII + state-synced performance guard that locks GPU & big-core minimum frequencies and pins
+/// `diting` `ui-surface-app-*` threads to big/prime cores ONLY while an active fullscreen
+/// non-Home micro-app is visible on screen, restoring 100% of original sysfs baselines on exit
+/// or screen blanking (`0 mW` idle/Home power overhead).
+#[derive(Debug, Default)]
+pub struct GamePerfGuard {
+    active: bool,
+    saved_sysfs: Vec<(PathBuf, String)>,
+    all_cores: Vec<u32>,
+    big_cores: Vec<u32>,
+    pinned_tids: Vec<i32>,
+    last_repin: Option<std::time::Instant>,
+}
+
+impl GamePerfGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn sync(&mut self, want_active: bool) {
+        self.sync_with_roots(
+            want_active,
+            Path::new(SYS_KGSL_ROOT),
+            Path::new(SYS_DEVFREQ_ROOT),
+            Path::new(SYS_CPU_ROOT),
+            Path::new(PROC_ROOT),
+        );
+    }
+
+    pub fn sync_with_roots(
+        &mut self,
+        want_active: bool,
+        kgsl_root: &Path,
+        devfreq_root: &Path,
+        cpu_root: &Path,
+        proc_root: &Path,
+    ) {
+        if want_active {
+            if !self.active {
+                self.active = true;
+                self.saved_sysfs.clear();
+                self.pinned_tids.clear();
+
+                // 1. Adreno KGSL GPU floor (`min_pwrlevel = 0` + highest available frequency)
+                if let Ok(rd) = fs::read_dir(kgsl_root) {
+                    let mut nodes: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                    nodes.sort();
+                    for dir in nodes {
+                        let _ = save_and_write_sysfs(
+                            &mut self.saved_sysfs,
+                            dir.join("min_pwrlevel"),
+                            "0",
+                        );
+                        let max_gpu = fs::read_to_string(dir.join("gpu_available_frequencies"))
+                            .or_else(|_| {
+                                fs::read_to_string(dir.join("devfreq/available_frequencies"))
+                            })
+                            .ok()
+                            .and_then(|s| parse_max_u64_token(&s));
+                        if let Some(mf) = max_gpu {
+                            let _ = save_and_write_sysfs(
+                                &mut self.saved_sysfs,
+                                dir.join("devfreq/min_freq"),
+                                &mf.to_string(),
+                            );
+                        }
+                    }
+                }
+
+                // 2. Generic Linux devfreq GPU fallback (Mali / Panfrost / non-KGSL Adreno)
+                if let Ok(rd) = fs::read_dir(devfreq_root) {
+                    let mut nodes: Vec<(String, PathBuf)> = rd
+                        .flatten()
+                        .map(|e| (e.file_name().to_string_lossy().to_ascii_lowercase(), e.path()))
+                        .collect();
+                    nodes.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (name, dir) in nodes {
+                        if !(name.contains("gpu")
+                            || name.contains("kgsl")
+                            || name.contains("mali")
+                            || name.contains("adreno"))
+                        {
+                            continue;
+                        }
+                        if let Some(mf) = fs::read_to_string(dir.join("available_frequencies"))
+                            .ok()
+                            .and_then(|s| parse_max_u64_token(&s))
+                        {
+                            let _ = save_and_write_sysfs(
+                                &mut self.saved_sysfs,
+                                dir.join("min_freq"),
+                                &mf.to_string(),
+                            );
+                        }
+                    }
+                }
+
+                // 3. Big/Prime CPU cluster floor + `ui-surface-app-*` prime-core affinity pin
+                let ((all_c, big_c), prime_c) = discover_core_tiers(cpu_root);
+                for &cid in &big_c {
+                    let cf = cpu_root.join(format!("cpu{cid}/cpufreq"));
+                    let max_f = fs::read_to_string(cf.join("scaling_max_freq"))
+                        .or_else(|_| fs::read_to_string(cf.join("cpuinfo_max_freq")))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    if let Some(mf) = max_f {
+                        let _ = save_and_write_sysfs(
+                            &mut self.saved_sysfs,
+                            cf.join("scaling_min_freq"),
+                            &mf.to_string(),
+                        );
+                    }
+                }
+                self.all_cores = all_c;
+                self.big_cores = prime_c;
+                pin_surface_app_threads(proc_root, &self.big_cores, &mut self.pinned_tids);
+                self.last_repin = Some(std::time::Instant::now());
+            } else {
+                let interval = if self.pinned_tids.is_empty() {
+                    Duration::from_millis(350)
+                } else {
+                    Duration::from_secs(3)
+                };
+                if self.last_repin.is_none_or(|t| t.elapsed() >= interval) {
+                    pin_surface_app_threads(proc_root, &self.big_cores, &mut self.pinned_tids);
+                    self.last_repin = Some(std::time::Instant::now());
+                }
+            }
+        } else if self.active {
+            self.restore();
+        }
+    }
+
+    pub fn restore(&mut self) {
+        if !self.active && self.saved_sysfs.is_empty() && self.pinned_tids.is_empty() {
+            return;
+        }
+        self.active = false;
+        for (path, orig) in self.saved_sysfs.drain(..).rev() {
+            let _ = fs::write(&path, format!("{orig}\n"));
+        }
+        for tid in self.pinned_tids.drain(..) {
+            let _ = apply_tid_affinity(tid, &self.all_cores);
+        }
+        self.last_repin = None;
+    }
+}
+
+impl Drop for GamePerfGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,6 +1093,100 @@ mod tests {
             "450"
         );
         assert_eq!(fs::read_to_string(tc.join("port0/preferred_role")).unwrap(), "sink");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn game_perf_guard_boosts_gpu_and_big_cores_and_restores_exact_baseline_on_exit() {
+        let root = mk_tmp("gameperf");
+        let kgsl = root.join("kgsl");
+        let devfreq = root.join("devfreq");
+        let cpu = root.join("cpu");
+        let proc_dir = root.join("proc");
+
+        // Simulate Adreno KGSL sysfs (e.g. Pixel 5 / Mi 8 / OP6)
+        let k3d = kgsl.join("kgsl-3d0");
+        fs::create_dir_all(k3d.join("devfreq")).unwrap();
+        fs::write(k3d.join("min_pwrlevel"), "3\n").unwrap();
+        fs::write(
+            k3d.join("gpu_available_frequencies"),
+            "625000000 545000000 490000000 275000000 \n",
+        )
+        .unwrap();
+        fs::write(k3d.join("devfreq/min_freq"), "275000000\n").unwrap();
+
+        // Simulate 1+1+6 tri-cluster CPU sysfs: cpu0..5 @ 1.80GHz, cpu6 @ 2.21GHz, cpu7 @ 2.40GHz
+        for id in 0..8u32 {
+            let cf = cpu.join(format!("cpu{id}/cpufreq"));
+            fs::create_dir_all(&cf).unwrap();
+            let (min_f, max_f) = match id {
+                0..=5 => ("300000\n", "1804800\n"),
+                6 => ("652800\n", "2208000\n"),
+                _ => ("844800\n", "2400000\n"),
+            };
+            fs::write(cf.join("cpuinfo_max_freq"), max_f).unwrap();
+            fs::write(cf.join("scaling_min_freq"), min_f).unwrap();
+        }
+
+        let (all_cores, big_cores) = discover_big_cores(&cpu);
+        assert_eq!(all_cores, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(big_cores, vec![6, 7]);
+        assert_eq!(discover_prime_cores(&cpu), vec![7]);
+
+        let mut guard = GamePerfGuard::new();
+        // Negative: syncing false while inactive touches nothing
+        guard.sync_with_roots(false, &kgsl, &devfreq, &cpu, &proc_dir);
+        assert!(!guard.is_active());
+        assert_eq!(fs::read_to_string(k3d.join("min_pwrlevel")).unwrap().trim(), "3");
+
+        // Positive: entering fullscreen game boosts KGSL + big cores while leaving little cores at 300MHz
+        guard.sync_with_roots(true, &kgsl, &devfreq, &cpu, &proc_dir);
+        assert!(guard.is_active());
+        assert_eq!(fs::read_to_string(k3d.join("min_pwrlevel")).unwrap().trim(), "0");
+        assert_eq!(
+            fs::read_to_string(k3d.join("devfreq/min_freq")).unwrap().trim(),
+            "625000000"
+        );
+        assert_eq!(
+            fs::read_to_string(cpu.join("cpu0/cpufreq/scaling_min_freq"))
+                .unwrap()
+                .trim(),
+            "300000"
+        );
+        assert_eq!(
+            fs::read_to_string(cpu.join("cpu6/cpufreq/scaling_min_freq"))
+                .unwrap()
+                .trim(),
+            "2208000"
+        );
+        assert_eq!(
+            fs::read_to_string(cpu.join("cpu7/cpufreq/scaling_min_freq"))
+                .unwrap()
+                .trim(),
+            "2400000"
+        );
+
+        // Positive: exiting game to Home / blanking screen restores 100% of original stock baselines
+        guard.sync_with_roots(false, &kgsl, &devfreq, &cpu, &proc_dir);
+        assert!(!guard.is_active());
+        assert_eq!(fs::read_to_string(k3d.join("min_pwrlevel")).unwrap().trim(), "3");
+        assert_eq!(
+            fs::read_to_string(k3d.join("devfreq/min_freq")).unwrap().trim(),
+            "275000000"
+        );
+        assert_eq!(
+            fs::read_to_string(cpu.join("cpu6/cpufreq/scaling_min_freq"))
+                .unwrap()
+                .trim(),
+            "652800"
+        );
+        assert_eq!(
+            fs::read_to_string(cpu.join("cpu7/cpufreq/scaling_min_freq"))
+                .unwrap()
+                .trim(),
+            "844800"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
