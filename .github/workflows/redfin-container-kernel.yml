@@ -1,0 +1,186 @@
+name: Build Pixel 5 (redfin) Container Kernel 4.19 (M0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_branch:
+        description: 'AOSP kernel/manifest branch'
+        required: false
+        default: 'android-msm-redbull-4.19-android14'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-redfin-kernel:
+    name: Build redbull 4.19 + PID_NS/USER_NS/IPC_NS/binderfs/overlayfs
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/boost
+          df -h
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex cpio lz4 zip unzip curl git ca-certificates \
+            libssl-dev libelf-dev python3 python-is-python3 kmod rsync
+
+      - name: Install Google repo tool
+        run: |
+          mkdir -p "${HOME}/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "${HOME}/bin/repo"
+          chmod 755 "${HOME}/bin/repo"
+          echo "${HOME}/bin" >> "${GITHUB_PATH}"
+          git config --global user.name "baize-ci"
+          git config --global user.email "ci@baize.local"
+          git config --global color.ui false
+
+      - name: Sync AOSP android-msm-redbull-4.19 source tree
+        env:
+          BRANCH: ${{ github.event.inputs.manifest_branch || 'android-msm-redbull-4.19-android14' }}
+        run: |
+          mkdir -p "${HOME}/kwork"
+          cd "${HOME}/kwork"
+          repo init --depth=1 \
+            -u https://android.googlesource.com/kernel/manifest \
+            -b "${BRANCH}"
+          repo sync -c --no-tags --no-clone-bundle --force-sync -j"$(nproc)"
+          df -h
+
+      - name: Apply Baize container defconfig & #228 cam_vsync safety guard
+        run: |
+          cd "${HOME}/kwork"
+
+          # #228 boot-wedge defense in source: neuter cam_notify_vsync_qmi queue_work race
+          VSYNC_C="$(find private/msm-google/techpack/camera -name 'cam_sensor_vsync_dev.c' 2>/dev/null | head -n1 || true)"
+          if [ -n "${VSYNC_C}" ] && [ -f "${VSYNC_C}" ]; then
+            python3 - "${VSYNC_C}" <<'PY'
+          import re, sys
+          p = sys.argv[1]
+          src = open(p).read()
+          patched = re.sub(
+              r'(int\s+cam_notify_vsync_qmi\s*\([^)]*\)\s*\{)',
+              r'\1\n\treturn 0; /* baize #228 boot-wedge defense */',
+              src,
+              count=1,
+          )
+          if patched != src:
+              open(p, "w").write(patched)
+              print("Patched cam_notify_vsync_qmi in", p)
+          else:
+              print("cam_notify_vsync_qmi pattern not matched in", p)
+          PY
+          fi
+
+          cat > private/msm-google/build.config.redbull.baize <<'EOF'
+          KERNEL_DIR=private/msm-google
+          . ${ROOT_DIR}/${KERNEL_DIR}/build.config.redbull.common.clang
+          # Override FILES to omit huge debug vmlinux while keeping all bootable outputs + .config
+          FILES="
+          arch/arm64/boot/dtbo.img
+          arch/arm64/boot/dtbo_redfin.img
+          arch/arm64/boot/Image.lz4-dtb
+          arch/arm64/boot/Image.lz4
+          arch/arm64/boot/dts/google/qcom-base/lito.dtb
+          .config
+          "
+          COMPRESS_UNSTRIPPED_MODULES=0
+          UNSTRIPPED_MODULES=""
+          POST_DEFCONFIG_CMDS="check_defconfig && update_baize_container_config"
+
+          function update_baize_container_config() {
+            ${KERNEL_DIR}/scripts/config --file ${OUT_DIR}/.config \
+              -d LTO_CLANG \
+              -d THINLTO \
+              -d CFI \
+              -d CFI_PERMISSIVE \
+              -d CFI_CLANG \
+              -d MODULE_SIG \
+              -e IKCONFIG \
+              -e IKCONFIG_PROC \
+              -e NAMESPACES \
+              -e PID_NS \
+              -e IPC_NS \
+              -e USER_NS \
+              -e UTS_NS \
+              -e NET_NS \
+              -e CGROUP_NS \
+              -e CGROUPS \
+              -e CGROUP_PIDS \
+              -e CGROUP_FREEZER \
+              -e CGROUP_DEVICE \
+              -e MEMCG \
+              -e POSIX_MQUEUE \
+              -e SYSVIPC \
+              -e ANDROID_BINDER_IPC \
+              -e ANDROID_BINDERFS \
+              -e ASHMEM \
+              -e OVERLAY_FS \
+              -e SQUASHFS \
+              -e SQUASHFS_LZ4 \
+              -e SQUASHFS_XZ \
+              -e BRIDGE \
+              -e VETH \
+              -e TUN \
+              -e BLK_DEV_LOOP \
+              -e TMPFS_POSIX_ACL \
+              -e TMPFS_XATTR
+            (cd ${OUT_DIR} && \
+              make O=${OUT_DIR} CLANG_TRIPLE=${CLANG_TRIPLE} CROSS_COMPILE=${CROSS_COMPILE} "${TOOL_ARGS[@]}" ${MAKE_ARGS} olddefconfig)
+            for sym in CONFIG_PID_NS CONFIG_IPC_NS CONFIG_USER_NS CONFIG_UTS_NS CONFIG_NET_NS CONFIG_ANDROID_BINDERFS CONFIG_OVERLAY_FS CONFIG_CGROUP_FREEZER CONFIG_CGROUP_PIDS; do
+              grep -q "^${sym}=y$" "${OUT_DIR}/.config" || { echo "FATAL: missing ${sym}=y in .config" >&2; exit 1; }
+            done
+            echo "==> Verified all Baize Android container kernel symbols =y"
+          }
+          EOF
+
+      - name: Compile redbull 4.19 kernel and all modules
+        run: |
+          cd "${HOME}/kwork"
+          BUILD_CONFIG=private/msm-google/build.config.redbull.baize build/build.sh
+
+      - name: Package kernel image and matching modules
+        run: |
+          cd "${HOME}/kwork"
+          DIST="out/android-msm-pixel-4.19/dist"
+          OUT="${GITHUB_WORKSPACE}/redfin-kernel-out"
+          mkdir -p "${OUT}/modules"
+          ls -la "${DIST}" | head -n 40
+
+          cp "${DIST}/Image.lz4" "${OUT}/Image.lz4"
+          [ -f "${DIST}/Image.lz4-dtb" ] && cp "${DIST}/Image.lz4-dtb" "${OUT}/Image.lz4-dtb" || true
+          [ -f "${DIST}/dtbo_redfin.img" ] && cp "${DIST}/dtbo_redfin.img" "${OUT}/dtbo_redfin.img" || true
+          [ -f "${DIST}/.config" ] && cp "${DIST}/.config" "${OUT}/kernel.config" || true
+
+          # Collect all stripped .ko modules built for this exact kernel ABI
+          find "${DIST}" -maxdepth 2 -name '*.ko' -exec cp -f {} "${OUT}/modules/" \;
+          MOD_COUNT="$(find "${OUT}/modules" -name '*.ko' | wc -l | tr -d ' ')"
+          echo "Collected ${MOD_COUNT} matching .ko modules"
+          test "${MOD_COUNT}" -gt 50 || { echo "FATAL: expected >50 .ko modules, got ${MOD_COUNT}" >&2; exit 1; }
+
+          # Record kernelrelease & vermagic
+          KO_SAMPLE="$(find "${OUT}/modules" -name '*.ko' | head -n1)"
+          modinfo "${KO_SAMPLE}" | grep -E '^(filename|vermagic):' | tee "${OUT}/vermagic.txt"
+          (cd "${OUT}/modules" && tar -czf "${OUT}/modules.tar.gz" .)
+          rm -rf "${OUT}/modules"
+          (cd "${OUT}" && sha256sum Image.lz4 modules.tar.gz kernel.config vermagic.txt > SHA256SUMS)
+          ls -lh "${OUT}"
+
+      - name: Upload redfin container kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: redfin-container-kernel-4.19
+          path: redfin-kernel-out/
+          retention-days: 14
