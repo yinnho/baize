@@ -64,7 +64,10 @@ pub enum HostAction {
         ep_title: String,
         resume_ms: u64,
     },
-    OpenAndroid,
+    OpenAndroid {
+        package: Option<String>,
+        title: Option<String>,
+    },
 }
 
 /// Incoming external message alert surfaced to `main.rs` for OLED wake + gentle chime + toast.
@@ -730,7 +733,21 @@ impl DitingHost {
                             self.close();
                             active_now = false;
                             cur_session.clear();
-                            actions.push(HostAction::OpenAndroid);
+                            actions.push(HostAction::OpenAndroid {
+                                package: None,
+                                title: None,
+                            });
+                            changed = true;
+                        } else if let Some(pkg) = crate::apps_host::parse_android_app_id(app_id) {
+                            self.home_html_dismissed = true;
+                            self.return_to_home_pending = false;
+                            self.close();
+                            active_now = false;
+                            cur_session.clear();
+                            actions.push(HostAction::OpenAndroid {
+                                package: Some(pkg.to_string()),
+                                title: Some(title.to_string()),
+                            });
                             changed = true;
                         } else if let Some(tui_res) = try_prepare_tui_app(app_id, title, home_dir) {
                             match tui_res {

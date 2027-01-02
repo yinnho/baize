@@ -658,8 +658,20 @@
     if (key === "sms" || key.indexOf("sms") >= 0) return ["#2ee6b5", "#089e7e", "#ffffff"];
     if (key.indexOf("jianmu") >= 0) return ["#818cf8", "#4f46e5", "#ffffff"];
     if (key.indexOf("mail") >= 0) return ["#38bdf8", "#007aff", "#ffffff"];
-    if (key === "android" || key.indexOf("android") >= 0) return ["#3ddc84", "#0f9d58", "#ffffff"];
-    if (key.indexOf("gzh") >= 0 || key.indexOf("wechat") >= 0) return ["#34d399", "#07c160", "#ffffff"];
+    if (key === "android") return ["#3ddc84", "#0f9d58", "#ffffff"];
+    if (key === "wechat" || key.indexOf("wechat") >= 0 || key.indexOf("tencent.mm") >= 0) return ["#2ee66b", "#07c160", "#ffffff"];
+    if (key === "alipay" || key.indexOf("alipay") >= 0) return ["#3b9eff", "#1677ff", "#ffffff"];
+    if (key === "taobao" || key.indexOf("taobao") >= 0) return ["#ff8833", "#ff5000", "#ffffff"];
+    if (key === "meituan" || key.indexOf("meituan") >= 0) return ["#ffe033", "#f5b800", "#1f2937"];
+    if (key === "bili" || key.indexOf("bili") >= 0) return ["#ff85ad", "#fb7299", "#ffffff"];
+    if (key === "xhs" || key.indexOf("xhs") >= 0) return ["#ff4d6a", "#ff2442", "#ffffff"];
+    if (key === "qq" || key.indexOf("mobileqq") >= 0) return ["#38c6ff", "#0099ff", "#ffffff"];
+    if (key === "jd" || key.indexOf("jingdong") >= 0) return ["#ff4d4f", "#e1251b", "#ffffff"];
+    if (key === "pdd" || key.indexOf("pinduoduo") >= 0) return ["#ff5757", "#e02e24", "#ffffff"];
+    if (key === "weibo" || key.indexOf("weibo") >= 0) return ["#ff9e2c", "#e6162d", "#ffffff"];
+    if (key === "map" || key.indexOf("minimap") >= 0) return ["#38bdf8", "#2563eb", "#ffffff"];
+    if (key === "android-app" || app.kind === "android-app") return ["#34d399", "#059669", "#ffffff"];
+    if (key.indexOf("gzh") >= 0) return ["#34d399", "#07c160", "#ffffff"];
     if (key.indexOf("douyin") >= 0 || key === "dy") return ["#262635", "#111118", "#ffffff"];
     if (key.indexOf("shop") >= 0) return ["#ff6b35", "#e1251b", "#ffffff"];
     if (key.indexOf("morning") >= 0) return ["#f59e0b", "#d97706", "#ffffff"];
@@ -752,12 +764,51 @@
         '<rect x="8" y="15" width="48" height="34" rx="7" fill="#ffffff"/>' +
         '<path d="M11 19 L32 35 L53 19" stroke="#007aff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     }
-    if (id === "android" || title.indexOf("安卓") >= 0) {
+    if (id === "android" || title === "安卓") {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
         '<path d="M21 21 L16 13 M43 21 L48 13" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round"/>' +
         '<path d="M13 38 C13 26.5 21.5 19 32 19 C42.5 19 51 26.5 51 38 V43 C51 45.2 49.2 47 47 47 H17 C14.8 47 13 45.2 13 43 Z" fill="#ffffff"/>' +
         '<circle cx="24" cy="33" r="3" fill="#0f9d58"/>' +
         '<circle cx="40" cy="33" r="3" fill="#0f9d58"/></svg>';
+    }
+    if (id === "wechat" || id.indexOf("tencent.mm") >= 0 || title === "微信") {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<ellipse cx="25.5" cy="27" rx="16.5" ry="13.5" fill="#ffffff"/>' +
+        '<path d="M15 37 L11 44 L21 40 Z" fill="#ffffff"/>' +
+        '<circle cx="20" cy="25.5" r="2.3" fill="#07c160"/>' +
+        '<circle cx="30.5" cy="25.5" r="2.3" fill="#07c160"/>' +
+        '<ellipse cx="40.5" cy="39" rx="13.5" ry="11" fill="#e6fff0" stroke="#07c160" stroke-width="2"/>' +
+        '<path d="M48 47 L52 53 L43 49.5 Z" fill="#e6fff0"/>' +
+        '<circle cx="36" cy="38" r="2" fill="#07c160"/>' +
+        '<circle cx="45" cy="38" r="2" fill="#07c160"/></svg>';
+    }
+    if (id === "alipay" || title === "支付宝") {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M16 20 H48 M32 13 V29 M20 29 H44 M42 29 C39 39 30 47 19 47 C15 47 13 44 15 40 C18 35 28 36 49 48" stroke="#ffffff" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    if (id === "bili" || title === "哔哩哔哩") {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M21 12 L27 19 M43 12 L37 19" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>' +
+        '<rect x="11" y="19" width="42" height="32" rx="9" fill="#ffffff"/>' +
+        '<path d="M22 31 L27 34 M42 31 L37 34" stroke="#fb7299" stroke-width="4" stroke-linecap="round"/>' +
+        '<path d="M27 41 Q32 45 37 41" stroke="#fb7299" stroke-width="3.2" stroke-linecap="round"/></svg>';
+    }
+    if (id === "map" || title.indexOf("地图") >= 0) {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<path d="M32 10 C21.5 10 14 18 14 28 C14 40 32 54 32 54 C32 54 50 40 50 28 C50 18 42.5 10 32 10 Z" fill="#ffffff"/>' +
+        '<circle cx="32" cy="27" r="7" fill="#2563eb"/></svg>';
+    }
+    if (id === "qq" || title === "QQ") {
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<ellipse cx="32" cy="34" rx="16" ry="20" fill="#ffffff"/>' +
+        '<circle cx="26" cy="26" r="2.6" fill="#0099ff"/><circle cx="38" cy="26" r="2.6" fill="#0099ff"/>' +
+        '<path d="M25 34 Q32 38 39 34" stroke="#ff9500" stroke-width="4" stroke-linecap="round"/></svg>';
+    }
+    if (app.kind === "android-app") {
+      var ch = (title || "A").slice(0, 1);
+      return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
+        '<rect x="10" y="10" width="44" height="44" rx="13" fill="rgba(255,255,255,0.20)" stroke="#ffffff" stroke-width="3"/>' +
+        '<text x="32" y="42" text-anchor="middle" fill="#ffffff" font-size="28" font-weight="700">' + esc(ch) + '</text></svg>';
     }
     if (id.indexOf("gzh") >= 0 || title.indexOf("公众号") >= 0) {
       return '<svg width="' + sz + '" height="' + sz + '" viewBox="0 0 64 64" fill="none">' +
@@ -992,8 +1043,11 @@
 
   function openDeleteConfirm(app) {
     pendingDelete = app;
-    document.getElementById("delTitle").textContent = "删除「" + (app.title || app.id) + "」？";
-    document.getElementById("delDesc").textContent = "将移除该小程序，随时可在建木让白泽重新生成或扫码安装。";
+    var isAndroidApp = String(app.id || "").indexOf("android:") === 0;
+    document.getElementById("delTitle").textContent = (isAndroidApp ? "卸载「" : "删除「") + (app.title || app.id) + "」？";
+    document.getElementById("delDesc").textContent = isAndroidApp
+      ? "将卸载该安卓应用，应用内本地数据将一并清除。"
+      : "将移除该小程序，随时可在建木让白泽重新生成或扫码安装。";
     document.getElementById("delModal").className = "modal-bg open";
   }
   function closeDeleteConfirm() {

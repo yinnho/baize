@@ -10,6 +10,7 @@
 //!   freeze | thaw                  Zero-power cgroup v2 freeze / instant resume
 //!   exec <cmd...>                  Execute a command inside the running container namespaces (`setns`)
 
+mod apps;
 mod audio_bridge;
 mod images;
 mod preflight;
@@ -140,11 +141,58 @@ fn run() -> Result<()> {
                 ],
             )?;
             let _ = std::fs::remove_file(&dst);
+            if code == 0 {
+                let _ = apps::sync_installed_apps(&cfg);
+            }
             std::process::exit(code);
         }
+        "sync-apps" => {
+            let entries = apps::sync_installed_apps(&cfg)?;
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+            Ok(())
+        }
+        "launch" => {
+            let pkg = args
+                .get(1)
+                .ok_or_else(|| anyhow!("usage: aginx-android launch <package> [activity]"))?;
+            let act = args.get(2).map(|s| s.as_str());
+            let launched = apps::launch_package(&cfg, pkg, act)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "package": pkg,
+                    "launched": launched,
+                }))?
+            );
+            Ok(())
+        }
+        "uninstall" => {
+            let pkg = args
+                .get(1)
+                .ok_or_else(|| anyhow!("usage: aginx-android uninstall <package>"))?;
+            let entries = apps::uninstall_package(&cfg, pkg)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "uninstalled": pkg,
+                    "remaining": entries.len(),
+                }))?
+            );
+            Ok(())
+        }
         "exec" => {
-            let rest = &args[1..];
-            let code = runtime::exec_in_container(&cfg, rest)?;
+            let (as_shell, rest) = if args.get(1).map(|s| s.as_str()) == Some("--shell") {
+                (true, &args[2..])
+            } else {
+                (false, &args[1..])
+            };
+            let code = if as_shell {
+                runtime::exec_in_container_as_shell(&cfg, rest)?
+            } else {
+                runtime::exec_in_container(&cfg, rest)?
+            };
             std::process::exit(code);
         }
         "wayland-bridge" => {
@@ -218,7 +266,8 @@ fn run() -> Result<()> {
                  usage: aginx-android check\n\
                         aginx-android init --system <system.img> --vendor <vendor.img> [--symlink]\n\
                         aginx-android start [--wayland] [--sw-gpu] [--no-net]\n\
-                        aginx-android install <app.apk>\n\
+                        aginx-android install <app.apk> | uninstall <pkg>\n\
+                        aginx-android sync-apps | launch <pkg> [activity]\n\
                         aginx-android stop | status | freeze | thaw\n\
                         aginx-android exec <cmd...>"
             );

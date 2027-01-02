@@ -22,7 +22,40 @@ pub const GUEST_IP_CIDR: &str = "192.168.240.2/24";
 pub const HOST_IP: &str = "192.168.240.1";
 pub const GUEST_IP: &str = "192.168.240.2";
 #[allow(dead_code)]
+pub const GUEST_DHCP_END_IP: &str = "192.168.240.50";
+#[allow(dead_code)]
+pub const CONTAINER_MTU: &str = "1400";
+#[allow(dead_code)]
 pub const CGROUP_NAME: &str = "baize-android";
+
+/// Extract up to 2 valid IPv4 nameservers from host `/etc/resolv.conf` (ignoring loopback
+/// `127.*` addresses unreachable from inside the container netns) and append reliable China
+/// public DNS fallbacks (`223.5.5.5`, `119.29.29.29`).
+pub fn resolve_container_dns_servers(resolv_conf: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in resolv_conf.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if let Some(ip) = line.strip_prefix("nameserver").map(str::trim) {
+            if let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() {
+                if !addr.is_loopback() && !addr.is_unspecified() {
+                    let s = addr.to_string();
+                    if !out.contains(&s) && out.len() < 2 {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+    }
+    for fb in ["223.5.5.5", "119.29.29.29"] {
+        if out.len() >= 3 {
+            break;
+        }
+        if !out.iter().any(|s| s == fb) {
+            out.push(fb.to_string());
+        }
+    }
+    out
+}
 
 /// Bitmask of low-32 Linux capabilities forbidden inside the Android container:
 /// `CAP_SYS_MODULE` (16), `CAP_SYS_RAWIO` (17), `CAP_SYS_BOOT` (22), `CAP_SYS_TIME` (25).
@@ -44,8 +77,9 @@ mod linux_impl {
     use super::*;
     use crate::images::{
         detect_host_turnip_kgsl, generate_baize_asound_conf, generate_baize_init_rc,
-        generate_baize_props_with_hw_gpu, inject_allocator_ion_preload_rc,
-        patch_gralloc_default_align64, patch_turnip_fallback_gralloc_linear, validate_ext4_image,
+        generate_baize_props_with_hw_gpu, generate_baize_settings_script,
+        generate_baize_slim_script, inject_allocator_ion_preload_rc, patch_gralloc_default_align64,
+        patch_turnip_fallback_gralloc_linear, validate_ext4_image,
     };
     use crate::preflight::run_preflight;
     use anyhow::{anyhow, bail, Context, Result};
@@ -473,46 +507,172 @@ mod linux_impl {
         }
     }
 
-    fn start_host_dhcpd(cfg: &ContainerConfig) {
+    fn start_host_dhcpd(cfg: &ContainerConfig) -> bool {
         stop_host_dhcpd(cfg);
         let udhcpd = if Path::new("/bin/udhcpd").exists() {
             "/bin/udhcpd"
         } else if Path::new("/usr/sbin/udhcpd").exists() {
             "/usr/sbin/udhcpd"
         } else {
-            return;
+            return false;
         };
         let conf_path = cfg.run_dir.join("udhcpd.conf");
         let lease_path = cfg.run_dir.join("udhcpd.leases");
         let pid_path = udhcpd_pid_file(cfg);
         let _ = fs::write(&lease_path, b"");
+        let host_resolv = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+        let dns_list = super::resolve_container_dns_servers(&host_resolv).join(" ");
         let conf = format!(
             "start {guest}\n\
-             end {guest}\n\
+             end {guest_end}\n\
              interface {iface}\n\
              pidfile {pid}\n\
              lease_file {lease}\n\
              option subnet 255.255.255.0\n\
              option router {host}\n\
-             option dns 223.5.5.5 8.8.8.8\n\
+             option dns {dns_list}\n\
+             option mtu {mtu}\n\
              option lease 86400\n",
             guest = GUEST_IP,
+            guest_end = GUEST_DHCP_END_IP,
             iface = HOST_VETH,
             pid = pid_path.display(),
             lease = lease_path.display(),
             host = HOST_IP,
+            mtu = CONTAINER_MTU,
         );
         if fs::write(&conf_path, conf).is_ok() {
-            let _ = Command::new(udhcpd)
+            return Command::new(udhcpd)
                 .arg(&conf_path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
+                .status()
+                .is_ok_and(|s| s.success());
+        }
+        false
+    }
+
+    /// Idempotently ensure host `baize-an0` IP/MTU, IPv4 forwarding, loose rp_filter,
+    /// `iptables` FORWARD + MASQUERADE + TCPMSS clamping (required for 4G `rmnet_data0` MTU!),
+    /// and `udhcpd` are active. Called on BOTH `start` and `thaw` so switching Wi-Fi <-> 4G
+    /// or recovering from host network changes never leaves Android offline.
+    fn ensure_host_nat_ready(cfg: &ContainerConfig) -> bool {
+        if !Path::new(&format!("/sys/class/net/{HOST_VETH}")).exists() {
+            return false;
+        }
+        let _ = ip_cmd()
+            .args(["addr", "replace", HOST_IP_CIDR, "dev", HOST_VETH])
+            .status();
+        let _ = ip_cmd()
+            .args(["link", "set", HOST_VETH, "mtu", CONTAINER_MTU, "up"])
+            .status();
+        let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
+        for rp in [
+            "/proc/sys/net/ipv4/conf/all/rp_filter",
+            "/proc/sys/net/ipv4/conf/default/rp_filter",
+            &format!("/proc/sys/net/ipv4/conf/{HOST_VETH}/rp_filter"),
+        ] {
+            let _ = fs::write(rp, "0\n");
+        }
+        let _ = iptables_cmd().args(["-P", "FORWARD", "ACCEPT"]).status();
+        for flag in ["-i", "-o"] {
+            let _ = iptables_cmd()
+                .args(["-C", "FORWARD", flag, HOST_VETH, "-j", "ACCEPT"])
+                .status()
+                .map(|st| {
+                    if !st.success() {
+                        let _ = iptables_cmd()
+                            .args(["-I", "FORWARD", "1", flag, HOST_VETH, "-j", "ACCEPT"])
+                            .status();
+                    }
+                });
+        }
+        let _ = iptables_cmd()
+            .args([
+                "-t",
+                "nat",
+                "-C",
+                "POSTROUTING",
+                "-s",
+                "192.168.240.0/24",
+                "!",
+                "-o",
+                HOST_VETH,
+                "-j",
+                "MASQUERADE",
+            ])
+            .status()
+            .map(|st| {
+                if !st.success() {
+                    let _ = iptables_cmd()
+                        .args([
+                            "-t",
+                            "nat",
+                            "-A",
+                            "POSTROUTING",
+                            "-s",
+                            "192.168.240.0/24",
+                            "!",
+                            "-o",
+                            HOST_VETH,
+                            "-j",
+                            "MASQUERADE",
+                        ])
+                        .status();
+                }
+            });
+        // Clamp TCP MSS to Path MTU so HTTPS/TLS over 4G cellular (`rmnet_data0` MTU ~1400)
+        // never blackholes after SYN-ACK!
+        let _ = iptables_cmd()
+            .args([
+                "-t",
+                "mangle",
+                "-C",
+                "FORWARD",
+                "-p",
+                "tcp",
+                "--tcp-flags",
+                "SYN,RST",
+                "SYN",
+                "-j",
+                "TCPMSS",
+                "--clamp-mss-to-pmtu",
+            ])
+            .status()
+            .map(|st| {
+                if !st.success() {
+                    let _ = iptables_cmd()
+                        .args([
+                            "-t",
+                            "mangle",
+                            "-I",
+                            "FORWARD",
+                            "1",
+                            "-p",
+                            "tcp",
+                            "--tcp-flags",
+                            "SYN,RST",
+                            "SYN",
+                            "-j",
+                            "TCPMSS",
+                            "--clamp-mss-to-pmtu",
+                        ])
+                        .status();
+                }
+            });
+        let dhcp_alive = fs::read_to_string(udhcpd_pid_file(cfg))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .is_some_and(|p| p > 1 && Path::new(&format!("/proc/{p}/stat")).is_file());
+        if dhcp_alive {
+            true
+        } else {
+            start_host_dhcpd(cfg)
         }
     }
 
-    fn setup_host_veth(cfg: &ContainerConfig, child_pid: i32) {
+    fn setup_host_veth(cfg: &ContainerConfig, child_pid: i32) -> bool {
         let _ = ip_cmd().args(["link", "del", HOST_VETH]).status();
         let pid_s = child_pid.to_string();
         if ip_cmd()
@@ -525,56 +685,9 @@ mod linux_impl {
             let _ = ip_cmd()
                 .args(["link", "set", GUEST_VETH, "netns", &pid_s])
                 .status();
-            let _ = ip_cmd()
-                .args(["addr", "add", HOST_IP_CIDR, "dev", HOST_VETH])
-                .status();
-            let _ = ip_cmd().args(["link", "set", HOST_VETH, "up"]).status();
-            let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
-            let _ = iptables_cmd()
-                .args(["-P", "FORWARD", "ACCEPT"])
-                .status();
-            for flag in ["-i", "-o"] {
-                let _ = iptables_cmd()
-                    .args(["-C", "FORWARD", flag, HOST_VETH, "-j", "ACCEPT"])
-                    .status()
-                    .map(|st| {
-                        if !st.success() {
-                            let _ = iptables_cmd()
-                                .args(["-I", "FORWARD", "1", flag, HOST_VETH, "-j", "ACCEPT"])
-                                .status();
-                        }
-                    });
-            }
-            let _ = iptables_cmd()
-                .args([
-                    "-t",
-                    "nat",
-                    "-C",
-                    "POSTROUTING",
-                    "-s",
-                    "192.168.240.0/24",
-                    "-j",
-                    "MASQUERADE",
-                ])
-                .status()
-                .map(|st| {
-                    if !st.success() {
-                        let _ = iptables_cmd()
-                            .args([
-                                "-t",
-                                "nat",
-                                "-A",
-                                "POSTROUTING",
-                                "-s",
-                                "192.168.240.0/24",
-                                "-j",
-                                "MASQUERADE",
-                            ])
-                            .status();
-                    }
-                });
-            start_host_dhcpd(cfg);
+            return ensure_host_nat_ready(cfg);
         }
+        false
     }
 
     fn add_to_cgroup(cfg: &ContainerConfig, pid: i32) {
@@ -830,6 +943,14 @@ mod linux_impl {
         let rc_path = init_dir.join("baize_sandbox.rc");
         fs::write(&rc_path, generate_baize_init_rc(cfg))?;
         let _ = fs::set_permissions(&rc_path, fs::Permissions::from_mode(0o644));
+        let ven_bin_dir = ven_mnt.join("bin");
+        fs::create_dir_all(&ven_bin_dir)?;
+        let settings_path = ven_bin_dir.join("baize-android-settings.sh");
+        fs::write(&settings_path, generate_baize_settings_script())?;
+        let _ = fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o755));
+        let slim_path = ven_bin_dir.join("baize-android-slim.sh");
+        fs::write(&slim_path, generate_baize_slim_script())?;
+        let _ = fs::set_permissions(&slim_path, fs::Permissions::from_mode(0o755));
 
         // Inject `/system/etc/asound.conf`, `/vendor/etc/asound.conf`, AND append to
         // `/vendor/usr/share/alsa/alsa.conf` (whose tail otherwise re-declares `pcm.pulse { type pulse }`)
@@ -966,6 +1087,7 @@ mod linux_impl {
             let mut r = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(pipe_fds[0]) };
             let _ = r.read_exact(&mut go);
             drop(r);
+            let dhcp_active = go[0] == 2;
 
             let log_path = cfg.run_dir.join("init.log");
             let log_fd = OpenOptions::new()
@@ -993,7 +1115,7 @@ mod linux_impl {
                 }
             }
 
-            if let Err(err) = child_enter_and_exec(&rootfs, cfg.enable_network) {
+            if let Err(err) = child_enter_and_exec(&rootfs, cfg.enable_network, dhcp_active) {
                 eprintln!("aginx-android child PID 1 fatal: {err:#}");
             }
             unsafe { libc::_exit(127) };
@@ -1002,12 +1124,14 @@ mod linux_impl {
         // === HOST PARENT ===
         unsafe { libc::close(pipe_fds[0]) };
         add_to_cgroup(cfg, pid);
-        if cfg.enable_network {
-            setup_host_veth(cfg, pid);
-        }
+        let dhcp_active = if cfg.enable_network {
+            setup_host_veth(cfg, pid)
+        } else {
+            false
+        };
         fs::write(pid_file(cfg), format!("{pid}\n"))?;
         let mut w = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(pipe_fds[1]) };
-        let _ = w.write_all(&[1u8]);
+        let _ = w.write_all(&[if dhcp_active { 2u8 } else { 1u8 }]);
         drop(w);
 
         std::thread::sleep(Duration::from_millis(400));
@@ -1019,17 +1143,24 @@ mod linux_impl {
         Ok(st)
     }
 
-    fn child_enter_and_exec(rootfs: &Path, enable_network: bool) -> Result<()> {
-        // Bring up container netns interfaces while host `ip` binary is still accessible
+    fn child_enter_and_exec(rootfs: &Path, enable_network: bool, dhcp_active: bool) -> Result<()> {
+        // Bring up container netns interfaces while host `ip` binary is still accessible.
+        // When host `udhcpd` is running, bring `eth0` UP with MTU 1400 WITHOUT pre-binding
+        // `192.168.240.2` so Android `DhcpClient` leases cleanly into `netd` & `ConnectivityService`
+        // with zero ARP conflict! Only fall back to static IP if host has no `udhcpd`.
         if enable_network {
             let _ = ip_cmd().args(["link", "set", "lo", "up"]).status();
             let _ = ip_cmd()
-                .args(["addr", "add", GUEST_IP_CIDR, "dev", GUEST_VETH])
+                .args(["link", "set", GUEST_VETH, "mtu", CONTAINER_MTU, "up"])
                 .status();
-            let _ = ip_cmd().args(["link", "set", GUEST_VETH, "up"]).status();
-            let _ = ip_cmd()
-                .args(["route", "add", "default", "via", HOST_IP])
-                .status();
+            if !dhcp_active {
+                let _ = ip_cmd()
+                    .args(["addr", "add", GUEST_IP_CIDR, "dev", GUEST_VETH])
+                    .status();
+                let _ = ip_cmd()
+                    .args(["route", "add", "default", "via", HOST_IP])
+                    .status();
+            }
         }
 
         // Isolate mount propagation before pivot_root
@@ -1119,6 +1250,11 @@ mod linux_impl {
         if read_alive_pid(cfg).is_none() {
             bail!("baize-android container is not running");
         }
+        if !do_freeze && cfg.enable_network {
+            // Re-verify host NAT / baize-an0 IP / udhcpd / TCPMSS on thaw so switching
+            // Wi-Fi <-> 4G while frozen never leaves Android offline.
+            let _ = ensure_host_nat_ready(cfg);
+        }
         ensure_freezer_cgroup_mounted(cfg);
         let v2_path = cgroup_v2_dir().join("cgroup.freeze");
         if v2_path.exists() {
@@ -1177,61 +1313,175 @@ mod linux_impl {
         Ok(status(cfg))
     }
 
-    pub fn exec_in_container(cfg: &ContainerConfig, cmd: &[String]) -> Result<i32> {
+    /// Collect container Android environment (`BOOTCLASSPATH`, `ANDROID_ART_ROOT`, `PATH`, etc.)
+    /// from `/init.environ.rc` so `am`, `pm`, `monkey`, `cmd`, `settings`, and `input` run cleanly.
+    fn collect_android_env() -> Vec<CString> {
+        let mut pairs: Vec<(String, String)> = vec![
+            (
+                "PATH".into(),
+                "/product/bin:/apex/com.android.runtime/bin:/system/bin:/system/xbin:/vendor/bin"
+                    .into(),
+            ),
+            ("ANDROID_ROOT".into(), "/system".into()),
+            ("ANDROID_DATA".into(), "/data".into()),
+            ("ANDROID_STORAGE".into(), "/storage".into()),
+            ("EXTERNAL_STORAGE".into(), "/sdcard".into()),
+        ];
+        if let Ok(raw) = fs::read_to_string("/init.environ.rc") {
+            for line in raw.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("export ") {
+                    let mut parts = rest.split_whitespace();
+                    if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                        if !k.is_empty() && !v.is_empty() {
+                            if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek == k) {
+                                existing.1 = v.to_string();
+                            } else {
+                                pairs.push((k.to_string(), v.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pairs
+            .into_iter()
+            .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
+            .collect()
+    }
+
+    fn exec_in_container_inner(
+        cfg: &ContainerConfig,
+        cmd: &[String],
+        capture_stdout: bool,
+        as_shell_uid: bool,
+    ) -> Result<(i32, String)> {
         let pid = read_alive_pid(cfg).ok_or_else(|| anyhow!("baize-android is not running"))?;
         if cmd.is_empty() {
             bail!("exec requires a command (e.g. /system/bin/getprop sys.boot_completed)");
         }
-        let mut ns_files = Vec::new();
-        for ns in ["uts", "ipc", "net", "pid", "mnt"] {
-            let p = format!("/proc/{pid}/ns/{ns}");
-            let f = File::open(&p).with_context(|| format!("open {p}"))?;
-            ns_files.push((ns, f));
+        let mut out_pipe = [-1i32; 2];
+        if capture_stdout && unsafe { libc::pipe(out_pipe.as_mut_ptr()) } != 0 {
+            bail!("pipe failed: {}", std::io::Error::last_os_error());
         }
-        for (ns, f) in &ns_files {
-            if unsafe { libc::setns(f.as_raw_fd(), 0) } != 0 {
-                bail!("setns({ns}) failed: {}", std::io::Error::last_os_error());
-            }
-        }
-        drop(ns_files);
 
-        let child = unsafe { libc::fork() };
-        if child < 0 {
-            bail!("fork after setns failed: {}", std::io::Error::last_os_error());
-        }
-        if child == 0 {
-            let _ = std::env::set_current_dir("/");
-            let mut c_args = Vec::with_capacity(cmd.len());
-            for a in cmd {
-                match cstr(a) {
-                    Ok(cs) => c_args.push(cs),
-                    Err(_) => unsafe { libc::_exit(126) },
+        // Fork an outer helper BEFORE `setns` so the caller stays in host namespaces and can
+        // invoke `exec_in_container` / `exec_capture_in_container` repeatedly in one process.
+        let outer = unsafe { libc::fork() };
+        if outer < 0 {
+            if capture_stdout {
+                unsafe {
+                    libc::close(out_pipe[0]);
+                    libc::close(out_pipe[1]);
                 }
             }
-            let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-            ptrs.push(std::ptr::null());
-            let env_strs = [
-                cstr("PATH=/product/bin:/apex/com.android.runtime/bin:/system/bin:/system/xbin:/vendor/bin").unwrap(),
-                cstr("ANDROID_ROOT=/system").unwrap(),
-                cstr("ANDROID_DATA=/data").unwrap(),
-            ];
-            let mut envp: Vec<*const libc::c_char> = env_strs.iter().map(|s| s.as_ptr()).collect();
-            envp.push(std::ptr::null());
-            unsafe {
-                libc::execve(c_args[0].as_ptr(), ptrs.as_ptr(), envp.as_ptr());
-                libc::_exit(127);
+            bail!("fork before setns failed: {}", std::io::Error::last_os_error());
+        }
+        if outer == 0 {
+            if capture_stdout {
+                unsafe {
+                    libc::close(out_pipe[0]);
+                    libc::dup2(out_pipe[1], 1);
+                    libc::close(out_pipe[1]);
+                }
             }
+            let mut ns_files = Vec::new();
+            for ns in ["uts", "ipc", "net", "pid", "mnt"] {
+                let p = format!("/proc/{pid}/ns/{ns}");
+                let Ok(f) = File::open(&p) else {
+                    unsafe { libc::_exit(125) };
+                };
+                ns_files.push(f);
+            }
+            for f in &ns_files {
+                if unsafe { libc::setns(f.as_raw_fd(), 0) } != 0 {
+                    unsafe { libc::_exit(125) };
+                }
+            }
+            drop(ns_files);
+
+            let inner = unsafe { libc::fork() };
+            if inner < 0 {
+                unsafe { libc::_exit(125) };
+            }
+            if inner == 0 {
+                let _ = std::env::set_current_dir("/");
+                if as_shell_uid {
+                    // Android 13 `AppOpsService.checkPackage` maps uid=2000 -> `com.android.shell`
+                    // (whereas uid=0 has no package and throws NPE in `settings put` / `am start`).
+                    unsafe {
+                        let groups: [libc::gid_t; 3] = [2000, 1007, 3003]; // shell, log, inet
+                        libc::setgroups(groups.len() as _, groups.as_ptr());
+                        libc::setgid(2000);
+                        libc::setuid(2000);
+                    }
+                }
+                let mut c_args = Vec::with_capacity(cmd.len());
+                for a in cmd {
+                    match cstr(a) {
+                        Ok(cs) => c_args.push(cs),
+                        Err(_) => unsafe { libc::_exit(126) },
+                    }
+                }
+                let mut ptrs: Vec<*const libc::c_char> =
+                    c_args.iter().map(|s| s.as_ptr()).collect();
+                ptrs.push(std::ptr::null());
+                let env_strs = collect_android_env();
+                let mut envp: Vec<*const libc::c_char> =
+                    env_strs.iter().map(|s| s.as_ptr()).collect();
+                envp.push(std::ptr::null());
+                unsafe {
+                    libc::execve(c_args[0].as_ptr(), ptrs.as_ptr(), envp.as_ptr());
+                    libc::_exit(127);
+                }
+            }
+            let mut wstatus: libc::c_int = 0;
+            unsafe {
+                libc::waitpid(inner, &mut wstatus, 0);
+            }
+            let code = if libc::WIFEXITED(wstatus) {
+                libc::WEXITSTATUS(wstatus)
+            } else {
+                1
+            };
+            unsafe { libc::_exit(code) };
         }
 
+        let mut captured = String::new();
+        if capture_stdout {
+            unsafe { libc::close(out_pipe[1]) };
+            let mut r =
+                unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(out_pipe[0]) };
+            let _ = r.read_to_string(&mut captured);
+        }
         let mut wstatus: libc::c_int = 0;
         unsafe {
-            libc::waitpid(child, &mut wstatus, 0);
+            libc::waitpid(outer, &mut wstatus, 0);
         }
-        Ok(if libc::WIFEXITED(wstatus) {
+        let code = if libc::WIFEXITED(wstatus) {
             libc::WEXITSTATUS(wstatus)
         } else {
             1
-        })
+        };
+        Ok((code, captured))
+    }
+
+    pub fn exec_in_container(cfg: &ContainerConfig, cmd: &[String]) -> Result<i32> {
+        let (code, _) = exec_in_container_inner(cfg, cmd, false, false)?;
+        Ok(code)
+    }
+
+    pub fn exec_in_container_as_shell(cfg: &ContainerConfig, cmd: &[String]) -> Result<i32> {
+        let (code, _) = exec_in_container_inner(cfg, cmd, false, true)?;
+        Ok(code)
+    }
+
+    pub fn exec_capture_in_container(cfg: &ContainerConfig, cmd: &[String]) -> Result<(i32, String)> {
+        exec_in_container_inner(cfg, cmd, true, false)
+    }
+
+    pub fn exec_capture_as_shell(cfg: &ContainerConfig, cmd: &[String]) -> Result<(i32, String)> {
+        exec_in_container_inner(cfg, cmd, true, true)
     }
 }
 
@@ -1261,9 +1511,21 @@ mod linux_impl {
     pub fn exec_in_container(_cfg: &ContainerConfig, _cmd: &[String]) -> Result<i32> {
         bail!("aginx-android exec is Linux-only")
     }
+    pub fn exec_in_container_as_shell(_cfg: &ContainerConfig, _cmd: &[String]) -> Result<i32> {
+        bail!("aginx-android exec is Linux-only")
+    }
+    pub fn exec_capture_in_container(_cfg: &ContainerConfig, _cmd: &[String]) -> Result<(i32, String)> {
+        bail!("aginx-android exec is Linux-only")
+    }
+    pub fn exec_capture_as_shell(_cfg: &ContainerConfig, _cmd: &[String]) -> Result<(i32, String)> {
+        bail!("aginx-android exec is Linux-only")
+    }
 }
 
-pub use linux_impl::{exec_in_container, freeze, start, status, stop};
+pub use linux_impl::{
+    exec_capture_as_shell, exec_capture_in_container, exec_in_container,
+    exec_in_container_as_shell, freeze, start, status, stop,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1281,5 +1543,18 @@ mod tests {
         assert_eq!(m & (1 << 12), 0, "CAP_NET_ADMIN must remain");
         assert_eq!(m & (1 << 21), 0, "CAP_SYS_ADMIN must remain");
         assert_eq!(m & (1 << 7), 0, "CAP_SETUID must remain");
+    }
+
+    #[test]
+    fn resolve_container_dns_prefers_host_ipv4_and_filters_loopback_and_ipv6() {
+        // Positive: keeps real host IPv4 DNS and appends China public fallbacks
+        let dns = resolve_container_dns_servers(
+            "# comment\nnameserver 127.0.0.53\nnameserver ::1\nnameserver 192.168.1.1\n",
+        );
+        assert_eq!(dns, vec!["192.168.1.1", "223.5.5.5", "119.29.29.29"]);
+
+        // Negative: empty or loopback-only resolv.conf falls back cleanly to AliDNS + DNSPod
+        let fb = resolve_container_dns_servers("nameserver 127.0.0.1\nnameserver 0.0.0.0\n");
+        assert_eq!(fb, vec!["223.5.5.5", "119.29.29.29"]);
     }
 }

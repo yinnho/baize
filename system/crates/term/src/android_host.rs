@@ -120,6 +120,7 @@ pub struct AndroidSession {
     opened_at: Instant,
     input_sock: Option<UnixDatagram>,
     status_line: String,
+    target_title: Option<String>,
     // Slot-0 gesture tracking for Baize Home (bottom swipe-up) & Android Back (left-edge swipe-right)
     slot0_down_x: usize,
     slot0_down_y: usize,
@@ -129,10 +130,16 @@ pub struct AndroidSession {
 
 impl AndroidSession {
     pub fn open() -> Self {
+        Self::open_app(None, None)
+    }
+
+    /// Open the Android runtime directly into a specific installed package (e.g. `com.tencent.mm` / 「微信」),
+    /// or the container overview when `package` is `None`.
+    pub fn open_app(package: Option<String>, title: Option<String>) -> Self {
         let input_sock = UnixDatagram::unbound().ok().inspect(|s| {
             let _ = s.set_nonblocking(true);
         });
-        let status_line = ensure_container_running();
+        let status_line = ensure_container_running(package.as_deref(), title.as_deref());
         let fb = MappedFb::try_open(Path::new(ANDROID_FB_PATH));
         Self {
             fb,
@@ -141,11 +148,20 @@ impl AndroidSession {
             opened_at: Instant::now(),
             input_sock,
             status_line,
+            target_title: title,
             slot0_down_x: 0,
             slot0_down_y: 0,
             slot0_gesture_edge: 0,
             slot0_consumed: false,
         }
+    }
+
+    /// Switch an already-open Android session directly to a target package.
+    pub fn launch_package(&mut self, pkg: &str, title: Option<&str>) {
+        if let Some(t) = title {
+            self.target_title = Some(t.to_string());
+        }
+        spawn_launch_package(pkg.to_string());
     }
 
     /// Check whether a new rendered frame has been published by Android (`frame_seq` changed).
@@ -215,7 +231,10 @@ impl AndroidSession {
             fill_rect(dst, pitch, w, h, 0, 0, w as i32, h as i32, 0x000D_131C);
             let secs = self.opened_at.elapsed().as_secs();
             let dots = ".".repeat(((secs % 3) + 1) as usize);
-            let title = format!("安卓容器启动中{dots}");
+            let title = match self.target_title.as_deref().filter(|s| !s.is_empty()) {
+                Some(app) => format!("正在打开 {app}{dots}"),
+                None => format!("安卓环境启动中{dots}"),
+            };
             let cx = (w / 2) as i32;
             ui_text_centered(
                 dst,
@@ -373,14 +392,23 @@ impl AndroidSession {
         AndroidTouchAction::None
     }
 
-    /// Freeze container in background when user exits to Baize Desktop (0% CPU wakeup).
+    /// Sync newly installed Android apps to `<home>/android/apps.json`, then freeze container
+    /// in background when user exits to Baize Desktop (0% CPU wakeup).
     pub fn freeze_in_background(&self) {
-        let _ = Command::new(ANDROID_BIN)
-            .arg("freeze")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        std::thread::spawn(|| {
+            let _ = Command::new(ANDROID_BIN)
+                .arg("sync-apps")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = Command::new(ANDROID_BIN)
+                .arg("freeze")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
     }
 }
 
@@ -394,7 +422,18 @@ fn container_pid_alive() -> bool {
     pid > 1 && Path::new(&format!("/proc/{pid}/stat")).is_file()
 }
 
-fn ensure_container_running() -> String {
+fn spawn_launch_package(pkg: String) {
+    std::thread::spawn(move || {
+        let _ = Command::new(ANDROID_BIN)
+            .args(["launch", &pkg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+}
+
+fn ensure_container_running(package: Option<&str>, title: Option<&str>) -> String {
     if container_pid_alive() {
         // Instantly thaw if frozen in background
         let _ = Command::new(ANDROID_BIN)
@@ -403,7 +442,21 @@ fn ensure_container_running() -> String {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        return "正在唤醒安卓画面…".into();
+        if let Some(pkg) = package {
+            spawn_launch_package(pkg.to_string());
+            if let Some(t) = title {
+                return format!("正在切换至 {t}…");
+            }
+        }
+        return "正在唤醒应用画面…".into();
+    }
+    if let Some(pkg) = package {
+        // `aginx-android launch <pkg>` cold-starts the container, waits for boot, and launches `<pkg>`
+        spawn_launch_package(pkg.to_string());
+        if let Some(t) = title {
+            return format!("首次冷启动 {t}，约需 10–15 秒");
+        }
+        return "正在启动安卓运行环境…".into();
     }
     // Cold start in background so DRM render loop stays responsive
     std::thread::spawn(|| {
@@ -414,7 +467,7 @@ fn ensure_container_running() -> String {
             .stderr(Stdio::null())
             .status();
     });
-    "正在加载 Android 13 容器 (LineageOS 20.0)".into()
+    "正在加载安卓运行环境…".into()
 }
 
 fn inject_android_keyevent(keycode: u32) {
@@ -473,6 +526,7 @@ mod tests {
             opened_at: Instant::now(),
             input_sock: None,
             status_line: String::new(),
+            target_title: None,
             slot0_down_x: 0,
             slot0_down_y: 0,
             slot0_gesture_edge: 0,

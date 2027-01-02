@@ -2316,9 +2316,11 @@ fn main() {
                             }
                         }
                     }
-                    diting_host::HostAction::OpenAndroid => {
+                    diting_host::HostAction::OpenAndroid { package, title } => {
                         diting.close();
-                        mode = Mode::Android(Box::new(android_host::AndroidSession::open()));
+                        mode = Mode::Android(Box::new(android_host::AndroidSession::open_app(
+                            package, title,
+                        )));
                         redraw = true;
                     }
                 }
@@ -2389,11 +2391,12 @@ fn main() {
             }
             match op {
                 "open" if !arg.is_empty() => {
+                    let is_android_arg = arg == "android" || apps_host::parse_android_app_id(arg).is_some();
                     if let Mode::VideoPlayer(ref mut vid) = mode {
                         vid.release_drm_resources(&mut d);
                         mode = Mode::Desktop;
                     } else if let Mode::Android(ref andr) = mode {
-                        if arg != "android" {
+                        if !is_android_arg {
                             andr.freeze_in_background();
                             mode = Mode::Desktop;
                         }
@@ -2402,6 +2405,16 @@ fn main() {
                         if !matches!(mode, Mode::Android(_)) {
                             diting.close();
                             mode = Mode::Android(Box::new(android_host::AndroidSession::open()));
+                        }
+                    } else if let Some(pkg) = apps_host::parse_android_app_id(arg) {
+                        if let Mode::Android(ref mut andr) = mode {
+                            andr.launch_package(pkg, None);
+                        } else {
+                            diting.close();
+                            mode = Mode::Android(Box::new(android_host::AndroidSession::open_app(
+                                Some(pkg.to_string()),
+                                None,
+                            )));
                         }
                     } else if arg == "home" {
                         diting.resume_home();

@@ -72,10 +72,10 @@ on_cell=0             # 0=Wi-Fi/wired active, 1=failed over to cellular (edge tr
 # /sys/class/net 载波，零机型串（手机无 eth 口=恒空，整腿不生效，
 # 行为与旧版逐字节同）。phone 上 wlan0 归 wlan* 类跳过——它与 wifi 腿
 # 的 IF 名重合是巧合不是约定。
-wired_if() {  # echo 第一个有载波的非 lo/wlan/蜂窝口；无则 rc1
+wired_if() {  # echo 第一个有载波的非 lo/wlan/蜂窝/容器虚拟口；无则 rc1
   for i in /sys/class/net/*; do
     n=${i##*/}
-    case "$n" in lo|wlan*|rmnet*|wwan*|usb*|ccmni*|dummy*) continue ;; esac
+    case "$n" in lo|wlan*|rmnet*|wwan*|usb*|ccmni*|dummy*|baize-*|veth*|docker*|virbr*|tun*|tap*|p2p*) continue ;; esac
     [ "$(cat "$i/carrier" 2>/dev/null)" = "1" ] && { echo "$n"; return 0; }
   done
   return 1

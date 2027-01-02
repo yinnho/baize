@@ -223,7 +223,29 @@ impl DitingHost {
                     self.home_html_dismissed = true;
                     self.return_to_home_pending = false;
                     self.close();
-                    return (true, Some(HostAction::OpenAndroid), true, false);
+                    return (
+                        true,
+                        Some(HostAction::OpenAndroid {
+                            package: None,
+                            title: None,
+                        }),
+                        true,
+                        false,
+                    );
+                }
+                if let Some(pkg) = crate::apps_host::parse_android_app_id(id) {
+                    self.home_html_dismissed = true;
+                    self.return_to_home_pending = false;
+                    self.close();
+                    return (
+                        true,
+                        Some(HostAction::OpenAndroid {
+                            package: Some(pkg.to_string()),
+                            title: Some(title.to_string()),
+                        }),
+                        true,
+                        false,
+                    );
                 }
                 if let Some(tui_res) = try_prepare_tui_app(id, title, home_dir) {
                     return match tui_res {

@@ -283,6 +283,26 @@ pub fn resolve_app_entry(home_dir: &Path, app_id: &str) -> Option<(PathBuf, Path
     None
 }
 
+/// Validate and extract an Android package name from a Baize Desktop Android app tile ID
+/// (`"android:com.tencent.mm"` -> `Some("com.tencent.mm")`).
+pub fn parse_android_app_id(id: &str) -> Option<&str> {
+    let pkg = id.strip_prefix("android:")?.trim();
+    if pkg.len() < 3 || pkg.len() > 128 || !pkg.contains('.') {
+        return None;
+    }
+    if pkg.starts_with('.') || pkg.ends_with('.') || pkg.contains("..") {
+        return None;
+    }
+    if pkg
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+    {
+        Some(pkg)
+    } else {
+        None
+    }
+}
+
 /// Discover all installed desktop mini-programs under BOTH `<home_dir>/ui/apps/<id>/`
 /// and `<home_dir>/workflows/<id>/ui/index.html`, pinned core-first then newest-first.
 pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
@@ -471,6 +491,61 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
         }
     }
 
+    // Surface installed Android user apps (`<home_dir>/android/apps.json`) directly as native
+    // Baize Desktop tiles (`android:<package>`, e.g. `android:com.tencent.mm` -> 「微信」).
+    let android_apps_path = home_dir.join("android/apps.json");
+    if let Ok(raw) = std::fs::read_to_string(&android_apps_path)
+        && let Ok(entries) = serde_json::from_str::<Vec<Value>>(&raw)
+    {
+        for ent in entries {
+            let Some(pkg) = ent.get("package").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            let tile_id = format!("android:{pkg}");
+            if parse_android_app_id(&tile_id).is_none() || seen_ids.contains(&tile_id) {
+                continue;
+            }
+            let title = ent
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pkg);
+            let icon = ent
+                .get("icon")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("android-app");
+            let activity = ent
+                .get("activity")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let ts = ent
+                .get("installed_at")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let mtime = UNIX_EPOCH + Duration::from_secs(ts);
+            seen_ids.insert(tile_id.clone());
+            rows.push((
+                mtime,
+                tile_id.clone(),
+                json!({
+                    "id": tile_id,
+                    "title": title,
+                    "kind": "android-app",
+                    "icon": icon,
+                    "package": pkg,
+                    "activity": activity,
+                    "author": "Android",
+                    "version": "",
+                    "system": false,
+                }),
+            ));
+        }
+    }
+
     let core_rank = |id: &str| -> u8 {
         match id {
             "phone" => 0,
@@ -556,6 +631,29 @@ pub fn toggle_research(home_dir: &Path, name: &str, enabled: bool) -> Result<Val
 /// parent == canonical `<home_dir>/ui/apps`. If `app.json` declares a `managed_bin` file whose
 /// canonical parent is strictly `<home_dir>/apps/bin`, also removes that user-installed binary.
 pub fn delete_app_jailed(home_dir: &Path, id: &str) -> Result<Vec<Value>, String> {
+    if let Some(pkg) = parse_android_app_id(id) {
+        if Path::new(crate::android_host::ANDROID_BIN).is_file() {
+            let _ = Command::new(crate::android_host::ANDROID_BIN)
+                .args(["uninstall", pkg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let reg_path = home_dir.join("android/apps.json");
+        if let Ok(raw) = std::fs::read_to_string(&reg_path)
+            && let Ok(mut entries) = serde_json::from_str::<Vec<Value>>(&raw)
+        {
+            entries.retain(|e| e.get("package").and_then(|v| v.as_str()) != Some(pkg));
+            if let Ok(out) = serde_json::to_string_pretty(&entries) {
+                let tmp = reg_path.with_extension("json.tmp");
+                if std::fs::write(&tmp, out).is_ok() {
+                    let _ = std::fs::rename(&tmp, &reg_path);
+                }
+            }
+        }
+        return Ok(discover_apps(home_dir));
+    }
     if !is_valid_app_id(id) {
         return Err(format!("非法应用 ID: {id}"));
     }
@@ -1898,5 +1996,50 @@ mod tests {
         assert_eq!(scale_surface_dim(2340, 1.0), 2340);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_apps_registry_discovery_and_jailed_uninstall_positive_and_negative() {
+        let home = temp_home("android-apps");
+        let andr_dir = home.join("android");
+        std::fs::create_dir_all(&andr_dir).unwrap();
+        std::fs::write(
+            andr_dir.join("apps.json"),
+            serde_json::to_string_pretty(&json!([
+                {
+                    "package": "com.tencent.mm",
+                    "activity": "com.tencent.mm/.ui.LauncherUI",
+                    "title": "微信",
+                    "icon": "wechat",
+                    "installed_at": 1798871400
+                },
+                {
+                    "package": "../evil.pkg",
+                    "activity": "",
+                    "title": "Evil",
+                    "icon": "bad",
+                    "installed_at": 1
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Positive: valid package surfaced directly on Baize Desktop; Negative: invalid package skipped
+        let list = discover_apps(&home);
+        assert!(list.iter().any(|v| v["id"] == "android:com.tencent.mm" && v["title"] == "微信" && v["icon"] == "wechat"));
+        assert!(!list.iter().any(|v| v["id"].as_str().unwrap_or("").contains("evil")));
+
+        // Negative: invalid android tile id rejected by parse_android_app_id & delete_app_jailed
+        assert_eq!(parse_android_app_id("android:com.tencent.mm"), Some("com.tencent.mm"));
+        assert_eq!(parse_android_app_id("android:../etc/passwd"), None);
+        assert_eq!(parse_android_app_id("android:nodot"), None);
+        assert!(delete_app_jailed(&home, "android:../evil").is_err());
+
+        // Positive: uninstall removes entry from apps.json & refreshed desktop list
+        let after = delete_app_jailed(&home, "android:com.tencent.mm").unwrap();
+        assert!(!after.iter().any(|v| v["id"] == "android:com.tencent.mm"));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
