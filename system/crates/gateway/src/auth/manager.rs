@@ -345,6 +345,16 @@ impl AuthManager {
         self.clients.values().collect()
     }
 
+    /// Look up an authorized client by ID
+    pub fn get_client(&self, id: &str) -> Option<&AuthorizedClient> {
+        self.clients.get(id)
+    }
+
+    /// Whether a persisted `auth.json` client store exists on disk
+    pub fn has_persisted_store(&self) -> bool {
+        self.clients_path().exists()
+    }
+
     /// Clean expired clients and stale pending requests
     pub fn clean_expired(&mut self) -> usize {
         let now = chrono::Utc::now().timestamp();

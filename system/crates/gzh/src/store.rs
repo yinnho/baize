@@ -97,7 +97,7 @@ impl PublishPolicy {
 /// Non-secret persisted configuration for one bound WeChat Official Account.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GzhAccount {
-    /// Canonical directory key (normalized `appid`, e.g. `wxc8fbad41f075853c`).
+    /// Canonical directory key (normalized `appid`, e.g. `wx0123456789abcdef`).
     pub id: String,
     pub appid: String,
     pub nickname: String,

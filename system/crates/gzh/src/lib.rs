@@ -530,7 +530,7 @@ mod tests {
         let rep = authorize_account(
             &dir,
             AuthRequest {
-                appid: "wxc8fbad41f075853c".into(),
+                appid: "wx0123456789abcdef".into(),
                 secret: "0123456789abcdef0123456789abcdef".into(),
                 nickname: "AginxOS".into(),
                 account_type: AccountType::Subscription,

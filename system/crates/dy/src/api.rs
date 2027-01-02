@@ -422,13 +422,14 @@ pub fn download_card_media(home: &Path, card: &mut VideoCard) -> Result<(u64, bo
         let vpath = videos_dir(home).join(format!("{id}.mp4"));
         let (sz, _) = http_download_to_file(&card.video_no_wm_url, UA_MOBILE, &vpath, 80 * 1024 * 1024)
             .context("下载无水印 MP4 失败")?;
-        // Sanity check MP4 `ftyp` magic box in bytes 4..8
-        if let Ok(head) = fs::read(&vpath).map(|b| b.into_iter().take(16).collect::<Vec<u8>>())
-            && head.len() >= 8
-            && &head[4..8] != b"ftyp"
-        {
-            let _ = fs::remove_file(&vpath);
-            bail!("下载内容不是有效 MP4 文件（链接可能已过期，请重新解析）");
+        // Sanity check MP4 `ftyp` magic box in bytes 4..8 without loading the entire video into RAM
+        if let Ok(mut f) = fs::File::open(&vpath) {
+            use std::io::Read;
+            let mut head = [0u8; 8];
+            if f.read_exact(&mut head).is_ok() && &head[4..8] != b"ftyp" {
+                let _ = fs::remove_file(&vpath);
+                bail!("下载内容不是有效 MP4 文件（链接可能已过期，请重新解析）");
+            }
         }
         card.video_local_path = vpath.to_string_lossy().to_string();
         video_bytes = sz;

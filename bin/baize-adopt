@@ -34,9 +34,11 @@ norm() { # norm <in> <out> <origin> <date>
     first=$(grep -m1 -v '^[[:space:]]*$' "$rw" || true)
     [ -n "$first" ] || first="(旧身体正典件，正文无首行)"
     desc=$(printf '%s\n' "$first" | strip_head | jq -Rr '.[0:60]')
+    stem="${1##*/}"
+    stem="${stem%.md}"
     {
       printf -- '---\nname: %s\ndescription: %s\ntype: fact\norigin: %s\ndate: %s\n---\n' \
-        "${1##*/}" "$desc" "$3" "$4"
+        "$stem" "$desc" "$3" "$4"
       cat "$rw"
     } > "$2"
     rm -f "$rw"; return
@@ -73,7 +75,8 @@ norm() { # norm <in> <out> <origin> <date>
 }
 
 ok=0; rej=0; REJ=""
-mkdir -p "$ROOT/.local/adopt-rejects"
+REJ_DIR="$H/.adopt-rejects"
+mkdir -p "$REJ_DIR"
 for f in "$SRC"/*.md; do
   [ -f "$f" ] || continue
   b=${f##*/}
@@ -83,8 +86,8 @@ for f in "$SRC"/*.md; do
   if head -n1 "$tmp" | grep -q '^---$' && [ -n "$d" ]; then
     mv "$tmp" "$K/$b"; ok=$((ok+1))
   else
-    mv "$tmp" "$ROOT/.local/adopt-rejects/$b"; rej=$((rej+1)); REJ="$REJ $b"
+    mv "$tmp" "$REJ_DIR/$b"; rej=$((rej+1)); REJ="$REJ $b"
   fi
 done
-"$ROOT/bin/baize-k" roster
-echo "baize-adopt: 认领 $ok 件，拒 $rej 件${REJ:+ →$REJ}（.local/adopt-rejects/）"
+"$B/baize-k" roster
+echo "baize-adopt: 认领 $ok 件，拒 $rej 件${REJ:+ →$REJ}（$REJ_DIR/）"

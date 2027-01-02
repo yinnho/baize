@@ -20,7 +20,7 @@ if [ -n "$BH" ] && [ ! -f "$BH/AGENTS.md" ]; then
     cp -R "$SEED/." "$BH/"
     CT="${BAIZE_CRONTABS:-/etc/crontabs}"   # 测试腿可覆写；设备走真根
     if [ -d "$CT" ] && ! grep -q "baize night" "$CT/root" 2>/dev/null; then
-      printf '47 23 * * * BAIZE_HOME=%s /var/bin/baize night\n' "$BH" >> "$CT/root"
+      printf "47 23 * * * BAIZE_HOME='%s' '%s' night\n" "$BH" "$SELF" >> "$CT/root"
       touch "$CT"   # crond 目录 mtime 雷
       echo "baize: 心跳已接（${CT}/root 23:47）" >&2
     fi

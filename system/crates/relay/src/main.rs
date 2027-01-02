@@ -198,6 +198,8 @@ enum ToAginx {
 struct RelayState {
     /// aginx 连接: aginx_id -> sender
     aginx_senders: HashMap<String, mpsc::Sender<ToAginx>>,
+    /// 单调连接代号：防止同 aginx_id 重连时旧连接退出误删新连接的路由表
+    aginx_conn_ids: HashMap<String, u64>,
     /// 客户端关联: client_id -> (aginx_id, sender)
     client_senders: HashMap<String, (String, mpsc::Sender<String>)>,
     /// aginx 的客户端列表: aginx_id -> Vec<client_id>
@@ -219,6 +221,7 @@ impl RelayState {
     fn new() -> Self {
         Self {
             aginx_senders: HashMap::new(),
+            aginx_conn_ids: HashMap::new(),
             client_senders: HashMap::new(),
             aginx_clients: HashMap::new(),
             fingerprint_to_id: HashMap::new(),
@@ -524,7 +527,9 @@ async fn handle_aginx(
 
     tracing::info!("Aginx [{}] registered from {} (fingerprint: {:?})", aginx_id, peer_addr, fingerprint.as_ref().map(|_| "***"));
 
-    // 创建接收通道
+    // 创建接收通道 + 单调连接代号
+    static NEXT_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let conn_id = NEXT_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<ToAginx>(100);
 
     // 注册到状态：如果 ID 已存在，踢掉旧连接（允许重连）
@@ -538,6 +543,7 @@ async fn handle_aginx(
             }
         }
         state.aginx_senders.insert(aginx_id.clone(), tx);
+        state.aginx_conn_ids.insert(aginx_id.clone(), conn_id);
         state.aginx_clients.insert(aginx_id.clone(), Vec::new());
         if public_merchant {
             state.public_merchants.insert(aginx_id.clone());
@@ -638,18 +644,16 @@ async fn handle_aginx(
                                 if let Some(obj) = pure_response.as_object_mut() {
                                     obj.remove("clientId");
                                 }
-                                let _ = tx.send(serde_json::to_string(&pure_response).unwrap()).await;
-                            }
-                        } else {
-                            // 广播给所有客户端 (发送纯 JSON-RPC)
-                            let state = state_for_recv.read().await;
-                            if let Some(clients) = state.aginx_clients.get(&aginx_id_for_recv) {
-                                for client_id in clients {
-                                    if let Some((_, tx)) = state.client_senders.get(client_id) {
-                                        let _ = tx.send(serde_json::to_string(&json).unwrap()).await;
-                                    }
+                                if let Ok(s) = serde_json::to_string(&pure_response) {
+                                    let _ = tx.send(s).await;
                                 }
                             }
+                        } else {
+                            // Fail-closed: NEVER broadcast unaddressed gateway frames across unrelated clients!
+                            tracing::warn!(
+                                aginx_id = %aginx_id_for_recv,
+                                "dropped gateway frame missing clientId (broadcast disabled for tenant isolation)"
+                            );
                         }
                     }
                 }
@@ -664,9 +668,9 @@ async fn handle_aginx(
         _ = recv_task => {}
     }
 
-    // 清理
-    cleanup_aginx(&state, &aginx_id).await;
-    tracing::info!("Aginx [{}] disconnected", aginx_id);
+    // 清理（仅当 conn_id 仍为当前活跃连接时清理，防止重连竞态误删新连接）
+    cleanup_aginx(&state, &aginx_id, conn_id).await;
+    tracing::info!("Aginx [{}] disconnected (conn_id={})", aginx_id, conn_id);
 
     Ok(())
 }
@@ -804,11 +808,23 @@ async fn handle_http_tunnel_conn(
                 429 => "Too Many Requests",
                 _ => "OK",
             };
+            // Sanitize content_type against CR/LF HTTP response splitting
+            let safe_ct: String = resp
+                .content_type
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect();
+            let ct = if safe_ct.trim().is_empty() {
+                "application/octet-stream"
+            } else {
+                safe_ct.as_str()
+            };
             let head = format!(
                 "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 resp.status,
                 reason,
-                resp.content_type,
+                ct,
                 decoded.len()
             );
             let _ = w.write_all(head.as_bytes()).await;
@@ -939,8 +955,12 @@ async fn handle_client(
     Ok(())
 }
 
-async fn cleanup_aginx(state: &Arc<RwLock<RelayState>>, aginx_id: &str) {
+async fn cleanup_aginx(state: &Arc<RwLock<RelayState>>, aginx_id: &str, conn_id: u64) {
     let mut state = state.write().await;
+    if state.aginx_conn_ids.get(aginx_id).copied() != Some(conn_id) {
+        return;
+    }
+    state.aginx_conn_ids.remove(aginx_id);
     state.aginx_senders.remove(aginx_id);
     state.public_merchants.remove(aginx_id);
     state.http_tunnels.remove(aginx_id);

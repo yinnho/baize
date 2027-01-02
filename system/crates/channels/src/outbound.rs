@@ -26,7 +26,13 @@ pub fn send_channel_text(
         "weixin" => {
             crate::weixin::token::set_sessions_root(&root);
             let state = &crate::weixin::token::WEIXIN_STATE;
-            state.load_from_dir();
+            // Inside `aginx-channels daemon`, WEIXIN_STATE already holds live BotSessions with
+            // active poll loops & cursors; calling load_from_dir() unconditionally would overwrite
+            // them with active=false and leak duplicate poll threads! Only load when empty or
+            // incrementally for newly discovered accounts.
+            if state.bots.is_empty() || !state.bots.contains_key(bot_id) {
+                state.load_new_from_dir();
+            }
             let watcher = crate::weixin::SessionWatcher::new();
             watcher
                 .send(bot_id, uid, text)
@@ -59,7 +65,9 @@ pub fn send_channel_media(
         "weixin" => {
             crate::weixin::token::set_sessions_root(&root);
             let state = &crate::weixin::token::WEIXIN_STATE;
-            state.load_from_dir();
+            if state.bots.is_empty() || !state.bots.contains_key(bot_id) {
+                state.load_new_from_dir();
+            }
             let watcher = crate::weixin::SessionWatcher::new();
             watcher
                 .send_media(bot_id, uid, path, kind)

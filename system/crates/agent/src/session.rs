@@ -322,13 +322,22 @@ fn entry_to_openai_message(e: &SessionEntry) -> Value {
     }
 }
 
-/// Redact secret-like key=value or bearer patterns before writing to `/home/traces/`.
+/// Redact secret-like key=value, JSON `"key": "val"`, Bearer, and known token prefixes before writing to `/home/traces/`.
 pub fn redact_secrets(input: &str) -> String {
-    let re = Regex::new(
-        r#"(?i)((?:api[_-]?key|secret|token|password|psk|authorization)\s*[:=]\s*)(?:Bearer\s+)?[^\s"',;]+"#,
-    )
-    .expect("valid redaction regex");
-    re.replace_all(input, "${1}«REDACTED»").into_owned()
+    static RE_KV: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static RE_BEARER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re_kv = RE_KV.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(["']?(?:api[_-]?key|secret|token|password|psk|authorization)["']?\s*[:=]\s*["']?)(?:Bearer\s+)?[^\s"',;}\]]+"#,
+        )
+        .expect("valid kv redaction regex")
+    });
+    let re_bearer = RE_BEARER.get_or_init(|| {
+        Regex::new(r#"(?i)\b(Bearer\s+|sk-(?:ant-|proj-)?|ghp_|gho_|xox[baprs]-)[A-Za-z0-9._/+=-]{10,}"#)
+            .expect("valid bearer redaction regex")
+    });
+    let s1 = re_kv.replace_all(input, "${1}«REDACTED»");
+    re_bearer.replace_all(&s1, "${1}«REDACTED»").into_owned()
 }
 
 /// Append a redacted turn record to `/home/traces/YYYY-MM-DD-agent.md`.

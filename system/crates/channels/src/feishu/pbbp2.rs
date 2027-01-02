@@ -272,8 +272,17 @@ impl FragmentCache {
         if sum <= 1 {
             return Some(payload);
         }
+        // Bound network-controlled `sum` and cache size to prevent OOM DoS panics.
+        const MAX_PARTS: usize = 64;
+        const MAX_CACHE_ENTRIES: usize = 256;
+        if sum > MAX_PARTS || seq >= sum || payload.len() > 2 * 1024 * 1024 {
+            return None;
+        }
         self.fragments
             .retain(|_, v| v.first_seen.elapsed().as_secs() < 10);
+        if self.fragments.len() >= MAX_CACHE_ENTRIES && !self.fragments.contains_key(message_id) {
+            self.fragments.clear();
+        }
 
         let entry = self
             .fragments

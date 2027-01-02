@@ -13,7 +13,7 @@
 //! 6. Pushes WeChat alerts via `aginx-channels` ONLY when held drafts or errors occur (or per
 //!    `notify` setting), with 6-hour deduplication on repeated offline alerts.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,6 @@ use crate::store::dy_root;
 
 const AGENT_SOCKET_DEFAULT: &str = "/run/aginx-agent.sock";
 const CHANNELS_STATUS_PATH: &str = "/run/aginx-channels/status.json";
-const LOCK_PATH: &str = "/tmp/aginx-dy-auto.lock";
 const MAX_AUTO_LOG_ENTRIES: usize = 50;
 const ALERT_DEDUP_SECS: u64 = 6 * 3600;
 
@@ -126,14 +125,27 @@ fn append_auto_log(home: &Path, new_entries: &[AutoReplyLogEntry]) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(data) = serde_json::to_vec_pretty(&log) {
-        let tmp = path.with_extension("tmp");
-        if fs::write(&tmp, data).is_ok() {
+        use std::io::Write;
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&tmp) {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
             }
-            let _ = fs::rename(&tmp, &path);
+            if f.write_all(&data).is_ok() {
+                let _ = f.sync_all();
+                let _ = fs::rename(&tmp, &path);
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -186,42 +198,6 @@ pub fn roll_daily_quota(cfg: &mut AutoReplyConfig, now: u64) {
         cfg.today_date = today;
         cfg.today_sent = 0;
     }
-}
-
-/* ========================== SINGLE-INSTANCE LOCK ========================== */
-
-struct LockGuard(PathBuf);
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn acquire_lock(lock_path: &Path) -> Result<LockGuard> {
-    if let Ok(raw) = fs::read_to_string(lock_path)
-        && let Ok(pid) = raw.trim().parse::<u32>()
-    {
-        // Check if PID is still alive on Linux/macOS (`/proc/<pid>` or `kill -0`)
-        let alive = Path::new(&format!("/proc/{pid}")).exists()
-            || (cfg!(target_os = "macos")
-                && Command::new("kill")
-                    .args(["-0", &pid.to_string()])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false));
-        if alive {
-            bail!("已有另一轮抖音自动巡检正在运行（PID {pid}），本轮跳过");
-        }
-        let _ = fs::remove_file(lock_path);
-    }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(lock_path)
-        .with_context(|| format!("获取巡检锁失败：{}", lock_path.display()))?;
-    let _ = writeln!(f, "{}", std::process::id());
-    Ok(LockGuard(lock_path.to_path_buf()))
 }
 
 /* ========================== TRIAGE & SAFETY GUARDRAILS ========================== */
@@ -342,7 +318,7 @@ fn ask_local_agent(conv: &str, message: &str) -> Result<String> {
         "id": 1,
         "method": "prompt",
         "params": {
-            "agent": "system",
+            "agent": baize_common::jianmu::GUEST_PROXY_AGENT,
             "conversation": conv,
             "message": message,
         }
@@ -490,7 +466,11 @@ fn maybe_alert_error(cfg: &mut AutoReplyConfig, now: u64, key: &str, msg: &str) 
 
 /// Execute one autonomous Douyin comment patrol + triage + guarded auto-reply cycle.
 pub fn run_auto_reply(home: &Path, force: bool, dry_run: bool) -> Result<Value> {
-    let _lock = acquire_lock(Path::new(LOCK_PATH))?;
+    // Kernel flock in home-local `/home/dy/.auto.lock` (immune to stale PID files & cross-home races).
+    let _lock = crate::dm::acquire_dm_lock_at(
+        &dy_root(home).join(".auto.lock"),
+        Duration::ZERO,
+    )?;
     let now = now_secs();
     let mut st = load_creator_state(home);
     roll_daily_quota(&mut st.auto_reply, now);

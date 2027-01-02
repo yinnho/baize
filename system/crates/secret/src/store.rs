@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -52,15 +51,25 @@ impl Store {
         self.map.keys().map(String::as_str).collect()
     }
 
-    /// Persist atomically (tmp + rename, 0600).
+    /// Persist atomically (create with 0o600 directly, fsync, then rename — zero 0644 TOCTOU window).
     pub fn save(&self) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("tmp");
+        let tmp = self.path.with_extension(format!("tmp.{}", std::process::id()));
         let body = serde_json::to_vec_pretty(&json!(&self.map))?;
-        fs::write(&tmp, &body)?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+        }
         fs::rename(&tmp, &self.path)?;
         Ok(())
     }

@@ -401,6 +401,7 @@ async fn handle_data_message(
 
         tokio::spawn(async move {
             let writer_clone = writer.clone();
+            let client_id_notify = client_id.clone();
             let notify_task = tokio::spawn(async move {
                 let mut rx = rx;
                 let mut gone = gone;
@@ -413,8 +414,18 @@ async fn handle_data_message(
                             None => break,
                         },
                     };
+                    // CRITICAL: always attach `"clientId"` to every outgoing streaming notification so
+                    // aginx-relay routes it exclusively to the requesting client (never broadcasting!).
+                    let routed = if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&notification) {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("clientId".to_string(), serde_json::Value::String(client_id_notify.clone()));
+                        }
+                        serde_json::to_string(&v).unwrap_or(notification)
+                    } else {
+                        continue;
+                    };
                     let mut w = writer_clone.lock().await;
-                    let msg = format!("{}\n", notification);
+                    let msg = format!("{}\n", routed);
                     if w.write_all(msg.as_bytes()).await.is_err() || w.flush().await.is_err() {
                         break;
                     }

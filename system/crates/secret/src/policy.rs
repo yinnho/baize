@@ -51,10 +51,21 @@ impl Policy {
     }
 
     /// May the peer exe use this scope? No exe identity → no.
+    /// Supports exact scope matches as well as prefix wildcard entries ending in `:*`
+    /// (e.g. `"weixin-oa:*"` matches `"weixin-oa:<appid>"` without hardcoding a personal AppID).
     pub fn allows(&self, scope: &str, exe: Option<&str>) -> bool {
         let Some(exe) = exe else { return false };
         let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
-        self.allow.get(scope).is_some_and(|v| v.iter().any(|p| p == exe))
+        if self.allow.get(scope).is_some_and(|v| v.iter().any(|p| p == exe)) {
+            return true;
+        }
+        if let Some((prefix, _)) = scope.split_once(':') {
+            let wildcard = format!("{prefix}:*");
+            if self.allow.get(&wildcard).is_some_and(|v| v.iter().any(|p| p == exe)) {
+                return true;
+            }
+        }
+        false
     }
 }
 

@@ -18,13 +18,17 @@ PROJ="${BAIZE_HOME:-$HOME}/.claude/projects"
 if [ $# -gt 0 ]; then DIRS=$@; else if [ -n "${BAIZE_HOME:-}" ]; then DIRS=$(echo "$PROJ"/* 2>/dev/null); else DIRS=$(echo "$PROJ"/*baize* "$PROJ"/*aginxos* 2>/dev/null); fi; fi
 # busybox find 不认 -newermt（现场抓获）——当日门=touch 戳文件 + -newer
 STAMP=$(mktemp /tmp/.bh.XXXXXX); touch -t "$(date +%Y%m%d0000)" "$STAMP"
+CUES_TMP=$(mktemp /tmp/.bh.cues.XXXXXX)
+FP_TMP=$(mktemp /tmp/.bh.fp.XXXXXX)
+SIG_TMP=$(mktemp /tmp/.bh.sig.XXXXXX)
+trap 'rm -f "$STAMP" "$CUES_TMP" "$FP_TMP" "$SIG_TMP"' EXIT
 
-# 打码腿：优先 perl（Mac 在役正则），无 perl 的 busybox 机器走 sed 等价版
+# 打码腿：支持 key=value、JSON `"api_key": "..."`、Bearer/JWT/sk-/ghp_ 等常见密钥格式
 redact() {
   if command -v perl >/dev/null 2>&1; then
-    perl -pe 's/(psk|api[_-]?key|apikey|secret|token|password)(\s*[=:：]\s*)["'"'"']?[A-Za-z0-9\@#%\^&\*_\-]{6,}/$1$2«REDACTED»/gi'
+    perl -pe 's/(["'\'']?(?:psk|api[_-]?key|apikey|secret|token|password|authorization)["'\'']?\s*[=:：]\s*["'\'']?)(?:Bearer\s+)?[A-Za-z0-9\@#%\^&\*_\-\.\/+=]{6,}/$1«REDACTED»/gi; s/\b(Bearer\s+|sk-(?:ant-|proj-)?|ghp_|gho_|xox[baprs]-)[A-Za-z0-9\._\/+=-]{10,}/$1«REDACTED»/gi'
   else
-    sed -E 's/([pP][sS][kK]|[aA][pP][iI][_\-]?[kK][eE][yY]|[aA][pP][iI][kK][eE][yY]|[sS][eE][cC][rR][eE][tT]|[tT][oO][kK][eE][nN]|[pP][aA][sS][sS][wW][oO][rR][dD])([[:space:]]*[=:：][[:space:]]*)["'"'"']?[A-Za-z0-9@#%^&*_-]{6,}/\1\2«REDACTED»/g'
+    sed -E 's/("?(psk|api[_-]?key|apikey|secret|token|password|authorization)"?[[:space:]]*[=:：][[:space:]]*"?)[A-Za-z0-9@#%^&*_./+=-]{6,}/\1«REDACTED»/gi'
   fi
 }
 
@@ -36,9 +40,7 @@ HINTS="$T/$DAY-capability-hints.md"
   echo
   echo "## cues"
 } > "$HINTS"
-CUES_TMP=$(mktemp /tmp/.bh.cues.XXXXXX)
-FP_TMP=$(mktemp /tmp/.bh.fp.XXXXXX)
-: > "$CUES_TMP"; : > "$FP_TMP"
+: > "$CUES_TMP"; : > "$FP_TMP"; : > "$SIG_TMP"
 
 n=0
 for d in $DIRS; do
@@ -90,7 +92,6 @@ rm -f "$CUES_TMP" "$FP_TMP"
 # 补充收割主人跨面行为偏好（原生 aginx-agent 发言 + 抖音人工改稿/忽略 + 主动提醒回执）
 # 供每晚 baize-day 沉淀为「越来越懂主人」的 owner-taste 正典；秘密一律打码、仅留本地 traces。
 SIGNALS="$T/$DAY-owner-signals.md"
-SIG_TMP=$(mktemp /tmp/.bh.sig.XXXXXX)
 : > "$SIG_TMP"
 if [ -s "$T/$DAY-agent.md" ]; then
   {
@@ -99,15 +100,16 @@ if [ -s "$T/$DAY-agent.md" ]; then
     echo
   } >> "$SIG_TMP"
 fi
+# 安全红线：绝不把外部网友原始评论文本（comment_queue.json 的 text/user_name）塞进高权夜巡 traces，
+# 仅保留主人亲自发出或人工改稿后的 sent_reply 摘要（防间接提示词注入）。
 if [ -s "$H/dy/comment_queue.json" ] && command -v jq >/dev/null 2>&1; then
   DY_SIG=$(jq -r '
-    .[] | select(.status=="sent" or .status=="ignored") |
-    "- [" + .status + "] @" + (.user_name // "") + "「" + ((.text // "")[0:32]) + "」" +
-    (if .status=="sent" and (.sent_reply // "") != "" then " → 回复：" + ((.sent_reply // "")[0:60]) else "" end)
+    .[] | select(.status=="sent" and (.sent_reply // "") != "") |
+    "- [sent] 主人已发回复：" + ((.sent_reply // "")[0:60])
   ' "$H/dy/comment_queue.json" 2>/dev/null | redact | head -n 20)
   if [ -n "$DY_SIG" ]; then
     {
-      echo "## 抖音评论回复与忽略偏好"
+      echo "## 抖音主人已发回复风格样本"
       printf '%s\n\n' "$DY_SIG"
     } >> "$SIG_TMP"
   fi

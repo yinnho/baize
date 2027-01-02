@@ -25,7 +25,11 @@ case "${1:-list}" in
   list)    each - ;;
   rulings) each ruling ;;
   gaps)    each gap ;;
-  show)    [ -f "$K/$2.md" ] || { echo "no such: $2" >&2; exit 1; }; cat "$K/$2.md" ;;
+  show)
+    name="${2:-}"
+    case "$name" in ""|*/*|*..*|*\\*) echo "invalid name: $name" >&2; exit 2 ;; esac
+    [ -f "$K/$name.md" ] || { echo "no such: $name" >&2; exit 1; }
+    cat "$K/$name.md" ;;
   roster)
     {
       echo '# 白泽正典名册'

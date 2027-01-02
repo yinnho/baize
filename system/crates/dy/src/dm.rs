@@ -845,9 +845,40 @@ fn scrape_thread_bubbles(
         .collect()
 }
 
+fn is_allowed_douyin_media_url(raw: &str) -> bool {
+    let u = raw.trim();
+    let Some(rest) = u.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') || authority.is_empty() {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        ".douyinpic.com",
+        ".byteimg.com",
+        ".snssdk.com",
+        ".ibytedtos.com",
+        ".bytedance.com",
+        ".douyin.com",
+        ".iesdouyin.com",
+        ".pstatp.com",
+        ".bytecdn.cn",
+        ".douyinvod.com",
+    ];
+    ALLOWED_SUFFIXES
+        .iter()
+        .any(|suf| host.ends_with(suf) && host.len() > suf.len())
+}
+
 fn download_douyin_media(url: &str) -> Option<Vec<u8>> {
     let url = url.trim();
-    if url.is_empty() {
+    if !is_allowed_douyin_media_url(url) {
         return None;
     }
     let resp = http_get(
@@ -1046,31 +1077,34 @@ fn ingest_dm_row_with_media(
     Ok(inserted)
 }
 
-const DM_SYNC_LOCK_PATH: &str = "/tmp/aginx-dy-dm.lock";
-
-/// OS-native exclusive `flock` guard shared by both `sync_dms` (non-blocking) and `send_dm`
-/// (bounded wait) so background cron sync and foreground manual send never collide on the single
-/// `#66 douyin_creator` `diting` tab or corrupt `dm_seen.json`.
+/// OS-native exclusive `flock` guard shared by `sync_dms` (non-blocking), `send_dm`
+/// (bounded wait), and `submit_publish_task` (bounded wait) so background cron sync, foreground
+/// manual send, and video uploads never collide on the single `#66 douyin_creator` `diting` tab
+/// or corrupt `dm_seen.json`.
 ///
 /// The lock file is intentionally NOT unlinked on drop so concurrent openers always lock the same
 /// inode; the kernel automatically releases the lock on drop or abnormal process exit.
-struct DmLockGuard(fs::File);
+pub(crate) struct DmLockGuard(fs::File);
 impl Drop for DmLockGuard {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
 }
 
-fn acquire_dm_lock_at(path: &Path, wait_timeout: Duration) -> Result<DmLockGuard> {
+pub(crate) fn acquire_dm_lock_at(path: &Path, wait_timeout: Duration) -> Result<DmLockGuard> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
         .open(path)
-        .with_context(|| format!("打开抖音私信互斥锁失败: {}", path.display()))?;
+        .with_context(|| format!("打开抖音创作者互斥锁失败: {}", path.display()))?;
 
     let start = Instant::now();
     loop {
@@ -1103,8 +1137,12 @@ fn acquire_dm_lock_at(path: &Path, wait_timeout: Duration) -> Result<DmLockGuard
     }
 }
 
-fn acquire_dm_lock(wait_timeout: Duration) -> Result<DmLockGuard> {
-    acquire_dm_lock_at(Path::new(DM_SYNC_LOCK_PATH), wait_timeout)
+pub(crate) fn acquire_creator_tab_lock(home: &Path, wait_timeout: Duration) -> Result<DmLockGuard> {
+    acquire_dm_lock_at(&crate::store::dy_root(home).join(".tab.lock"), wait_timeout)
+}
+
+fn acquire_dm_lock(home: &Path, wait_timeout: Duration) -> Result<DmLockGuard> {
+    acquire_creator_tab_lock(home, wait_timeout)
 }
 
 fn draft_dm_auto_reply(home: &Path, uid: &str, peer_name: &str, inbound_text: &str) -> Option<String> {
@@ -1185,16 +1223,25 @@ fn draft_dm_auto_reply_at(
         .trim_matches('」')
         .trim();
     if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_string())
+        return None;
     }
+    // Guardrail: reject overly long or credential/payment-leaking drafts from guest_proxy.
+    let lower = clean.to_ascii_lowercase();
+    if lower.contains("sk-")
+        || lower.contains("bearer ")
+        || lower.contains("api_key")
+        || lower.contains("password")
+    {
+        return None;
+    }
+    let capped: String = clean.chars().take(120).collect();
+    Some(capped)
 }
 
 /// Sync 1-on-1 Douyin DMs into 建木 (`/home/jianmu/chats/chat-douyin_<uid>/`) and auto-reply for
 /// contacts configured in `proxy` mode when `auto_reply == true`.
 pub fn sync_dms(home: &Path, auto_reply: bool) -> Result<DouyinDmSyncReport> {
-    let _lock = acquire_dm_lock(Duration::ZERO)?;
+    let _lock = acquire_dm_lock(home, Duration::ZERO)?;
     let sid = ensure_diting_session(home, false, CREATOR_CHAT_URL)
         .context("无法连接抖音创作者会话")?;
     let _ = diting_navigate(&sid, CREATOR_CHAT_URL);
@@ -1358,7 +1405,7 @@ pub fn send_dm(home: &Path, uid_or_name: &str, text: &str) -> Result<Value> {
         bail!("私信内容不能为空");
     }
     // Wait up to 25s if background dm-sync cron currently owns the `#66` tab.
-    let _lock = acquire_dm_lock(Duration::from_secs(25))?;
+    let _lock = acquire_dm_lock(home, Duration::from_secs(25))?;
 
     let tid = if uid_or_name.starts_with("douyin:") {
         uid_or_name.to_string()
@@ -1610,7 +1657,7 @@ mod tests {
 
     #[test]
     fn dm_flock_blocks_concurrent_sync_and_unblocks_waiting_send() {
-        let dir = std::env::temp_dir().join(format!("baize-dy-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("baize-dy-dmflock-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let lock_path = dir.join("dm.lock");
@@ -1656,54 +1703,88 @@ mod tests {
         assert!(is_group_or_system_identity(
             "AginxOS",
             "大家好",
-            "7681151364663181883",
+            "7000000000000000001",
             "",
             false
         ));
         assert!(!is_group_or_system_identity(
             "AginxOS",
             "你好",
-            "0:1:73492991247:1969928089111683",
+            "0:1:10000000001:20000000002",
             "MS4wLjABAAAAabc123",
             false
         ));
 
         // 2. Existing legacy nickname-hashed thread on disk migrates in-place without splitting
-        let legacy_uid = peer_uid_for_name("池源");
+        let legacy_uid = peer_uid_for_name("测试好友甲");
         let legacy_tid = format!("douyin:{legacy_uid}");
         let mut legacy_meta = jianmu::read_chat_meta(&dir, &legacy_tid);
         legacy_meta.thread_id = legacy_tid.clone();
         legacy_meta.transport = TRANSPORT_DOUYIN_DM.into();
         legacy_meta.uid = legacy_uid.clone();
-        legacy_meta.alias = "池源".into();
+        legacy_meta.alias = "测试好友甲".into();
         legacy_meta.mode = WX_MODE_PROXY.into();
         jianmu::write_chat_meta(&dir, &legacy_tid, &legacy_meta).unwrap();
 
         let mut seen = DmSeenState::default();
-        let conv_a = "0:1:73492991247:1969928089111683";
-        let sec_a = "MS4wLjABAAAA_chiyuan_sec";
-        let uid_first = resolve_peer_uid(&dir, &mut seen, "池源", conv_a, sec_a);
+        let conv_a = "0:1:10000000001:20000000002";
+        let sec_a = "MS4wLjABAAAA_demo_peer_a";
+        let uid_first = resolve_peer_uid(&dir, &mut seen, "测试好友甲", conv_a, sec_a);
         assert_eq!(uid_first, legacy_uid, "must reuse legacy chat directory in place");
 
         // 3. Friend renames themselves on Douyin -> resolves to the EXACT same uid & updates alias
-        let uid_renamed = resolve_peer_uid(&dir, &mut seen, "池源Pro", conv_a, sec_a);
+        let uid_renamed = resolve_peer_uid(&dir, &mut seen, "测试好友甲Pro", conv_a, sec_a);
         assert_eq!(uid_renamed, legacy_uid, "nickname rename must keep same thread uid");
-        sync_dm_chat_meta(&dir, &uid_renamed, "池源Pro");
+        sync_dm_chat_meta(&dir, &uid_renamed, "测试好友甲Pro");
         let updated_meta = jianmu::read_chat_meta(&dir, &legacy_tid);
-        assert_eq!(updated_meta.alias, "池源Pro", "alias must refresh after rename");
+        assert_eq!(updated_meta.alias, "测试好友甲Pro", "alias must refresh after rename");
         assert_eq!(updated_meta.mode, WX_MODE_PROXY, "proxy mode must be preserved");
 
-        // 4. Another distinct person with the exact same nickname "池源" gets a separate permanent c_ uid
-        let conv_b = "0:1:73492991247:9999999999999999";
+        // 4. Another distinct person with the exact same nickname gets a separate permanent c_ uid
+        let conv_b = "0:1:10000000001:9999999999999999";
         let sec_b = "MS4wLjABAAAA_other_person";
-        let uid_other = resolve_peer_uid(&dir, &mut seen, "池源", conv_b, sec_b);
+        let uid_other = resolve_peer_uid(&dir, &mut seen, "测试好友甲", conv_b, sec_b);
         assert_ne!(uid_other, legacy_uid, "distinct person with same nickname must not collide");
         assert!(uid_other.starts_with("c_"));
 
         // 5. Click script prioritizes conv_id/sec_uid before nickname fallback
-        let click_js = build_click_dm_row_js("池源", conv_a, sec_a).unwrap();
+        let click_js = build_click_dm_row_js("测试好友甲", conv_a, sec_a).unwrap();
         assert!(click_js.contains(conv_a));
         assert!(click_js.contains(sec_a));
+
+        // 6. Media download URL allowlist blocks SSRF targets
+        assert!(is_allowed_douyin_media_url("https://p3-pc-sign.douyinpic.com/img.jpg"));
+        assert!(!is_allowed_douyin_media_url("http://127.0.0.1:8089/health"));
+        assert!(!is_allowed_douyin_media_url("https://attacker.com/x.douyinpic.com"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creator_tab_lock_blocks_concurrent_dm_sync_during_publish_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("baize-dy-tablock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("creator-tab.lock");
+
+        // Positive: publish-submit acquires exclusive tab lock
+        let publish_guard = acquire_dm_lock_at(&lock_path, Duration::from_secs(1))
+            .expect("publish-submit must acquire exclusive creator tab lock");
+
+        // Negative: background dm-sync (non-blocking Duration::ZERO) MUST fail while upload holds lock
+        let err = acquire_dm_lock_at(&lock_path, Duration::ZERO)
+            .err()
+            .expect("dm-sync must not hijack creator tab while publish-submit holds lock");
+        assert!(
+            err.to_string().contains("占用中") || err.to_string().contains("正忙"),
+            "unexpected lock contention error: {err}"
+        );
+
+        // Positive: once publish-submit drops its guard, dm-sync immediately succeeds
+        drop(publish_guard);
+        let dm_guard = acquire_dm_lock_at(&lock_path, Duration::ZERO)
+            .expect("dm-sync must succeed immediately after publish guard drops");
+        drop(dm_guard);
 
         let _ = fs::remove_dir_all(&dir);
     }

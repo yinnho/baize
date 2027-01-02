@@ -58,6 +58,11 @@ pub async fn run_server(
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("failed to bind UDS {}", socket_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+    }
     let brain = BrainClient::new(brain_cfg)?;
     let preempt = PreemptSignal::new();
     let session_locks = SessionLocks::default();

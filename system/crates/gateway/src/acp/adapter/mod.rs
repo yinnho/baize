@@ -106,15 +106,17 @@ impl PromptAdapter {
                 if !canonical.is_dir() {
                     return None;
                 }
-                let in_home = dirs::home_dir()
-                    .and_then(|h| h.canonicalize().ok())
-                    .map(|hc| canonical.starts_with(&hc))
-                    .unwrap_or(false);
-                let in_wd = trusted_wd
-                    .as_ref()
-                    .map(|wd| canonical.starts_with(wd))
-                    .unwrap_or(false);
-                if in_home || in_wd {
+                // When the agent has a dedicated `working_dir`, confine client-supplied `cwd`
+                // strictly inside `trusted_wd` so a caller cannot escape into unrelated `$HOME` paths.
+                let allowed = if let Some(ref wd) = trusted_wd {
+                    canonical.starts_with(wd)
+                } else {
+                    dirs::home_dir()
+                        .and_then(|h| h.canonicalize().ok())
+                        .map(|hc| canonical.starts_with(&hc))
+                        .unwrap_or(false)
+                };
+                if allowed {
                     Some(canonical.to_string_lossy().to_string())
                 } else {
                     None
@@ -150,16 +152,18 @@ impl PromptAdapter {
         // 工位优先：客户端 cwd 尚未 canonicalize 前，用注册项 working_dir（folder）
         // 读 agent.toml dependencies → 细过滤；否则仅 admin 门 + 全频道。
         let ws = self.working_dir.as_deref().map(std::path::Path::new);
-        let _mcp_keep = mcp_inject::inject_engine_args(self.output, &mut args, ws);
+        let mcp_keep = mcp_inject::inject_engine_args(self.output, &mut args, ws);
 
         tokio::spawn(async move {
+            let _mcp_keep = mcp_keep;
             // 产物回流的新鲜度线：本轮 spawn 之前写/改的文件不回传
             let turn_started = std::time::SystemTime::now();
             let mut cmd = tokio::process::Command::new(&command);
             cmd.args(&args)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
 
             if let Some(ref dir) = cwd {
                 cmd.current_dir(dir);

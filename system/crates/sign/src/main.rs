@@ -51,10 +51,11 @@ fn keygen(dir: &str) {
     let sk = SigningKey::from_bytes(&seed);
     let key_path = format!("{dir}/aginx.key");
     let pub_path = format!("{dir}/aginx.pub");
-    // seed as hex so the file is printable and diff-friendly
+    // seed as hex so the file is printable and diff-friendly.
+    // Create directly with mode 0600 so there is zero 0644 TOCTOU window.
     let seed_hex: String = sk.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    fs::write(&key_path, format!("{seed_hex}\n")).unwrap_or_else(|e| die(&format!("write {key_path}: {e}")));
-    set_0600(&key_path);
+    write_secret_0600(&key_path, format!("{seed_hex}\n").as_bytes())
+        .unwrap_or_else(|e| die(&format!("write {key_path}: {e}")));
     let pub_b64 = B64.encode(sk.verifying_key().as_ref());
     fs::write(&pub_path, format!("{pub_b64}\n")).unwrap_or_else(|e| die(&format!("write {pub_path}: {e}")));
     println!("private: {key_path} (0600 — never leaves this machine)");
@@ -62,9 +63,23 @@ fn keygen(dir: &str) {
     println!("embed in aginx-sign lib: AGINX_PUBKEY_B64 = \"{pub_b64}\" (crates/sign/src/lib.rs)");
 }
 
-fn set_0600(path: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+fn write_secret_0600(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    f.write_all(data)?;
+    f.sync_all()
 }
 
 fn load_key(path: &str) -> SigningKey {

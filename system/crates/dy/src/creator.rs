@@ -42,17 +42,30 @@ fn now_secs() -> u64 {
 }
 
 fn write_json_mode<T: Serialize>(path: &Path, val: &T, mode: u32) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let data = serde_json::to_vec_pretty(val)?;
-    fs::write(&tmp, data)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut f = opts.open(&tmp)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        let _ = f.set_permissions(fs::Permissions::from_mode(mode));
     }
+    f.write_all(&data)?;
+    let _ = f.sync_all();
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -258,17 +271,15 @@ fn default_reply_persona() -> String {
 
 fn default_brand_kb() -> String {
     concat!(
-        "【账号身份】抖音号 @谛听浏览器（aginx），核心开源作品为两大纯 Rust 项目：\n",
-        "1. baize（白泽）：纯 Rust 打造的 Agent 原生个人操作系统（零 Android、零 Chromium、零 Electron），已在 Pixel 5 / OnePlus 6 / Panther X2 真机在役。\n",
-        "   - 开源状态：已全部开源（Apache-2.0），GitHub 搜 yinnho/baize。\n",
-        "   - 架构真相：Linux 内核之上直接用纯 Rust 编写 DRM/KMS 合成壳（aginx-term）+ evdev 触控驱动 OLED 屏；上层微应用由自研纯 Rust 渲染引擎 diting（谛听）渲染 HTML/CSS/JS，支持一句话让白泽现场自造小程序（/home/ui/ 千人千面）。\n",
-        "   - 微信与通信真相：绝非破解/劫持微信 App！内置「建木」全渠道通信中枢，直接走微信官方 iLink 协议（以及企微/飞书/钉钉/agent:// 五大渠道）扫码接入，纯出站长连接，默认白泽代聊、随时一键切本人直聊。\n",
-        "   - AI 与终端：直接原生运行 Claude Code / Codex / Grok 等 ARM64 musl 终端工具，自带纯 Rust 离线中文输入法、离线语音识别、裸机相机栈、公众号助手与抖音助手。\n",
-        "   - 为什么不做安卓生态 / 早期界面观感：定位是「一台设备一只白泽」的 Agent 原生个人设备，不跟传统安卓拼刷剧打游戏；早期实拍视频还是纯 CPU 光栅化工程初版，近期已把输入法、字号排版、音频驱动和小程序交互打磨迭代了好几轮。\n",
-        "2. diting（谛听浏览器，v0.22.0）：「人有 Chrome，Agent 有 Diting」——单二进制纯 Rust 打造的 AI Agent 信息引擎与无头浏览器（内嵌 V8 15.8 + BoringSSL，零 Chromium、零 Docker、零 Node.js）。\n",
-        "   - 开源与安装：Apache-2.0 开源（github.com/yinnho/diting，官网 diting.aginx.net），支持 brew install yinnho/tap/diting、npx -y @yinnho/diting 或一行脚本安装。\n",
-        "   - 硬核实测数据（口径严格区分）：W3C WebDriver BiDi 97.6%（5,539/5,674，全球第 1，超 Chrome 159 的 96.0%）；WebMainBench 独立第三方 WebStone 评测 67.53（#1，比 Chromium 快 14.2 倍），v0.22.0 自测 81.82；WPT Tier-A 47 套件 94.54%；冷启动 7.1 MB、10 标签并发 56.2 MB（较 Chrome 省 96% 内存）；Agent 端到端省 92% Token；支持单端口 REST / 16 工具 MCP / 本地 Firecrawl 兼容 / Playwright CDP / 21 引擎搜索 / 0-Token JSON Flow / 沙箱生成式 UI + Metal/Vulkan GPU 加速。\n",
-        "【红线】严禁说“还没开源/准备开源/界面一笔一笔画的没框架/劫持微信”；严禁混淆 WebStone 独立榜（67.53）与 v0.22.0 自测分（81.82），不确定细节时坦诚说明。"
+        "【账号身份】抖音号 @AginxOS（aginx），核心开源作品为两大纯 Rust 项目：\n",
+        "1. baize（白泽，v0.1.15）：纯 Rust 打造的 Agent 原生个人手机操作系统（零 Chromium、零 Electron），已在 Pixel 5 / 一加 6 / 小米 8 / Panther X2 真机在役。\n",
+        "   - 开源与升级：已全部开源（Apache-2.0），GitHub 搜 yinnho/baize；支持 21+ 款主线旧机免编译刷机，老用户进设置国内直连一键热更，不丢 /home 记忆。\n",
+        "   - 四大基座：白泽（内核与本地记忆）、谛听（纯 Rust + V8 15.8 微应用与 GPU 渲染引擎）、建木（微信/抖音 1v1 沙箱代聊/企微/飞书/钉钉/短信邮件/agent:// 商号七渠道中枢）、太虚（应用商店 7 KB 按需安装的纯 64 位极简安卓运行空间）。\n",
+        "   - 「太虚」安卓兼容：默认零镜像零后台不打扰纯净党；需要时在应用商店秒装太虚，国内 DupHub 直连拉取约 410 MB 精简空间，7 秒启动、一键冻结 0 耗电、随时卸载；微信与本地 APK 装完直接变白泽桌面图标（零套娃桌面），无缝调用深浅色自适应白泽拼音键盘，微信消息可实时接入建木并让白泽总结群消息。\n",
+        "   - 通信、影音与 AI：4G/VoLTE 与 AI 实时接听、短信验证码转发、V4L2 4K 硬解追剧、60 帧 3D 游戏、直跑 Claude Code / Codex / Grok，BYOK 零预置密钥。\n",
+        "2. diting（谛听浏览器，v0.22.0）：单二进制纯 Rust 打造的 AI Agent 信息引擎与无头浏览器（V8 15.8 + BoringSSL，零 Chromium/Docker/Node）。\n",
+        "   - 开源与实测：Apache-2.0 开源（github.com/yinnho/diting，官网 diting.aginx.net）；W3C WebDriver BiDi 97.6% 全球第 1；WebMainBench 独立第三方 WebStone 67.53（#1，快 Chromium 14.2×），v0.22.0 自测 81.82；冷启 7.1 MB、10 标签 56.2 MB、Agent 省 92% Token。\n",
+        "【红线】严禁说“还没开源/准备开源/不能装安卓 App 或微信/劫持破解微信”；严禁混淆 WebStone 独立榜（67.53）与 v0.22.0 自测分（81.82），不确定细节时坦诚说明。"
     )
     .to_string()
 }
@@ -884,6 +895,7 @@ fn publish_pause_ms(ms: u64) {
 /* ========================== LIVE CREATOR OPERATIONS (LOCAL DITING) ========================== */
 
 pub fn creator_status(home: &Path) -> Result<CreatorState> {
+    let _tab_lock = crate::dm::acquire_creator_tab_lock(home, Duration::from_secs(20))?;
     let sid = ensure_diting_session(home, false, "https://creator.douyin.com/creator-micro/home")?;
     let v = probe_diting_login(&sid)?;
     let mut st = load_creator_state(home);
@@ -894,6 +906,7 @@ pub fn creator_status(home: &Path) -> Result<CreatorState> {
 }
 
 pub fn creator_qr(home: &Path, force_refresh: bool) -> Result<Value> {
+    let _tab_lock = crate::dm::acquire_creator_tab_lock(home, Duration::from_secs(20))?;
     let sid = ensure_diting_session(
         home,
         force_refresh,
@@ -1126,6 +1139,11 @@ pub fn creator_set_brand_kb(home: &Path, kb: &str) -> Result<CreatorState> {
 }
 
 pub fn creator_videos(home: &Path, count: usize) -> Result<Value> {
+    let _tab_lock = crate::dm::acquire_creator_tab_lock(home, Duration::from_secs(25))?;
+    creator_videos_unlocked(home, count)
+}
+
+fn creator_videos_unlocked(home: &Path, count: usize) -> Result<Value> {
     let lim = count.clamp(1, 50);
     let sid = require_logged_in_session(home)?;
     let _ = diting_navigate(&sid, "https://creator.douyin.com/creator-micro/content/manage");
@@ -1258,6 +1276,7 @@ pub fn detect_creator_page_blocked(body_text: &str) -> Option<&'static str> {
 }
 
 pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> {
+    let _tab_lock = crate::dm::acquire_creator_tab_lock(home, Duration::from_secs(25))?;
     let lim = count.clamp(1, 60);
     let sid = require_logged_in_session(home)?;
     let mut st = load_creator_state(home);
@@ -1267,7 +1286,7 @@ pub fn sync_comments(home: &Path, item_id: &str, count: usize) -> Result<Value> 
         && (st.video_titles.is_empty()
             || now_secs().saturating_sub(st.last_videos_synced_at) >= VIDEO_LIST_REFRESH_SECS)
     {
-        let _ = creator_videos(home, 10);
+        let _ = creator_videos_unlocked(home, 10);
         st = load_creator_state(home);
     }
 
@@ -1717,6 +1736,7 @@ pub fn approve_and_send_comment(
         bail!("回复正文不能超过 300 字");
     }
 
+    let _tab_lock = crate::dm::acquire_creator_tab_lock(home, Duration::from_secs(30))?;
     let sid = require_logged_in_session(home)?;
     let st = load_creator_state(home);
     let target_title = if !queue[idx].video_title.trim().is_empty() {
@@ -2189,6 +2209,9 @@ pub fn submit_publish_task(
     };
 
     let res: Result<String> = (|| {
+        // Hold the shared Douyin creator-tab flock so background `dm-sync` cron (every 2 min)
+        // cannot navigate the shared `diting` tab away to the DM inbox mid-upload.
+        let _tab_lock = crate::dm::acquire_creator_tab_lock(home, Duration::from_secs(30))?;
         let sid = require_logged_in_session(home)?;
         diting_navigate(&sid, "https://creator.douyin.com/creator-micro/content/upload")?;
         thread::sleep(Duration::from_secs(3));

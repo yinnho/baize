@@ -15,14 +15,15 @@ use crate::agent::AgentManager;
 use crate::auth::AuthLevel;
 use crate::config::{AccessMode, Config};
 
-/// Read a line with size limit. Returns Ok(bytes_read).
-/// If line exceeds max_bytes, returns Ok(0) to signal disconnection.
+/// Read a line with hard upper bound (`take(max_bytes + 1)` so an attacker cannot OOM RAM before length check).
 pub async fn read_line_with_limit<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     line: &mut String,
     max_bytes: usize,
 ) -> std::io::Result<usize> {
-    let bytes_read = reader.read_line(line).await?;
+    use tokio::io::AsyncReadExt;
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    let bytes_read = limited.read_line(line).await?;
     if bytes_read > 0 && line.len() > max_bytes {
         tracing::warn!("Oversized line ({} bytes), dropping connection", line.len());
         return Ok(0);
@@ -31,6 +32,7 @@ pub async fn read_line_with_limit<R: AsyncBufReadExt + Unpin>(
 }
 
 /// Request handler
+#[derive(Clone)]
 pub struct Handler {
     handler: Arc<AcpHandler>,
     config: Arc<Config>,

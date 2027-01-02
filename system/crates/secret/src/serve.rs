@@ -63,12 +63,16 @@ where
 
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
         let peer = peer_of(&stream);
         let (resp, op, scope) = serve_conn(&mut store, policy_path, &peer, &stream);
-        // op + scope + peer only — values never touch the log
+        // op + scope + peer only — sanitize control chars to prevent audit log forging
+        let safe_op: String = op.chars().map(|c| if c.is_control() { '?' } else { c }).take(48).collect();
+        let safe_scope: String = scope.chars().map(|c| if c.is_control() { '?' } else { c }).take(96).collect();
         log_line(
             log_path,
-            &format!("op={op} scope={scope} peer={} ok={}", peer.exe.unwrap_or("<none>".into()), resp["ok"]),
+            &format!("op={safe_op} scope={safe_scope} peer={} ok={}", peer.exe.unwrap_or("<none>".into()), resp["ok"]),
         );
         let mut w = match stream.try_clone() {
             Ok(w) => w,
@@ -110,8 +114,14 @@ fn serve_conn(
             )
         }
     };
-    // fail-closed: unreadable policy still serves nothing (empty policy)
-    let policy = Policy::load(policy_path).unwrap_or_default();
+    // fail-closed: unreadable policy still serves nothing (empty policy), and log parse errors
+    let policy = match Policy::load(policy_path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("aginx-secretd: policy load failed (fail-closed): {e}");
+            Policy::default()
+        }
+    };
     let op = req.get("op").and_then(Value::as_str).unwrap_or("<none>").to_string();
     let scope = req
         .get("scope")

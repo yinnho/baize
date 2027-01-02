@@ -413,10 +413,29 @@ async fn handle_ws_message(
                 .to_string();
             let data = if !url.is_empty() && validate_https_url(&url).is_ok() {
                 static MEDIA_HTTP: OnceLock<Client> = OnceLock::new();
-                let http = MEDIA_HTTP.get_or_init(|| crate::common::build_mobile_http_client(false));
+                // Disable redirects (prevent 302 -> 127.0.0.1 SSRF) and cap image size to 16 MiB.
+                let http = MEDIA_HTTP.get_or_init(|| {
+                    Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(std::time::Duration::from_secs(20))
+                        .build()
+                        .unwrap_or_else(|_| crate::common::build_mobile_http_client(false))
+                });
                 match http.get(&url).send().await {
-                    Ok(r) => r.bytes().await.ok().map(|b| b.to_vec()),
-                    Err(_) => None,
+                    Ok(mut r) if r.status().is_success() => {
+                        const MAX_IMG: usize = 16 * 1024 * 1024;
+                        let mut buf = Vec::new();
+                        let mut ok = true;
+                        while let Ok(Some(chunk)) = r.chunk().await {
+                            if buf.len().saturating_add(chunk.len()) > MAX_IMG {
+                                ok = false;
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        ok.then_some(buf)
+                    }
+                    _ => None,
                 }
             } else {
                 None

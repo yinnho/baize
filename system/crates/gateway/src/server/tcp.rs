@@ -92,6 +92,8 @@ impl Server {
             self.tls_acceptor.is_some()
         );
 
+        let shared_handler = Handler::new(self.config.clone(), self.agent_manager.clone());
+
         loop {
             let (stream, peer_addr) = listener.accept().await?;
 
@@ -107,19 +109,29 @@ impl Server {
                 }
             };
 
-            let handler = Handler::new(self.config.clone(), self.agent_manager.clone());
+            // Share ONE AcpHandler across all direct TCP/TLS connections so rate limits,
+            // issued_cards, and consumed_cards cannot be reset by opening a new socket!
+            let handler = shared_handler.clone();
             let tls_acceptor = self.tls_acceptor.clone();
 
             tokio::spawn(async move {
                 if let Some(acceptor) = tls_acceptor {
-                    match acceptor.accept(stream).await {
-                        Ok(tls_stream) => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        acceptor.accept(stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(tls_stream)) => {
                             if let Err(e) = handler.handle(tls_stream, peer_addr).await {
                                 tracing::error!("TLS connection error from {}: {}", peer_addr, e);
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             tracing::warn!("TLS handshake failed from {}: {}", peer_addr, e);
+                        }
+                        Err(_) => {
+                            tracing::warn!("TLS handshake timed out from {}", peer_addr);
                         }
                     }
                 } else if let Err(e) = handler.handle(stream, peer_addr).await {

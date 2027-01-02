@@ -319,7 +319,7 @@ impl Workspace {
 
         let (workspace_root, child_raw) = if agent_id == "system" {
             (home_dir.to_path_buf(), None)
-        } else {
+        } else if baize_common::is_valid_app_id(agent_id) {
             let wf = home_dir.join("workflows").join(agent_id);
             if wf.is_dir() {
                 let cr = load_raw_policy(&wf);
@@ -327,6 +327,9 @@ impl Workspace {
             } else {
                 (home_dir.to_path_buf(), None)
             }
+        } else {
+            // Reject path-traversal agent_ids like ".." by confining to an empty non-existent path
+            (home_dir.join("workflows").join("_invalid"), None)
         };
 
         let policy = if agent_id == "system" {

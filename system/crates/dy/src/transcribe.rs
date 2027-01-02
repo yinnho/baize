@@ -208,14 +208,22 @@ pub fn transcribe_mp4(media_path: &Path) -> Result<(String, String)> {
     let pid = std::process::id();
     let mut segments: Vec<String> = Vec::new();
 
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
     for (idx, chunk) in pcm16k.chunks(chunk_samples).enumerate() {
         if chunk.len() < (TARGET_SAMPLE_RATE as usize) / 4 {
             continue;
         }
         let wav_path = std::env::temp_dir().join(format!("baize-dy-asr-{pid}-{idx}.wav"));
+        let _wav_guard = TempFileGuard(wav_path.clone());
         write_pcm16_wav(&wav_path, TARGET_SAMPLE_RATE, chunk)?;
         let out = Command::new(&asr_bin).arg(&wav_path).output();
-        let _ = fs::remove_file(&wav_path);
+        drop(_wav_guard);
         match out {
             Ok(o) if o.status.success() => {
                 let text = String::from_utf8_lossy(&o.stdout).trim().to_string();

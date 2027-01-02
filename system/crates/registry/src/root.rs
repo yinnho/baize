@@ -152,6 +152,78 @@ fn sha256_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (a == 100 && (64..=127).contains(&b))
+                || a == 0
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub(crate) fn validate_subscriber_webhook_url(raw: &str, allow_local: bool) -> Result<()> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| anyhow!("subscriber URL 非法 ({trimmed}): {e}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && !(allow_local && scheme == "http") {
+        bail!("安全拦截：subscriber URL 必须使用 https://（收到 {scheme}://）");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("安全拦截：subscriber URL 不允许携带内嵌凭据");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("subscriber URL 缺少主机名"))?;
+    if !allow_local {
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal")
+        {
+            bail!("安全拦截：禁止注册内网/回环 subscriber URL ({host})");
+        }
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            if is_forbidden_ip(ip) {
+                bail!("安全拦截：禁止注册私网/回环 IP 作为 subscriber URL ({host})");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn random_hex(bytes: usize) -> String {
     use rand::RngCore;
     let mut buf = vec![0u8; bytes];
@@ -323,7 +395,7 @@ impl RootService {
                     .merchant_token
                     .as_deref()
                     .ok_or_else(|| anyhow!("更新已有商号 {mid} 必须提供 merchantToken"))?;
-                if sha256_hex(provided) != existing.token_hash {
+                if !ct_eq(&sha256_hex(provided), &existing.token_hash) {
                     bail!("merchantToken 校验失败，拒绝修改商号 {mid}");
                 }
                 (mid, None, existing.token_hash.clone())
@@ -403,7 +475,7 @@ impl RootService {
             .merchants
             .get_mut(merchant_id.trim())
             .ok_or_else(|| anyhow!("商号不存在: {merchant_id}"))?;
-        if sha256_hex(merchant_token.trim()) != rec.token_hash {
+        if !ct_eq(&sha256_hex(merchant_token.trim()), &rec.token_hash) {
             bail!("merchantToken 校验失败");
         }
         if rec.attestation.revoked {
@@ -427,7 +499,7 @@ impl RootService {
                 .merchants
                 .get(merchant_id.trim())
                 .ok_or_else(|| anyhow!("商号不存在: {merchant_id}"))?;
-            if sha256_hex(merchant_token.trim()) != rec.token_hash {
+            if !ct_eq(&sha256_hex(merchant_token.trim()), &rec.token_hash) {
                 bail!("merchantToken 校验失败");
             }
             rec.attestation.clone()
@@ -457,6 +529,12 @@ impl RootService {
         if sub.directory_id.trim().is_empty() || sub.ingest_url.trim().is_empty() {
             bail!("directoryId 和 ingestUrl 不能为空");
         }
+        validate_subscriber_webhook_url(&sub.ingest_url, self.skip_live_probe)?;
+        if let Some(ref hb) = sub.heartbeat_url {
+            if !hb.trim().is_empty() {
+                validate_subscriber_webhook_url(hb, self.skip_live_probe)?;
+            }
+        }
         if sub.public_url.trim().is_empty() {
             sub.public_url = sub
                 .ingest_url
@@ -477,7 +555,7 @@ impl RootService {
                             sub.directory_id
                         )
                     })?;
-                if sha256_hex(tok) != *expected_hash {
+                if !ct_eq(&sha256_hex(tok), expected_hash) {
                     bail!("安全拦截：X-Directory-Token 校验失败，拒绝修改黄页 '{}'", sub.directory_id);
                 }
             }
@@ -669,7 +747,7 @@ impl RootService {
         if !authed
             && let Some(expected_hash) = st.subscriber_tokens.get(did)
             && let Some(tok) = provided_token.map(str::trim).filter(|s| !s.is_empty())
-            && sha256_hex(tok) == *expected_hash
+            && ct_eq(&sha256_hex(tok), expected_hash)
         {
             authed = true;
         }
@@ -921,13 +999,22 @@ pub async fn push_attestation_to_subscribers(
     }
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(c) => c,
         Err(_) => return,
     };
+    let allow_local = std::env::var("BAIZE_ALLOW_LOCAL_SUBSCRIBER").ok().as_deref() == Some("1");
     let payload = serde_json::json!({ "attestation": att });
     for sub in subscribers {
+        if let Err(e) = validate_subscriber_webhook_url(&sub.ingest_url, allow_local) {
+            tracing::warn!(
+                "Skipping unsafe subscriber ingestUrl for '{}': {e}",
+                sub.directory_id
+            );
+            continue;
+        }
         let c = client.clone();
         let body = payload.clone();
         let mid = att.merchant_id.clone();
@@ -972,20 +1059,44 @@ pub async fn push_heartbeat_to_subscribers(
     }
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(c) => c,
         Err(_) => return,
     };
+    let allow_local = std::env::var("BAIZE_ALLOW_LOCAL_SUBSCRIBER").ok().as_deref() == Some("1");
     let payload = serde_json::json!({ "merchantId": merchant_id, "ts": ts });
     for sub in subscribers {
         let Some(hb_url) = sub.heartbeat_url else {
             continue;
         };
+        if validate_subscriber_webhook_url(&hb_url, allow_local).is_err() {
+            continue;
+        }
         let c = client.clone();
         let body = payload.clone();
         tokio::spawn(async move {
             let _ = c.post(&hb_url).json(&body).send().await;
         });
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn subscriber_webhook_url_allows_public_https_and_blocks_ssrf() {
+        assert!(validate_subscriber_webhook_url("https://dir.example.com/api/v1/directory/ingest", false).is_ok());
+        assert!(validate_subscriber_webhook_url("http://dir.example.com/ingest", false).is_err());
+        assert!(validate_subscriber_webhook_url("https://127.0.0.1/ingest", false).is_err());
+        assert!(validate_subscriber_webhook_url("https://169.254.169.254/latest/meta-data", false).is_err());
+        assert!(validate_subscriber_webhook_url("https://10.0.0.1/ingest", false).is_err());
+        assert!(validate_subscriber_webhook_url("https://localhost/ingest", false).is_err());
+        assert!(validate_subscriber_webhook_url("https://user:pass@dir.example.com/ingest", false).is_err());
+        assert!(ct_eq("abcdef", "abcdef"));
+        assert!(!ct_eq("abcdef", "abcdee"));
+        assert!(!ct_eq("abc", "abcd"));
     }
 }

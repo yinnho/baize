@@ -395,7 +395,13 @@ pub fn cloud_asr(wav: &[u8], cfg: &CloudAsrConfig, wake_word: &str) -> Result<St
         .map_err(|e| format!("cloud asr ({}) read body failed: {e}", cfg.provider))?;
 
     if status != 200 {
-        let preview = txt.chars().take(180).collect::<String>().replace(&cfg.api_key, "***");
+        // Redact API key BEFORE truncating so a key crossing the 180-char boundary never leaks its prefix.
+        let scrubbed = if cfg.api_key.is_empty() {
+            txt
+        } else {
+            txt.replace(&cfg.api_key, "***")
+        };
+        let preview: String = scrubbed.chars().take(180).collect();
         return Err(format!("cloud asr ({}) http {status}: {preview}", cfg.provider));
     }
 

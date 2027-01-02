@@ -499,38 +499,47 @@ fn canonicalize_allowing_missing_leaf(path: &Path) -> Result<PathBuf> {
     if let Ok(c) = std::fs::canonicalize(path) {
         return Ok(c);
     }
-    // Walk up until an existing ancestor is found, canonicalize it, then rejoin normalized tail.
-    let mut existing = path.to_path_buf();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        if !existing.pop() {
-            break;
-        }
-    }
-    let mut base = if existing.exists() {
-        std::fs::canonicalize(&existing)?
-    } else {
-        existing
-    };
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    // Clean any remaining lexical `..`
-    let mut out = PathBuf::new();
-    for comp in base.components() {
+    // Resolve component-by-component from root downward so `<allowed>/<symlink>/missing/../target`
+    // NEVER bypasses symlink canonicalization when `..` breaks reverse `file_name()` popping!
+    let mut cur = PathBuf::new();
+    let mut missing_tail = false;
+    for comp in path.components() {
         match comp {
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
             Component::CurDir => {}
-            other => out.push(other.as_os_str()),
+            Component::ParentDir => {
+                // Canonicalize existing prefix before popping so `symlink/..` resolves against
+                // the symlink target's parent (not lexically erasing the symlink).
+                if !missing_tail && cur.exists() {
+                    cur = std::fs::canonicalize(&cur)?;
+                }
+                cur.pop();
+                if cur.exists() {
+                    cur = std::fs::canonicalize(&cur)?;
+                    missing_tail = false;
+                }
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                if !missing_tail {
+                    if let Ok(real) = std::fs::canonicalize(&cur) {
+                        cur = real;
+                    } else {
+                        // Also check if `cur` is a dangling symlink itself
+                        if std::fs::symlink_metadata(&cur)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        {
+                            bail!("PermissionDenied: dangling symlink not allowed ({})", cur.display());
+                        }
+                        missing_tail = true;
+                    }
+                }
+            }
         }
     }
-    Ok(out)
+    Ok(cur)
 }
 
 /// Dispatch a tool call by name.
@@ -1120,9 +1129,21 @@ fn run_diting_ui_check(target: &Path, app_root: &Path) -> Result<()> {
 
 async fn execute_bash(ws: &Workspace, command: &str) -> Result<String> {
     let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c").arg(command).current_dir(&ws.workspace_root);
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(&ws.workspace_root)
+        .kill_on_drop(true);
     for var in STRIPPED_ENV_VARS {
         cmd.env_remove(var);
+    }
+    for extra in [
+        "SILICONFLOW_API_KEY",
+        "GROQ_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+        "DASHSCOPE_API_KEY",
+    ] {
+        cmd.env_remove(extra);
     }
     // On pure cellular 4G (no Wi-Fi/LAN route), strip inherited LAN proxies (192.168.x.x etc.)
     // so shell tools (curl, git, aginx-download, TUI CLIs) work directly instead of timing out.
@@ -2814,8 +2835,26 @@ fn record_concierge_order_watch(
         }));
     }
     if let Ok(raw) = serde_json::to_string_pretty(&watches) {
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, raw).is_ok() {
+        let tmp = p.with_extension(format!("json.tmp.{}", std::process::id()));
+        #[cfg(unix)]
+        let wrote = {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut f| {
+                    f.write_all(raw.as_bytes())?;
+                    f.sync_all()
+                })
+                .is_ok()
+        };
+        #[cfg(not(unix))]
+        let wrote = std::fs::write(&tmp, raw).is_ok();
+        if wrote {
             let _ = std::fs::rename(&tmp, &p);
         }
     }
@@ -3250,4 +3289,32 @@ async fn execute_merchant_local_preference(ws: &Workspace, args: &Value) -> Resu
         ),
         ui_reload: false,
     })
+}
+
+#[cfg(test)]
+mod security_path_tests {
+    use super::*;
+
+    #[test]
+    fn canonicalize_allowing_missing_leaf_blocks_symlink_dotdot_sandbox_escape() {
+        let dir = std::env::temp_dir().join(format!("baize-path-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let jail = dir.join("jail");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&jail).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        {
+            let link = jail.join("link_out");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let attempt = link.join("nonexistent/../pwned.txt");
+            let resolved = canonicalize_allowing_missing_leaf(&attempt).unwrap();
+            let jail_canon = std::fs::canonicalize(&jail).unwrap();
+            let outside_canon = std::fs::canonicalize(&outside).unwrap();
+            // Must resolve to `outside/pwned.txt`, NOT stay inside `jail/`!
+            assert!(!resolved.starts_with(&jail_canon));
+            assert_eq!(resolved, outside_canon.join("pwned.txt"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

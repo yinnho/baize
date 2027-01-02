@@ -417,9 +417,24 @@ impl Handler {
         }
         drop(auth_mgr);
 
-        // Fall back to JWT
+        // Fall back to JWT only if `claims.sub` is NOT revoked (must still exist in auth_mgr or
+        // have no persisted client store; revoking via `aginx revoke` removes the client record).
         if let Some(ref secret) = self.jwt_secret {
             if let Ok(claims) = crate::auth::verify_auth_client_jwt(token, secret) {
+                let revoked = {
+                    let auth_arc = crate::auth::get_auth_manager();
+                    let auth_mgr = auth_arc.lock().ok();
+                    match auth_mgr {
+                        Some(mgr) => {
+                            (mgr.has_persisted_store() || !mgr.list_clients().is_empty())
+                                && mgr.get_client(&claims.sub).is_none()
+                        }
+                        None => true,
+                    }
+                };
+                if revoked {
+                    return None;
+                }
                 let client = AuthorizedClient {
                     id: claims.sub.clone(),
                     name: claims.name,
@@ -604,6 +619,11 @@ impl Handler {
                 if agent_id.is_empty() {
                     (
                         AcpResponse::error(request.id, -32602, "sessions/list requires 'agent'"),
+                        auth,
+                    )
+                } else if !self.is_allowed("prompt", Some(agent_id), &auth) {
+                    (
+                        AcpResponse::error(request.id, -32600, "Access denied for agent sessions"),
                         auth,
                     )
                 } else if self.agent_manager.get_agent_info(agent_id).await.is_none() {
@@ -1105,6 +1125,15 @@ impl Handler {
             "prompt dispatch"
         );
 
+        // Re-check authorization on sticky-resolved agent so a caller cannot jump outside allowed_agents.
+        if resolved_agent != params.agent && !self.is_allowed("prompt", Some(&resolved_agent), &auth) {
+            return AcpResponse::error(
+                request.id,
+                -32600,
+                "Access denied for resolved sticky agent",
+            );
+        }
+
         // Find agent
         let agent_info = match self.agent_manager.get_agent_info(&resolved_agent).await {
             Some(info) => info,
@@ -1166,12 +1195,24 @@ impl Handler {
                 .uds_agent
                 .clone()
                 .unwrap_or_else(|| agent_info.id.clone());
-            let conv_key = params
+            let raw_conv = params
                 .conversation
                 .clone()
                 .or_else(|| params.sessionId.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("acp-{}", sanitize_slug(&principal)));
+                .filter(|s| !s.trim().is_empty());
+            // Isolate non-owner UDS conversations strictly by `principal` so a guest can never
+            // hijack/poison another customer's `merchant_clerk` or `guest_proxy` context!
+            let is_owner_principal = matches!(auth, Some(AuthLevel::Bound))
+                || matches!(face, Face::Local);
+            let conv_key = if is_owner_principal {
+                raw_conv.unwrap_or_else(|| format!("acp-{}", sanitize_slug(&principal)))
+            } else {
+                let pslug = sanitize_slug(&principal);
+                match raw_conv {
+                    Some(c) => format!("acp-{pslug}-{}", sanitize_slug(&c)),
+                    None => format!("acp-{pslug}"),
+                }
+            };
             let raw_msg = params
                 .message
                 .replace("[VERIFIED_CARD_ACTION_JSON:", "[UNTRUSTED_TEXT:");
@@ -1200,19 +1241,18 @@ impl Handler {
                         }
                     }
                     let issued = self.issued_cards.lock().unwrap_or_else(|e| e.into_inner());
-                    if !issued.is_empty() {
-                        match issued.get(&(principal.clone(), cid.to_string())) {
-                            Some(&exp) if exp > 0 && now > exp => {
-                                return AcpResponse::error(request.id, -32600, "Card has expired");
-                            }
-                            Some(_) => {}
-                            None => {
-                                return AcpResponse::error(
-                                    request.id,
-                                    -32600,
-                                    "Card ID not issued to this principal",
-                                );
-                            }
+                    // Fail-closed: every cardAction MUST correspond to a card issued to this exact principal.
+                    match issued.get(&(principal.clone(), cid.to_string())) {
+                        Some(&exp) if exp > 0 && now > exp => {
+                            return AcpResponse::error(request.id, -32600, "Card has expired");
+                        }
+                        Some(_) => {}
+                        None => {
+                            return AcpResponse::error(
+                                request.id,
+                                -32600,
+                                "Card ID not issued to this principal",
+                            );
                         }
                     }
                     consumed.insert(cid.to_string(), now);
@@ -1501,19 +1541,18 @@ impl Handler {
                     }
                 }
                 let issued = self.issued_cards.lock().unwrap_or_else(|e| e.into_inner());
-                if !issued.is_empty() {
-                    match issued.get(&(principal.clone(), cid.to_string())) {
-                        Some(&exp) if exp > 0 && now > exp => {
-                            return AcpResponse::error(request.id, -32600, "Card has expired");
-                        }
-                        Some(_) => {}
-                        None => {
-                            return AcpResponse::error(
-                                request.id,
-                                -32600,
-                                "Card ID not issued to this principal",
-                            );
-                        }
+                // Fail-closed: reject unissued cardIds even on fresh handler startup.
+                match issued.get(&(principal.clone(), cid.to_string())) {
+                    Some(&exp) if exp > 0 && now > exp => {
+                        return AcpResponse::error(request.id, -32600, "Card has expired");
+                    }
+                    Some(_) => {}
+                    None => {
+                        return AcpResponse::error(
+                            request.id,
+                            -32600,
+                            "Card ID not issued to this principal",
+                        );
                     }
                 }
                 consumed.insert(cid.to_string(), now);

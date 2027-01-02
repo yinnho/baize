@@ -8,7 +8,7 @@ set -eu
 HOME_ROOT="${AGINX_HOME:-${BAIZE_HOME:-/home}}"
 APPS_DIR="${HOME_ROOT}/ui/apps"
 DATA_DIR="${HOME_ROOT}/data"
-CORE_APPS=" jianmu camera photos files mail gzh douyin settings store "
+CORE_APPS=" phone sms video music android jianmu camera photos files mail gzh douyin settings store "
 DEFAULT_REGISTRY="${BAIZE_APP_REGISTRY:-https://duphub.com/releases/apps/index.json}"
 
 die() {
@@ -114,8 +114,15 @@ validate_app_dir() {
       [ -n "${exec0}" ] || die "tui 应用缺少 exec 数组"
       case "${exec0}" in
         bin/*)
+          tname="${exec0#bin/}"
+          case "${tname}" in
+            ""|*/*|*\\*|.*|..|.*) die "tui exec[0] 必须为 bin/<单文件名>（收到 '${exec0}'）" ;;
+          esac
           [ -f "${dir}/${exec0}" ] || die "tui 应用缺少 ${exec0}"
           [ ! -L "${dir}/${exec0}" ] || die "安全拦截：tui exec 不能为符号链接"
+          ;;
+        *)
+          die "安全拦截：tui 应用 exec[0] 必须以 bin/ 开头（收到 '${exec0}'）"
           ;;
       esac
       ;;
@@ -232,7 +239,11 @@ cmd_install() {
 
   pkg_file="${work}/payload.bin"
   case "${src}" in
-    http://*|https://*)
+    http://*)
+      die "安全拦截：远程安装仅支持 HTTPS（拒绝明文 HTTP：${src}）"
+      ;;
+    https://*)
+      [ -n "${want_sha}" ] || die "安全拦截：远程 URL 安装必须提供 --sha256 <64-hex>"
       download_to "${src}" "${pkg_file}"
       ;;
     *)
@@ -247,7 +258,9 @@ cmd_install() {
         r_url="$(printf '%s' "${resolved}" | cut -f1)"
         r_sha="$(printf '%s' "${resolved}" | cut -f2)"
         [ -n "${r_url}" ] || die "市场索引中「${src}」缺少下载链接"
-        if [ -z "${want_sha}" ] && [ -n "${r_sha}" ]; then
+        case "${r_url}" in https://*) ;; *) die "安全拦截：市场索引链接非 HTTPS（${r_url}）" ;; esac
+        if [ -z "${want_sha}" ]; then
+          [ -n "${r_sha}" ] || die "安全拦截：市场索引中「${src}」缺少 sha256 校验值"
           want_sha="$(printf '%s' "${r_sha}" | tr 'A-Z' 'a-z')"
         fi
         src="${r_url}"

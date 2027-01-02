@@ -97,6 +97,35 @@ pub fn render_qr_svg(text: &str) -> String {
     )
 }
 
+/// Strict HTTPS origin validator for Tencent WeChat iLink IDC redirects:
+/// rejects userinfo (`@`), query strings (`?`), fragments (`#`), non-empty paths, or spoofed hosts.
+fn is_strict_weixin_https_origin(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let host = rest.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if let Some(port) = rest.split_once(':').map(|(_, p)| p) {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    host.ends_with(".weixin.qq.com")
+        && host.len() > ".weixin.qq.com".len()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+}
+
 fn sanitize_sender_slug(raw: &str) -> String {
     let mut out: String = raw
         .trim()
@@ -341,20 +370,11 @@ impl ConciergeJoinService {
         if token.is_empty() {
             bail!("token is required");
         }
-        // Only allow default ilink_api_base or https://*.weixin.qq.com IDC redirect hosts
+        // Strict host-only validation for `base_override`: only exact default `ilink_api_base`
+        // or pure `https://<host>.weixin.qq.com` (no userinfo, query, fragment, or path tricks!).
         let base = match base_override.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(ov)
-                if ov == self.ilink_api_base
-                    || (ov.starts_with("https://")
-                        && ov
-                            .trim_start_matches("https://")
-                            .split('/')
-                            .next()
-                            .unwrap_or("")
-                            .ends_with(".weixin.qq.com")) =>
-            {
-                ov.trim_end_matches('/').to_string()
-            }
+            Some(ov) if ov == self.ilink_api_base => ov.trim_end_matches('/').to_string(),
+            Some(ov) if is_strict_weixin_https_origin(ov) => ov.trim_end_matches('/').to_string(),
             _ => self.ilink_api_base.clone(),
         };
 
@@ -394,6 +414,14 @@ impl ConciergeJoinService {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| ilink_bot_id.clone());
                 let slug = sanitize_sender_slug(&raw_uid);
+                // Refuse overwriting an existing non-concierge (owner) WeChat session via public `/join`!
+                let existing_path = self.weixin_dir.join("senders").join(&slug).join("session.json");
+                if let Ok(raw_existing) = std::fs::read_to_string(&existing_path)
+                    && let Ok(v) = serde_json::from_str::<Value>(&raw_existing)
+                    && v.get("bind_agent").and_then(|x| x.as_str()) != Some("directory_concierge")
+                {
+                    bail!("该微信号已绑定为机主个人通道，禁止通过导购扫码覆盖");
+                }
                 let session = WeixinSessionFile {
                     channel: "weixin".into(),
                     sender_key: "openid".into(),

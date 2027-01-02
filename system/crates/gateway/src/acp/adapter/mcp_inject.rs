@@ -6,13 +6,24 @@ use super::api_leg::{channels_root, engine_visible_tools_filtered, scan_legs_at,
 use super::translate::OutputFormat;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 注入结果：可能改写 argv，并保留临时 mcp-config 路径以免被过早删。
+static MCP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 注入结果：可能改写 argv，并保留临时 mcp-config 路径以免被过早删（Drop 时清理）。
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct InjectedMcp {
     pub config_path: Option<PathBuf>,
     pub tool_names: Vec<String>,
+}
+
+impl Drop for InjectedMcp {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.config_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 impl InjectedMcp {
@@ -86,8 +97,17 @@ pub fn write_claude_mcp_config(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    f.write_all(&bytes).map_err(|e| e.to_string())?;
     Ok(names)
 }
 
@@ -123,9 +143,11 @@ fn inject_claude(args: &mut Vec<String>, filter: &ToolFilter) -> InjectedMcp {
         }
     };
     let _ = legs;
+    let seq = MCP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "aginx-mcp-api-leg-{}.json",
-        std::process::id()
+        "aginx-mcp-api-leg-{}-{}.json",
+        std::process::id(),
+        seq
     ));
     let names = match write_claude_mcp_config(&path, true, filter) {
         Ok(n) => n,
@@ -238,10 +260,12 @@ mod tests {
         assert!(inj.tool_names.iter().any(|n| n == "weixin_mp_token"));
         assert!(inj.tool_names.iter().any(|n| n == "weixin_mp_draft_add"));
         assert!(!inj.tool_names.iter().any(|n| n == "weixin_mp_freepublish_submit"));
-        let cfg = inj.config_path.expect("config path");
+        let cfg = inj.config_path.as_ref().expect("config path").clone();
         let text = std::fs::read_to_string(&cfg).unwrap();
         assert!(text.contains("mcp-api-leg"));
         assert!(text.contains("aginx-api-leg"));
+        drop(inj);
+        assert!(!cfg.exists(), "InjectedMcp Drop must clean up temp config");
     }
 
     #[test]

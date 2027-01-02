@@ -28,12 +28,18 @@ fn env_non_empty(keys: &[&str]) -> Option<String> {
     None
 }
 
-/// True when `base_url` points to the first-party `brain.aginx.net` gateway
-/// (which understands `"opus"` / `"fast"` / `"sonnet"` alias routing).
+/// True when `base_url` points strictly to the first-party `brain.aginx.net` gateway host
+/// (rejecting spoofed subdomains like `brain.aginx.net.evil.com` or query-string tricks).
 pub fn is_aginxbrain_url(base_url: &str) -> bool {
-    let lower = base_url.trim().to_ascii_lowercase();
-    lower.contains("://brain.aginx.net")
-        || lower.starts_with("brain.aginx.net")
+    let trimmed = base_url.trim().to_ascii_lowercase();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed.as_str());
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    host == "brain.aginx.net"
 }
 
 /// True when `base_url` targets localhost or a private LAN host (e.g. Ollama / vLLM),

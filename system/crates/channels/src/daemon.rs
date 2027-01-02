@@ -335,7 +335,10 @@ async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig)
                 .clone()
         };
         let should_spawn = {
-            let mut q = q_arc.lock().unwrap();
+            let mut q = q_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if q.pending.len() >= 32 {
+                q.pending.remove(0);
+            }
             q.pending.push(queued);
             if q.running {
                 false
@@ -352,15 +355,24 @@ async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig)
         let root = root.clone();
         std::thread::Builder::new()
             .name(format!("ch-bridge-{channel_type}-{sender_id}"))
-            .spawn(move || loop {
-                let batch = {
-                    let mut q = q_arc.lock().unwrap();
-                    if q.pending.is_empty() {
+            .spawn(move || {
+                struct RunningGuard(Arc<Mutex<SenderReplyQueue>>);
+                impl Drop for RunningGuard {
+                    fn drop(&mut self) {
+                        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
                         q.running = false;
-                        break;
                     }
-                    std::mem::take(&mut q.pending)
-                };
+                }
+                let _running_guard = RunningGuard(q_arc.clone());
+                loop {
+                    let batch = {
+                        let mut q = q_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.pending.is_empty() {
+                            q.running = false;
+                            break;
+                        }
+                        std::mem::take(&mut q.pending)
+                    };
                 let combined_prompt = coalesce_prompts(&batch);
                 let last = &batch[batch.len() - 1];
                 let batch_is_owner = batch.iter().all(|x| x.is_owner);
@@ -396,6 +408,7 @@ async fn bridge_loop(channel_type: String, root: PathBuf, config: ChannelConfig)
                         error = %e,
                         "bridge turn failed"
                     );
+                }
                 }
             })
             .ok();
@@ -931,7 +944,15 @@ fn run_agent_reply(
     if channel_type == "weixin" {
         let watcher = crate::weixin::SessionWatcher::new();
         for m in &reply_media {
-            let path = std::path::Path::new(&m.path);
+            // Enforce Jianmu media jail: never allow indirect prompt injection to exfiltrate
+            // arbitrary host files (/home/dy/.cookie, /etc/aginx/env, channel session.json) via CDN!
+            let path = match baize_common::jianmu::service::resolve_jailed_media_path(&home, &m.path) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(sender = %sender_id, path = %m.path, err = %e, "ACP media path rejected by jail — skip");
+                    continue;
+                }
+            };
             if !path.is_file() {
                 warn!(sender = %sender_id, path = %m.path, "ACP media path missing — skip");
                 continue;
@@ -939,16 +960,16 @@ fn run_agent_reply(
             info!(
                 sender = %sender_id,
                 kind = m.kind.as_str(),
-                path = %m.path,
+                path = %path.display(),
                 "ACP media → CDN upload+send"
             );
             watcher
-                .send_media(bot_id, sender_id, path, Some(m.kind.as_str()))
+                .send_media(bot_id, sender_id, &path, Some(m.kind.as_str()))
                 .map_err(|e| anyhow::anyhow!("weixin send media failed: {e}"))?;
             let fname = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string());
-            let sz = std::fs::metadata(path).ok().map(|md| md.len());
+            let sz = std::fs::metadata(&path).ok().map(|md| md.len());
             let _ = baize_common::jianmu::append_message(
                 &home,
                 &baize_common::jianmu::JianmuMessage {

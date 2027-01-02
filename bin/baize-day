@@ -64,8 +64,11 @@ if [ "$STUB" -eq 1 ]; then
 else
   git -C "$OUT" init -q 2>/dev/null || true
   if [ -z "${BAIZE_ENGINE:-}" ]; then
-    if command -v claude >/dev/null 2>&1; then BAIZE_ENGINE="claude --dangerously-skip-permissions -p --model claude-sonnet-4-5"
-    else BAIZE_ENGINE="codex exec --sandbox workspace-write -"; fi
+    # 安全默认：优先用无外部越权工具的本地原生 aginx-agent 或严格沙箱模式，
+    # 严禁默认开启 `claude --dangerously-skip-permissions`（防止 traces 间接提示词注入 RCE）。
+    if command -v aginx-agent >/dev/null 2>&1; then BAIZE_ENGINE="aginx-agent run --agent guest_proxy --no-tools"
+    elif command -v codex >/dev/null 2>&1; then BAIZE_ENGINE="codex exec --sandbox read-only -"
+    else BAIZE_ENGINE="claude -p --tools '' --model claude-sonnet-4-5"; fi
   fi
   ( cd "$OUT" && ${BAIZE_ENGINE} < "$STAGE/PROMPT.md" >"$STAGE/engine.log" 2>&1 ) \
     || { echo "baize-day: 引擎失败——$STAGE/engine.log 尾:"; tail -5 "$STAGE/engine.log" 2>/dev/null; exit 1; }
