@@ -1,0 +1,19 @@
+#!/bin/sh
+# ugglite: WCNSS remoteproc + wcn36xx wifi (mainline, firmware from
+# /lib/firmware/postmarketos extracted by the host postmarketOS boot).
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+LOG=/var/log/radio-bringup.log
+exec >>"$LOG" 2>&1
+echo "=== ugglite radio-bringup $(date) ==="
+for m in qcom_wcnss_pil wcn36xx; do
+  if modprobe "$m"; then echo "modprobe $m ok"; else echo "modprobe $m FAILED rc=$?"; fi
+done
+i=0
+while [ $i -lt 45 ] && [ ! -e /sys/class/net/wlan0 ]; do sleep 1; i=$((i+1)); done
+if [ -e /sys/class/net/wlan0 ]; then
+  echo "wlan ok" >> /run/boot.state
+  echo "wlan0 after ${i}s"
+else
+  echo "wlan fail" >> /run/boot.state
+fi
+echo "modem skip" >> /run/boot.state

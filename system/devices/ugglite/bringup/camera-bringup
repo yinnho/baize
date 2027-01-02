@@ -1,0 +1,6 @@
+#!/bin/sh
+# ugglite mainline camera modules: CCI i2c + CAMSS (CSI/ISPIF/VFE) + S5K3L8 rear sensor
+for m in i2c-qcom-cci s5k2xx s5k5e8 qcom-camss; do
+  modprobe "$m" 2>/dev/null
+done
+exit 0

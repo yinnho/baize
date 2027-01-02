@@ -1,0 +1,12 @@
+#!/bin/sh
+# Start navd before aginx-svcd/aginx-term and wait for /dev/input/navtouch.
+if ! pidof navd >/dev/null 2>&1; then
+  /usr/bin/navd /dev/input/event3 /dev/input/navtouch >>/var/log/navd.log 2>&1 &
+fi
+i=0
+while [ $i -lt 60 ]; do
+  [ -e /dev/input/navtouch ] && exit 0
+  sleep 0.05
+  i=$((i+1))
+done
+exit 1

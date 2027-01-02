@@ -1,0 +1,6 @@
+# Copy to /etc/aginx/cellular.toml and adjust APN / credentials for your carrier.
+# ugglite live test used China Telecom ctlte, IPv4 bearer.
+enabled = true
+apn = "ctlte"
+username = ""
+password = ""

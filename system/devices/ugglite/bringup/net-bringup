@@ -1,0 +1,89 @@
+#!/bin/sh
+# ugglite net bring-up (pmos-ride): wlan0 -> boot.state verdict -> join
+# /etc/wifi.conf with baize own supplicant (aginx-net-join) -> udhcpc ->
+# internet proof (ping 223.5.5.5; bundle has no httpget/wget) + clock sync.
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+LOG=/var/net.log
+exec >>"$LOG" 2>&1
+echo "=== ugglite net bring-up $(date) ==="
+[ -x /etc/init.d/usbserial-bringup ] && /etc/init.d/usbserial-bringup &
+STATE=/run/boot.state
+say() { echo "$1 $2 $3" >>"$STATE"; echo "net: $1 $2 $3"; }
+
+n=0
+while [ ! -e /sys/class/net/wlan0 ] && [ $n -lt 60 ]; do sleep 2; n=$((n+1)); done
+if [ ! -e /sys/class/net/wlan0 ]; then
+  say wlan fail "no netdev"
+  say done fail
+  exit 1
+fi
+echo "wlan0 present after $((n*2))s $(date)"
+n=0
+while [ $n -lt 60 ]; do
+  grep -q "^wlan ok" "$STATE" 2>/dev/null && break
+  grep -q "^wlan fail" "$STATE" 2>/dev/null && break
+  sleep 1; n=$((n+1))
+done
+if grep -q "^wlan fail" "$STATE" 2>/dev/null; then say done fail "radio bring-up"; exit 1; fi
+say done ok
+echo "=== local verdict: done ok $(date) ==="
+
+if [ -f /etc/aginx/wifi.disabled ]; then say wifi fail "wifi disabled"; exit 0; fi
+if [ ! -f /etc/wifi.conf ]; then say wifi fail "no /etc/wifi.conf"; exit 0; fi
+SSID=; PSK=
+while IFS="=" read -r k v; do
+  case "$k" in
+    ssid) SSID=$v ;;
+    psk)  PSK=$v ;;
+  esac
+done < /etc/wifi.conf
+SSID=$(printf "%s" "$SSID" | tr -d "\r")
+PSK=$(printf "%s" "$PSK" | tr -d "\r")
+if [ -z "$SSID" ] || [ -z "$PSK" ]; then say wifi fail "wifi.conf incomplete"; exit 0; fi
+echo "joining ssid $SSID $(date)"
+
+ip link set wlan0 up 2>/dev/null
+/usr/sbin/iw dev wlan0 set power_save off 2>/dev/null
+
+say wifi run
+attempt=0
+IP=
+rc=1
+while [ $attempt -lt 3 ]; do
+  attempt=$((attempt+1))
+  echo "--- join attempt $attempt $(date)"
+  if AGINX_WIFI_PSK="$PSK" /usr/bin/aginx-net-join wlan0 "$SSID"; then
+    say wifi ok "$SSID"
+  else
+    jrc=$?
+    if [ $attempt -ge 3 ]; then say wifi fail "join rc=$jrc"; exit 0; fi
+    say wifi run "retry"
+    sleep 2
+    continue
+  fi
+  say dhcp run
+  udhcpc -i wlan0 -n -q -t 10 -T 3 >/tmp/udhcpc.log 2>&1
+  rc=$?
+  [ $rc -eq 0 ] || tail -5 /tmp/udhcpc.log
+  IP=$(ip addr show wlan0 2>/dev/null | sed -n "s/.*inet \([0-9.]*\).*/\1/p" | head -1)
+  [ -n "$IP" ] && break
+  echo "attempt $attempt: dhcp rc=$rc — re-joining"
+  say wifi run "retry"
+done
+if [ -z "$IP" ]; then say dhcp fail "rc=$rc"; exit 0; fi
+say dhcp ok "$IP"
+echo "lease $IP applied $(date)"
+
+say internet run
+if ping -c 1 -W 3 223.5.5.5 >/tmp/ping.log 2>&1; then
+  say internet ok "223.5.5.5"
+  say time run
+  if /usr/libexec/aginx/net-timesync; then
+    say time ok "$(date +%Y-%m-%d)"
+  else
+    say time fail "ntpd"
+  fi
+else
+  say internet fail "ping 223.5.5.5"
+fi
+echo "=== net bring-up done $(date) ==="

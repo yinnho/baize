@@ -1,0 +1,54 @@
+#!/bin/sh
+# Baize call audio routing for Xiaomi Redmi Note 5A (ugglite / PM8916+PM8937)
+MODE="${1:-on}"
+setv(){ /usr/bin/amixer -c 0 cset name="$1" "$2" >/dev/null 2>&1 || true; }
+case "$MODE" in
+  off)
+    setv "EAR_S" 0
+    setv "RDAC2 MUX" "RX2"
+    setv "HPHL" 1
+    setv "HPHR" 0
+    setv "SPK DAC Switch" off
+    setv "Speaker Switch" on
+    setv "Headphones Switch" on
+    setv "PRI_MI2S_RX Audio Mixer MultiMedia1" on
+    setv "MultiMedia2 Mixer TERT_MI2S_TX" on
+    ;;
+  speaker)
+    # Voice call loudspeaker: RX1 -> HPHL DAC -> HPHL PA -> external Speaker Amp (GPIO1)
+    setv "RX1 MIX1 INP1" RX1
+    setv "RDAC2 MUX" RX1
+    setv "DEC1 MUX" ADC1
+    setv "CIC1 MUX" AMIC
+    setv "PRI_MI2S_RX Voice Mixer VoiceMMode1" on
+    setv "VoiceMMode1 Capture Mixer TERT_MI2S_TX" on
+    setv "PRI_MI2S_RX Audio Mixer MultiMedia1" on
+    setv "MultiMedia2 Mixer TERT_MI2S_TX" on
+    setv "EAR_S" 0
+    setv "HPHL" 1
+    setv "HPHR" 0
+    setv "SPK DAC Switch" off
+    setv "Speaker Switch" on
+    setv "Headphones Switch" on
+    ;;
+  on|earpiece)
+    # Voice call earpiece
+    setv "RX1 MIX1 INP1" RX1
+    setv "RDAC2 MUX" RX1
+    setv "DEC1 MUX" ADC1
+    setv "CIC1 MUX" AMIC
+    setv "PRI_MI2S_RX Voice Mixer VoiceMMode1" on
+    setv "VoiceMMode1 Capture Mixer TERT_MI2S_TX" on
+    setv "PRI_MI2S_RX Audio Mixer MultiMedia1" on
+    setv "MultiMedia2 Mixer TERT_MI2S_TX" on
+    setv "EAR_S" 1
+    setv "HPHL" 0
+    setv "HPHR" 0
+    setv "SPK DAC Switch" off
+    ;;
+  *)
+    echo "usage: $0 on|earpiece|speaker|off" >&2
+    exit 2
+    ;;
+esac
+exit 0

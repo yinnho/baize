@@ -1,0 +1,158 @@
+--- a/seed/ui/apps/phone/index.html
++++ b/seed/ui/apps/phone/index.html
+@@ -332,6 +332,7 @@
+       <div class="co-tools">
+         <div class="co-tool" id="btnToggleDtmf">拨号键盘</div>
+         <div class="co-tool" id="btnSilenceRing" style="display:none">静音铃声</div>
++        <div class="co-tool" id="btnSpeaker" style="display:none">免提</div>
+       </div>
+       <div class="co-btns">
+         <div class="co-btn answer" id="btnAnswer" style="display:none">接听</div>
+@@ -365,6 +366,8 @@
+   var aiMode = false;
+   var activeCall = null;
+   var dtmfOpen = false;
++  var speakerOn = false;
++  var lastCallId = "";
+   var toastTimer = null;
+ 
+   function esc(s) {
+@@ -481,7 +484,10 @@
+     var hangBtn = document.getElementById("btnHangup");
+     var dtmfBtn = document.getElementById("btnToggleDtmf");
+     var silBtn = document.getElementById("btnSilenceRing");
++    var spkBtn = document.getElementById("btnSpeaker");
+     if (activeCall) {
++      var curCallId = activeCall.id || "";
++      if (curCallId !== lastCallId) { speakerOn = false; lastCallId = curCallId; }
+       var isIncoming = (activeCall.state === "ringing-in" || activeCall.state === "waiting");
+       overlay.className = "call-overlay show";
+       coTag.className = isIncoming ? "co-tag incoming" : "co-tag";
+@@ -503,6 +509,9 @@
+       silBtn.style.display = isIncoming ? "inline-flex" : "none";
+       silBtn.textContent = activeCall.ringtone_silenced ? "已静音" : "静音铃声";
+       silBtn.className = activeCall.ringtone_silenced ? "co-tool on" : "co-tool";
++      spkBtn.style.display = isIncoming ? "none" : "inline-flex";
++      spkBtn.textContent = speakerOn ? "扬声器" : "免提";
++      spkBtn.className = speakerOn ? "co-tool on" : "co-tool";
+       if (isIncoming) {
+         dtmfOpen = false;
+         document.getElementById("coDtmfGrid").className = "co-dtmf-grid";
+@@ -514,6 +523,11 @@
+       dtmfBtn.className = "co-tool";
+       dtmfBtn.style.display = "inline-flex";
+       silBtn.style.display = "none";
++      spkBtn.style.display = "none";
++      spkBtn.textContent = "免提";
++      spkBtn.className = "co-tool";
++      speakerOn = false;
++      lastCallId = "";
+       hangBtn.textContent = "挂断";
+       ansBtn.className = "co-btn answer";
+     }
+@@ -627,6 +641,18 @@
+       pollStatus();
+     }).catch(function () {});
+   });
++  document.getElementById("btnSpeaker").addEventListener("click", function () {
++    if (!activeCall) return;
++    if (!window.baize || !window.baize.phoneDtmf) { showToast("当前环境不支持免提切换"); return; }
++    var next = !speakerOn;
++    window.baize.phoneDtmf(activeCall.id || "", next ? "A" : "B").then(function () {
++      speakerOn = next;
++      pollStatus();
++      showToast(next ? "已切换扬声器" : "已切换听筒");
++    }).catch(function (err) {
++      showToast("切换失败：" + (err && err.message ? err.message : String(err)));
++    });
++  });
+   document.getElementById("btnToggleDtmf").addEventListener("click", function () {
+     dtmfOpen = !dtmfOpen;
+     document.getElementById("coDtmfGrid").className = dtmfOpen ? "co-dtmf-grid show" : "co-dtmf-grid";
+@@ -650,3 +676,86 @@
+ </script>
+ </body>
+ </html>
++<!-- bz-ugglite-compat v2 -->
++<style id="bz-ugglite-compat">
++button,input[type="button"],input[type="submit"],[role="button"],.btn,.nav-btn,.hdr-btn,.cta-btn,.chip,.tab,[class$="-btn"],[class*="-btn "],[class*="btn-"],[class$="-pill"],[class*="-pill "],[class$="-chip"],[class*="-chip "],[class$="-tab"],[class*="-tab "]{white-space:nowrap;}
++</style>
++<script>
++(function(){
++  if (window.__bzCompatInstalled) return;
++  window.__bzCompatInstalled = true;
++  var IS_HOME = /\/ui\/home\//.test((location && location.pathname) || "");
++  function visible(el){
++    if (!el || el.disabled) return false;
++    var r = el.getBoundingClientRect();
++    if (r.width < 4 || r.height < 4) return false;
++    if (r.bottom <= 0 || r.top >= (window.innerHeight||1) || r.right <= 0 || r.left >= (window.innerWidth||1)) return false;
++    var cs = window.getComputedStyle ? getComputedStyle(el) : null;
++    if (cs && (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0)) return false;
++    return true;
++  }
++  function findBack(){
++    var cands = [], seen = [];
++    function add(el, pri){
++      if (!el || seen.indexOf(el) >= 0) return;
++      if (!visible(el)) return;
++      seen.push(el);
++      var r = el.getBoundingClientRect();
++      cands.push({el:el, pri:pri, area:r.width*r.height});
++    }
++    var q = document.querySelectorAll('[data-back], .nav-back, .nav-btn, .hdr-btn, [id^="btnBack"], [id="btnCloseViewer"], [id="btnCloseModal"], [id="sheetClose"], .v-close, .m-close, .back-btn, .close-btn, .player-close, .sheet-close');
++    for (var i=0;i<q.length;i++){
++      var el=q[i]; var id=el.id||""; var txt=(el.textContent||"").replace(/\s+/g," ").trim();
++      if (/^btnBack/i.test(id)) { add(el,1); continue; }
++      if (/^(btnCloseViewer|btnCloseModal|sheetClose)$/.test(id)) { add(el,1); continue; }
++      if (el.hasAttribute && el.hasAttribute("data-back")) { add(el,1); continue; }
++      var cl = (typeof el.className === "string") ? el.className : (el.getAttribute ? (el.getAttribute("class")||"") : "");
++      if (/(^|\s)(nav-back|v-close|m-close|back-btn|close-btn|player-close|sheet-close)(\s|$)/.test(cl)) { add(el,1); continue; }
++      if (/返回/.test(txt) && txt.length <= 8) add(el,2);
++    }
++    var all = document.querySelectorAll("div,span,a,button");
++    for (var j=0;j<all.length;j++){
++      var e=all[j]; var t=(e.textContent||"").replace(/\s+/g," ").trim();
++      if (t.length <= 8 && /^(‹\s*)?返回(列表|上一级|主页|首页)?$/.test(t)) add(e,2);
++    }
++    if (!cands.length) return null;
++    cands.sort(function(a,b){ if(a.pri!==b.pri) return a.pri-b.pri; return a.area-b.area; });
++    return cands[0].el;
++  }
++  function goBack(){
++    try { var b = findBack(); if (b) { b.click(); return; } } catch(e){}
++    try { if (window.baize && typeof window.baize.close === "function") { window.baize.close(); return; } } catch(e){}
++    try { if (history.length > 1) history.back(); } catch(e){}
++  }
++  if (!IS_HOME) {
++    var edge = null;
++    function onTS(e){
++      if (e.touches && e.touches.length === 1) {
++        var t = e.touches[0];
++        if (t.clientX <= 48) edge = {sx:t.clientX, sy:t.clientY, fired:false}; else edge = null;
++      } else edge = null;
++    }
++    function onTM(e){
++      if (!edge || edge.fired || !e.touches || e.touches.length < 1) return;
++      var t = e.touches[0]; var dx = t.clientX - edge.sx; var dy = Math.abs(t.clientY - edge.sy);
++      if (dx >= 120 && dx > dy * 1.5) {
++        edge.fired = true;
++        if (e.cancelable) e.preventDefault();
++        e.stopPropagation(); e.stopImmediatePropagation();
++        goBack();
++      }
++    }
++    function onTE(e){
++      if (edge && edge.fired) {
++        if (e.cancelable) e.preventDefault();
++        e.stopPropagation(); e.stopImmediatePropagation();
++      }
++      if (!e.touches || e.touches.length === 0) edge = null;
++    }
++    window.addEventListener("touchstart", onTS, {capture:true, passive:false});
++    window.addEventListener("touchmove", onTM, {capture:true, passive:false});
++    window.addEventListener("touchend", onTE, {capture:true, passive:false});
++    window.addEventListener("touchcancel", onTE, {capture:true, passive:false});
++  }
++})();
++</script>

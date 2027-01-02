@@ -1,0 +1,10 @@
+#!/bin/sh
+# Respawn guard for navd (touch forwarder + capacitive nav key remapper).
+while :; do
+  if ! pidof navd >/dev/null 2>&1; then
+    rm -f /dev/input/navtouch
+    /usr/bin/navd /dev/input/event3 /dev/input/navtouch >>/var/log/navd.log 2>&1 &
+    sleep 1
+  fi
+  sleep 2
+done
