@@ -1109,6 +1109,17 @@ mod linux_impl {
         fs::create_dir_all(&data_mnt)?;
         mount_call(Some(&data_loop), &data_mnt, Some("ext4"), 0, None)?;
 
+        // Pre-populate host-only `/run/baize-android/capsule.uid` from persistent `packages.list`
+        // so `aginx-channels` and `aginx-term` can authenticate `com.baize.capsule` via `SO_PEERCRED`
+        // immediately from cold-boot t=0.
+        if let Ok(raw) = fs::read_to_string(data_mnt.join("system/packages.list")) {
+            if let Some(uid) = parse_capsule_uid_from_packages_list(&raw) {
+                let uid_file = cfg.run_dir.join("capsule.uid");
+                let _ = fs::write(&uid_file, format!("{uid}\n"));
+                let _ = fs::set_permissions(&uid_file, fs::Permissions::from_mode(0o644));
+            }
+        }
+
         // Start embedded pure-Rust headless Wayland compositor so Waydroid's hwcomposer@2.1 connects cleanly
         spawn_wayland_bridge(cfg)?;
 

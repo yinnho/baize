@@ -2888,7 +2888,9 @@ fn main() {
                     };
                     andr.blit_to_drm(target_buf, pitch, w, h, &font);
                     if andr.ime_visible() {
-                        ime_ui::paint_keyboard(
+                        let kb_mode = andr.ime_kb_mode();
+                        let dark_kb = andr.sample_surface_is_dark(kb_mode.top_y(&kg), h);
+                        ime_ui::paint_keyboard_themed(
                             target_buf,
                             pitch,
                             w,
@@ -2899,7 +2901,8 @@ fn main() {
                             &ime,
                             &dictation,
                             &phone_shell.cfg,
-                            andr.ime_kb_mode(),
+                            kb_mode,
+                            Some(dark_kb),
                         );
                     }
                 }

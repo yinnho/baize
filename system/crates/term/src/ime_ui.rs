@@ -927,6 +927,7 @@ struct KbBaseKey {
     w: usize,
     h: usize,
     mode: KeyboardMode,
+    dark: bool,
     page: Page,
     shift: bool,
     ctrl: bool,
@@ -1649,12 +1650,34 @@ pub fn paint_keyboard(
     kb: &Kb,
     ime: &Ime,
     dictation: &DictationController,
-    _cfg: &PhoneUiConfig,
+    cfg: &PhoneUiConfig,
     mode: KeyboardMode,
 ) {
-    let pal = match mode {
-        KeyboardMode::Web { .. } => ImePalette::wechat_light(),
-        KeyboardMode::Tui => ImePalette::wechat_dark(),
+    paint_keyboard_themed(pix, pitch, w, h, font, kg, kb, ime, dictation, cfg, mode, None);
+}
+
+/// Same as [`paint_keyboard`], with optional dark/light palette override (used by `Mode::Android`
+/// to automatically match dark-mode WeChat vs light-mode apps).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_keyboard_themed(
+    pix: &mut [u32],
+    pitch: usize,
+    w: usize,
+    h: usize,
+    font: &[[u8; 8]; 128],
+    kg: &KeyGeom,
+    kb: &Kb,
+    ime: &Ime,
+    dictation: &DictationController,
+    _cfg: &PhoneUiConfig,
+    mode: KeyboardMode,
+    dark_override: Option<bool>,
+) {
+    let dark = dark_override.unwrap_or_else(|| matches!(mode, KeyboardMode::Tui));
+    let pal = if dark {
+        ImePalette::wechat_dark()
+    } else {
+        ImePalette::wechat_light()
     };
     let strip_y = mode.strip_y(kg);
     let sheet_h = h.saturating_sub(strip_y);
@@ -1673,6 +1696,7 @@ pub fn paint_keyboard(
         w,
         h,
         mode,
+        dark,
         page: kb.page(),
         shift: kb.shift_on(),
         ctrl: kb.ctrl_on(),

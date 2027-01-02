@@ -35,6 +35,9 @@ use crate::SUPPORTED_LEGS;
 
 const MAX_EVENT_RING: usize = 256;
 pub const ANDROID_NOTIF_SOCK: &str = "/run/baize-android/xdg/notif.sock";
+const ANDROID_BIN_PATH: &str = "/var/bin/aginx-android";
+const ANDROID_SYSTEM_IMG_PATH: &str = "/var/lib/baize-android/images/system.img";
+const ANDROID_INIT_PID_PATH: &str = "/run/baize-android/init.pid";
 const ANDROID_CAPSULE_UID_FILE: &str = "/run/baize-android/capsule.uid";
 const ANDROID_PACKAGES_LIST: &str = "/var/lib/baize-android/runtime/rootfs/data/system/packages.list";
 const MAX_NOTIF_LINE_BYTES: u64 = 16 * 1024;
@@ -192,7 +195,9 @@ pub fn spawn_bus_and_merchant_poller(home: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("jianmu-wechat-poll".into())
         .spawn(move || {
-            std::thread::sleep(Duration::from_secs(8));
+            std::thread::sleep(Duration::from_secs(4));
+            maybe_autostart_android_mode_a(&wx_hub.home);
+            std::thread::sleep(Duration::from_secs(4));
             loop {
                 let added = poll_wechat_notifications_once(&wx_hub);
                 if added > 0 {
@@ -1873,6 +1878,50 @@ pub async fn serve_android_notif_socket(
     }
 }
 
+/// Decide whether Mode A (`<home>/android/keep_alive`) should auto-start the Android container
+/// on host boot: requires keep_alive flag, `aginx-android` binary, staged `system.img`, and
+/// container not already alive. Non-Mode-A devices stay strictly zero-overhead on boot.
+pub(crate) fn should_autostart_android_mode_a(
+    home: &Path,
+    android_bin: &Path,
+    system_img: &Path,
+    init_pid_file: &Path,
+) -> bool {
+    if !home.join("android/keep_alive").is_file() {
+        return false;
+    }
+    if !android_bin.is_file() || !system_img.is_file() {
+        return false;
+    }
+    let alive = fs::read_to_string(init_pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .is_some_and(|pid| pid > 1 && Path::new(&format!("/proc/{pid}/stat")).is_file());
+    !alive
+}
+
+fn maybe_autostart_android_mode_a(home: &Path) {
+    let bin = Path::new(ANDROID_BIN_PATH);
+    let img = Path::new(ANDROID_SYSTEM_IMG_PATH);
+    let pidf = Path::new(ANDROID_INIT_PID_PATH);
+    if !should_autostart_android_mode_a(home, bin, img, pidf) {
+        return;
+    }
+    info!("Mode A keep_alive active — auto-starting Android container on boot");
+    match Command::new(bin).arg("start").output() {
+        Ok(out) if out.status.success() => {
+            info!("Mode A boot auto-start launched Android container cleanly");
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            warn!(status = %out.status, stderr = %err, "Mode A Android auto-start exited non-zero");
+        }
+        Err(e) => {
+            warn!(error = %e, "Mode A Android auto-start spawn failed");
+        }
+    }
+}
+
 /// Mode A background notification safety-net poller (30s when instant push socket is live, 6s fallback):
 /// Reads Android WeChat notifications via `/var/bin/aginx-android wechat poll-notifications`
 /// without ever touching the UI or stealing focus, and ingests any missed items idempotently.
@@ -2268,6 +2317,26 @@ mod tests {
         assert_eq!(direct_colon["is_group"], false);
         assert_eq!(direct_colon["sender"], "测试好友C");
         assert_eq!(direct_colon["text"], "注意：明天9点开会");
+
+        // Positive + Negative: Mode A boot auto-start guard
+        let fake_bin = dir.join("aginx-android");
+        let fake_img = dir.join("system.img");
+        let fake_pid = dir.join("init.pid");
+        assert!(
+            !should_autostart_android_mode_a(&dir, &fake_bin, &fake_img, &fake_pid),
+            "must not autostart when binary/image missing"
+        );
+        fs::write(&fake_bin, b"bin").unwrap();
+        fs::write(&fake_img, b"img").unwrap();
+        assert!(
+            should_autostart_android_mode_a(&dir, &fake_bin, &fake_img, &fake_pid),
+            "must autostart when keep_alive + bin + img present and container stopped"
+        );
+        let _ = fs::remove_file(dir.join("android/keep_alive"));
+        assert!(
+            !should_autostart_android_mode_a(&dir, &fake_bin, &fake_img, &fake_pid),
+            "non-Mode-A device must NEVER autostart Android on boot"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

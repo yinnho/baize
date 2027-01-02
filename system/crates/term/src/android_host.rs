@@ -631,6 +631,35 @@ impl AndroidSession {
         }
     }
 
+    /// Sample average luminance of the live Android surface just above the keyboard top edge
+    /// so `BaizeIME` automatically matches dark-mode apps (e.g. dark WeChat) vs light-mode apps.
+    pub fn sample_surface_is_dark(&self, kb_top_y: usize, screen_h: usize) -> bool {
+        let Some(ref fb) = self.fb else {
+            return true;
+        };
+        if fb.frame_seq() == 0 || fb.width == 0 || fb.height == 0 {
+            return true;
+        }
+        let fb_top = if screen_h > 0 {
+            (kb_top_y * fb.height) / screen_h
+        } else {
+            kb_top_y
+        };
+        let sample_y = fb_top.saturating_sub(24).min(fb.height - 1);
+        let row = &fb.active_slot_pixels()[sample_y * fb.width..(sample_y + 1) * fb.width];
+        let mut luma_sum: u64 = 0;
+        let samples = 16usize;
+        for i in 0..samples {
+            let x = ((i * 2 + 1) * fb.width) / (samples * 2);
+            let px = row[x.min(fb.width - 1)];
+            let r = ((px >> 16) & 0xFF) as u64;
+            let g = ((px >> 8) & 0xFF) as u64;
+            let b = (px & 0xFF) as u64;
+            luma_sum += (r * 299 + g * 587 + b * 114) / 1000;
+        }
+        (luma_sum / samples as u64) < 90
+    }
+
     pub fn ime_send_commit(&mut self, text: &str, preedit: &str) {
         if !text.is_empty() || !preedit.is_empty() {
             self.bridge.ime_has_text = true;
@@ -1101,6 +1130,9 @@ mod tests {
             sess.handle_touch_move(0, 540, 2150, 1080, 2340),
             AndroidTouchAction::ExitToDesktop
         );
+
+        // Positive + Negative: dark-surface sampling automatically selects dark vs light keyboard
+        assert!(sess.sample_surface_is_dark(48, 64), "0x00112233 dark frame must pick dark keyboard");
 
         // Positive + Negative: Mode A keep-alive flag controls whether background freeze is skipped
         let keep_flag = dir.join("keep_alive");
