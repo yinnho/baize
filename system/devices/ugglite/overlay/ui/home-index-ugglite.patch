@@ -1,0 +1,100 @@
+--- a/seed/ui/home/index.html
++++ b/seed/ui/home/index.html
+@@ -41,8 +41,8 @@
+ 
+   /* === 1. Cutout-Safe Status Bar (honors device.toml --safe-left / --safe-top) === */
+   .topbar {
+-    height: calc(104px + var(--safe-top, 0px));
+-    padding: calc(36px + var(--safe-top, 0px)) 42px 0 var(--safe-left, 42px);
++    height: calc(78px + var(--safe-top, 0px));
++    padding: calc(6px + var(--safe-top, 0px)) 42px 0 var(--safe-left, 42px);
+     display: flex;
+     align-items: center;
+     justify-content: space-between;
+@@ -1212,3 +1212,86 @@
+ </script>
+ </body>
+ </html>
++<!-- bz-ugglite-compat v2 -->
++<style id="bz-ugglite-compat">
++button,input[type="button"],input[type="submit"],[role="button"],.btn,.nav-btn,.hdr-btn,.cta-btn,.chip,.tab,[class$="-btn"],[class*="-btn "],[class*="btn-"],[class$="-pill"],[class*="-pill "],[class$="-chip"],[class*="-chip "],[class$="-tab"],[class*="-tab "]{white-space:nowrap;}
++</style>
++<script>
++(function(){
++  if (window.__bzCompatInstalled) return;
++  window.__bzCompatInstalled = true;
++  var IS_HOME = /\/ui\/home\//.test((location && location.pathname) || "");
++  function visible(el){
++    if (!el || el.disabled) return false;
++    var r = el.getBoundingClientRect();
++    if (r.width < 4 || r.height < 4) return false;
++    if (r.bottom <= 0 || r.top >= (window.innerHeight||1) || r.right <= 0 || r.left >= (window.innerWidth||1)) return false;
++    var cs = window.getComputedStyle ? getComputedStyle(el) : null;
++    if (cs && (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0)) return false;
++    return true;
++  }
++  function findBack(){
++    var cands = [], seen = [];
++    function add(el, pri){
++      if (!el || seen.indexOf(el) >= 0) return;
++      if (!visible(el)) return;
++      seen.push(el);
++      var r = el.getBoundingClientRect();
++      cands.push({el:el, pri:pri, area:r.width*r.height});
++    }
++    var q = document.querySelectorAll('[data-back], .nav-back, .nav-btn, .hdr-btn, [id^="btnBack"], [id="btnCloseViewer"], [id="btnCloseModal"], [id="sheetClose"], .v-close, .m-close, .back-btn, .close-btn, .player-close, .sheet-close');
++    for (var i=0;i<q.length;i++){
++      var el=q[i]; var id=el.id||""; var txt=(el.textContent||"").replace(/\s+/g," ").trim();
++      if (/^btnBack/i.test(id)) { add(el,1); continue; }
++      if (/^(btnCloseViewer|btnCloseModal|sheetClose)$/.test(id)) { add(el,1); continue; }
++      if (el.hasAttribute && el.hasAttribute("data-back")) { add(el,1); continue; }
++      var cl = (typeof el.className === "string") ? el.className : (el.getAttribute ? (el.getAttribute("class")||"") : "");
++      if (/(^|\s)(nav-back|v-close|m-close|back-btn|close-btn|player-close|sheet-close)(\s|$)/.test(cl)) { add(el,1); continue; }
++      if (/返回/.test(txt) && txt.length <= 8) add(el,2);
++    }
++    var all = document.querySelectorAll("div,span,a,button");
++    for (var j=0;j<all.length;j++){
++      var e=all[j]; var t=(e.textContent||"").replace(/\s+/g," ").trim();
++      if (t.length <= 8 && /^(‹\s*)?返回(列表|上一级|主页|首页)?$/.test(t)) add(e,2);
++    }
++    if (!cands.length) return null;
++    cands.sort(function(a,b){ if(a.pri!==b.pri) return a.pri-b.pri; return a.area-b.area; });
++    return cands[0].el;
++  }
++  function goBack(){
++    try { var b = findBack(); if (b) { b.click(); return; } } catch(e){}
++    try { if (window.baize && typeof window.baize.close === "function") { window.baize.close(); return; } } catch(e){}
++    try { if (history.length > 1) history.back(); } catch(e){}
++  }
++  if (!IS_HOME) {
++    var edge = null;
++    function onTS(e){
++      if (e.touches && e.touches.length === 1) {
++        var t = e.touches[0];
++        if (t.clientX <= 48) edge = {sx:t.clientX, sy:t.clientY, fired:false}; else edge = null;
++      } else edge = null;
++    }
++    function onTM(e){
++      if (!edge || edge.fired || !e.touches || e.touches.length < 1) return;
++      var t = e.touches[0]; var dx = t.clientX - edge.sx; var dy = Math.abs(t.clientY - edge.sy);
++      if (dx >= 120 && dx > dy * 1.5) {
++        edge.fired = true;
++        if (e.cancelable) e.preventDefault();
++        e.stopPropagation(); e.stopImmediatePropagation();
++        goBack();
++      }
++    }
++    function onTE(e){
++      if (edge && edge.fired) {
++        if (e.cancelable) e.preventDefault();
++        e.stopPropagation(); e.stopImmediatePropagation();
++      }
++      if (!e.touches || e.touches.length === 0) edge = null;
++    }
++    window.addEventListener("touchstart", onTS, {capture:true, passive:false});
++    window.addEventListener("touchmove", onTM, {capture:true, passive:false});
++    window.addEventListener("touchend", onTE, {capture:true, passive:false});
++    window.addEventListener("touchcancel", onTE, {capture:true, passive:false});
++  }
++})();
++</script>

@@ -1,0 +1,18 @@
+#!/bin/sh
+# ugglite: bq27426 fuel gauge (i2c) + bq256xx charger.
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+LOG=/var/log/battery-bringup.log
+exec >>"$LOG" 2>&1
+echo "=== ugglite battery-bringup $(date) ==="
+for m in bq27xxx_battery_i2c bq256xx_charger; do
+  if modprobe "$m"; then echo "modprobe $m ok"; else echo "modprobe $m FAILED rc=$?"; fi
+done
+PS=/sys/class/power_supply/bq27426-0
+i=0
+while [ $i -lt 20 ] && [ ! -r "$PS/capacity" ]; do sleep 1; i=$((i+1)); done
+if [ -r "$PS/capacity" ]; then
+  echo "battery ok" >> /run/boot.state
+  echo "capacity=$(cat $PS/capacity) status=$(cat $PS/status 2>/dev/null)"
+else
+  echo "battery fail" >> /run/boot.state
+fi

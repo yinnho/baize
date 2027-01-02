@@ -1,0 +1,15 @@
+#!/bin/sh
+# udhcpc hook for wwan0 (cellular): static route metric 500, do not touch resolv.conf
+case "$1" in
+  deconfig)
+    ip -4 addr flush dev "$interface"
+    ;;
+  bound|renew)
+    ip -4 addr add "$ip/$mask" dev "$interface" 2>/dev/null
+    ip -4 link set dev "$interface" up
+    for gw in $router; do
+      ip -4 route replace default via "$gw" dev "$interface" metric 500
+    done
+    ;;
+esac
+exit 0

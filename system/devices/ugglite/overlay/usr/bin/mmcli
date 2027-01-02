@@ -1,0 +1,9 @@
+#!/bin/sh
+# Phone UI speaker toggle: intercept pseudo-DTMF A/B from Baize phone app
+for a in "$@"; do
+  case "$a" in
+    --send-dtmf=A) /usr/bin/baize-call-audio speaker; exit 0 ;;
+    --send-dtmf=B) /usr/bin/baize-call-audio earpiece; exit 0 ;;
+  esac
+done
+exec /usr/bin/mmcli.real "$@"

@@ -1,0 +1,269 @@
+#!/bin/sh
+# ugglite mobile-network + VoLTE bring-up + watchdog for baize (msm8917 mainline modem)
+# Chain: qcom_q6v5_mss -> rmtfs(-s) -> QMI/QRTR -> DPM bam-dmux ports 1/2 (wwan0/wwan1)
+#        -> udev tags (qcom-soc) -> dbus + polkitd + ModemManager -> mmcli enable/connect ctlte
+#        -> DHCP wwan0; audio: q6v5_pas (ADSP) + ASoC/q6voice modules -> snd card -> q6voiced
+#        -> 81voltd IMS DCM server (started only after primary ctlte on wwan0) -> IMS bearer on wwan1
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/var/bin
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+LOG=/var/log/modem.log
+exec >>"$LOG" 2>&1
+echo "=== modem-daemon started $(date) ==="
+
+ensure_base() {
+  mkdir -p /run/dbus /run/udev/data /var/lib/dbus /var/lib/polkit-1 /run/polkit-1 /etc/aginx /etc/udhcpc
+  [ -s /etc/machine-id ] || (cat /proc/sys/kernel/random/uuid | tr -d '-' > /etc/machine-id)
+  cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null
+  grep -q '^messagebus:' /etc/passwd || echo 'messagebus:x:101:101:messagebus:/run/dbus:/sbin/nologin' >> /etc/passwd
+  grep -q '^polkitd:' /etc/passwd || echo 'polkitd:x:102:102:polkitd:/:/sbin/nologin' >> /etc/passwd
+  grep -q '^messagebus:' /etc/group || echo 'messagebus:x:101:' >> /etc/group
+  grep -q '^polkitd:' /etc/group || echo 'polkitd:x:102:' >> /etc/group
+  chown messagebus:messagebus /run/dbus /var/lib/dbus 2>/dev/null
+  chown polkitd:polkitd /var/lib/polkit-1 2>/dev/null
+}
+
+start_dbus() {
+  if pidof dbus-daemon >/dev/null 2>&1 && [ -S /run/dbus/system_bus_socket ]; then return 0; fi
+  pkill -9 dbus-daemon 2>/dev/null
+  rm -f /run/dbus/system_bus_socket
+  /usr/bin/dbus-daemon --system --nofork --nopidfile >/tmp/dbus.log 2>&1 &
+  n=0; while [ $n -lt 20 ] && [ ! -S /run/dbus/system_bus_socket ]; do sleep 0.5; n=$((n+1)); done
+  pidof dbus-daemon >/dev/null 2>&1
+}
+
+start_polkit() {
+  pidof polkitd >/dev/null 2>&1 && return 0
+  /usr/lib/polkit-1/polkitd --no-debug >/tmp/polkit.log 2>&1 &
+  sleep 1
+  pidof polkitd >/dev/null 2>&1
+}
+
+cfg_enabled() {
+  grep -Eq '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true' /etc/aginx/cellular.toml 2>/dev/null
+}
+cfg_apn() {
+  sed -n 's/^[[:space:]]*apn[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' /etc/aginx/cellular.toml 2>/dev/null | head -1
+}
+
+load_audio_modules() {
+  for m in apr pdr_interface qcom_pdr_msg q6core snd-q6dsp-common q6afe q6afe-dai q6afe-clocks q6adm q6routing q6asm q6asm-dai q6cvp q6mvm q6voice-common q6voice-dai q6voice snd-q6apm q6apm-dai q6apm-lpass-dais snd-soc-lpass-platform snd-soc-lpass-cpu snd-soc-lpass-apq8016 snd-soc-qcom-common snd-soc-msm8916-analog snd-soc-msm8916-digital snd-soc-simple-amplifier snd-soc-apq8016-sbc qcom_q6v5_pas; do
+    modprobe "$m" 2>/dev/null
+  done
+}
+
+start_q6voiced() {
+  [ -x /usr/bin/q6voiced ] || return 0
+  [ -e /dev/snd/controlC0 ] || return 0
+  pidof q6voiced >/dev/null 2>&1 && return 0
+  /usr/bin/q6voiced hw:0,6 >/tmp/q6voiced.log 2>&1 &
+}
+
+write_udev_tags() {
+  # Purge stale qcom-soc tags attached to a non-wwan ifindex.  /run/udev/data
+  # can survive a reboot here, and interface indexes are reassigned: an old
+  # wwan0 tag on n5 made ModemManager grab wlan0 (wcn36xx) as the data port.
+  for F in /run/udev/data/n*; do
+    [ -f "$F" ] || continue
+    grep -q 'ID_MM_QCOM_SOC=1' "$F" 2>/dev/null || continue
+    IDX=${F##*/n}
+    OWNER=""
+    for L in /sys/class/net/*; do
+      [ -e "$L/ifindex" ] || continue
+      [ "$(cat "$L/ifindex" 2>/dev/null)" = "$IDX" ] && OWNER=${L##*/} && break
+    done
+    case "$OWNER" in
+      wwan*) ;;
+      *) rm -f "$F"; echo "purged stale udev tags: $F (owner=${OWNER:-none})" ;;
+    esac
+  done
+  for N in wwan0 wwan1 wwan2 wwan3; do
+    [ -e /sys/class/net/$N ] || continue
+    IFIDX=$(cat /sys/class/net/$N/ifindex 2>/dev/null)
+    [ -n "$IFIDX" ] || continue
+    cat > /run/udev/data/n$IFIDX <<EOF
+E:ID_MM_QCOM_SOC=1
+E:ID_MM_CANDIDATE=1
+E:ID_MM_PHYSDEV_UID=qcom-soc
+EOF
+  done
+  for P in wwan0at0 wwan0at1; do
+    MM=$(cat /sys/class/wwan/$P/dev 2>/dev/null)
+    [ -n "$MM" ] || continue
+    if [ "$P" = "wwan0at0" ]; then T=PRIMARY; else T=SECONDARY; fi
+    {
+      echo "E:ID_MM_QCOM_SOC=1"
+      echo "E:ID_MM_CANDIDATE=1"
+      echo "E:ID_MM_PHYSDEV_UID=qcom-soc"
+      echo "E:ID_MM_PORT_TYPE_AT_$T=1"
+    } > /run/udev/data/c$MM
+  done
+  echo "udev tags written: $(ls /run/udev/data | tr '\n' ' ')"
+}
+
+primary_connected() {
+  for i in 0 1 2 3 4 5 6 7 8 9; do
+    O=$(timeout 5 /usr/bin/mmcli -m 0 -b $i 2>/dev/null)
+    echo "$O" | grep -q "connected: yes" || continue
+    echo "$O" | grep -q "apn: ctlte" && return 0
+  done
+  return 1
+}
+
+bringup() {
+  echo "--- bringup $(date)"
+  ensure_base
+  pkill -9 81voltd 2>/dev/null
+  modprobe qcom_q6v5 2>/dev/null
+  modprobe qcom_q6v5_mss 2>/dev/null
+  modprobe qcom_bam_dmux 2>/dev/null
+  modprobe rpmsg_wwan_ctrl 2>/dev/null
+  load_audio_modules
+  start_dbus || echo "dbus start failed"
+  start_polkit || echo "polkit start failed"
+  if ! pidof rmtfs >/dev/null 2>&1; then
+    pkill -9 rmtfs 2>/dev/null
+    /usr/bin/rmtfs -s -P >/tmp/rmtfs.log 2>&1 &
+    echo "rmtfs started"
+  fi
+  n=0
+  while [ $n -lt 45 ]; do
+    if timeout 4 /usr/bin/qmicli --silent -pd qrtr://0 --uim-noop >/dev/null 2>&1; then break; fi
+    sleep 1; n=$((n+1))
+  done
+  echo "qrtr ready after ${n}s"
+  timeout 15 /usr/bin/qmicli --silent -pd qrtr://0 --uim-get-card-status > /tmp/uim.txt 2>/dev/null
+  if grep -q "Card state: 'present'" /tmp/uim.txt; then
+    AID=$(grep -A4 "usim (2)" /tmp/uim.txt | grep "A0:" | head -1 | tr -d " \t")
+    if [ -n "$AID" ]; then
+      if ! grep -Fq "Primary GW:   session doesn't exist" /tmp/uim.txt; then
+        timeout 15 /usr/bin/qmicli --silent -pd qrtr://0 --uim-change-provisioning-session="activate=no,session-type=primary-gw-provisioning" >/dev/null 2>&1
+      fi
+      U=$(timeout 15 /usr/bin/qmicli --silent -pd qrtr://0 --uim-change-provisioning-session="slot=1,activate=yes,session-type=primary-gw-provisioning,aid=$AID" 2>&1)
+      echo "uim select: $U"
+    else
+      echo "uim: AID not found"
+    fi
+  else
+    echo "uim: no present card in output"
+  fi
+  for P in 1 2; do
+    n=0
+    while [ $n -lt 15 ]; do
+      D=$(timeout 15 /usr/bin/qmicli -pd qrtr://0 --dpm-open-port=hw-data-ep-type=bam-dmux,hw-data-ep-iface-number=$P,hw-data-rx-id=$P,hw-data-tx-id=$P 2>&1)
+      echo "dpm open $P #$n: $D"
+      echo "$D" | grep -q "Successfully opened" && break
+      echo "$D" | grep -qi "already" && break
+      sleep 1; n=$((n+1))
+    done
+  done
+  n=0
+  while [ $n -lt 40 ]; do
+    [ -e /sys/class/net/wwan0 ] && [ -e /sys/class/wwan/wwan0at0 ] && [ -e /sys/class/wwan/wwan0at1 ] && break
+    sleep 0.5; n=$((n+1))
+  done
+  n=0
+  while [ $n -lt 20 ] && [ ! -e /sys/class/net/wwan1 ]; do sleep 0.5; n=$((n+1)); done
+  write_udev_tags
+  if ! pidof ModemManager >/dev/null 2>&1; then
+    pkill -9 ModemManager 2>/dev/null
+    pkill -9 qmi-proxy 2>/dev/null
+    /usr/sbin/ModemManager --debug >/tmp/mm.log 2>&1 &
+    echo "ModemManager started"
+  fi
+  n=0
+  while [ $n -lt 45 ]; do
+    L=$(timeout 5 /usr/bin/mmcli -L 2>/dev/null)
+    if echo "$L" | grep -q "ModemManager1/Modem"; then break; fi
+    sleep 1; n=$((n+1))
+  done
+  echo "mmcli -L after ${n}s: $(timeout 5 /usr/bin/mmcli -L 2>/dev/null | head -1)"
+  start_q6voiced
+  sleep 12
+}
+
+supervise() {
+  fail=0
+  while :; do
+    if ! pidof rmtfs >/dev/null 2>&1; then
+      echo "rmtfs died -> full modem bringup restart"
+      pkill -9 ModemManager 2>/dev/null; pkill -9 qmi-proxy 2>/dev/null; pkill -9 81voltd 2>/dev/null
+      return 1
+    fi
+    start_dbus || { sleep 2; continue; }
+    start_polkit
+    if ! pidof q6voiced >/dev/null 2>&1 && [ -e /dev/snd/controlC0 ]; then
+      start_q6voiced
+      echo "q6voiced restarted $(date)"
+    fi
+    if ! pidof ModemManager >/dev/null 2>&1; then
+      pkill -9 qmi-proxy 2>/dev/null
+      /usr/sbin/ModemManager --debug >/tmp/mm.log 2>&1 &
+      echo "ModemManager restarted $(date)"
+      sleep 12; continue
+    fi
+    K=$(timeout 8 /usr/bin/mmcli -m 0 -K 2>/dev/null)
+    if [ -z "$K" ]; then
+      fail=$((fail+1)); echo "mmcli no modem (fail=$fail) $(date)"
+      if [ $fail -ge 4 ]; then
+        pkill -9 ModemManager 2>/dev/null; pkill -9 qmi-proxy 2>/dev/null; pkill -9 81voltd 2>/dev/null; fail=0
+      fi
+      sleep 3; continue
+    fi
+    fail=0
+    S=$(printf '%s\n' "$K" | sed -n 's/^modem\.generic\.state[[:space:]]*:[[:space:]]*//p' | head -1)
+    case "$S" in
+      disabled|unknown)
+        echo "modem state=$S -> enable"
+        timeout 25 /usr/bin/mmcli -m 0 --enable >/dev/null 2>&1
+        sleep 2; continue
+        ;;
+      failed|locked)
+        echo "modem state=$S -> restart ModemManager & redo UIM bringup"
+        pkill -9 ModemManager 2>/dev/null; pkill -9 qmi-proxy 2>/dev/null; pkill -9 81voltd 2>/dev/null
+        return 1
+        ;;
+    esac
+    if [ "$S" = "registered" ] && cfg_enabled; then
+      APN=$(cfg_apn); [ -n "$APN" ] || APN=ctlte
+      echo "state registered -> connect apn=$APN $(date)"
+      timeout 35 /usr/bin/mmcli -m 0 --simple-connect="apn=$APN,ip-type=ipv4" >/tmp/mm-connect.log 2>&1
+      sleep 1; continue
+    fi
+    if [ "$S" = "connected" ]; then
+      if ! primary_connected; then
+        echo "connected without primary ctlte -> reset 81voltd & reconnect $(date)"
+        pkill -9 81voltd 2>/dev/null
+        for i in 0 1 2 3 4 5 6 7 8 9; do
+          O=$(timeout 5 /usr/bin/mmcli -m 0 -b $i 2>/dev/null)
+          echo "$O" | grep -q "connected: yes" || continue
+          echo "$O" | grep -q "apn: ctlte" && continue
+          ID=$(echo "$O" | sed -n 's#.*ModemManager1/Bearer/\([0-9]*\).*#\1#p' | head -1)
+          [ -n "$ID" ] || ID=$i
+          timeout 8 /usr/bin/mmcli -m 0 -b $ID --disconnect >/dev/null 2>&1
+        done
+        APN=$(cfg_apn); [ -n "$APN" ] || APN=ctlte
+        timeout 35 /usr/bin/mmcli -m 0 --simple-connect="apn=$APN,ip-type=ipv4" >/tmp/mm-connect.log 2>&1
+        sleep 2; continue
+      fi
+      if ! ip -4 addr show dev wwan0 2>/dev/null | grep -q "inet "; then
+        echo "bearer connected but wwan0 has no IPv4 -> udhcpc $(date)"
+        ip link set wwan0 up 2>/dev/null
+        timeout 30 /bin/udhcpc -i wwan0 -n -q -t 5 -T 2 -s /etc/udhcpc/wwan.script >/tmp/udhcpc-wwan.log 2>&1
+        echo "udhcpc rc=$? :: $(tail -1 /tmp/udhcpc-wwan.log 2>/dev/null)"
+        printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\n' > /etc/resolv.conf
+        ip -4 addr show dev wwan0 2>/dev/null | grep "inet " | sed "s/^/wwan0: /"
+      fi
+      if [ -x /usr/bin/81voltd ] && ! pidof 81voltd >/dev/null 2>&1; then
+        G_MESSAGES_DEBUG=all /usr/bin/81voltd >/tmp/81voltd.log 2>&1 &
+        echo "81voltd started after primary connected $(date)"
+      fi
+    fi
+    sleep 4
+  done
+}
+
+while :; do
+  bringup
+  supervise
+  sleep 3
+done
