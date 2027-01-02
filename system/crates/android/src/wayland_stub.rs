@@ -916,6 +916,11 @@ mod imp {
         if let Some(parent) = sock_path.parent() {
             fs::create_dir_all(parent)?;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o777));
+            let audio_log = fb_path
+                .parent()
+                .unwrap_or_else(|| Path::new("/run/baize-android"))
+                .join("audio.log");
+            crate::audio_bridge::spawn_audio_bridge(parent.join("audio.fifo"), audio_log);
         }
         let _ = fs::remove_file(sock_path);
         let listener = UnixListener::bind(sock_path)

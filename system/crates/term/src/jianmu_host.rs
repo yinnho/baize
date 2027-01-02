@@ -73,6 +73,7 @@ pub fn is_protected_core_app(id: &str) -> bool {
             | "douyin"
             | "settings"
             | "store"
+            | "android"
     )
 }
 

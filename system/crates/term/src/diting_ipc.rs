@@ -22,16 +22,16 @@ pub const BAIZE_PRELOAD_JS: &str = r#"(function(){
   if (!window.__ditingHost || window.baize) return;
   var h = window.__ditingHost;
   var _disp = window.__baizeDisplay || {
-    width: window.innerWidth || 1080,
-    height: window.innerHeight || 2212,
-    screenWidth: window.innerWidth || 1080,
-    screenHeight: window.innerHeight || 2340,
+    width: window.innerWidth || 0,
+    height: window.innerHeight || 0,
+    screenWidth: window.innerWidth || 0,
+    screenHeight: window.innerHeight || 0,
     scale: 1,
     safeLeft: 42,
     safeTop: 0,
     barHeight: 0,
-    cssWidth: window.innerWidth || 1080,
-    cssHeight: window.innerHeight || 2212
+    cssWidth: window.innerWidth || 0,
+    cssHeight: window.innerHeight || 0
   };
   var _scale = (typeof _disp.scale === "number" && isFinite(_disp.scale) && _disp.scale > 0) ? _disp.scale : 1;
   function _applyDisplayScale() {

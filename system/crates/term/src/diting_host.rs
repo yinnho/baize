@@ -1238,7 +1238,7 @@ impl DitingHost {
             .shared
             .lock()
             .map(|s| if s.landscape { s.height } else { s.width }.max(1))
-            .unwrap_or(1080);
+            .unwrap_or_else(|_| screen_h.max(1));
         self.handle_touch_slot(0, phase, x, y, surface_w, screen_h)
     }
 
@@ -1273,7 +1273,7 @@ impl DitingHost {
                     s.height.max(1),
                 )
             })
-            .unwrap_or((false, false, String::new(), 1080, 2340));
+            .unwrap_or((false, false, String::new(), screen_w.max(1), screen_h.max(1)));
         let is_home = session == "home";
         let bar_h = if fullscreen { 0 } else { top_bar_height(screen_w.max(1), screen_h) };
 

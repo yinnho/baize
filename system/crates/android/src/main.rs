@@ -10,6 +10,7 @@
 //!   freeze | thaw                  Zero-power cgroup v2 freeze / instant resume
 //!   exec <cmd...>                  Execute a command inside the running container namespaces (`setns`)
 
+mod audio_bridge;
 mod images;
 mod preflight;
 mod runtime;
@@ -75,6 +76,9 @@ fn run() -> Result<()> {
             if args.iter().any(|a| a == "--wayland") {
                 cfg.headless = false;
             }
+            if args.iter().any(|a| a == "--hw-gpu") {
+                cfg.hw_gpu = true;
+            }
             if args.iter().any(|a| a == "--no-net") {
                 cfg.enable_network = false;
             }
@@ -101,6 +105,33 @@ fn run() -> Result<()> {
             let st = runtime::freeze(&cfg, false)?;
             println!("{}", serde_json::to_string_pretty(&st)?);
             Ok(())
+        }
+        "install" => {
+            let apk = args
+                .get(1)
+                .ok_or_else(|| anyhow!("usage: aginx-android install <path/to/app.apk>"))?;
+            let src = PathBuf::from(apk);
+            if !src.is_file() {
+                anyhow::bail!("APK not found: {}", src.display());
+            }
+            let tmp_dir = cfg.data_dir.join("local/tmp");
+            std::fs::create_dir_all(&tmp_dir)?;
+            let fname = format!("baize-install-{}.apk", std::process::id());
+            let dst = tmp_dir.join(&fname);
+            std::fs::copy(&src, &dst)?;
+            let container_apk = format!("/data/local/tmp/{fname}");
+            let code = runtime::exec_in_container(
+                &cfg,
+                &[
+                    "/system/bin/pm".into(),
+                    "install".into(),
+                    "-r".into(),
+                    "-g".into(),
+                    container_apk,
+                ],
+            )?;
+            let _ = std::fs::remove_file(&dst);
+            std::process::exit(code);
         }
         "exec" => {
             let rest = &args[1..];

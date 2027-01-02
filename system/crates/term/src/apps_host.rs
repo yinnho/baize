@@ -445,6 +445,32 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
         }
     }
 
+    // Auto-surface native Android container icon whenever images are staged on device
+    if !seen_ids.contains("android") {
+        let state_dir = std::env::var("BAIZE_ANDROID_STATE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/baize-android"));
+        if state_dir.join("images/system.img").is_file() {
+            seen_ids.insert("android".to_string());
+            rows.push((
+                UNIX_EPOCH,
+                "android".to_string(),
+                json!({
+                    "id": "android",
+                    "title": "安卓",
+                    "kind": "android",
+                    "icon": "android",
+                    "author": "Baize Android",
+                    "version": "13",
+                    "description": "原生隔离 Android 13 容器",
+                    "system": true,
+                }),
+            ));
+        }
+    }
+
     let core_rank = |id: &str| -> u8 {
         match id {
             "phone" => 0,
@@ -458,12 +484,13 @@ pub fn discover_apps(home_dir: &Path) -> Vec<Value> {
             "music" => 8,
             "files" => 9,
             "settings" => 10,
-            "morning-report" => 11,
-            "grok" => 12,
-            "claude" => 13,
-            "codex" => 14,
-            "terminal" => 15,
-            _ => 16,
+            "android" => 11,
+            "morning-report" => 12,
+            "grok" => 13,
+            "claude" => 14,
+            "codex" => 15,
+            "terminal" => 16,
+            _ => 17,
         }
     };
     rows.sort_by(|a, b| {

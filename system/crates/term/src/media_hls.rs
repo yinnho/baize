@@ -801,7 +801,7 @@ impl HlsDemuxer {
     ) -> Result<(Self, Arc<HlsAudioBridge>), String> {
         let mut cur_url = url.to_string();
         let mut hint_w = 1920u32;
-        let mut hint_h = 1080u32;
+        let mut hint_h = 1080u32; // D14-exempt: standard 1080p video height hint
         let mut media_segments: Option<(Vec<HlsSegment>, u64)> = None;
 
         for _depth in 0..3 {

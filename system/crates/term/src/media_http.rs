@@ -51,7 +51,7 @@ pub(crate) fn extract_proxy_host_port(proxy_url: &str) -> Option<(String, u16)> 
         return None;
     }
     let default_port: u16 = match scheme.to_ascii_lowercase().as_str() {
-        "socks5" | "socks5h" | "socks4" | "socks4a" => 1080,
+        "socks5" | "socks5h" | "socks4" | "socks4a" => 1080, // D14-exempt: IANA SOCKS5 default port
         "https" => 443,
         _ => 8080,
     };

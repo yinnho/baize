@@ -19,9 +19,9 @@ pub fn ui_scale(w: usize, h: usize) -> f32 {
         return 1.0;
     }
     let raw = if w <= h {
-        w as f32 / 1080.0
+        w as f32 / 1080.0 // D14-exempt: reference 1080p DPI baseline
     } else {
-        (h as f32 / 1400.0).min(w as f32 / 1080.0)
+        (h as f32 / 1400.0).min(w as f32 / 1080.0) // D14-exempt: reference 1080p DPI baseline
     };
     raw.clamp(0.50, 1.50)
 }

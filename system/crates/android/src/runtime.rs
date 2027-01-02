@@ -24,6 +24,12 @@ pub const GUEST_IP: &str = "192.168.240.2";
 #[allow(dead_code)]
 pub const CGROUP_NAME: &str = "baize-android";
 
+/// Bitmask of low-32 Linux capabilities forbidden inside the Android container:
+/// `CAP_SYS_MODULE` (16), `CAP_SYS_RAWIO` (17), `CAP_SYS_BOOT` (22), `CAP_SYS_TIME` (25).
+pub fn forbidden_cap_mask_lo() -> u32 {
+    (1u32 << 16) | (1u32 << 17) | (1u32 << 22) | (1u32 << 25)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerStatus {
     pub state: String, // "running" | "frozen" | "stopped"
@@ -36,7 +42,10 @@ pub struct ContainerStatus {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
-    use crate::images::{generate_baize_init_rc, generate_baize_props, validate_ext4_image};
+    use crate::images::{
+        detect_host_turnip_kgsl, generate_baize_asound_conf, generate_baize_init_rc,
+        generate_baize_props_with_hw_gpu, validate_ext4_image,
+    };
     use crate::preflight::run_preflight;
     use anyhow::{anyhow, bail, Context, Result};
     use std::ffi::CString;
@@ -59,6 +68,51 @@ mod linux_impl {
         name: [u8; 256],
         major: u32,
         minor: u32,
+    }
+
+    // Linux capability drop (v3 ABI) so Android PID 1 can NEVER reboot/poweroff the host,
+    // load kernel modules, mutate host RTC, or touch raw I/O even if a critical Android
+    // service crashes 4x and Android `init` invokes `reboot("bootloader")`.
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const CAP_SYS_MODULE: u32 = 16;
+    const CAP_SYS_RAWIO: u32 = 17;
+    const CAP_SYS_BOOT: u32 = 22;
+    const CAP_SYS_TIME: u32 = 25;
+    const FORBIDDEN_CAPS: [u32; 4] = [CAP_SYS_MODULE, CAP_SYS_RAWIO, CAP_SYS_BOOT, CAP_SYS_TIME];
+
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    fn drop_host_dangerous_caps() {
+        for cap in FORBIDDEN_CAPS {
+            unsafe {
+                libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
+            }
+        }
+        let mut hdr = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data = [CapUserData::default(); 2];
+        let rc = unsafe { libc::syscall(libc::SYS_capget, &mut hdr as *mut _, data.as_mut_ptr()) };
+        if rc == 0 {
+            let mask0 = super::forbidden_cap_mask_lo();
+            data[0].effective &= !mask0;
+            data[0].permitted &= !mask0;
+            data[0].inheritable &= !mask0;
+            let _ = unsafe { libc::syscall(libc::SYS_capset, &mut hdr as *mut _, data.as_ptr()) };
+        }
     }
 
     fn cstr(s: &str) -> Result<CString> {
@@ -577,16 +631,46 @@ mod linux_impl {
         );
         mount_call(Some("overlay"), &ven_mnt, Some("overlay"), 0, Some(&ven_ov_opts))?;
 
+        // Inject M3 Adreno KGSL Turnip Vulkan HAL when available & enabled (`/dev/kgsl-3d0` + `vulkan.turnip.so`)
+        let hw_turnip = detect_host_turnip_kgsl(cfg.hw_gpu);
+        if let Some(ref host_so) = hw_turnip {
+            let dst_dir = ven_mnt.join("lib64/hw");
+            let _ = fs::create_dir_all(&dst_dir);
+            let dst_so = dst_dir.join("vulkan.turnip.so");
+            if !dst_so.exists() {
+                let _ = File::create(&dst_so);
+            }
+            let _ = mount_call(
+                Some(&host_so.to_string_lossy()),
+                &dst_so,
+                None,
+                libc::MS_BIND | libc::MS_RDONLY,
+                None,
+            );
+        }
+
         // Inject Waydroid/Baize vendor overlay props into `/vendor/waydroid.prop`
-        // (read directly by Waydroid's `/system/bin/init`) & headless adbd init rc
+        // (read directly by Waydroid's `/system/bin/init`) & sandbox init rc + M3 ALSA audio config
         let prop_path = ven_mnt.join("waydroid.prop");
-        fs::write(&prop_path, generate_baize_props(cfg))?;
+        fs::write(&prop_path, generate_baize_props_with_hw_gpu(cfg, hw_turnip.is_some()))?;
         let _ = fs::set_permissions(&prop_path, fs::Permissions::from_mode(0o644));
         let init_dir = ven_mnt.join("etc/init");
         fs::create_dir_all(&init_dir)?;
         let rc_path = init_dir.join("baize_sandbox.rc");
         fs::write(&rc_path, generate_baize_init_rc(cfg))?;
         let _ = fs::set_permissions(&rc_path, fs::Permissions::from_mode(0o644));
+
+        // Inject `/system/etc/asound.conf` & `/vendor/etc/asound.conf` for zero-daemon ALSA -> host audio FIFO
+        for asound_dst in [
+            rootfs.join("system/etc/asound.conf"),
+            ven_mnt.join("etc/asound.conf"),
+        ] {
+            if let Some(p) = asound_dst.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            let _ = fs::write(&asound_dst, generate_baize_asound_conf());
+            let _ = fs::set_permissions(&asound_dst, fs::Permissions::from_mode(0o644));
+        }
 
         // Persistent `/home/android/data` bind-mount (strictly isolated from host `/home`)
         let data_mnt = rootfs.join("data");
@@ -841,6 +925,10 @@ mod linux_impl {
             }
         }
 
+        // Drop CAP_SYS_BOOT / CAP_SYS_MODULE / CAP_SYS_RAWIO / CAP_SYS_TIME BEFORE execve
+        // so Android init's critical-service reboot("bootloader") can NEVER reboot/poweroff host!
+        drop_host_dangerous_caps();
+
         unsafe {
             libc::execve(c_init.as_ptr(), argv.as_ptr(), envp.as_ptr());
         }
@@ -898,6 +986,7 @@ mod linux_impl {
 
         let work = cfg.state_dir.join("runtime");
         let rootfs = work.join("rootfs");
+        umount_lazy(&rootfs.join("vendor/lib64/hw/vulkan.turnip.so"));
         umount_lazy(&rootfs.join("dev/input/wl_touch_events"));
         umount_lazy(&rootfs.join("run/user/1000"));
         umount_lazy(&rootfs.join("run/xdg"));
@@ -998,3 +1087,22 @@ mod linux_impl {
 }
 
 pub use linux_impl::{exec_in_container, freeze, start, status, stop};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_cap_mask_strips_sys_boot_module_rawio_time_and_preserves_net_admin() {
+        let m = forbidden_cap_mask_lo();
+        // Positive: CAP_SYS_BOOT (22), CAP_SYS_MODULE (16), CAP_SYS_RAWIO (17), CAP_SYS_TIME (25) MUST be cleared
+        assert_ne!(m & (1 << 22), 0, "CAP_SYS_BOOT must be dropped");
+        assert_ne!(m & (1 << 16), 0, "CAP_SYS_MODULE must be dropped");
+        assert_ne!(m & (1 << 17), 0, "CAP_SYS_RAWIO must be dropped");
+        assert_ne!(m & (1 << 25), 0, "CAP_SYS_TIME must be dropped");
+        // Negative: CAP_NET_ADMIN (12), CAP_SYS_ADMIN (21), CAP_SETUID (7) MUST NOT be stripped
+        assert_eq!(m & (1 << 12), 0, "CAP_NET_ADMIN must remain");
+        assert_eq!(m & (1 << 21), 0, "CAP_SYS_ADMIN must remain");
+        assert_eq!(m & (1 << 7), 0, "CAP_SETUID must remain");
+    }
+}
