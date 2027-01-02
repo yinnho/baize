@@ -242,7 +242,7 @@ if "TARGET_USE_MESA := false" not in s:
 PY
 
 cat > device/waydroid/waydroid/waydroid_arm64_only/lineage_waydroid_arm64_only.mk <<'EOF'
-TARGET_SUPPORTS_OMX_SERVICE := true
+TARGET_SUPPORTS_OMX_SERVICE := false
 TARGET_USE_MESA := false
 WITH_LINEAGE_CHARGER := false
 PRODUCT_NO_CAMERA := true
@@ -255,7 +255,20 @@ PRODUCT_DEVICE := waydroid_arm64_only
 PRODUCT_MANUFACTURER := Baize
 PRODUCT_NAME := lineage_waydroid_arm64_only
 PRODUCT_MODEL := Baize Android Runtime (arm64)
+PRODUCT_BUILD_PROP_OVERRIDES += \
+    BuildFingerprint="Baize/baize_arm64/baize:13/TQ3A.230901.001/1.0.0:userdebug/test-keys" \
+    BuildDesc="baize_arm64-userdebug 13 TQ3A.230901.001 1.0.0 test-keys"
 EOF
+
+# Strip 32-bit-only OMX HAL from device manifest.xml so pure-64-bit mediaserver uses Codec2 cleanly
+python3 - <<'PY'
+import re
+from pathlib import Path
+mf = Path("device/waydroid/waydroid/manifest.xml")
+txt = mf.read_text()
+txt = re.sub(r'\s*<hal format="hidl">\s*<name>android\.hardware\.media\.omx</name>.*?</hal>\s*', '\n', txt, flags=re.S)
+mf.write_text(txt)
+PY
 
 cat > device/waydroid/waydroid/remove_packages/Android.mk <<'EOF'
 LOCAL_PATH := $(call my-dir)

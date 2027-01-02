@@ -98,10 +98,11 @@ pub struct ContainerStatus {
 mod linux_impl {
     use super::*;
     use crate::images::{
-        detect_host_turnip_kgsl, generate_baize_asound_conf, generate_baize_init_rc,
-        generate_baize_props_with_hw_gpu, generate_baize_settings_script,
+        clamp_long_build_props, detect_host_turnip_kgsl, generate_baize_asound_conf,
+        generate_baize_init_rc, generate_baize_props_with_hw_gpu, generate_baize_settings_script,
         generate_baize_slim_script, inject_allocator_ion_preload_rc, patch_gralloc_default_align64,
-        patch_turnip_fallback_gralloc_linear, read_baize_runtime_meta, validate_ext4_image,
+        patch_turnip_fallback_gralloc_linear, read_baize_runtime_meta,
+        strip_missing_omx_from_vintf_manifest, validate_ext4_image,
     };
     use crate::preflight::run_preflight;
     use anyhow::{anyhow, bail, Context, Result};
@@ -965,6 +966,52 @@ mod linux_impl {
             ven_wk.display()
         );
         mount_call(Some("overlay"), &ven_mnt, Some("overlay"), 0, Some(&ven_ov_opts))?;
+
+        // Pure-64-bit runtime safeguard 1: strip 32-bit-only `android.hardware.media.omx` from
+        // VINTF `manifest.xml` whenever `mediacodec` / `IOmxStore` binary is absent so `mediaserver`
+        // never deadlocks `MediaCodec` and `MediaProvider` FUSE (`/storage/emulated/0`).
+        let has_omx_bin = ven_ro.join("bin/hw/android.hardware.media.omx@1.0-service").exists()
+            || sys_ro.join("system/bin/mediacodec").exists();
+        if !has_omx_bin {
+            let vintf_rel = "etc/vintf/manifest.xml";
+            if let Ok(orig_vintf) = fs::read_to_string(ven_ro.join(vintf_rel)) {
+                let cleaned = strip_missing_omx_from_vintf_manifest(&orig_vintf);
+                if cleaned != orig_vintf {
+                    let dst_vintf = ven_mnt.join(vintf_rel);
+                    if let Some(p) = dst_vintf.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    let _ = fs::write(&dst_vintf, cleaned);
+                    let _ = fs::set_permissions(&dst_vintf, fs::Permissions::from_mode(0o644));
+                }
+            }
+        }
+
+        // Pure-64-bit runtime safeguard 2: keep `ro.*build.fingerprint` & `ro.build.display.id`
+        // strictly <= 91 bytes so legacy `__system_property_get()` calls in native app SDKs succeed.
+        for (src_p, dst_p) in [
+            (sys_ro.join("system/build.prop"), rootfs.join("system/build.prop")),
+            (
+                sys_ro.join("system/system_ext/etc/build.prop"),
+                rootfs.join("system/system_ext/etc/build.prop"),
+            ),
+            (
+                sys_ro.join("system/product/etc/build.prop"),
+                rootfs.join("system/product/etc/build.prop"),
+            ),
+            (ven_ro.join("build.prop"), ven_mnt.join("build.prop")),
+        ] {
+            if let Ok(orig) = fs::read_to_string(&src_p) {
+                let (clamped, changed) = clamp_long_build_props(&orig);
+                if changed {
+                    if let Some(p) = dst_p.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    let _ = fs::write(&dst_p, clamped);
+                    let _ = fs::set_permissions(&dst_p, fs::Permissions::from_mode(0o644));
+                }
+            }
+        }
 
         // Inject M3 Adreno KGSL Turnip Vulkan HAL + ION DMA-BUF shim + 64x64 gralloc alignment
         let hw_turnip_active = setup_turnip_kgsl_gpu(cfg, &ven_ro, &ven_mnt);
