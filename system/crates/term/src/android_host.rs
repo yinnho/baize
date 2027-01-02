@@ -7,6 +7,7 @@
 //!   - Bottom-edge swipe up -> return to Baize Desktop (auto-freezes Android to 0% CPU).
 //!   - Left-edge swipe right -> Android `KEYCODE_BACK` (4).
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -29,18 +30,108 @@ pub const ANDROID_FB_PATH: &str = "/run/baize-android/fb.bin";
 pub const ANDROID_INPUT_SOCK: &str = "/run/baize-android/input.sock";
 pub const ANDROID_SHELL_SOCK: &str = "/run/baize-android/xdg/shell.sock";
 pub const ANDROID_IME_SOCK: &str = "/run/baize-android/xdg/ime.sock";
+pub const ANDROID_CAPSULE_UID_FILE: &str = "/run/baize-android/capsule.uid";
+const ANDROID_PACKAGES_LIST: &str = "/var/lib/baize-android/runtime/rootfs/data/system/packages.list";
 pub const ANDROID_INIT_PID: &str = "/run/baize-android/init.pid";
 pub const ANDROID_FOREGROUND_LOCK: &str = "/run/baize-android/foreground.lock";
 pub const ANDROID_KEEP_ALIVE_FLAG: &str = "/home/android/keep_alive";
 const FB_MAGIC: u32 = 0x425A_4146; // "BZAF"
 const FB_HEADER_BYTES: usize = 64;
+const MAX_IME_TX_QUEUE: usize = 128;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CapsuleBridgePoll {
     pub redraw: bool,
     pub exit_to_desktop: bool,
     pub ime_just_shown: bool,
+    pub ime_reconfigured: bool,
     pub ime_just_hidden: bool,
+}
+
+fn parse_capsule_uid_from_packages_list(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("com.baize.capsule") {
+            if let Some(uid) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                if uid >= 10_000 {
+                    return Some(uid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_expected_capsule_uid() -> Option<u32> {
+    if let Ok(raw) = std::fs::read_to_string(ANDROID_CAPSULE_UID_FILE) {
+        if let Ok(uid) = raw.trim().parse::<u32>() {
+            if uid >= 10_000 {
+                return Some(uid);
+            }
+        }
+    }
+    std::fs::read_to_string(ANDROID_PACKAGES_LIST)
+        .ok()
+        .and_then(|raw| parse_capsule_uid_from_packages_list(&raw))
+}
+
+#[cfg(target_os = "linux")]
+fn unix_stream_peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Some(cred.uid)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn unix_stream_peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    if rc == 0 {
+        Some(euid)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_authorized_capsule_peer(
+    peer_uid: u32,
+    capsule_uid: Option<u32>,
+    host_euid: u32,
+) -> bool {
+    peer_uid == host_euid || capsule_uid == Some(peer_uid)
+}
+
+fn verify_peer_stream(stream: &UnixStream) -> bool {
+    let Some(peer_uid) = unix_stream_peer_uid(stream) else {
+        return false;
+    };
+    let host_euid = unsafe { libc::geteuid() as u32 };
+    let cap_uid = resolve_expected_capsule_uid();
+    let ok = is_authorized_capsule_peer(peer_uid, cap_uid, host_euid);
+    if !ok {
+        eprintln!(
+            "aginx-term: rejected unauthorized Android bridge peer uid={peer_uid} (expected={cap_uid:?})"
+        );
+    }
+    ok
 }
 
 fn bind_world_uds(path: &Path) -> Option<UnixListener> {
@@ -55,14 +146,17 @@ fn bind_world_uds(path: &Path) -> Option<UnixListener> {
     Some(listener)
 }
 
-/// Non-blocking host bridge for `com.baize.capsule` (`/run/baize-android/xdg/{shell,ime}.sock`).
+/// Non-blocking, kernel `SO_PEERCRED`-authenticated host bridge for `com.baize.capsule`
+/// (`/run/baize-android/xdg/{shell,ime}.sock`).
 struct CapsuleBridge {
     shell_path: PathBuf,
     ime_path: PathBuf,
     shell_listener: Option<UnixListener>,
     ime_listener: Option<UnixListener>,
     ime_client: Option<UnixStream>,
-    ime_rx_buf: String,
+    ime_rx_buf: Vec<u8>,
+    ime_tx_queue: VecDeque<Vec<u8>>,
+    ime_tx_offset: usize,
     last_sent_height_px: usize,
     ime_visible: bool,
     ime_single_line: bool,
@@ -81,7 +175,9 @@ impl CapsuleBridge {
             shell_listener,
             ime_listener,
             ime_client: None,
-            ime_rx_buf: String::new(),
+            ime_rx_buf: Vec::new(),
+            ime_tx_queue: VecDeque::new(),
+            ime_tx_offset: 0,
             last_sent_height_px: 0,
             ime_visible: false,
             ime_single_line: true,
@@ -99,7 +195,9 @@ impl CapsuleBridge {
             shell_listener: None,
             ime_listener: None,
             ime_client: None,
-            ime_rx_buf: String::new(),
+            ime_rx_buf: Vec::new(),
+            ime_tx_queue: VecDeque::new(),
+            ime_tx_offset: 0,
             last_sent_height_px: 0,
             ime_visible: false,
             ime_single_line: true,
@@ -109,56 +207,106 @@ impl CapsuleBridge {
         }
     }
 
-    fn send_ime_json(&mut self, val: &Value) {
-        let Some(ref mut stream) = self.ime_client else {
-            return;
-        };
-        let mut line = match serde_json::to_string(val) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        line.push('\n');
-        if stream.write_all(line.as_bytes()).is_err() {
-            self.ime_client = None;
-            self.ime_rx_buf.clear();
-            self.last_sent_height_px = 0;
+    fn drop_ime_client(&mut self) {
+        self.ime_client = None;
+        self.ime_rx_buf.clear();
+        self.ime_tx_queue.clear();
+        self.ime_tx_offset = 0;
+        self.last_sent_height_px = 0;
+    }
+
+    /// Flush queued outbound JSON lines without blocking DRM frames (survives `WouldBlock`).
+    fn flush_ime_tx(&mut self) {
+        while let Some(front) = self.ime_tx_queue.front() {
+            let Some(ref mut stream) = self.ime_client else {
+                self.ime_tx_queue.clear();
+                self.ime_tx_offset = 0;
+                return;
+            };
+            let slice = &front[self.ime_tx_offset..];
+            match stream.write(slice) {
+                Ok(0) => {
+                    self.drop_ime_client();
+                    return;
+                }
+                Ok(n) => {
+                    self.ime_tx_offset += n;
+                    if self.ime_tx_offset >= front.len() {
+                        self.ime_tx_queue.pop_front();
+                        self.ime_tx_offset = 0;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.drop_ime_client();
+                    return;
+                }
+            }
         }
     }
 
+    fn send_ime_json(&mut self, val: &Value) {
+        if self.ime_client.is_none() {
+            return;
+        }
+        let mut line = match serde_json::to_string(val) {
+            Ok(s) => s.into_bytes(),
+            Err(_) => return,
+        };
+        line.push(b'\n');
+        if self.ime_tx_queue.len() >= MAX_IME_TX_QUEUE {
+            self.ime_tx_queue.pop_front();
+            self.ime_tx_offset = 0;
+        }
+        self.ime_tx_queue.push_back(line);
+        self.flush_ime_tx();
+    }
+
     fn sync_height_if_needed(&mut self, kb_height_px: usize) {
-        if kb_height_px >= 240 && self.ime_client.is_some() && self.last_sent_height_px != kb_height_px {
+        if kb_height_px >= 200
+            && self.ime_client.is_some()
+            && self.last_sent_height_px != kb_height_px
+        {
             self.last_sent_height_px = kb_height_px;
             self.send_ime_json(&json!({ "cmd": "height", "px": kb_height_px }));
         }
     }
 
-    fn poll(&mut self, kb_height_px: usize, allow_implicit_home: bool) -> CapsuleBridgePoll {
+    fn poll(&mut self, kb_height_px: usize) -> CapsuleBridgePoll {
         let mut out = CapsuleBridgePoll::default();
 
-        // 1. Poll one-shot `shell.sock` connections from `BaizeHomeActivity`
+        // 1. Poll one-shot `shell.sock` connections from `BaizeHomeActivity` (auth + 5ms cap)
         if let Some(ref listener) = self.shell_listener {
-            for _ in 0..8 {
+            for _ in 0..4 {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+                        if !verify_peer_stream(&stream) {
+                            continue;
+                        }
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(5)));
                         let mut buf = [0u8; 512];
                         if let Ok(n) = stream.read(&mut buf) {
                             if n > 0 {
                                 let text = String::from_utf8_lossy(&buf[..n]);
                                 for line in text.lines() {
                                     if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
-                                        if v.get("event").and_then(|e| e.as_str()) == Some("home") {
-                                            let explicit = v
-                                                .get("explicit")
+                                        // Only explicit user/app-exit Home events exit to Desktop;
+                                        // implicit cold-boot resumes are strictly ignored.
+                                        if v.get("event").and_then(|e| e.as_str()) == Some("home")
+                                            && v.get("explicit")
                                                 .and_then(|b| b.as_bool())
-                                                .unwrap_or(false);
-                                            if explicit || allow_implicit_home {
-                                                out.exit_to_desktop = true;
-                                            }
+                                                .unwrap_or(false)
+                                        {
+                                            out.exit_to_desktop = true;
                                         }
                                     }
                                 }
                             }
+                        }
+                        if out.exit_to_desktop {
+                            break;
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -167,18 +315,25 @@ impl CapsuleBridge {
             }
         }
 
-        // 2. Accept new persistent `ime.sock` connection from `BaizeImeService`
+        // 2. Accept authenticated persistent `ime.sock` connection from `BaizeImeService`
+        let mut accepted_ime: Option<UnixStream> = None;
         if let Some(ref listener) = self.ime_listener {
             while let Ok((stream, _)) = listener.accept() {
+                if !verify_peer_stream(&stream) {
+                    continue;
+                }
                 let _ = stream.set_nonblocking(true);
-                self.ime_client = Some(stream);
-                self.ime_rx_buf.clear();
-                self.last_sent_height_px = 0;
+                accepted_ime = Some(stream);
             }
         }
+        if let Some(stream) = accepted_ime {
+            self.drop_ime_client();
+            self.ime_client = Some(stream);
+        }
         self.sync_height_if_needed(kb_height_px);
+        self.flush_ime_tx();
 
-        // 3. Drain non-blocking newline-delimited JSON events from `BaizeImeService`
+        // 3. Drain non-blocking raw UTF-8 byte buffer from `BaizeImeService`
         let mut disconnected = false;
         if let Some(ref mut stream) = self.ime_client {
             let mut tmp = [0u8; 2048];
@@ -189,13 +344,13 @@ impl CapsuleBridge {
                         break;
                     }
                     Ok(n) => {
-                        self.ime_rx_buf
-                            .push_str(&String::from_utf8_lossy(&tmp[..n]));
+                        self.ime_rx_buf.extend_from_slice(&tmp[..n]);
                         if self.ime_rx_buf.len() > 16 * 1024 {
                             self.ime_rx_buf.clear();
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => {
                         disconnected = true;
                         break;
@@ -204,9 +359,9 @@ impl CapsuleBridge {
             }
         }
 
-        while let Some(nl) = self.ime_rx_buf.find('\n') {
-            let line = self.ime_rx_buf[..nl].trim().to_string();
-            self.ime_rx_buf.drain(..=nl);
+        while let Some(nl) = self.ime_rx_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = self.ime_rx_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
             if line.is_empty() {
                 continue;
             }
@@ -235,8 +390,17 @@ impl CapsuleBridge {
                         .unwrap_or(false);
                     self.sync_height_if_needed(kb_height_px);
                     out.redraw = true;
+                    out.ime_reconfigured = true;
                     if !was {
                         out.ime_just_shown = true;
+                    }
+                }
+                Some("state") => {
+                    if let Some(ht) = v.get("has_text").and_then(|b| b.as_bool()) {
+                        if self.ime_has_text != ht {
+                            self.ime_has_text = ht;
+                            out.redraw = true;
+                        }
                     }
                 }
                 Some("hide") => {
@@ -254,9 +418,7 @@ impl CapsuleBridge {
         }
 
         if disconnected {
-            self.ime_client = None;
-            self.ime_rx_buf.clear();
-            self.last_sent_height_px = 0;
+            self.drop_ime_client();
             if self.ime_visible {
                 self.ime_visible = false;
                 out.redraw = true;
@@ -434,10 +596,20 @@ impl AndroidSession {
         }
     }
 
-    /// Poll `BaizeHomeActivity` (`shell.sock`) and `BaizeImeService` (`ime.sock`) events.
-    pub fn poll_bridge_events(&mut self, kb_height_px: usize) -> CapsuleBridgePoll {
-        let allow_implicit_home = self.opened_at.elapsed() >= Duration::from_secs(3);
-        self.bridge.poll(kb_height_px, allow_implicit_home)
+    /// Poll `BaizeHomeActivity` (`shell.sock`) and `BaizeImeService` (`ime.sock`) events,
+    /// scaling DRM keyboard height into Android framebuffer pixel coordinates (D14).
+    pub fn poll_bridge_events(
+        &mut self,
+        kb_height_px: usize,
+        screen_h: usize,
+    ) -> CapsuleBridgePoll {
+        let scaled_kb_h = match self.fb {
+            Some(ref fb) if screen_h > 0 && fb.height != screen_h => {
+                (kb_height_px * fb.height) / screen_h
+            }
+            _ => kb_height_px,
+        };
+        self.bridge.poll(scaled_kb_h)
     }
 
     pub fn ime_visible(&self) -> bool {
@@ -952,12 +1124,12 @@ mod tests {
         let mut bridge = CapsuleBridge::bind(shell_sock.clone(), ime_sock.clone());
         assert!(shell_sock.exists() && ime_sock.exists());
 
-        // Negative: implicit boot-time home event ignored when allow_implicit_home=false
+        // Negative: implicit boot-time home event is ALWAYS ignored (never aborts cold app launch)
         {
             let mut c = UnixStream::connect(&shell_sock).unwrap();
             writeln!(c, r#"{{"event":"home","reason":"resume","explicit":false}}"#).unwrap();
         }
-        let p0 = bridge.poll(796, false);
+        let p0 = bridge.poll(796);
         assert!(!p0.exit_to_desktop, "implicit boot-time home must not exit");
 
         // Positive: explicit HOME event triggers exit_to_desktop immediately
@@ -965,10 +1137,11 @@ mod tests {
             let mut c = UnixStream::connect(&shell_sock).unwrap();
             writeln!(c, r#"{{"event":"home","reason":"home_key","explicit":true}}"#).unwrap();
         }
-        let p1 = bridge.poll(796, false);
+        let p1 = bridge.poll(796);
         assert!(p1.exit_to_desktop, "explicit home must exit to Baize Desktop");
 
-        // Positive: BaizeIME connects, receives exact height sync, emits show -> host sends commit/composing/backspace/enter/hide
+        // Positive: BaizeIME connects, receives exact height sync, emits show -> focus switch
+        // (password field) reconfigures even while already visible, and `state` flips `has_text`
         let mut ime_c = UnixStream::connect(&ime_sock).unwrap();
         ime_c
             .set_read_timeout(Some(Duration::from_millis(500)))
@@ -978,8 +1151,22 @@ mod tests {
             r#"{{"event":"show","single_line":true,"password":false,"number":false,"has_text":false,"pkg":"com.tencent.mm"}}"#
         )
         .unwrap();
-        let p2 = bridge.poll(796, true);
-        assert!(p2.ime_just_shown && bridge.ime_visible && !bridge.ime_password);
+        let p2 = bridge.poll(796);
+        assert!(p2.ime_just_shown && p2.ime_reconfigured && bridge.ime_visible && !bridge.ime_password);
+
+        // Focus switch directly to password field while keyboard is already visible MUST reconfigure!
+        writeln!(
+            ime_c,
+            r#"{{"event":"show","restarting":true,"single_line":true,"password":true,"number":false,"has_text":true,"pkg":"com.tencent.mm"}}"#
+        )
+        .unwrap();
+        let p2b = bridge.poll(796);
+        assert!(!p2b.ime_just_shown && p2b.ime_reconfigured && bridge.ime_password && bridge.ime_has_text);
+
+        // Dynamic `state` clears `has_text` cleanly back to false
+        writeln!(ime_c, r#"{{"event":"state","has_text":false}}"#).unwrap();
+        let p2c = bridge.poll(796);
+        assert!(p2c.redraw && !bridge.ime_has_text);
 
         bridge.send_ime_json(&json!({"cmd":"commit","text":"白泽你好","preedit":""}));
         bridge.send_ime_json(&json!({"cmd":"backspace"}));
@@ -1001,8 +1188,14 @@ mod tests {
 
         // Hide event from Android clears host visibility cleanly
         writeln!(ime_c, r#"{{"event":"hide"}}"#).unwrap();
-        let p3 = bridge.poll(796, true);
+        let p3 = bridge.poll(796);
         assert!(p3.ime_just_hidden && !bridge.ime_visible);
+
+        // Positive + Negative: SO_PEERCRED UID auth blocks third-party APKs and allows capsule/host
+        assert!(is_authorized_capsule_peer(10011, Some(10011), 0));
+        assert!(is_authorized_capsule_peer(0, Some(10011), 0));
+        assert!(!is_authorized_capsule_peer(10125, Some(10011), 0));
+        assert!(!is_authorized_capsule_peer(10011, None, 0));
 
         drop(bridge);
         assert!(!shell_sock.exists() && !ime_sock.exists(), "Drop cleans up UDS files");

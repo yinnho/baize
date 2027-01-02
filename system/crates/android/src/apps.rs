@@ -301,7 +301,7 @@ pub fn uninstall_package(cfg: &ContainerConfig, pkg: &str) -> Result<Vec<Android
         if was_frozen {
             let _ = runtime::freeze(cfg, false);
         }
-        let _ = runtime::exec_capture_in_container(
+        let _ = runtime::exec_capture_as_shell(
             cfg,
             &[
                 "/system/bin/pm".into(),

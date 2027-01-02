@@ -25,8 +25,9 @@ use baize_common::jianmu::{
 };
 use baize_common::{send_agent_prompt, DEFAULT_AGENT_SOCKET};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
 use crate::outbound;
@@ -34,6 +35,10 @@ use crate::SUPPORTED_LEGS;
 
 const MAX_EVENT_RING: usize = 256;
 pub const ANDROID_NOTIF_SOCK: &str = "/run/baize-android/xdg/notif.sock";
+const ANDROID_CAPSULE_UID_FILE: &str = "/run/baize-android/capsule.uid";
+const ANDROID_PACKAGES_LIST: &str = "/var/lib/baize-android/runtime/rootfs/data/system/packages.list";
+const MAX_NOTIF_LINE_BYTES: u64 = 16 * 1024;
+const MAX_NOTIF_CONCURRENT_CONNS: usize = 8;
 
 static GLOBAL_HUB: OnceLock<Arc<BusHub>> = OnceLock::new();
 
@@ -1478,6 +1483,79 @@ fn stable_wechat_uid(name: &str) -> String {
     format!("wx_{:012x}", h & 0x0000_ffff_ffff_ffff)
 }
 
+/// Deterministic multiline-safe external_id shared between `BaizeNotifListener` instant push
+/// and `dumpsys` fallback polling: hashes the first 24 chars of line 1 with FNV-1a 64-bit so
+/// (a) two distinct same-length messages in the same second never collide, AND
+/// (b) `dumpsys` single-line truncation matches the full multiline notification identically.
+pub(crate) fn wechat_notif_ext_id(key: &str, ts: u64, text: &str) -> String {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    let head: String = first_line.chars().take(24).collect();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in head.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("wx:{key}:{ts}:{h:016x}")
+}
+
+/// Parse `com.baize.capsule`'s Android app UID (`>= 10000`) from `packages.list`.
+pub(crate) fn parse_capsule_uid_from_packages_list(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("com.baize.capsule") {
+            if let Some(uid) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                if uid >= 10_000 {
+                    return Some(uid);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Kernel `SO_PEERCRED` peer authorization check for container-facing UDS (`notif.sock`):
+/// allows ONLY host daemon UID (`host_euid`, i.e. root `0` on device) or `com.baize.capsule`'s
+/// exact Android UID — strictly blocks all other installed third-party APKs (`10xxx`).
+pub(crate) fn is_authorized_capsule_peer(
+    peer_uid: u32,
+    capsule_uid: Option<u32>,
+    host_euid: u32,
+) -> bool {
+    peer_uid == host_euid || capsule_uid == Some(peer_uid)
+}
+
+fn resolve_expected_capsule_uid() -> Option<u32> {
+    if let Ok(raw) = fs::read_to_string(ANDROID_CAPSULE_UID_FILE) {
+        if let Ok(uid) = raw.trim().parse::<u32>() {
+            if uid >= 10_000 {
+                return Some(uid);
+            }
+        }
+    }
+    fs::read_to_string(ANDROID_PACKAGES_LIST)
+        .ok()
+        .and_then(|raw| parse_capsule_uid_from_packages_list(&raw))
+}
+
+/// Read one `\n`-terminated UTF-8 line capped strictly at `MAX_NOTIF_LINE_BYTES` (prevents OOM DoS).
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: u64,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader.take(max_bytes + 1).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "notif line exceeds 16KB limit",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 /// Parse a real-time JSON line emitted by `com.baize.capsule/.BaizeNotifListener` over
 /// `/run/baize-android/xdg/notif.sock` into the normalized WeChat notification item shape
 /// shared with `poll_wechat_notifications_once`.
@@ -1553,10 +1631,20 @@ pub(crate) fn parse_capsule_wechat_notif(val: &Value) -> Option<Value> {
     let mut sender = chat_title.clone();
     let mut is_group = false;
     let mut clean_text = body.to_string();
-    if let Some((pfx, msg)) = body.split_once(": ").or_else(|| body.split_once('：')) {
+    // WeChat group notifications strictly format as `<member_nick>: <message>` (ASCII `: `).
+    // Do NOT split on full-width Chinese `：` or URL schemes (`http:`/`https:`), which would
+    // corrupt 1-on-1 messages like `"注意：明天开会"` into fake group chats.
+    if let Some((pfx, msg)) = body.split_once(": ") {
         let p = pfx.trim();
         let m = msg.trim();
-        if !p.is_empty() && p.chars().count() <= 24 && !m.is_empty() && p != chat_title {
+        let looks_url = p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https");
+        if !p.is_empty()
+            && !p.contains('\n')
+            && !looks_url
+            && p.chars().count() <= 24
+            && !m.is_empty()
+            && p != chat_title
+        {
             sender = p.to_string();
             clean_text = m.to_string();
             is_group = true;
@@ -1580,7 +1668,19 @@ pub(crate) fn parse_capsule_wechat_notif(val: &Value) -> Option<Value> {
     }))
 }
 
-fn ingest_wechat_notif_item(hub: &BusHub, profile: &jianmu::JianmuProfile, it: &Value) -> bool {
+/// Optional pending sandboxed `guest_proxy` reply detached from fast DB ingestion.
+struct PendingWxProxyReply {
+    tid: String,
+    uid: String,
+    display_title: String,
+    text: String,
+}
+
+fn ingest_wechat_notif_item(
+    hub: &BusHub,
+    profile: &jianmu::JianmuProfile,
+    it: &Value,
+) -> (bool, Option<PendingWxProxyReply>) {
     let home = &hub.home;
     let uid = it.get("uid").and_then(|v| v.as_str()).unwrap_or("").trim();
     let chat_title = it
@@ -1602,12 +1702,12 @@ fn ingest_wechat_notif_item(hub: &BusHub, profile: &jianmu::JianmuProfile, it: &
         .filter(|&t| t > 0)
         .unwrap_or_else(jianmu::now_unix_secs);
     if uid.is_empty() || text.is_empty() {
-        return false;
+        return (false, None);
     }
     let tid = format!("wechat:{uid}");
     let display_title = if chat_title.is_empty() { uid } else { chat_title };
     let _ = jianmu::ensure_channel_chat_meta(home, "wechat", "android", uid, display_title);
-    let ext_id = format!("wx:{key}:{ts}:{}", text.len());
+    let ext_id = wechat_notif_ext_id(key, ts, text);
     let inserted = jianmu::append_message_idempotent(
         home,
         &JianmuMessage {
@@ -1631,35 +1731,48 @@ fn ingest_wechat_notif_item(hub: &BusHub, profile: &jianmu::JianmuProfile, it: &
     )
     .unwrap_or(false);
     if !inserted {
-        return false;
+        return (false, None);
     }
     hub.emit("message_appended", &tid);
 
     // Optional sandboxed `guest_proxy` auto-reply ONLY if contact was explicitly switched to `proxy`
     let mode = jianmu::effective_channel_mode(home, profile, "wechat", uid, false);
-    if !is_group && mode == jianmu::WX_MODE_PROXY {
-        let prompt = format!(
-            "你是主人的白泽代聊助手（严格零工具沙箱，不泄露任何隐私）。微信好友「{display_title}」发来消息：\n{text}\n请用自然简短的中文直接回复对方一句话："
-        );
-        if let Ok(done) = send_agent_prompt(
-            &hub.agent_sock,
-            jianmu::GUEST_PROXY_AGENT,
-            &format!("wx-proxy-{uid}"),
-            &prompt,
-            Duration::from_secs(45),
-            |_| {},
-        ) {
-            let rep = done.reply.trim();
-            if !rep.is_empty() {
-                let _ = bus_send_blocking(hub, &hub.agent_sock, &tid, rep, None, None);
-            }
+    let pending_proxy = if !is_group && mode == jianmu::WX_MODE_PROXY {
+        Some(PendingWxProxyReply {
+            tid,
+            uid: uid.to_string(),
+            display_title: display_title.to_string(),
+            text: text.to_string(),
+        })
+    } else {
+        None
+    };
+    (true, pending_proxy)
+}
+
+fn dispatch_wx_proxy_reply_blocking(hub: &BusHub, task: PendingWxProxyReply) {
+    let prompt = format!(
+        "你是主人的白泽代聊助手（严格零工具沙箱，不泄露任何隐私）。微信好友「{}」发来消息：\n{}\n请用自然简短的中文直接回复对方一句话：",
+        task.display_title, task.text
+    );
+    if let Ok(done) = send_agent_prompt(
+        &hub.agent_sock,
+        jianmu::GUEST_PROXY_AGENT,
+        &format!("wx-proxy-{}", task.uid),
+        &prompt,
+        Duration::from_secs(45),
+        |_| {},
+    ) {
+        let rep = done.reply.trim();
+        if !rep.is_empty() {
+            let _ = bus_send_blocking(hub, &hub.agent_sock, &task.tid, rep, None, None);
         }
     }
-    true
 }
 
 /// Instant (<50ms) Unix socket receiver for `com.baize.capsule/.BaizeNotifListener`
 /// (`/run/baize-android/xdg/notif.sock`, bind-mounted into container as `/run/xdg/notif.sock`).
+/// Enforces kernel `SO_PEERCRED` UID auth, bounded 16 KB line frames, and max-8 concurrency.
 pub async fn serve_android_notif_socket(
     hub: Arc<BusHub>,
     sock_path: PathBuf,
@@ -1674,15 +1787,42 @@ pub async fn serve_android_notif_socket(
     }
     let listener = UnixListener::bind(&sock_path)?;
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o666));
+    let sem = Arc::new(Semaphore::new(MAX_NOTIF_CONCURRENT_CONNS));
+    let host_euid = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&sock_path).map(|m| m.uid()).unwrap_or(0)
+    };
     info!(socket = %sock_path.display(), "android instant notif push socket online");
 
     loop {
         let (stream, _) = listener.accept().await?;
+        let cred = match stream.peer_cred() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "notif.sock peer_cred failed, dropping connection");
+                continue;
+            }
+        };
+        let peer_uid = cred.uid();
+        let capsule_uid = resolve_expected_capsule_uid();
+        if !is_authorized_capsule_peer(peer_uid, capsule_uid, host_euid) {
+            warn!(
+                peer_uid,
+                expected = ?capsule_uid,
+                "rejected unauthorized peer on android notif.sock"
+            );
+            continue;
+        }
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            warn!("notif.sock concurrency limit reached, dropping connection");
+            continue;
+        };
         let hub_c = hub.clone();
         let flag_c = push_live.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let _permit = permit;
+            let mut reader = BufReader::new(stream);
+            while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_NOTIF_LINE_BYTES).await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1702,16 +1842,28 @@ pub async fn serve_android_notif_socket(
                         }
                         if let Some(item) = parse_capsule_wechat_notif(&val) {
                             let h = hub_c.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
+                            let pending = tokio::task::spawn_blocking(move || {
                                 let profile = jianmu::read_profile(&h.home);
-                                if ingest_wechat_notif_item(&h, &profile, &item) {
+                                let (added, proxy_task) =
+                                    ingest_wechat_notif_item(&h, &profile, &item);
+                                if added {
                                     info!(
                                         uid = item.get("uid").and_then(|v| v.as_str()).unwrap_or(""),
                                         "android instant push ingested wechat message into jianmu"
                                     );
                                 }
+                                proxy_task
                             })
-                            .await;
+                            .await
+                            .ok()
+                            .flatten();
+                            // Detach optional 45s LLM auto-reply so notif ingestion never stalls
+                            if let Some(task) = pending {
+                                let h2 = hub_c.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    dispatch_wx_proxy_reply_blocking(&h2, task);
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -1748,8 +1900,12 @@ fn poll_wechat_notifications_once(hub: &BusHub) -> usize {
     let profile = jianmu::read_profile(home);
     let mut added = 0usize;
     for it in &items {
-        if ingest_wechat_notif_item(hub, &profile, it) {
+        let (ok, proxy_task) = ingest_wechat_notif_item(hub, &profile, it);
+        if ok {
             added += 1;
+        }
+        if let Some(task) = proxy_task {
+            dispatch_wx_proxy_reply_blocking(hub, task);
         }
     }
     added
@@ -2042,7 +2198,7 @@ mod tests {
         .unwrap();
         writeln!(c, "not-valid-json").unwrap();
         c.flush().unwrap();
-        drop(c);
+        let _ = c.shutdown(std::net::Shutdown::Write);
 
         // Wait up to 500ms for instant ingestion (must land well under 100ms!)
         for _ in 0..50 {
@@ -2051,8 +2207,20 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        drop(c);
         assert!(push_live.load(Ordering::Relaxed), "push_live must flip true");
         assert_eq!(hub.current_seq(), seq0 + 2, "exactly 2 valid messages ingested (no dupes, no noise)");
+
+        // Negative: oversized (>16KB) line without newline MUST be rejected cleanly without OOM or crash
+        {
+            let mut big = StdUnixStream::connect(&sock).expect("connect for oversized test");
+            let junk = vec![b'A'; (MAX_NOTIF_LINE_BYTES as usize) + 512];
+            let _ = big.write_all(&junk);
+            let _ = big.flush();
+            let _ = big.shutdown(std::net::Shutdown::Write);
+            std::thread::sleep(Duration::from_millis(40));
+            assert_eq!(hub.current_seq(), seq0 + 2, "oversized payload must not ingest");
+        }
 
         let uid_a = stable_wechat_uid("测试好友A");
         let msgs_a = jianmu::read_chat_messages(&dir, &format!("wechat:{uid_a}"), 20);
@@ -2065,6 +2233,41 @@ mod tests {
         assert_eq!(msgs_g.len(), 1);
         assert_eq!(msgs_g[0].sender, "张三");
         assert_eq!(msgs_g[0].text, "晚上吃什么");
+
+        // Positive + Negative: SO_PEERCRED UID auth blocks third-party APKs and allows capsule/host
+        assert!(is_authorized_capsule_peer(10011, Some(10011), 0));
+        assert!(is_authorized_capsule_peer(0, Some(10011), 0));
+        assert!(!is_authorized_capsule_peer(10125, Some(10011), 0));
+        assert!(!is_authorized_capsule_peer(10011, None, 0));
+
+        // Positive + Negative: multiline vs single-line dumpsys produces IDENTICAL ext_id,
+        // while two distinct same-length messages in the same second produce DIFFERENT ext_ids
+        assert_eq!(
+            wechat_notif_ext_id("k1", 100, "第一行内容\n第二行详情"),
+            wechat_notif_ext_id("k1", 100, "第一行内容"),
+        );
+        assert_ne!(
+            wechat_notif_ext_id("k1", 100, "好的"),
+            wechat_notif_ext_id("k1", 100, "不行"),
+        );
+
+        // Negative: 1-on-1 direct message containing Chinese colon `：` MUST NOT be split as group!
+        let direct_colon = parse_capsule_wechat_notif(&json!({
+            "event": "notif",
+            "pkg": "com.tencent.mm",
+            "key": "0|com.tencent.mm|99|null|10125",
+            "title": "测试好友C",
+            "text": "注意：明天9点开会",
+            "conv_title": "",
+            "channel_id": "message_channel_new_id",
+            "category": "msg",
+            "ongoing": false,
+            "ts": 1798900200000u64,
+        }))
+        .expect("direct message with Chinese colon must parse");
+        assert_eq!(direct_colon["is_group"], false);
+        assert_eq!(direct_colon["sender"], "测试好友C");
+        assert_eq!(direct_colon["text"], "注意：明天9点开会");
 
         let _ = fs::remove_dir_all(&dir);
     }

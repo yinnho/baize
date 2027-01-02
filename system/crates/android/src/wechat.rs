@@ -291,10 +291,20 @@ pub fn parse_wechat_notifications(dumpsys_out: &str) -> Vec<WechatNotif> {
         let mut sender = chat_title.clone();
         let mut is_group = false;
         let mut clean_text = body.to_string();
-        if let Some((pfx, msg)) = body.split_once(": ").or_else(|| body.split_once("：")) {
+        // WeChat group notifications strictly format as `<member_nick>: <message>` (ASCII `: `).
+        // Do NOT split on full-width Chinese `：` or URL schemes (`http:`/`https:`), which would
+        // mangle 1-on-1 messages like `"注意：明天开会"` into fake group chats.
+        if let Some((pfx, msg)) = body.split_once(": ") {
             let p = pfx.trim();
             let m = msg.trim();
-            if !p.is_empty() && p.chars().count() <= 24 && !m.is_empty() && p != chat_title {
+            let looks_url = p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https");
+            if !p.is_empty()
+                && !p.contains('\n')
+                && !looks_url
+                && p.chars().count() <= 24
+                && !m.is_empty()
+                && p != chat_title
+            {
                 sender = p.to_string();
                 clean_text = m.to_string();
                 is_group = true;

@@ -1113,6 +1113,13 @@ fn main() {
                                         if slot == 0 {
                                             android_kb_touch = false;
                                         }
+                                        // Finalize any active composing preedit if user taps above
+                                        // the keyboard (e.g. WeChat's own green Send button)
+                                        if andr.ime_visible() && ime.is_composing() {
+                                            ime.clear();
+                                            andr.ime_send_commit("", "");
+                                            redraw = true;
+                                        }
                                         andr.handle_touch_down(slot, x, y, w, h);
                                     }
                                 }
@@ -1153,18 +1160,19 @@ fn main() {
                                     }
                                 }
                                 Mode::Android(andr) => {
-                                    if andr.ime_visible()
-                                        && (kb_state.is_tracking_slot(slot)
-                                            || (slot == 0 && android_kb_touch))
+                                    if kb_state.is_tracking_slot(slot)
+                                        || (slot == 0 && android_kb_touch)
                                     {
-                                        if kb_state.on_move(
-                                            &kg,
-                                            &mut kb,
-                                            andr.ime_kb_mode(),
-                                            slot,
-                                            x,
-                                            y,
-                                        ) {
+                                        if andr.ime_visible()
+                                            && kb_state.on_move(
+                                                &kg,
+                                                &mut kb,
+                                                andr.ime_kb_mode(),
+                                                slot,
+                                                x,
+                                                y,
+                                            )
+                                        {
                                             kb_dirty = true;
                                             redraw = true;
                                         }
@@ -2496,13 +2504,18 @@ fn main() {
                 has_text: false,
             }
             .total_height(h, &kg);
-            let bp = andr.poll_bridge_events(kb_h);
-            if bp.ime_just_shown {
+            let bp = andr.poll_bridge_events(kb_h, h);
+            if bp.ime_just_shown || bp.ime_reconfigured {
                 kb_state.reset(&mut kb);
                 held = None;
                 android_kb_touch = false;
                 ime.clear();
                 kb.set_pinyin(!andr.ime_password() && !andr.ime_number());
+                kb.set_page(if andr.ime_number() {
+                    kb::Page::Num
+                } else {
+                    kb::Page::Letters
+                });
                 redraw = true;
             } else if bp.ime_just_hidden {
                 kb_state.reset(&mut kb);
@@ -2573,6 +2586,11 @@ fn main() {
                     } else if let Mode::Android(ref andr) = mode {
                         if !is_android_arg {
                             andr.freeze_in_background();
+                            kb_state.reset(&mut kb);
+                            held = None;
+                            android_kb_touch = false;
+                            ime.clear();
+                            dictation.cancel();
                             mode = Mode::Desktop;
                         }
                     }
@@ -2734,6 +2752,11 @@ fn main() {
                 "close" => {
                     if let Mode::Android(ref andr) = mode {
                         andr.freeze_in_background();
+                        kb_state.reset(&mut kb);
+                        held = None;
+                        android_kb_touch = false;
+                        ime.clear();
+                        dictation.cancel();
                         mode = Mode::Desktop;
                         diting.resume_home();
                         redraw = true;

@@ -1,0 +1,6 @@
+-keep public class com.baize.capsule.BaizeHomeActivity { *; }
+-keep public class com.baize.capsule.BaizeNotifListener { *; }
+-keep public class com.baize.capsule.BaizeImeService { *; }
+-dontwarn kotlin.**
+-dontwarn org.jetbrains.**
+-dontobfuscate

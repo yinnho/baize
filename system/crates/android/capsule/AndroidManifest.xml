@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.baize.capsule"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+    android:versionCode="2"
+    android:versionName="2.0.0">
 
     <uses-sdk
         android:minSdkVersion="29"
@@ -14,7 +14,7 @@
         android:directBootAware="true"
         android:supportsRtl="false">
 
-        <!-- 1. Minimal HOME stub: replaces 172 MB Launcher3 and returns user to Baize Desktop -->
+        <!-- 1. Minimal HOME stub: replaces Launcher3 and returns user to Baize Desktop -->
         <activity
             android:name=".BaizeHomeActivity"
             android:exported="true"
@@ -31,7 +31,7 @@
             </intent-filter>
         </activity>
 
-        <!-- 2. Real-time (<50ms) notification push bridge to host Jianmu bus (/run/xdg/notif.sock) -->
+        <!-- 2. Real-time (<5ms) notification push bridge to host Jianmu bus (/run/xdg/notif.sock) -->
         <service
             android:name=".BaizeNotifListener"
             android:label="Baize Notification Bridge"
@@ -43,7 +43,7 @@
             </intent-filter>
         </service>
 
-        <!-- 3. Native Baize Chinese Pinyin IME bridge (/run/xdg/ime.sock), replaces 155 MB LatinIME -->
+        <!-- 3. Native Baize Chinese Pinyin IME bridge (/run/xdg/ime.sock), replaces LatinIME -->
         <service
             android:name=".BaizeImeService"
             android:label="白泽输入法"

@@ -532,6 +532,12 @@ impl Kb {
         self.pinyin = on;
     }
 
+    pub fn set_page(&mut self, page: Page) {
+        self.page = page;
+        self.shift = false;
+        self.ctrl = false;
+    }
+
     /// Toggle Chinese Pinyin / English mode (triggered by bottom-left 🌐 Globe key).
     pub fn toggle_pinyin(&mut self) -> bool {
         self.pinyin = !self.pinyin;
