@@ -539,10 +539,13 @@ pub fn local_voice_ready() -> bool {
 /// 8.7s，M42e）。pre_exec 里只能做 async-signal-safe 的调用；
 /// sched_setaffinity 是裸系统调用零 malloc，安全（cores Vec 在闭包外构建，
 /// 闭包内只读遍历）。钉不上（拓扑不符/host 测试）就随它跑，不算错。
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 fn pin_big_cores(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     let cores = hwd::load_or_exit().affinity.big_cores.clone();
+    if cores.is_empty() {
+        return;
+    }
     unsafe {
         cmd.pre_exec(move || {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -555,7 +558,7 @@ fn pin_big_cores(cmd: &mut Command) {
         });
     }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
 fn pin_big_cores(_cmd: &mut Command) {}
 
 // ---------------- 常驻本地后端（M42e：摊模型加载）----------------
